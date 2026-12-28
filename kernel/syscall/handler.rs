@@ -1,8 +1,43 @@
 use super::*;
 
 impl SyscallHandler for KernelSyscallRuntime {
-    fn on_syscall_enter(&mut self, _event: rusnux_linux_compat::dispatch::SyscallTraceEvent) {
+    fn on_syscall_enter(&mut self, event: rusnux_linux_compat::dispatch::SyscallTraceEvent) {
         self.syscall_count = self.syscall_count.saturating_add(1);
+        self.seccomp_blocked = None;
+        if self.seccomp_mode != SECCOMP_MODE_DISABLED {
+            let verdict = self.evaluate_seccomp(event.nr, event.args);
+            match seccomp_ret_action(verdict) {
+                SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => {}
+                SECCOMP_RET_ERRNO => {
+                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
+                    let code = seccomp_ret_data(verdict) as i32;
+                    self.seccomp_blocked = Some(Errno::from_code(code).unwrap_or(Errno::EPERM));
+                }
+                SECCOMP_RET_TRAP => {
+                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
+                    self.seccomp_blocked = Some(Errno::EPERM);
+                }
+                SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF => {
+                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
+                    self.seccomp_blocked = Some(Errno::ENOSYS);
+                }
+                _ => {
+                    // Covers SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, and fail-closed errors.
+                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
+                    self.exit_status = Some(128 + 31);
+                    self.seccomp_blocked = Some(Errno::EPERM);
+                    if self.unwind_on_exit && usermode::is_user_mode_active() {
+                        // SAFETY: `is_user_mode_active()` is true, so an active
+                        // `enter_user_mode` frame exists on this CPU to unwind.
+                        unsafe { usermode::exit_user_mode(128 + 31) };
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_syscall_exit(&mut self, _event: rusnux_linux_compat::dispatch::SyscallTraceEvent) {
+        self.seccomp_blocked = None;
     }
 
     fn write_user_utsname(&mut self, user_ptr: usize, uts: &UtsName) -> Result<(), Errno> {
@@ -10,6 +45,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_write(&mut self, fd: i32, buf: usize, count: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if buf == 0 && count > 0 {
             return Err(Errno::EFAULT);
         }
@@ -20,6 +56,36 @@ impl SyscallHandler for KernelSyscallRuntime {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
+        if matches!(kind, FdKind::Ext4File { .. }) {
+            return Err(Errno::EROFS);
+        }
+        if let FdKind::SelinuxNode { name, .. } = &kind {
+            if count == 0 {
+                return self.selinux.write_node(name, &[]).map_err(selinux_to_errno);
+            }
+            if name == "load" {
+                // Only the binary `policydb` header is parsed, so avoid heap-allocating
+                // large policy blobs on constrained early heaps.
+                uaccess::validate_user_range(buf, count, false)?;
+                let mut hdr = [0u8; POLICYDB_EXT_HEADER_LEN];
+                let take = count.min(hdr.len());
+                uaccess::copy_from_user(buf, &mut hdr[..take])?;
+                self.selinux
+                    .write_node(name, &hdr[..take])
+                    .map_err(selinux_to_errno)?;
+                return Ok(count);
+            }
+            if count > MAX_SELINUX_NODE_WRITE {
+                return Err(Errno::EFBIG);
+            }
+            uaccess::validate_user_range(buf, count, false)?;
+            let mut tmp = [0u8; MAX_SELINUX_NODE_WRITE];
+            uaccess::copy_from_user(buf, &mut tmp[..count])?;
+            return self
+                .selinux
+                .write_node(name, &tmp[..count])
+                .map_err(selinux_to_errno);
+        }
         if !matches!(
             kind,
             FdKind::Stdout
@@ -28,6 +94,7 @@ impl SyscallHandler for KernelSyscallRuntime {
                 | FdKind::PipeWrite { .. }
                 | FdKind::Memfd { .. }
                 | FdKind::UnixSock { .. }
+                | FdKind::Ashmem { .. }
         ) {
             return Err(Errno::EINVAL);
         }
@@ -100,6 +167,38 @@ impl SyscallHandler for KernelSyscallRuntime {
                     }
                     Ok(n)
                 }
+                FdKind::Ashmem { id, .. } => {
+                    let off = match self.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+                        Some(FdEntry {
+                            kind: FdKind::Ashmem { offset, .. },
+                            ..
+                        }) => *offset,
+                        _ => return Err(Errno::EBADF),
+                    };
+                    let entry = self.ashmem.get_mut(*id).ok_or(Errno::EBADF)?;
+                    let region_size = entry.region.size();
+                    if region_size == 0 || off >= region_size {
+                        return Err(Errno::EINVAL);
+                    }
+                    let cap = region_size.min(MAX_ASHMEM_BACKING_SIZE);
+                    if off >= cap {
+                        return Err(Errno::ENOSPC);
+                    }
+                    let n = chunk.len().min(cap - off);
+                    let end = off + n;
+                    if end > entry.backing.len() {
+                        entry.backing.resize(end, 0);
+                    }
+                    entry.backing[off..end].copy_from_slice(&chunk[..n]);
+                    if let Some(Some(FdEntry {
+                        kind: FdKind::Ashmem { offset: o, .. },
+                        ..
+                    })) = self.fds.get_mut(fd as usize)
+                    {
+                        *o = o.saturating_add(n);
+                    }
+                    Ok(n)
+                }
                 FdKind::UnixSock { id } => self.unix_socks.send(*id, chunk),
                 _ => Err(Errno::EINVAL),
             };
@@ -119,6 +218,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_read(&mut self, fd: i32, buf: usize, count: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if buf == 0 && count > 0 {
             return Err(Errno::EFAULT);
         }
@@ -129,6 +229,27 @@ impl SyscallHandler for KernelSyscallRuntime {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
+        if let FdKind::SelinuxNode { name, offset } = &kind {
+            if count == 0 {
+                return Ok(0);
+            }
+            uaccess::validate_user_range(buf, count, true)?;
+            let mut tmp = [0u8; 128];
+            let node_len = self.selinux.read_node(name, &mut tmp).map_err(selinux_to_errno)?;
+            if *offset >= node_len {
+                return Ok(0);
+            }
+            let n = count.min(node_len - *offset);
+            uaccess::copy_to_user(buf, &tmp[*offset..*offset + n])?;
+            if let Some(Some(FdEntry {
+                kind: FdKind::SelinuxNode { offset: o, .. },
+                ..
+            })) = self.fds.get_mut(fd as usize)
+            {
+                *o = o.saturating_add(n);
+            }
+            return Ok(n);
+        }
         if !matches!(
             kind,
             FdKind::Stdin
@@ -136,6 +257,8 @@ impl SyscallHandler for KernelSyscallRuntime {
                 | FdKind::PipeRead { .. }
                 | FdKind::Memfd { .. }
                 | FdKind::UnixSock { .. }
+                | FdKind::Ashmem { .. }
+                | FdKind::Ext4File { .. }
         ) {
             return Err(Errno::EINVAL);
         }
@@ -209,6 +332,56 @@ impl SyscallHandler for KernelSyscallRuntime {
                     }
                     Ok(n)
                 }
+                FdKind::Ashmem { id, .. } => {
+                    let off = match self.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+                        Some(FdEntry {
+                            kind: FdKind::Ashmem { offset, .. },
+                            ..
+                        }) => *offset,
+                        _ => return Err(Errno::EBADF),
+                    };
+                    let entry = self.ashmem.get(*id).ok_or(Errno::EBADF)?;
+                    let region_size = entry.region.size();
+                    if off >= region_size {
+                        return Ok(0);
+                    }
+                    let n = chunk.len().min(region_size - off);
+                    let avail_backing = entry.backing.len().saturating_sub(off).min(n);
+                    if avail_backing > 0 {
+                        chunk[..avail_backing]
+                            .copy_from_slice(&entry.backing[off..off + avail_backing]);
+                    }
+                    if avail_backing < n {
+                        chunk[avail_backing..n].fill(0);
+                    }
+                    if let Some(Some(FdEntry {
+                        kind: FdKind::Ashmem { offset: o, .. },
+                        ..
+                    })) = self.fds.get_mut(fd as usize)
+                    {
+                        *o = o.saturating_add(n);
+                    }
+                    Ok(n)
+                }
+                FdKind::Ext4File { path, .. } => {
+                    let off = match self.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+                        Some(FdEntry {
+                            kind: FdKind::Ext4File { offset, .. },
+                            ..
+                        }) => *offset,
+                        _ => return Err(Errno::EBADF),
+                    };
+                    let backend = self.ro_fs.as_mut().ok_or(Errno::ENOENT)?;
+                    let n = backend.read_at(path, off, chunk)?;
+                    if let Some(Some(FdEntry {
+                        kind: FdKind::Ext4File { offset: o, .. },
+                        ..
+                    })) = self.fds.get_mut(fd as usize)
+                    {
+                        *o = o.saturating_add(n as u64);
+                    }
+                    Ok(n)
+                }
                 FdKind::UnixSock { id } => self.unix_socks.recv(*id, chunk),
                 _ => Err(Errno::EINVAL),
             };
@@ -231,6 +404,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_pipe2(&mut self, pipefd: usize, flags: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if pipefd == 0 {
             return Err(Errno::EFAULT);
         }
@@ -263,6 +437,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_dup(&mut self, oldfd: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if oldfd < 0 {
             return Err(Errno::EBADF);
         }
@@ -282,6 +457,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_dup3(&mut self, oldfd: i32, newfd: i32, flags: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if oldfd < 0 || newfd < 0 || (newfd as usize) >= self.fds.len() {
             return Err(Errno::EBADF);
         }
@@ -303,6 +479,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_fcntl(&mut self, fd: i32, cmd: i32, arg: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if fd < 0 {
             return Err(Errno::EBADF);
         }
@@ -354,6 +531,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_lseek(&mut self, fd: i32, offset: isize, whence: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if fd < 0 {
             return Err(Errno::EBADF);
         }
@@ -401,14 +579,87 @@ impl SyscallHandler for KernelSyscallRuntime {
                 }
                 Ok(next as usize)
             }
-            FdKind::PipeRead { .. } | FdKind::PipeWrite { .. } | FdKind::UnixSock { .. } => {
-                Err(Errno::ESPIPE)
+            FdKind::PipeRead { .. }
+            | FdKind::PipeWrite { .. }
+            | FdKind::UnixSock { .. }
+            | FdKind::Binder { .. } => Err(Errno::ESPIPE),
+            FdKind::Ashmem { id, offset: cur } => {
+                let size = self.ashmem.get(*id).ok_or(Errno::EBADF)?.region.size() as isize;
+                let base = match whence {
+                    SEEK_SET => 0,
+                    SEEK_CUR => *cur as isize,
+                    SEEK_END => size,
+                    _ => return Err(Errno::EINVAL),
+                };
+                let next = base.checked_add(offset).ok_or(Errno::EINVAL)?;
+                if next < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(Some(FdEntry {
+                    kind: FdKind::Ashmem { offset: o, .. },
+                    ..
+                })) = self.fds.get_mut(fd as usize)
+                {
+                    *o = next as usize;
+                }
+                Ok(next as usize)
+            }
+            FdKind::SelinuxNode { name, offset: cur } => {
+                let size = self.selinux_node_size(name).ok_or(Errno::ENOENT)? as isize;
+                let base = match whence {
+                    SEEK_SET => 0,
+                    SEEK_CUR => *cur as isize,
+                    SEEK_END => size,
+                    _ => return Err(Errno::EINVAL),
+                };
+                let next = base.checked_add(offset).ok_or(Errno::EINVAL)?;
+                if next < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(Some(FdEntry {
+                    kind: FdKind::SelinuxNode { offset: o, .. },
+                    ..
+                })) = self.fds.get_mut(fd as usize)
+                {
+                    *o = next as usize;
+                }
+                Ok(next as usize)
+            }
+            FdKind::Ext4File { path, offset: cur } => {
+                let cur_off = *cur;
+                let file_path = path.clone();
+                let base = match whence {
+                    SEEK_SET => 0isize,
+                    SEEK_CUR => cur_off as isize,
+                    SEEK_END => {
+                        let size = self
+                            .ro_fs
+                            .as_mut()
+                            .and_then(|fs| fs.stat_size(&file_path))
+                            .ok_or(Errno::ENOENT)?;
+                        size as isize
+                    }
+                    _ => return Err(Errno::EINVAL),
+                };
+                let next = base.checked_add(offset).ok_or(Errno::EINVAL)?;
+                if next < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(Some(FdEntry {
+                    kind: FdKind::Ext4File { offset: o, .. },
+                    ..
+                })) = self.fds.get_mut(fd as usize)
+                {
+                    *o = next as u64;
+                }
+                Ok(next as usize)
             }
             _ => Err(Errno::EINVAL),
         }
     }
 
     fn sys_memfd_create(&mut self, name: usize, flags: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         let _name = self.read_cstr(name, 249)?;
         let fd_flags = if (flags & 1) != 0 { FD_CLOEXEC } else { 0 };
         let id = self.memfds.create()?;
@@ -422,6 +673,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_socket(&mut self, domain: i32, ty: i32, _protocol: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if domain != AF_UNIX {
             return Err(Errno::EAFNOSUPPORT);
         }
@@ -447,6 +699,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         _protocol: i32,
         sv: usize,
     ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if sv == 0 {
             return Err(Errno::EFAULT);
         }
@@ -482,6 +735,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_bind(&mut self, sockfd: i32, addr: usize, addrlen: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         let path = self.read_sockaddr_un_path(addr, addrlen)?;
         let id = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
             Some(FdEntry {
@@ -496,6 +750,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_listen(&mut self, sockfd: i32, backlog: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         let id = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
             Some(FdEntry {
                 kind: FdKind::UnixSock { id },
@@ -509,6 +764,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_connect(&mut self, sockfd: i32, addr: usize, addrlen: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         let path = self.read_sockaddr_un_path(addr, addrlen)?;
         let id = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
             Some(FdEntry {
@@ -529,6 +785,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         _addrlen: usize,
         flags: i32,
     ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         let id = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
             Some(FdEntry {
                 kind: FdKind::UnixSock { id },
@@ -558,6 +815,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         _dest_addr: usize,
         _addrlen: u32,
     ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if buf == 0 && len > 0 {
             return Err(Errno::EFAULT);
         }
@@ -600,6 +858,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         _src_addr: usize,
         _addrlen: usize,
     ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if buf == 0 && len > 0 {
             return Err(Errno::EFAULT);
         }
@@ -636,6 +895,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_getrandom(&mut self, buf: usize, buflen: usize, _flags: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if buf == 0 && buflen > 0 {
             return Err(Errno::EFAULT);
         }
@@ -658,10 +918,11 @@ impl SyscallHandler for KernelSyscallRuntime {
         &mut self,
         option: i32,
         arg2: usize,
-        _arg3: usize,
+        arg3: usize,
         _arg4: usize,
         _arg5: usize,
     ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         match option {
             PR_SET_NAME => {
                 let mut comm = [0u8; 16];
@@ -673,6 +934,12 @@ impl SyscallHandler for KernelSyscallRuntime {
                 uaccess::copy_to_user(arg2, &self.comm)?;
                 Ok(0)
             }
+            PR_GET_SECCOMP => Ok(self.seccomp_mode as usize),
+            PR_SET_SECCOMP => match arg2 as u32 {
+                SECCOMP_MODE_STRICT => self.sys_seccomp(SECCOMP_SET_MODE_STRICT, 0, 0),
+                SECCOMP_MODE_FILTER => self.install_seccomp_filter(0, arg3),
+                _ => Err(Errno::EINVAL),
+            },
             PR_GET_DUMPABLE => Ok(self.dumpable),
             PR_SET_DUMPABLE => {
                 self.dumpable = if arg2 == 0 { 0 } else { 1 };
@@ -691,7 +958,43 @@ impl SyscallHandler for KernelSyscallRuntime {
         }
     }
 
+    fn sys_seccomp(&mut self, op: u32, flags: u32, args: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        match op {
+            SECCOMP_SET_MODE_STRICT => {
+                if flags != 0 || args != 0 || self.seccomp_mode == SECCOMP_MODE_FILTER {
+                    return Err(Errno::EINVAL);
+                }
+                self.seccomp_mode = SECCOMP_MODE_STRICT;
+                Ok(0)
+            }
+            SECCOMP_SET_MODE_FILTER => self.install_seccomp_filter(flags, args),
+            SECCOMP_GET_ACTION_AVAIL => {
+                if flags != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                if args == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                let action: u32 = uaccess::read_user_val(args)?;
+                match action {
+                    SECCOMP_RET_KILL_PROCESS
+                    | SECCOMP_RET_KILL_THREAD
+                    | SECCOMP_RET_TRAP
+                    | SECCOMP_RET_ERRNO
+                    | SECCOMP_RET_USER_NOTIF
+                    | SECCOMP_RET_TRACE
+                    | SECCOMP_RET_LOG
+                    | SECCOMP_RET_ALLOW => Ok(0),
+                    _ => Err(Errno::EOPNOTSUPP),
+                }
+            }
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
     fn sys_unhandled(&mut self, nr: usize, args: [usize; 6]) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if nr == SYS_FTRUNCATE_NR {
             return self.ftruncate_fd(args[0] as i32, args[1]);
         }
@@ -705,18 +1008,108 @@ impl SyscallHandler for KernelSyscallRuntime {
         flags: i32,
         _mode: u32,
     ) -> Result<usize, Errno> {
-        let _ = flags;
+        self.seccomp_guard()?;
         let path = self.read_cstr(pathname, 256)?;
         if dirfd != AT_FDCWD && !path.starts_with('/') {
             return Err(Errno::EBADF);
         }
-        let vfs = self.vfs.as_ref().ok_or(Errno::ENOENT)?;
-        let _stat = vfs.stat(&path).map_err(vfs_to_errno)?;
-        let fd = self.alloc_fd(FdKind::VfsFile { path, offset: 0 })?;
-        Ok(fd as usize)
+        let fd_flags = if (flags & O_CLOEXEC) != 0 { FD_CLOEXEC } else { 0 };
+        let status_flags = flags & O_NONBLOCK;
+
+        if let Some(domain) = Self::parse_binder_domain(&path) {
+            let pid = self.pid as i32;
+            let euid = self.euid;
+            let idx = Self::binder_index(domain);
+            {
+                let ctx = self.ensure_binder_ctx(domain);
+                match ctx.register_process_with_euid(pid, euid) {
+                    Ok(()) | Err(BinderError::ProcessAlreadyExists) => {}
+                    Err(e) => return Err(binder_to_errno(e)),
+                }
+            }
+            self.binders_open[idx] = self.binders_open[idx].saturating_add(1);
+            match self.alloc_fd_from(0, FdKind::Binder { domain, offset: 0 }, fd_flags, status_flags) {
+                Ok(fd) => return Ok(fd as usize),
+                Err(e) => {
+                    self.binders_open[idx] = self.binders_open[idx].saturating_sub(1);
+                    if self.binders_open[idx] == 0 {
+                        if let Some(ref mut ctx) = self.binders[idx] {
+                            let _ = ctx.unregister_process(pid);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        if path == "/dev/ashmem" {
+            let id = self.ashmem.create()?;
+            match self.alloc_fd_from(0, FdKind::Ashmem { id, offset: 0 }, fd_flags, status_flags) {
+                Ok(fd) => return Ok(fd as usize),
+                Err(e) => {
+                    self.ashmem.close(id);
+                    return Err(e);
+                }
+            }
+        }
+
+        if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
+            if !is_known_selinux_node(node) {
+                return Err(Errno::ENOENT);
+            }
+            let fd = self.alloc_fd_from(
+                0,
+                FdKind::SelinuxNode {
+                    name: String::from(node),
+                    offset: 0,
+                },
+                fd_flags,
+                status_flags,
+            )?;
+            return Ok(fd as usize);
+        }
+
+        let vfs_err = if let Some(ref vfs) = self.vfs {
+            match vfs.stat(&path) {
+                Ok(_) => {
+                    let fd = self.alloc_fd_from(
+                        0,
+                        FdKind::VfsFile { path, offset: 0 },
+                        fd_flags,
+                        status_flags,
+                    )?;
+                    return Ok(fd as usize);
+                }
+                Err(e) => Some(vfs_to_errno(e)),
+            }
+        } else {
+            None
+        };
+
+        if let Some(ref mut backend) = self.ro_fs {
+            let is_write = (flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC)) != 0;
+            if let Some(_size) = backend.stat_size(&path) {
+                if is_write {
+                    return Err(Errno::EROFS);
+                }
+                let fd = self.alloc_fd_from(
+                    0,
+                    FdKind::Ext4File { path, offset: 0 },
+                    fd_flags,
+                    status_flags,
+                )?;
+                return Ok(fd as usize);
+            }
+            if (flags & O_CREAT) != 0 {
+                return Err(Errno::EROFS);
+            }
+        }
+
+        Err(vfs_err.unwrap_or(Errno::ENOENT))
     }
 
     fn sys_close(&mut self, fd: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if fd < 0 || (fd as usize) >= self.fds.len() {
             return Err(Errno::EBADF);
         }
@@ -728,6 +1121,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_fstat(&mut self, fd: i32, statbuf: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if statbuf == 0 || fd < 0 {
             return Err(if fd < 0 { Errno::EBADF } else { Errno::EFAULT });
         }
@@ -762,6 +1156,31 @@ impl SyscallHandler for KernelSyscallRuntime {
                 st.st_ino = 4000 + *id as u64;
                 st.st_mode = 0o140_777; // S_IFSOCK | 0777
             }
+            FdKind::Binder { domain, .. } => {
+                st.st_ino = 5000 + Self::binder_index(*domain) as u64;
+                st.st_mode = 0o020_666; // S_IFCHR | 0666
+            }
+            FdKind::Ashmem { id, .. } => {
+                st.st_ino = 6000 + *id as u64;
+                st.st_mode = 0o020_666; // S_IFCHR | 0666
+                st.st_size = self.ashmem.get(*id).ok_or(Errno::EBADF)?.region.size() as i64;
+            }
+            FdKind::SelinuxNode { name, .. } => {
+                st.st_ino = 7000 + fd as u64;
+                st.st_mode = 0o100_644; // S_IFREG | 0644
+                st.st_size = self.selinux_node_size(name).ok_or(Errno::ENOENT)? as i64;
+            }
+            FdKind::Ext4File { path, .. } => {
+                let file_path = path.clone();
+                let size = self
+                    .ro_fs
+                    .as_mut()
+                    .and_then(|fs| fs.stat_size(&file_path))
+                    .ok_or(Errno::ENOENT)?;
+                st.st_ino = 8000 + fd as u64;
+                st.st_mode = 0o100_644; // S_IFREG | 0644
+                st.st_size = size as i64;
+            }
             FdKind::VfsFile { path, .. } => {
                 let vfs = self.vfs.as_ref().ok_or(Errno::ENOENT)?;
                 let vst = vfs.stat(path).map_err(vfs_to_errno)?;
@@ -787,6 +1206,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_uname(&mut self, buf: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         let mut uts = UtsName::default();
         write_default_utsname(&mut uts);
         self.write_user_utsname(buf, &uts)?;
@@ -794,39 +1214,48 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_getpid(&mut self) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         Ok(self.pid as usize)
     }
 
     fn sys_getppid(&mut self) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         Ok(self.ppid as usize)
     }
 
     fn sys_gettid(&mut self) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         Ok(self.tid as usize)
     }
 
     fn sys_getuid(&mut self) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         Ok(self.uid as usize)
     }
 
     fn sys_geteuid(&mut self) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         Ok(self.euid as usize)
     }
 
     fn sys_getgid(&mut self) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         Ok(self.gid as usize)
     }
 
     fn sys_getegid(&mut self) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         Ok(self.egid as usize)
     }
 
     fn sys_set_tid_address(&mut self, tidptr: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         self.clear_child_tid = tidptr;
         Ok(self.tid as usize)
     }
 
     fn sys_set_robust_list(&mut self, head: usize, len: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if len != 24 {
             return Err(Errno::EINVAL);
         }
@@ -836,6 +1265,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_brk(&mut self, brk: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         let req = brk as u64;
         if req == 0 || req < self.brk_base {
             return Ok(self.brk_cur as usize);
@@ -865,6 +1295,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         fd: i32,
         _offset: usize,
     ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if len == 0 {
             return Err(Errno::EINVAL);
         }
@@ -918,6 +1349,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_munmap(&mut self, addr: usize, len: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if (addr & (PAGE_SIZE - 1)) != 0 || len == 0 {
             return Err(Errno::EINVAL);
         }
@@ -926,6 +1358,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_mprotect(&mut self, addr: usize, len: usize, prot: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if (addr & (PAGE_SIZE - 1)) != 0 || len == 0 {
             return Err(Errno::EINVAL);
         }
@@ -945,6 +1378,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_clock_gettime(&mut self, clockid: i32, tp: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if tp == 0 {
             return Err(Errno::EFAULT);
         }
@@ -963,6 +1397,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_clock_getres(&mut self, _clockid: i32, tp: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if tp == 0 {
             return Ok(0);
         }
@@ -980,6 +1415,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_nanosleep(&mut self, req: usize, rem: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         let ts: Timespec = uaccess::read_user_val(req)?;
         if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
             return Err(Errno::EINVAL);
@@ -1001,6 +1437,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_epoll_create1(&mut self, _flags: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         let fd = self.alloc_fd(FdKind::Epoll {
             entries: Vec::new(),
         })?;
@@ -1014,6 +1451,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         fd: i32,
         event: usize,
     ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if epfd < 0 || (epfd as usize) >= self.fds.len() {
             return Err(Errno::EBADF);
         }
@@ -1071,6 +1509,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         _sigmask: usize,
         _sigsetsize: usize,
     ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if events == 0 || maxevents <= 0 {
             return Err(Errno::EINVAL);
         }
@@ -1116,6 +1555,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         _uaddr2: usize,
         _val3: u32,
     ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         if uaddr == 0 || (uaddr & 3) != 0 {
             return Err(Errno::EINVAL);
         }
@@ -1166,6 +1606,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         _tls: usize,
         ctid: usize,
     ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         let child_pid = self.next_child_pid;
         self.next_child_pid += 1;
         let _ = self.scheduler.spawn("clone-child", 0, stack);
@@ -1184,6 +1625,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         _argv: usize,
         _envp: usize,
     ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         let path = self.read_cstr(filename, 256)?;
         if let Some(hook) = self.execve_hook {
             let code = hook(&path)?;
@@ -1199,31 +1641,191 @@ impl SyscallHandler for KernelSyscallRuntime {
         _options: i32,
         _rusage: usize,
     ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         Err(Errno::ECHILD)
     }
 
     fn sys_ioctl(&mut self, fd: i32, cmd: u32, arg: usize) -> Result<usize, Errno> {
-        let slot = self.fds.get(fd as usize).and_then(|s| s.as_ref());
-        let Some(entry) = slot else {
+        self.seccomp_guard()?;
+        if fd < 0 {
             return Err(Errno::EBADF);
+        }
+        let kind = match self.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
         };
-        let magic = ioc_type(cmd);
-        let nr = ioc_nr(cmd);
-        if magic == BINDER_IOC_MAGIC && nr == BINDER_VERSION_NR {
-            if arg == 0 {
-                return Err(Errno::EFAULT);
+        match kind {
+            FdKind::Binder { domain, .. } => {
+                let pid = self.pid as i32;
+                match cmd {
+                    BINDER_VERSION => {
+                        if arg == 0 {
+                            return Err(Errno::EFAULT);
+                        }
+                        let ver: BinderVersion = self.ensure_binder_ctx(domain).protocol_version();
+                        uaccess::write_user_val(arg, ver)?;
+                        Ok(0)
+                    }
+                    BINDER_SET_MAX_THREADS => {
+                        if arg == 0 {
+                            return Err(Errno::EFAULT);
+                        }
+                        let max: u32 = uaccess::read_user_val(arg)?;
+                        self.ensure_binder_ctx(domain)
+                            .set_max_threads(max)
+                            .map_err(binder_to_errno)?;
+                        Ok(0)
+                    }
+                    BINDER_SET_CONTEXT_MGR => {
+                        // Android passes literal integer 0 (not a pointer) for BINDER_SET_CONTEXT_MGR.
+                        self.ensure_binder_ctx(domain)
+                            .set_context_mgr(pid, 0)
+                            .map_err(binder_to_errno)?;
+                        Ok(0)
+                    }
+                    BINDER_SET_CONTEXT_MGR_EXT => {
+                        if arg == 0 {
+                            return Err(Errno::EFAULT);
+                        }
+                        let fbo: FlatBinderObject = uaccess::read_user_val(arg)?;
+                        self.ensure_binder_ctx(domain)
+                            .set_context_mgr(pid, fbo.flags)
+                            .map_err(binder_to_errno)?;
+                        Ok(0)
+                    }
+                    BINDER_THREAD_EXIT => Ok(0),
+                    BINDER_WRITE_READ => {
+                        if arg == 0 {
+                            return Err(Errno::EFAULT);
+                        }
+                        let mut bwr: BinderWriteRead = uaccess::read_user_val(arg)?;
+                        if bwr.write_size > MAX_BINDER_RW_BUF as u64
+                            || bwr.read_size > MAX_BINDER_RW_BUF as u64
+                        {
+                            return Err(Errno::EINVAL);
+                        }
+                        let write_buf = if bwr.write_size > 0 {
+                            if bwr.write_buffer == 0 {
+                                return Err(Errno::EFAULT);
+                            }
+                            let mut wb = alloc::vec![0u8; bwr.write_size as usize];
+                            uaccess::copy_from_user(bwr.write_buffer as usize, &mut wb)?;
+                            wb
+                        } else {
+                            Vec::new()
+                        };
+                        let mut read_buf = if bwr.read_size > 0 {
+                            if bwr.read_buffer == 0 {
+                                return Err(Errno::EFAULT);
+                            }
+                            alloc::vec![0u8; bwr.read_size as usize]
+                        } else {
+                            Vec::new()
+                        };
+                        let (wconsumed, rconsumed) = self
+                            .ensure_binder_ctx(domain)
+                            .process_write_read(pid, &write_buf, &mut read_buf)
+                            .map_err(binder_to_errno)?;
+                        if rconsumed > 0 {
+                            uaccess::copy_to_user(bwr.read_buffer as usize, &read_buf[..rconsumed])?;
+                        }
+                        bwr.write_consumed = wconsumed as u64;
+                        bwr.read_consumed = rconsumed as u64;
+                        uaccess::write_user_val(arg, bwr)?;
+                        Ok(0)
+                    }
+                    _ => Err(Errno::ENOTTY),
+                }
             }
-            uaccess::write_user_val(arg, BINDER_PROTOCOL_VERSION)?;
-            return Ok(0);
+            FdKind::Ashmem { id, .. } => match cmd {
+                ASHMEM_PURGE_ALL_CACHES => Ok(self.ashmem.purge_all()),
+                ASHMEM_SET_NAME => {
+                    if arg == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    let mut buf = [0u8; ASHMEM_NAME_LEN];
+                    let len = uaccess::copy_cstr_bytes_from_user(arg, &mut buf)?;
+                    let entry = self.ashmem.get_mut(id).ok_or(Errno::EBADF)?;
+                    entry
+                        .region
+                        .ioctl(cmd, &mut AshmemIoctlArg::Name(&buf[..len]))
+                        .map(|v| v as usize)
+                        .map_err(ashmem_to_errno)
+                }
+                ASHMEM_GET_NAME => {
+                    if arg == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    let mut buf = [0u8; ASHMEM_NAME_LEN];
+                    let entry = self.ashmem.get_mut(id).ok_or(Errno::EBADF)?;
+                    let ret = entry
+                        .region
+                        .ioctl(cmd, &mut AshmemIoctlArg::NameOut(&mut buf))
+                        .map_err(ashmem_to_errno)?;
+                    uaccess::copy_to_user(arg, &buf)?;
+                    Ok(ret as usize)
+                }
+                ASHMEM_SET_SIZE => {
+                    // Android passes size by value in `arg`, not as a pointer.
+                    let entry = self.ashmem.get_mut(id).ok_or(Errno::EBADF)?;
+                    entry
+                        .region
+                        .ioctl(cmd, &mut AshmemIoctlArg::Size(arg))
+                        .map(|v| v as usize)
+                        .map_err(ashmem_to_errno)
+                }
+                ASHMEM_GET_SIZE => {
+                    let entry = self.ashmem.get_mut(id).ok_or(Errno::EBADF)?;
+                    entry
+                        .region
+                        .ioctl(cmd, &mut AshmemIoctlArg::None)
+                        .map(|v| v as usize)
+                        .map_err(ashmem_to_errno)
+                }
+                ASHMEM_SET_PROT_MASK => {
+                    // Android passes protection mask by value in `arg`, not as a pointer.
+                    let entry = self.ashmem.get_mut(id).ok_or(Errno::EBADF)?;
+                    entry
+                        .region
+                        .ioctl(cmd, &mut AshmemIoctlArg::ProtMask(arg))
+                        .map(|v| v as usize)
+                        .map_err(ashmem_to_errno)
+                }
+                ASHMEM_GET_PROT_MASK => {
+                    let entry = self.ashmem.get_mut(id).ok_or(Errno::EBADF)?;
+                    entry
+                        .region
+                        .ioctl(cmd, &mut AshmemIoctlArg::None)
+                        .map(|v| v as usize)
+                        .map_err(ashmem_to_errno)
+                }
+                ASHMEM_PIN | ASHMEM_UNPIN | ASHMEM_GET_PIN_STATUS => {
+                    let pin = if arg == 0 {
+                        if cmd == ASHMEM_GET_PIN_STATUS {
+                            AshmemPin { offset: 0, len: 0 }
+                        } else {
+                            return Err(Errno::EFAULT);
+                        }
+                    } else {
+                        uaccess::read_user_val::<AshmemPin>(arg)?
+                    };
+                    let entry = self.ashmem.get_mut(id).ok_or(Errno::EBADF)?;
+                    entry
+                        .region
+                        .ioctl(cmd, &mut AshmemIoctlArg::Pin(pin))
+                        .map(|v| v as usize)
+                        .map_err(ashmem_to_errno)
+                }
+                _ => Err(Errno::ENOTTY),
+            },
+            FdKind::VfsFile { path, .. } => {
+                let vfs = self.vfs.as_ref().ok_or(Errno::ENOTTY)?;
+                vfs.ioctl(&path, cmd, arg)
+                    .map(|v| v as usize)
+                    .map_err(vfs_to_errno)
+            }
+            _ => Err(Errno::ENOTTY),
         }
-        if let FdKind::VfsFile { path, .. } = &entry.kind {
-            let vfs = self.vfs.as_ref().ok_or(Errno::ENOTTY)?;
-            return vfs
-                .ioctl(path, cmd, arg)
-                .map(|v| v as usize)
-                .map_err(vfs_to_errno);
-        }
-        Err(Errno::ENOTTY)
     }
 
     fn sys_exit(&mut self, status: i32) -> Result<usize, Errno> {

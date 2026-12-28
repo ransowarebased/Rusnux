@@ -13,11 +13,32 @@ use core::mem::size_of;
 
 use rusnux_arch_aarch64::mmu::{PageFlags, PageTableAllocator, PageTableBuilder, PAGE_SIZE};
 use rusnux_arch_aarch64::{timer, usermode};
+use rusnux_fs::{BlockDevice, Ext4Volume, StorageError};
+use rusnux_ipc::ashmem::{
+    AshmemError, AshmemIoctlArg, AshmemPin, AshmemRegion, ASHMEM_GET_NAME, ASHMEM_GET_PIN_STATUS,
+    ASHMEM_GET_PROT_MASK, ASHMEM_GET_SIZE, ASHMEM_NAME_LEN, ASHMEM_PIN, ASHMEM_PURGE_ALL_CACHES,
+    ASHMEM_SET_NAME, ASHMEM_SET_PROT_MASK, ASHMEM_SET_SIZE, ASHMEM_UNPIN,
+};
+use rusnux_ipc::binder::{
+    BinderContext, BinderDomain, BinderError, BinderVersion, BinderWriteRead, FlatBinderObject,
+    BINDER_SET_CONTEXT_MGR, BINDER_SET_CONTEXT_MGR_EXT, BINDER_SET_MAX_THREADS, BINDER_THREAD_EXIT,
+    BINDER_VERSION, BINDER_WRITE_READ,
+};
 use rusnux_linux_compat::dispatch::{write_default_utsname, SyscallHandler};
 use rusnux_linux_compat::errno::Errno;
-use rusnux_linux_compat::types::{
-    ioc_nr, ioc_type, EpollEvent, FutexOp, MmapFlags, MmapProt, Stat as AbiStat, Timespec, UtsName,
+use rusnux_linux_compat::syscall_nr::{
+    SYS_EXIT, SYS_EXIT_GROUP, SYS_READ, SYS_RT_SIGRETURN, SYS_WRITE,
 };
+use rusnux_linux_compat::types::{
+    EpollEvent, FutexOp, MmapFlags, MmapProt, Stat as AbiStat, Timespec, UtsName,
+};
+use rusnux_security::seccomp::{
+    seccomp_ret_action, seccomp_ret_data, SeccompData, SeccompError, SeccompFilterStack,
+    SockFilter, AUDIT_ARCH_AARCH64, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO,
+    SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG, SECCOMP_RET_TRACE,
+    SECCOMP_RET_TRAP, SECCOMP_RET_USER_NOTIF,
+};
+use rusnux_security::selinux::{SelinuxError, SelinuxState, POLICYDB_EXT_HEADER_LEN};
 
 use crate::console;
 use crate::elf::{Elf64Image, PF_R, PF_W, PF_X};
@@ -38,11 +59,13 @@ mod uaccess;
 
 pub use af_unix::UnixSocketTable;
 pub use exec::{
-    load_elf_user_image, load_elf_user_image_with_backing, run_elf_in_el0, LoadedUserImage,
+    load_dynamic_elf_user_image_with_backing, load_elf_user_image,
+    load_elf_user_image_with_backing, run_elf_in_el0, DynamicLoadPlan, LoadedDynamicUserImage,
+    LoadedUserImage, DEFAULT_EXE_LOAD_BIAS, DEFAULT_INTERP_LOAD_BIAS,
 };
 use memfd::MemfdTable;
 pub use pipe::PipeTable;
-pub use selftest::selftest_runtime_android;
+pub use selftest::{selftest_runtime_android, selftest_runtime_phase2};
 
 /// Maximum number of open file descriptors per process runtime.
 pub const MAX_FDS: usize = 32;
@@ -74,6 +97,10 @@ const EPOLLIN: u32 = 0x001;
 const EPOLLOUT: u32 = 0x004;
 
 // Open / descriptor flags (Linux AArch64 ABI).
+const O_ACCMODE: i32 = 0o3;
+const O_RDONLY: i32 = 0o0;
+const O_CREAT: i32 = 0o100;
+const O_TRUNC: i32 = 0o1_000;
 const O_CLOEXEC: i32 = 0o2_000_000;
 const O_NONBLOCK: i32 = 0o4_000;
 const FD_CLOEXEC: i32 = 1;
@@ -96,10 +123,46 @@ const PR_GET_DUMPABLE: i32 = 3;
 const PR_SET_DUMPABLE: i32 = 4;
 const PR_SET_NAME: i32 = 15;
 const PR_GET_NAME: i32 = 16;
+const PR_GET_SECCOMP: i32 = 21;
+const PR_SET_SECCOMP: i32 = 22;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const PR_GET_NO_NEW_PRIVS: i32 = 39;
 /// Android Bionic VMA naming extension (`PR_SET_VMA`).
 const PR_SET_VMA: i32 = 0x5356_4d41;
+
+// `seccomp` modes, operations, and flags (Linux AArch64 ABI).
+const SECCOMP_MODE_DISABLED: u32 = 0;
+const SECCOMP_MODE_STRICT: u32 = 1;
+const SECCOMP_MODE_FILTER: u32 = 2;
+const SECCOMP_SET_MODE_STRICT: u32 = 0;
+const SECCOMP_SET_MODE_FILTER: u32 = 1;
+const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
+const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1 << 0;
+const SECCOMP_FILTER_FLAG_LOG: u32 = 1 << 1;
+const SECCOMP_FILTER_FLAG_SPEC_ALLOW: u32 = 1 << 2;
+const SECCOMP_KNOWN_FILTER_FLAGS: u32 =
+    SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_LOG | SECCOMP_FILTER_FLAG_SPEC_ALLOW;
+/// Maximum number of stacked classic BPF seccomp filters per runtime.
+pub const MAX_SECCOMP_FILTERS: usize = 8;
+/// Maximum instructions per seccomp filter installed into the runtime.
+pub const MAX_SECCOMP_INSNS: usize = 64;
+/// Maximum number of concurrent `/dev/ashmem` instances per runtime.
+pub const MAX_ASHMEM: usize = 8;
+/// Maximum byte size permitted for an in-kernel ashmem backing buffer.
+pub const MAX_ASHMEM_BACKING_SIZE: usize = 64 * 1024;
+const MAX_BINDER_RW_BUF: usize = 4096;
+const MAX_SELINUX_NODE_WRITE: usize = 256;
+const SELINUX_FS_PREFIX: &str = "/sys/fs/selinux/";
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct SockFprog {
+    len: u16,
+    _pad: [u8; 6],
+    filter: u64,
+}
+
+const _: () = assert!(size_of::<SockFprog>() == 16);
 
 // Socket constants (`AF_UNIX` / `SOCK_STREAM`).
 const AF_UNIX: i32 = 1;
@@ -126,9 +189,155 @@ pub const UNIX_BUF_CAP: usize = 256;
 const MAX_UNIX_PATH: usize = 108;
 const MAX_ACCEPT_QUEUE: usize = 4;
 
-const BINDER_IOC_MAGIC: u8 = b'b';
-const BINDER_VERSION_NR: u8 = 9;
-const BINDER_PROTOCOL_VERSION: i32 = 8;
+/// Pluggable read-only filesystem backend for paths not owned by `/dev`, `/proc`,
+/// `/sys`, or `/sys/fs/selinux` (for example `ext4` over `RomBlockDevice` or
+/// `PartitionView` on SDHCI).
+pub trait ReadOnlyFsBackend {
+    /// Returns the regular file size in bytes if `path` exists in the backend.
+    fn stat_size(&mut self, path: &str) -> Option<u64>;
+
+    /// Reads bytes from `path` starting at `offset` into `out`, returning bytes read (`0` at EOF).
+    fn read_at(&mut self, path: &str, offset: u64, out: &mut [u8]) -> Result<usize, Errno>;
+}
+
+/// Read-only [`ReadOnlyFsBackend`] adapter owning a [`BlockDevice`] formatted as `ext4`.
+///
+/// Works identically over `RomBlockDevice` (QEMU/selftests) and `PartitionView`
+/// backed by SDHCI (real `ginkgo` hardware). Checks `inode.is_file()` before
+/// reading so symlinks are never misread as inline data blocks.
+pub struct Ext4RoBackend<D: BlockDevice> {
+    dev: D,
+    start_lba: u64,
+}
+
+impl<D: BlockDevice> Ext4RoBackend<D> {
+    /// Wraps a read-only `ext4` [`BlockDevice`] starting at `start_lba`.
+    pub const fn new(dev: D, start_lba: u64) -> Self {
+        Self { dev, start_lba }
+    }
+
+    /// Consumes this adapter and returns the inner [`BlockDevice`].
+    pub fn into_inner(self) -> D {
+        self.dev
+    }
+}
+
+impl<D: BlockDevice> ReadOnlyFsBackend for Ext4RoBackend<D> {
+    fn stat_size(&mut self, path: &str) -> Option<u64> {
+        let mut vol = Ext4Volume::mount(&mut self.dev, self.start_lba).ok()?;
+        let inode = vol.stat_path(path).ok()?;
+        if inode.is_file() {
+            Some(inode.size)
+        } else {
+            None
+        }
+    }
+
+    fn read_at(&mut self, path: &str, offset: u64, out: &mut [u8]) -> Result<usize, Errno> {
+        let mut vol = Ext4Volume::mount(&mut self.dev, self.start_lba).map_err(storage_to_errno)?;
+        let inode = vol.stat_path(path).map_err(storage_to_errno)?;
+        if inode.is_dir() {
+            return Err(Errno::EISDIR);
+        }
+        if !inode.is_file() {
+            return Err(Errno::EINVAL);
+        }
+        vol.read_file_by_path(path, offset, out)
+            .map_err(storage_to_errno)
+    }
+}
+
+fn storage_to_errno(err: StorageError) -> Errno {
+    match err {
+        StorageError::NotFound => Errno::ENOENT,
+        StorageError::NotADirectory => Errno::ENOTDIR,
+        StorageError::IsADirectory => Errno::EISDIR,
+        StorageError::NotASymlink
+        | StorageError::InvalidPath
+        | StorageError::InvalidMagic
+        | StorageError::UnsupportedVersion
+        | StorageError::UnalignedBuffer
+        | StorageError::OutOfBounds => Errno::EINVAL,
+        StorageError::ReadOnly => Errno::EROFS,
+        StorageError::BufferTooSmall => Errno::ENOSPC,
+        StorageError::TableFull => Errno::ENOMEM,
+        StorageError::Timeout => Errno::ETIMEDOUT,
+        StorageError::CardAbsent => Errno::ENODEV,
+        StorageError::NotInitialized => Errno::ENXIO,
+        StorageError::CommandError
+        | StorageError::DataError
+        | StorageError::BadChecksum
+        | StorageError::CorruptMetadata => Errno::EIO,
+    }
+}
+
+struct AshmemEntry {
+    region: Box<AshmemRegion>,
+    backing: Vec<u8>,
+    refs: usize,
+}
+
+struct AshmemRuntimeTable {
+    slots: Vec<Option<AshmemEntry>>,
+}
+
+impl AshmemRuntimeTable {
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(MAX_ASHMEM);
+        for _ in 0..MAX_ASHMEM {
+            slots.push(None);
+        }
+        Self { slots }
+    }
+
+    fn create(&mut self) -> Result<usize, Errno> {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(AshmemEntry {
+                    region: Box::new(AshmemRegion::new()),
+                    backing: Vec::new(),
+                    refs: 1,
+                });
+                return Ok(i);
+            }
+        }
+        Err(Errno::EMFILE)
+    }
+
+    fn inc_ref(&mut self, id: usize) {
+        if let Some(Some(entry)) = self.slots.get_mut(id) {
+            entry.refs = entry.refs.saturating_add(1);
+        }
+    }
+
+    fn close(&mut self, id: usize) {
+        let drop_slot = if let Some(Some(entry)) = self.slots.get_mut(id) {
+            entry.refs = entry.refs.saturating_sub(1);
+            entry.refs == 0
+        } else {
+            false
+        };
+        if drop_slot {
+            self.slots[id] = None;
+        }
+    }
+
+    fn get(&self, id: usize) -> Option<&AshmemEntry> {
+        self.slots.get(id).and_then(|s| s.as_ref())
+    }
+
+    fn get_mut(&mut self, id: usize) -> Option<&mut AshmemEntry> {
+        self.slots.get_mut(id).and_then(|s| s.as_mut())
+    }
+
+    fn purge_all(&mut self) -> usize {
+        let mut total = 0usize;
+        for entry in self.slots.iter_mut().flatten() {
+            total += entry.region.purge_unpinned();
+        }
+        total
+    }
+}
 
 /// Callback invoked when `brk`/`mmap` needs to map a newly allocated 4 KiB page
 /// into the active user page table.
@@ -164,6 +373,10 @@ enum FdKind {
     PipeWrite { id: usize },
     Memfd { id: usize, offset: usize },
     UnixSock { id: usize },
+    Binder { domain: BinderDomain, offset: usize },
+    Ashmem { id: usize, offset: usize },
+    SelinuxNode { name: String, offset: usize },
+    Ext4File { path: String, offset: u64 },
 }
 
 /// Fixed-capacity byte ring buffer heap-allocated to keep kernel stack tiny.
@@ -330,14 +543,25 @@ pub struct KernelSyscallRuntime {
     pub scheduler: Scheduler,
     /// Optional mounted VFS used to resolve `openat`/`fstat`/`read`/`write`/`ioctl`.
     pub vfs: Option<Vfs>,
+    /// Android 11 `/sys/fs/selinux` policy and enforcement state.
+    pub selinux: SelinuxState,
     /// Total number of syscalls observed via `on_syscall_enter`.
     pub syscall_count: u64,
+    /// Total number of syscalls blocked by `seccomp`.
+    pub seccomp_denials: u64,
     comm: [u8; 16],
     dumpable: usize,
     no_new_privs: bool,
+    seccomp_mode: u32,
+    seccomp_stack: Option<Box<SeccompFilterStack<MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS>>>,
+    seccomp_blocked: Option<Errno>,
     fds: Vec<Option<FdEntry>>,
     pipes: PipeTable,
     memfds: MemfdTable,
+    ashmem: AshmemRuntimeTable,
+    binders: [Option<Box<BinderContext>>; 3],
+    binders_open: [usize; 3],
+    ro_fs: Option<Box<dyn ReadOnlyFsBackend + Send>>,
     unix_socks: UnixSocketTable,
     futex_waiters: [FutexWaiter; MAX_FUTEX_WAITERS],
     map_page_cb: Option<MapPageFn>,
@@ -377,13 +601,22 @@ impl KernelSyscallRuntime {
             vmm: AddressSpace::new_va39(),
             scheduler: Scheduler::new(),
             vfs: None,
+            selinux: SelinuxState::new(),
             syscall_count: 0,
+            seccomp_denials: 0,
             comm,
             dumpable: 1,
             no_new_privs: false,
+            seccomp_mode: SECCOMP_MODE_DISABLED,
+            seccomp_stack: None,
+            seccomp_blocked: None,
             fds,
             pipes: PipeTable::new(),
             memfds: MemfdTable::new(),
+            ashmem: AshmemRuntimeTable::new(),
+            binders: [None, None, None],
+            binders_open: [0; 3],
+            ro_fs: None,
             unix_socks: UnixSocketTable::new(),
             futex_waiters: [FutexWaiter::empty(); MAX_FUTEX_WAITERS],
             map_page_cb: None,
@@ -396,6 +629,129 @@ impl KernelSyscallRuntime {
     /// Attaches a mounted [`Vfs`] (see [`init_vfs_mounts`]).
     pub fn attach_vfs(&mut self, vfs: Vfs) {
         self.vfs = Some(vfs);
+    }
+
+    /// Attaches a pluggable read-only filesystem backend used for `O_RDONLY` paths
+    /// not served by `/dev`, `/proc`, `/sys`, or `/sys/fs/selinux`.
+    pub fn attach_ro_fs(&mut self, backend: Box<dyn ReadOnlyFsBackend + Send>) {
+        self.ro_fs = Some(backend);
+    }
+
+    /// Detaches and returns the currently attached read-only filesystem backend, if any.
+    pub fn take_ro_fs(&mut self) -> Option<Box<dyn ReadOnlyFsBackend + Send>> {
+        self.ro_fs.take()
+    }
+
+    /// Returns the active `seccomp` mode (`0` disabled, `1` strict, `2` filter).
+    pub const fn seccomp_mode(&self) -> u32 {
+        self.seccomp_mode
+    }
+
+    /// Evaluates active `seccomp` policy against `(nr, args)` without mutating state.
+    pub fn evaluate_seccomp(&self, nr: usize, args: [usize; 6]) -> u32 {
+        match self.seccomp_mode {
+            SECCOMP_MODE_STRICT => match nr {
+                SYS_READ | SYS_WRITE | SYS_EXIT | SYS_EXIT_GROUP | SYS_RT_SIGRETURN => {
+                    SECCOMP_RET_ALLOW
+                }
+                _ => SECCOMP_RET_KILL_THREAD,
+            },
+            SECCOMP_MODE_FILTER => {
+                let Some(ref stack) = self.seccomp_stack else {
+                    return SECCOMP_RET_ALLOW;
+                };
+                let data = SeccompData {
+                    nr: nr as i32,
+                    arch: AUDIT_ARCH_AARCH64,
+                    instruction_pointer: 0,
+                    args: [
+                        args[0] as u64,
+                        args[1] as u64,
+                        args[2] as u64,
+                        args[3] as u64,
+                        args[4] as u64,
+                        args[5] as u64,
+                    ],
+                };
+                stack.evaluate(&data)
+            }
+            _ => SECCOMP_RET_ALLOW,
+        }
+    }
+
+    fn seccomp_guard(&self) -> Result<(), Errno> {
+        if let Some(err) = self.seccomp_blocked {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn binder_index(domain: BinderDomain) -> usize {
+        match domain {
+            BinderDomain::Binder => 0,
+            BinderDomain::HwBinder => 1,
+            BinderDomain::VndBinder => 2,
+        }
+    }
+
+    fn parse_binder_domain(path: &str) -> Option<BinderDomain> {
+        match path {
+            "/dev/binder" | "/dev/binderfs/binder" => Some(BinderDomain::Binder),
+            "/dev/hwbinder" | "/dev/binderfs/hwbinder" => Some(BinderDomain::HwBinder),
+            "/dev/vndbinder" | "/dev/binderfs/vndbinder" => Some(BinderDomain::VndBinder),
+            _ => None,
+        }
+    }
+
+    fn ensure_binder_ctx(&mut self, domain: BinderDomain) -> &mut BinderContext {
+        let idx = Self::binder_index(domain);
+        self.binders[idx].get_or_insert_with(|| Box::new(BinderContext::new(domain)))
+    }
+
+    fn install_seccomp_filter(&mut self, flags: u32, fprog_ptr: usize) -> Result<usize, Errno> {
+        if self.seccomp_mode == SECCOMP_MODE_STRICT {
+            return Err(Errno::EINVAL);
+        }
+        if (flags & !SECCOMP_KNOWN_FILTER_FLAGS) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if !self.no_new_privs && self.euid != 0 {
+            return Err(Errno::EACCES);
+        }
+        if fprog_ptr == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let fprog: SockFprog = uaccess::read_user_val(fprog_ptr)?;
+        let count = fprog.len as usize;
+        if count == 0 || count > MAX_SECCOMP_INSNS || fprog.filter == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let mut insns = alloc::vec![SockFilter::default(); count];
+        let byte_len = count
+            .checked_mul(size_of::<SockFilter>())
+            .ok_or(Errno::EINVAL)?;
+        uaccess::validate_user_range(fprog.filter as usize, byte_len, false)?;
+        for (i, slot) in insns.iter_mut().enumerate() {
+            let addr = (fprog.filter as usize)
+                .checked_add(i * size_of::<SockFilter>())
+                .ok_or(Errno::EFAULT)?;
+            *slot = uaccess::read_user_val(addr)?;
+        }
+        let stack = self.seccomp_stack.get_or_insert_with(|| {
+            Box::new(SeccompFilterStack::<MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS>::new())
+        });
+        stack.push_filter(&insns).map_err(seccomp_to_errno)?;
+        self.seccomp_mode = SECCOMP_MODE_FILTER;
+        Ok(0)
+    }
+
+    fn selinux_node_size(&self, name: &str) -> Option<usize> {
+        let mut tmp = [0u8; 128];
+        match self.selinux.read_node(name, &mut tmp) {
+            Ok(n) => Some(n),
+            Err(SelinuxError::WriteOnlyNode) => Some(0),
+            Err(_) => None,
+        }
     }
 
     /// Registers a callback that maps newly allocated 4 KiB pages into the active page table.
@@ -474,6 +830,21 @@ impl KernelSyscallRuntime {
                 self.unix_socks.inc_ref(*id);
                 FdKind::UnixSock { id: *id }
             }
+            FdKind::Binder { domain, offset } => {
+                let idx = Self::binder_index(*domain);
+                self.binders_open[idx] = self.binders_open[idx].saturating_add(1);
+                FdKind::Binder {
+                    domain: *domain,
+                    offset: *offset,
+                }
+            }
+            FdKind::Ashmem { id, offset } => {
+                self.ashmem.inc_ref(*id);
+                FdKind::Ashmem {
+                    id: *id,
+                    offset: *offset,
+                }
+            }
             other => other.clone(),
         }
     }
@@ -484,6 +855,17 @@ impl KernelSyscallRuntime {
             FdKind::PipeWrite { id } => self.pipes.close_writer(id),
             FdKind::Memfd { id, .. } => self.memfds.close(id),
             FdKind::UnixSock { id } => self.unix_socks.close(id),
+            FdKind::Ashmem { id, .. } => self.ashmem.close(id),
+            FdKind::Binder { domain, .. } => {
+                let idx = Self::binder_index(domain);
+                self.binders_open[idx] = self.binders_open[idx].saturating_sub(1);
+                if self.binders_open[idx] == 0 {
+                    let pid = self.pid as i32;
+                    if let Some(ref mut ctx) = self.binders[idx] {
+                        let _ = ctx.unregister_process(pid);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -606,4 +988,80 @@ fn vfs_to_errno(err: VfsError) -> Errno {
         VfsError::IoError => Errno::EIO,
         VfsError::NoSpace => Errno::ENOSPC,
     }
+}
+
+fn binder_to_errno(err: BinderError) -> Errno {
+    match err {
+        BinderError::AlreadyHasContextMgr => Errno::EBUSY,
+        BinderError::NoContextMgr => Errno::ENOENT,
+        BinderError::ProcessNotFound => Errno::ESRCH,
+        BinderError::ProcessAlreadyExists => Errno::EEXIST,
+        BinderError::TableFull | BinderError::QueueFull => Errno::ENOMEM,
+        BinderError::QueueEmpty => Errno::EAGAIN,
+        BinderError::DeadObject => Errno::EPIPE,
+        BinderError::InvalidHandle
+        | BinderError::InvalidCommand
+        | BinderError::BufferTooSmall
+        | BinderError::NodeNotFound
+        | BinderError::MaxThreadsInvalid
+        | BinderError::NoPendingReply => Errno::EINVAL,
+    }
+}
+
+fn ashmem_to_errno(err: AshmemError) -> Errno {
+    match err {
+        AshmemError::UnsupportedIoctl => Errno::ENOTTY,
+        AshmemError::RangeTableFull | AshmemError::TableFull => Errno::ENOMEM,
+        AshmemError::NotFound => Errno::EBADF,
+        AshmemError::AlreadySized
+        | AshmemError::NotSized
+        | AshmemError::InvalidRange
+        | AshmemError::InvalidProtMask
+        | AshmemError::InvalidArg
+        | AshmemError::NameTooLong
+        | AshmemError::NoBacking => Errno::EINVAL,
+    }
+}
+
+fn selinux_to_errno(err: SelinuxError) -> Errno {
+    match err {
+        SelinuxError::UnknownNode => Errno::ENOENT,
+        SelinuxError::ReadOnlyNode | SelinuxError::WriteOnlyNode | SelinuxError::AccessDenied => {
+            Errno::EACCES
+        }
+        SelinuxError::BufferTooSmall => Errno::ENOSPC,
+        SelinuxError::EmptyPolicy
+        | SelinuxError::TruncatedPolicy
+        | SelinuxError::BadMagic
+        | SelinuxError::BadPolicyString
+        | SelinuxError::UnsupportedVersion
+        | SelinuxError::InvalidValue => Errno::EINVAL,
+    }
+}
+
+fn seccomp_to_errno(err: SeccompError) -> Errno {
+    match err {
+        SeccompError::StackFull => Errno::ENOMEM,
+        _ => Errno::EINVAL,
+    }
+}
+
+fn is_known_selinux_node(name: &str) -> bool {
+    matches!(
+        name,
+        "enforce"
+            | "checkreqprot"
+            | "mls"
+            | "policyvers"
+            | "deny_unknown"
+            | "status"
+            | "load"
+            | "access"
+            | "context"
+            | "create"
+            | "member"
+            | "relabel"
+            | "user"
+            | "validatetrans"
+    )
 }

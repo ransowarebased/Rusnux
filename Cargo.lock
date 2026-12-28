@@ -126,8 +126,11 @@ name = "rusnux-kernel-core"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
+ "rusnux-fs",
+ "rusnux-ipc",
  "rusnux-linux-compat",
  "rusnux-mm",
+ "rusnux-security",
 ]
 
 [[package]]
