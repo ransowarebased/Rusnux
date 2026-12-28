@@ -752,6 +752,16 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
         Ok(current)
     }
 
+    /// Resolve `path` and return its parsed [`Ext4Inode`] metadata without reading file data.
+    ///
+    /// Note: [`Self::lookup_path`] does not follow symlinks; if the final component is a
+    /// symlink, the symlink inode itself is returned (check [`Ext4Inode::is_symlink`] /
+    /// [`Ext4Inode::is_file`]).
+    pub fn stat_path(&mut self, path: &str) -> Result<Ext4Inode, StorageError> {
+        let ino = self.lookup_path(path)?;
+        self.read_inode(ino)
+    }
+
     /// Read bytes from the file resolved by `path` starting at `offset` into `out_buf`.
     pub fn read_file_by_path(
         &mut self,
@@ -765,6 +775,27 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
             return Err(StorageError::IsADirectory);
         }
         self.read_inode_data_inner(&inode, offset, out_buf)
+    }
+
+    /// Read up to `out.len()` bytes from the beginning of the file at `path`.
+    ///
+    /// Succeeds even when the file is larger than `out.len()`, returning
+    /// `(bytes_read, total_file_size)`. Callers on constrained early heaps can
+    /// inspect headers (e.g., ELF or `precompiled_sepolicy`) or pass `&mut []`
+    /// to query the size before deciding whether to allocate.
+    ///
+    /// Note: [`Self::lookup_path`] does not follow symlinks.
+    pub fn read_file_prefix_by_path(
+        &mut self,
+        path: &str,
+        out: &mut [u8],
+    ) -> Result<(usize, u64), StorageError> {
+        let inode = self.stat_path(path)?;
+        if inode.is_dir() {
+            return Err(StorageError::IsADirectory);
+        }
+        let read = self.read_inode_data_inner(&inode, 0, out)?;
+        Ok((read, inode.size))
     }
 
     /// Read a symlink target into `out_buf`.

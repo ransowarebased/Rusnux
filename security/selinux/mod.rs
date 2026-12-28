@@ -27,6 +27,8 @@ pub const DEFAULT_POLICYVERS: u32 = 30;
 pub const POLICYDB_CONFIG_MLS: u32 = 1 << 0;
 /// `config` mask for unknown class/permission handling.
 pub const POLICYDB_CONFIG_UNKNOWN_MASK: u32 = 0b11 << 1;
+/// `config` value for `handle_unknown = deny` (neither reject nor allow set).
+pub const POLICYDB_CONFIG_UNKNOWN_DENY: u32 = 0;
 /// `config` value for `handle_unknown = reject`.
 pub const POLICYDB_CONFIG_UNKNOWN_REJECT: u32 = 1 << 1;
 /// `config` value for `handle_unknown = allow`.
@@ -155,6 +157,117 @@ impl SelinuxStatus {
         out[19] = d[3];
         out
     }
+}
+
+/// Policy action for unknown security classes and permissions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleUnknown {
+    /// Deny unknown classes/permissions at access check time (kernel default).
+    Deny,
+    /// Reject loading the policy if unknown classes/permissions exist.
+    Reject,
+    /// Allow unknown classes/permissions.
+    Allow,
+}
+
+impl HandleUnknown {
+    /// Decode unknown-handling mode from a `policydb` `config` bitfield.
+    pub const fn from_flags(flags: u32) -> Result<Self, SelinuxError> {
+        match flags & POLICYDB_CONFIG_UNKNOWN_MASK {
+            POLICYDB_CONFIG_UNKNOWN_DENY => Ok(Self::Deny),
+            POLICYDB_CONFIG_UNKNOWN_REJECT => Ok(Self::Reject),
+            POLICYDB_CONFIG_UNKNOWN_ALLOW => Ok(Self::Allow),
+            _ => Err(SelinuxError::InvalidValue),
+        }
+    }
+
+    /// Returns `true` when unknown classes/permissions are denied or rejected.
+    #[inline]
+    pub const fn is_deny(self) -> bool {
+        !matches!(self, Self::Allow)
+    }
+
+    /// Returns a short lowercase name suitable for boot logs.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Reject => "reject",
+            Self::Allow => "allow",
+        }
+    }
+}
+
+/// Summary metadata decoded from a binary SELinux `policydb` header or full blob.
+///
+/// Stores only fixed-size header fields (zero heap allocation, safe for early
+/// boot and multi-MiB policies such as Android 11 `precompiled_sepolicy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicydbSummary {
+    /// Policy format version (`15..=33`; Android 11 uses `30`).
+    pub version: u32,
+    /// Raw policy `config` bitfield.
+    pub flags: u32,
+    /// `true` if `POLICYDB_CONFIG_MLS` is set.
+    pub mls: bool,
+    /// Decoded `handle_unknown` behavior (`deny`, `reject`, or `allow`).
+    pub handle_unknown: HandleUnknown,
+    /// `true` if unknown classes/permissions are denied or rejected.
+    pub deny_unknown: bool,
+    /// Number of symbol tables reported (`0` if only a 24-byte header was provided).
+    pub sym_num: u32,
+    /// Number of initial ocontext tables reported (`0` if only a 24-byte header was provided).
+    pub ocon_num: u32,
+    /// `true` if the input contained at least [`POLICYDB_EXT_HEADER_LEN`] bytes
+    /// so `sym_num` and `ocon_num` were decoded from the header.
+    pub has_ext_header: bool,
+    /// Total byte length of the inspected slice (or overridden via [`Self::with_total_len`]).
+    pub total_len: usize,
+}
+
+impl PolicydbSummary {
+    /// Replace `total_len` with the full on-disk file size when only a prefix was parsed.
+    #[inline]
+    pub const fn with_total_len(mut self, total_len: usize) -> Self {
+        self.total_len = total_len;
+        self
+    }
+
+    /// Convert into [`SelinuxPolicyInfo`] for compatibility with existing callers.
+    #[inline]
+    pub const fn to_policy_info(self) -> SelinuxPolicyInfo {
+        SelinuxPolicyInfo {
+            version: self.version,
+            flags: self.flags,
+            mls: self.mls,
+            deny_unknown: self.deny_unknown,
+            sym_num: self.sym_num,
+            ocon_num: self.ocon_num,
+            total_len: self.total_len,
+        }
+    }
+}
+
+/// Parse and validate a binary SELinux `policydb` header (or full policy blob)
+/// without allocating or copying the policy body.
+///
+/// Accepts either a full `precompiled_sepolicy` blob or a prefix of at least
+/// [`POLICYDB_MIN_HEADER_LEN`] bytes (`24` bytes; [`POLICYDB_EXT_HEADER_LEN`] = `32`
+/// bytes to also decode `sym_num` and `ocon_num`).
+pub fn parse_policydb_summary(bytes: &[u8]) -> Result<PolicydbSummary, SelinuxError> {
+    let info = SelinuxPolicyInfo::parse(bytes)?;
+    let handle_unknown = HandleUnknown::from_flags(info.flags)?;
+    Ok(PolicydbSummary {
+        version: info.version,
+        flags: info.flags,
+        mls: info.mls,
+        handle_unknown,
+        deny_unknown: handle_unknown.is_deny(),
+        sym_num: info.sym_num,
+        ocon_num: info.ocon_num,
+        has_ext_header: bytes.len() >= POLICYDB_EXT_HEADER_LEN,
+        total_len: info.total_len,
+    })
 }
 
 /// Metadata extracted from a validated binary SELinux `policydb` header.
@@ -314,6 +427,9 @@ pub struct SelinuxState {
     last_context_len: usize,
 }
 
+// Keep `SelinuxState` compact so callers never risk large stack/static frames.
+const _: () = assert!(size_of::<SelinuxState>() <= 256);
+
 impl Default for SelinuxState {
     fn default() -> Self {
         Self::new()
@@ -419,6 +535,25 @@ impl SelinuxState {
         self.policyload = self.policyload.wrapping_add(1);
         self.sequence = self.sequence.wrapping_add(2);
         Ok(info)
+    }
+
+    /// Validate and load a binary SELinux `policydb` (such as Android 11
+    /// `precompiled_sepolicy`) from `bytes`, returning its [`PolicydbSummary`].
+    ///
+    /// Stores only fixed-size header metadata inside [`SelinuxState`] and never
+    /// copies the policy body.
+    pub fn load_policydb_from_bytes(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<PolicydbSummary, SelinuxError> {
+        let summary = parse_policydb_summary(bytes)?;
+        self.policyvers = summary.version;
+        self.mls = u32::from(summary.mls);
+        self.deny_unknown = u32::from(summary.deny_unknown);
+        self.policy = Some(summary.to_policy_info());
+        self.policyload = self.policyload.wrapping_add(1);
+        self.sequence = self.sequence.wrapping_add(2);
+        Ok(summary)
     }
 
     /// Evaluate an SELinux access decision.
@@ -674,4 +809,141 @@ pub fn selftest_selinux() -> bool {
         }
     }
     state.write_node("validatetrans", b"ok") == Ok(2)
+}
+
+/// Phase 2 self-test covering Android 11 binary `policydb` (`precompiled_sepolicy`)
+/// summary parsing, `handle_unknown` decoding, truncation rejection, and
+/// zero-copy metadata loading via [`SelinuxState::load_policydb_from_bytes`].
+pub fn selftest_selinux_phase2() -> bool {
+    // 1. Android 11 header: version=30, MLS=1, handle_unknown=allow, sym_num=8, ocon_num=7.
+    let mut a11_allow = [0u8; 48];
+    let hdr_allow = make_test_policy(
+        DEFAULT_POLICYVERS,
+        POLICYDB_CONFIG_MLS | POLICYDB_CONFIG_UNKNOWN_ALLOW,
+        8,
+        7,
+    );
+    a11_allow[..32].copy_from_slice(&hdr_allow);
+    let summary = match parse_policydb_summary(&a11_allow) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    if summary.version != 30
+        || !summary.mls
+        || summary.handle_unknown != HandleUnknown::Allow
+        || summary.handle_unknown.as_str() != "allow"
+        || summary.deny_unknown
+        || summary.sym_num != 8
+        || summary.ocon_num != 7
+        || !summary.has_ext_header
+        || summary.total_len != 48
+    {
+        return false;
+    }
+    let with_len = summary.with_total_len(524_288);
+    if with_len.total_len != 524_288 || with_len.to_policy_info().total_len != 524_288 {
+        return false;
+    }
+
+    // 2. handle_unknown=deny (0) and handle_unknown=reject (1<<1) with version=30, MLS=1.
+    let a11_deny = make_test_policy(
+        DEFAULT_POLICYVERS,
+        POLICYDB_CONFIG_MLS | POLICYDB_CONFIG_UNKNOWN_DENY,
+        8,
+        7,
+    );
+    let s_deny = match parse_policydb_summary(&a11_deny) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    if s_deny.handle_unknown != HandleUnknown::Deny
+        || s_deny.handle_unknown.as_str() != "deny"
+        || !s_deny.deny_unknown
+        || !s_deny.mls
+    {
+        return false;
+    }
+
+    let a11_reject = make_test_policy(
+        DEFAULT_POLICYVERS,
+        POLICYDB_CONFIG_MLS | POLICYDB_CONFIG_UNKNOWN_REJECT,
+        8,
+        7,
+    );
+    let s_reject = match parse_policydb_summary(&a11_reject) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    if s_reject.handle_unknown != HandleUnknown::Reject
+        || s_reject.handle_unknown.as_str() != "reject"
+        || !s_reject.deny_unknown
+    {
+        return false;
+    }
+
+    // 3. Invalid combined reject+allow flags rejected cleanly.
+    let bad_unknown = make_test_policy(
+        DEFAULT_POLICYVERS,
+        POLICYDB_CONFIG_MLS | POLICYDB_CONFIG_UNKNOWN_MASK,
+        8,
+        7,
+    );
+    if parse_policydb_summary(&bad_unknown) != Err(SelinuxError::InvalidValue) {
+        return false;
+    }
+
+    // 4. Minimal 24-byte header accepted with has_ext_header=false and zero counts.
+    let min_summary = match parse_policydb_summary(&a11_deny[..POLICYDB_MIN_HEADER_LEN]) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    if min_summary.has_ext_header
+        || min_summary.sym_num != 0
+        || min_summary.ocon_num != 0
+        || min_summary.version != 30
+        || min_summary.total_len != POLICYDB_MIN_HEADER_LEN
+    {
+        return false;
+    }
+
+    // 5. Truncation rejection across key boundaries.
+    if parse_policydb_summary(&[]) != Err(SelinuxError::EmptyPolicy) {
+        return false;
+    }
+    for len in [1usize, 4, 7, 8, 12, 16, 20, 23] {
+        if parse_policydb_summary(&a11_deny[..len]) != Err(SelinuxError::TruncatedPolicy) {
+            return false;
+        }
+    }
+
+    // 6. Out-of-range versions rejected cleanly.
+    let too_old = make_test_policy(POLICYDB_VERSION_MIN - 1, POLICYDB_CONFIG_MLS, 8, 7);
+    let too_new = make_test_policy(POLICYDB_VERSION_MAX + 1, POLICYDB_CONFIG_MLS, 8, 7);
+    if parse_policydb_summary(&too_old) != Err(SelinuxError::UnsupportedVersion)
+        || parse_policydb_summary(&too_new) != Err(SelinuxError::UnsupportedVersion)
+    {
+        return false;
+    }
+
+    // 7. load_policydb_from_bytes updates SelinuxState metadata & seqlock cleanly.
+    let mut state = SelinuxState::new();
+    let loaded = match state.load_policydb_from_bytes(&a11_allow) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    if loaded.version != 30
+        || state.policyvers() != 30
+        || state.mls() != 1
+        || state.deny_unknown() != 0
+        || state.policyload() != 1
+        || state.policy_info() != Some(loaded.to_policy_info())
+        || state.status().sequence != 2
+    {
+        return false;
+    }
+    // Reload with deny_unknown=1 bumps policyload and seqlock by 2.
+    if state.load_policydb_from_bytes(&a11_reject).is_err() {
+        return false;
+    }
+    state.policyload() == 2 && state.deny_unknown() == 1 && state.status().sequence == 4
 }
