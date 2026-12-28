@@ -71,7 +71,7 @@ if (-not $OutText.Contains("[EL0] uname.sysname: Rusnux") -or
     -not $OutText.Contains("[EL0] ALL SYSCALL CHECKS PASSED!")) {
     throw "Missing Rusnux EL0 identity or syscall test results."
 }
-if ($OutText -match '(?m)(drv-test\S*|phase1-test):[^\r\n]*=false') {
+if ($OutText -match '(?m)(drv-test\S*|phase[0-9]+-test):[^\r\n]*=false') {
     throw "Driver or platform self-test failed."
 }
 if ($OutText -notmatch "\[SELFTEST\] ALL PASSED") {

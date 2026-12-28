@@ -1,6 +1,6 @@
 use rusnux_arch_aarch64::smp::selftest_smp_layout;
 use rusnux_drv_audio::{selftest_dlkm_stubs, GINKGO_AUDIO_CODECS};
-use rusnux_drv_bus::{selftest_power_supply, selftest_rtc, SM6125_CLOCKS};
+use rusnux_drv_bus::{selftest_power_supply, selftest_rtc, selftest_spmi, SM6125_CLOCKS};
 use rusnux_drv_display::{selftest_backlight, CONT_SPLASH_BASE_SM6125};
 use rusnux_drv_gpu::{AdrenoProfile, GmuStateMachine, GPU_REGION_BASE};
 use rusnux_drv_input::{
@@ -10,13 +10,16 @@ use rusnux_drv_ipc::IonHeapProfile;
 use rusnux_drv_modem::SM6125_SUBSYSTEMS;
 use rusnux_drv_net::IPA_GSI_REGION_BASE;
 use rusnux_drv_storage::selftest_sdhci;
-use rusnux_drv_trustzone::{qce::QCEDEV_IOC_MAGIC, QceProfile, QSEECOM_REGION_BASE};
+use rusnux_drv_trustzone::{
+    qce::QCEDEV_IOC_MAGIC, selftest_qseecom_scm, QceProfile, QSEECOM_REGION_BASE,
+};
 use rusnux_drv_usb::selftest_usb;
 use rusnux_fs::{selftest_ext4, selftest_partition_view, selftest_verity, GptHeader};
 use rusnux_ipc::{selftest_ashmem, selftest_binder, AshmemRegion, BinderContext, BinderDomain};
-use rusnux_security::{selftest_seccomp, selftest_selinux};
-use rusnux_kernel_core::runtime::selftest_runtime_android;
+use rusnux_kernel_core::elf::selftest_elf_dynamic;
+use rusnux_kernel_core::runtime::{selftest_runtime_android, selftest_runtime_phase2};
 use rusnux_kernel_core::{log_info, log_warn};
+use rusnux_security::{selftest_seccomp, selftest_selinux, selftest_selinux_phase2};
 use rusnux_linux_compat::dispatch::dispatch_syscall;
 use rusnux_linux_compat::miui_contracts;
 use rusnux_linux_compat::syscall_nr::SYS_UNAME;
@@ -131,6 +134,17 @@ pub(super) fn run_driver_smoke_checks() {
         selftest_partition_view(),
         selftest_smp_layout(),
         selftest_runtime_android()
+    );
+
+    // Run clean-room selftests for Phase-2 subsystems.
+    log_info!(
+        "phase2-test",
+        "selinux_phase2={} elf_dynamic={} spmi={} qseecom_scm={} runtime_phase2={}",
+        selftest_selinux_phase2(),
+        selftest_elf_dynamic(),
+        selftest_spmi(),
+        selftest_qseecom_scm(),
+        selftest_runtime_phase2()
     );
 
     log_info!(

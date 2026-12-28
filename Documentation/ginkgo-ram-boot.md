@@ -190,3 +190,17 @@ Implemented in `arch/arm64/boards/sm6125-ginkgo/lib.rs`:
   - **MIUI `metadata` (`ext4`, LBA `200704`, 16 MiB)**: `bs=4096 inodes=4096 blocks=4096 entries=10` (`vold`).
   - **MIUI `userdata` (LBA `19496960`, 50119 MiB)**: `f2fs_magic=0xf2f52010 match=true`.
   - **Phase-1 selftests**: `selinux=true sdhci=true gpt_view=true smp_layout=true android_rt=true`.
+
+## Verified Phase-2 Live Silicon Result: SELinux, Dynamic ELF Inspection, SPMI v5, SCM/QSEECOM (2026-12-28)
+
+- Captured live over **`COM3`** (`7,280` bytes, RAM-only `fastboot boot`, eMMC/PMIC/TZ strictly read-only, `blocks_read=1036`, `last_err=0`, zero panics/SErrors):
+  - **Real `precompiled_sepolicy` (`vendor` ext4)**: `/etc/selinux/precompiled_sepolicy` (`892,712` B, `ver=30`, `mls=true`, `unk=deny`, `sym=8`, `ocon=7`, `ext=true`, `load=ok gen=1`).
+  - **Real `/system/bin/init` (`system` ext4)**: `1,054,024` B, `ET_DYN` (`type=3`), `entry=0x2f000`, `ph=12`, `load=4`, `PT_INTERP=/system/bin/bootstrap/linker64`.
+  - **Real `/system/bin/bootstrap/linker64` (`system` ext4)**: `1,441,536` B, `ET_DYN` (`type=3`), `entry=0x4cc60`, `ph=10`, `load=4`, `interp=none`.
+  - **Early heap headroom**: `total=1024 KiB used=17 KiB free=1006 KiB` (confirms EL0 `init` + `linker64` execution must back segments from `PMM`).
+  - **SPMI PMIC Arb v5 (`1c40000.spmi`)**: `ver=0x50010000` (`maj=5`), `scan=512`, `valid=187`, `ee=71`, `irq=175`.
+    - `s0` (PM6125): `apid=7`, `dig=0.0`, `ana=1.1`, `type=0x51/0x2d`.
+    - `s2` (PMI632): `apid=88`, `dig=0.0`, `ana=2.0`, `type=0x51/0x25`.
+  - **SCM / PAS (EL3 TrustZone, read-only)**: `info=1 pas=1 init=1 mem=1 auth=1 shut=1 n=6 sup=0 mask=0x0 err=0 last=None` (note: `pas_is_supported` arg/return convention to double-check in Phase 3).
+  - **QSEECOM (`0x5e400000`, `20 MiB`)**: `a4k=1 a1m=1 no_map=1 mem=0` (metadata-only; respects DTB #8 `no-map`).
+  - **Phase-2 selftests**: `selinux_phase2=true elf_dynamic=true spmi=true qseecom_scm=true runtime_phase2=true`, `[SELFTEST] ALL PASSED (10/10)`.
