@@ -1,0 +1,22 @@
+[package]
+name = "rusnux-kernel-core"
+version = "0.1.0"
+edition = "2021"
+description = "Core no_std kernel services for Rusnux"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+# Optional convenience global allocator wired to `mm::heap::KernelHeap`.
+global-alloc = ["rusnux-mm/global-alloc"]
+
+[dependencies]
+rusnux-mm = { path = "../mm" }
+rusnux-arch-aarch64 = { path = "../arch/arm64", default-features = false }
+rusnux-linux-compat = { path = "compat" }
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

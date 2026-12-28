@@ -1,0 +1,17 @@
+[package]
+name = "rusnux-mm"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[features]
+global-alloc = []
+
+[dependencies]
+rusnux-arch-aarch64 = { path = "../arch/arm64", default-features = false }
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "rusnux-board-qemu-virt"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+rusnux-arch-aarch64 = { path = "../.." }
+rusnux-kernel-core = { path = "../../../../kernel" }
+rusnux-drv-console = { path = "../../../../drivers/tty/serial" }
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

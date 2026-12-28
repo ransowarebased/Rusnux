@@ -1,0 +1,1209 @@
+{
+  "mode": "standalone-header-scan",
+  "input_file": "..\\devices\\redminote8\\work\\stock_boot\\Image",
+  "file_size": 35795456,
+  "image_header": {
+    "magic": "ARMd",
+    "magic_u32": "0x644d5241",
+    "code0": "0x91005a4d",
+    "code1": "0x146dffff",
+    "text_offset": "0x80000",
+    "image_size": "0x2525000",
+    "image_size_dec": 38948864,
+    "flags": "0xa",
+    "big_endian": false,
+    "page_size": "4K",
+    "phys_place_anywhere": true,
+    "res5_pe_coff_offset": "0x40"
+  },
+  "banner": {
+    "offset": "0x118000f",
+    "banner": "Linux version 4.14.190-perf-gceaf914a4ae1-dirty (builder@m1-xm-ota-bd194.bj.idc.xiaomi.com) (clang version 8.0.12 for Android NDK, GNU ld (binutils-2.27-bd24d23f) 2.27.0.20170315) #2 SMP PREEMPT Wed Feb 16 22:34:35 WIB 2022"
+  },
+  "raw_string_hits": {
+    "kgsl": [
+      {
+        "term": "kgsl-3d0",
+        "file_offset": "0x1523a85",
+        "context": "qcom,kgsl-3d0"
+      },
+      {
+        "term": "kgsl-3d0",
+        "file_offset": "0x1523bd0",
+        "context": "kgsl-3d0"
+      },
+      {
+        "term": "kgsl-3d0",
+        "file_offset": "0x1918b89",
+        "context": "3adreno: qcom,kgsl-3d0 does not exist in the device tree"
+      },
+      {
+        "term": "kgsl-3d0",
+        "file_offset": "0x19194f3",
+        "context": "kgsl-3d0"
+      },
+      {
+        "term": "kgsl_3d0",
+        "file_offset": "0x19194fc",
+        "context": "kgsl_3d0_reg_memory"
+      },
+      {
+        "term": "kgsl_3d0",
+        "file_offset": "0x1919510",
+        "context": "kgsl_3d0_shader_memory"
+      },
+      {
+        "term": "kgsl_3d0",
+        "file_offset": "0x1919527",
+        "context": "kgsl_3d0_irq"
+      },
+      {
+        "term": "kgsl_ioctl",
+        "file_offset": "0x1911680",
+        "context": "rk/ginkgo-r-stable-build-normal/kernel/msm-4.14/drivers/gpu/msm/kgsl_ioctl.c"
+      },
+      {
+        "term": "kgsl_ioctl",
+        "file_offset": "0x191168d",
+        "context": "kgsl_ioctl_helper"
+      },
+      {
+        "term": "kgsl_ioctl",
+        "file_offset": "0x19116e6",
+        "context": "kgsl_ioctl"
+      },
+      {
+        "term": "kgsl_ioctl",
+        "file_offset": "0x1914221",
+        "context": "kgsl_ioctl_syncsource_create_fence"
+      },
+      {
+        "term": "adreno_a6",
+        "file_offset": "0x1916b7e",
+        "context": "rk/ginkgo-r-stable-build-normal/kernel/msm-4.14/drivers/gpu/msm/adreno_a6xx.c"
+      },
+      {
+        "term": "adreno_a6",
+        "file_offset": "0x1917ea9",
+        "context": "rk/ginkgo-r-stable-build-normal/kernel/msm-4.14/drivers/gpu/msm/adreno_a6xx_gmu.c"
+      },
+      {
+        "term": "adreno_a6",
+        "file_offset": "0x1918460",
+        "context": "rk/ginkgo-r-stable-build-normal/kernel/msm-4.14/drivers/gpu/msm/adreno_a6xx_rgmu.c"
+      },
+      {
+        "term": "qcom,kgsl-3d0",
+        "file_offset": "0x1523a80",
+        "context": "qcom,kgsl-3d0"
+      },
+      {
+        "term": "qcom,kgsl-3d0",
+        "file_offset": "0x1918b84",
+        "context": "3adreno: qcom,kgsl-3d0 does not exist in the device tree"
+      }
+    ],
+    "qseecom": [
+      {
+        "term": "qseecom",
+        "file_offset": "0x1526c85",
+        "context": "qcom,qseecom"
+      },
+      {
+        "term": "qseecom",
+        "file_offset": "0x18b1110",
+        "context": "qseecom_ce1_clk"
+      },
+      {
+        "term": "qseecom",
+        "file_offset": "0x191da97",
+        "context": "3[hdcp-qseecom] %s: invalid input"
+      },
+      {
+        "term": "qseecom",
+        "file_offset": "0x191dad3",
+        "context": "3[hdcp-qseecom] %s: invalid qseecom_handle while processing %s"
+      },
+      {
+        "term": "qseecom",
+        "file_offset": "0x191dae8",
+        "context": "3[hdcp-qseecom] %s: invalid qseecom_handle while processing %s"
+      },
+      {
+        "term": "qseecom",
+        "file_offset": "0x191db33",
+        "context": "3[hdcp-qseecom] %s: qseecom cmd %s failed with err = %d, status = %d:%s"
+      },
+      {
+        "term": "qseecom",
+        "file_offset": "0x191db40",
+        "context": "3[hdcp-qseecom] %s: qseecom cmd %s failed with err = %d, status = %d:%s"
+      },
+      {
+        "term": "qseecom",
+        "file_offset": "0x191db94",
+        "context": "3[hdcp-qseecom] %s: failed, rc=%d"
+      },
+      {
+        "term": "qseecom",
+        "file_offset": "0x191dbf2",
+        "context": "3[hdcp-qseecom] %s: invalid handle"
+      },
+      {
+        "term": "qseecom",
+        "file_offset": "0x191dc2f",
+        "context": "3[hdcp-qseecom] %s: invalid HDCP 1.x handle"
+      },
+      {
+        "term": "qseecom",
+        "file_offset": "0x191dc6b",
+        "context": "3[hdcp-qseecom] %s: HDCP 1.x not supported"
+      },
+      {
+        "term": "qseecom",
+        "file_offset": "0x191dc98",
+        "context": "3[hdcp-qseecom] %s: %s app not loaded"
+      },
+      {
+        "term": "qseecom_ioctl",
+        "file_offset": "0x19202f1",
+        "context": "qseecom_ioctl"
+      },
+      {
+        "term": "qcom,qseecom",
+        "file_offset": "0x1526c80",
+        "context": "qcom,qseecom"
+      },
+      {
+        "term": "qseecom_load_app",
+        "file_offset": "0x19215d8",
+        "context": "qseecom_load_app"
+      }
+    ],
+    "smcinvoke": [
+      {
+        "term": "smcinvoke",
+        "file_offset": "0x14ff505",
+        "context": "qcom,smcinvoke"
+      },
+      {
+        "term": "smcinvoke",
+        "file_offset": "0x18c5512",
+        "context": "3smcinvoke: %s: chrdev_region failed %d for %s"
+      },
+      {
+        "term": "smcinvoke",
+        "file_offset": "0x18c5541",
+        "context": "smcinvoke_probe"
+      },
+      {
+        "term": "smcinvoke",
+        "file_offset": "0x18c5553",
+        "context": "3smcinvoke: %s: class_create failed %d"
+      },
+      {
+        "term": "smcinvoke",
+        "file_offset": "0x18c557c",
+        "context": "3smcinvoke: %s: class_device_create failed %d"
+      },
+      {
+        "term": "smcinvoke",
+        "file_offset": "0x18c55ac",
+        "context": "3smcinvoke: %s: cdev_add failed %d for %s"
+      },
+      {
+        "term": "smcinvoke",
+        "file_offset": "0x18c55eb",
+        "context": "3smcinvoke: %s: object type for invoke req is invalid"
+      },
+      {
+        "term": "smcinvoke",
+        "file_offset": "0x18c5623",
+        "context": "3smcinvoke: %s: copying invoke req failed"
+      },
+      {
+        "term": "smcinvoke",
+        "file_offset": "0x18c564f",
+        "context": "3smcinvoke: %s: arguments size for invoke req is invalid"
+      },
+      {
+        "term": "smcinvoke",
+        "file_offset": "0x18c568a",
+        "context": "3smcinvoke: %s: memory alloc failed for in msg in invoke req"
+      },
+      {
+        "term": "smcinvoke",
+        "file_offset": "0x18c56c9",
+        "context": "3smcinvoke: %s: memory alloc failed for out msg in invoke req"
+      },
+      {
+        "term": "smcinvoke",
+        "file_offset": "0x18c5709",
+        "context": "3smcinvoke: %s: failed to marshal in invoke req, ret :%d"
+      },
+      {
+        "term": "qcom,smcinvoke",
+        "file_offset": "0x14ff500",
+        "context": "qcom,smcinvoke"
+      }
+    ],
+    "qce": [
+      {
+        "term": "qcedev",
+        "file_offset": "0x1528df5",
+        "context": "qcom,qcedev"
+      },
+      {
+        "term": "qcedev",
+        "file_offset": "0x1528ebd",
+        "context": "qcom,qcedev,context-bank"
+      },
+      {
+        "term": "qcedev",
+        "file_offset": "0x18b10f1",
+        "context": "qcedev_ce1_clk"
+      },
+      {
+        "term": "qcedev",
+        "file_offset": "0x19260f8",
+        "context": "qcedev_parse_context_bank"
+      },
+      {
+        "term": "qcedev",
+        "file_offset": "0x1926221",
+        "context": "qcedev_mem_new_client"
+      },
+      {
+        "term": "qcedev",
+        "file_offset": "0x192625b",
+        "context": "qcedev_check_and_map_buffer"
+      },
+      {
+        "term": "qcedev",
+        "file_offset": "0x192628a",
+        "context": "3%s: err: invalid qcedev handle"
+      },
+      {
+        "term": "qcedev",
+        "file_offset": "0x1926327",
+        "context": "qcedev_check_and_unmap_buffer"
+      },
+      {
+        "term": "qcedev",
+        "file_offset": "0x1926390",
+        "context": "qcedev_setup_context_bank"
+      },
+      {
+        "term": "qcedev",
+        "file_offset": "0x19264a2",
+        "context": "qcedev_map_buffer"
+      },
+      {
+        "term": "qcedev",
+        "file_offset": "0x19265de",
+        "context": "qcedev_unmap_buffer"
+      },
+      {
+        "term": "qcedev",
+        "file_offset": "0x192662f",
+        "context": "qcedev_ioctl"
+      },
+      {
+        "term": "qcrypto",
+        "file_offset": "0x152914d",
+        "context": "qcom,qcrypto"
+      },
+      {
+        "term": "qcrypto",
+        "file_offset": "0x15293b8",
+        "context": "qcrypto-ecb-aes"
+      },
+      {
+        "term": "qcrypto",
+        "file_offset": "0x15295b8",
+        "context": "qcrypto-cbc-aes"
+      },
+      {
+        "term": "qcrypto",
+        "file_offset": "0x15297b8",
+        "context": "qcrypto-ctr-aes"
+      },
+      {
+        "term": "qcrypto",
+        "file_offset": "0x15299b8",
+        "context": "qcrypto-ecb-des"
+      },
+      {
+        "term": "qcrypto",
+        "file_offset": "0x1529bb8",
+        "context": "qcrypto-cbc-des"
+      },
+      {
+        "term": "qcrypto",
+        "file_offset": "0x1529db8",
+        "context": "qcrypto-ecb-3des"
+      },
+      {
+        "term": "qcrypto",
+        "file_offset": "0x1529fb8",
+        "context": "qcrypto-cbc-3des"
+      },
+      {
+        "term": "qcrypto",
+        "file_offset": "0x152a1b8",
+        "context": "qcrypto-xts-aes"
+      },
+      {
+        "term": "qcrypto",
+        "file_offset": "0x152a4b8",
+        "context": "qcrypto-sha1"
+      },
+      {
+        "term": "qcrypto",
+        "file_offset": "0x152a7b8",
+        "context": "qcrypto-sha256"
+      },
+      {
+        "term": "qcrypto",
+        "file_offset": "0x152aa38",
+        "context": "qcrypto-aead-hmac-sha1-cbc-aes"
+      },
+      {
+        "term": "qcom,qcedev",
+        "file_offset": "0x1528df0",
+        "context": "qcom,qcedev"
+      },
+      {
+        "term": "qcom,qcedev",
+        "file_offset": "0x1528eb8",
+        "context": "qcom,qcedev,context-bank"
+      },
+      {
+        "term": "qcom,qcedev",
+        "file_offset": "0x1926c0d",
+        "context": "qcom,qcedev"
+      },
+      {
+        "term": "qcom,qcedev",
+        "file_offset": "0x1926c19",
+        "context": "qcom,qcedev,context-bank"
+      },
+      {
+        "term": "qce_hw_",
+        "file_offset": "0x1a9fcc2",
+        "context": "qce_hw_support"
+      }
+    ],
+    "sdhci_msm": [
+      {
+        "term": "sdhci-msm",
+        "file_offset": "0x15a91dd",
+        "context": "qcom,sdhci-msm"
+      },
+      {
+        "term": "sdhci-msm",
+        "file_offset": "0x15a92a5",
+        "context": "qcom,sdhci-msm-v5"
+      },
+      {
+        "term": "sdhci-msm",
+        "file_offset": "0x19c7fa4",
+        "context": "k/ginkgo-r-stable-build-normal/kernel/msm-4.14/drivers/mmc/host/sdhci-msm.c"
+      },
+      {
+        "term": "sdhci-msm",
+        "file_offset": "0x19c880f",
+        "context": "qcom,sdhci-msm-v5"
+      },
+      {
+        "term": "sdhci-msm",
+        "file_offset": "0x19c8a2b",
+        "context": "sdhci-msm sdiowakeup"
+      },
+      {
+        "term": "qcom,sdhci-msm-v5",
+        "file_offset": "0x15a92a0",
+        "context": "qcom,sdhci-msm-v5"
+      },
+      {
+        "term": "qcom,sdhci-msm-v5",
+        "file_offset": "0x19c880a",
+        "context": "qcom,sdhci-msm-v5"
+      },
+      {
+        "term": "sdhci_msm_probe",
+        "file_offset": "0x19c8866",
+        "context": "sdhci_msm_probe"
+      }
+    ],
+    "msm_geni_serial": [
+      {
+        "term": "msm_geni_serial",
+        "file_offset": "0x18ce6be",
+        "context": "ginkgo-r-stable-build-normal/kernel/msm-4.14/drivers/tty/serial/msm_geni_serial.c"
+      },
+      {
+        "term": "msm_geni_serial",
+        "file_offset": "0x18ce6e9",
+        "context": "msm_geni_serial_init"
+      },
+      {
+        "term": "msm_geni_serial",
+        "file_offset": "0x18ce716",
+        "context": "msm_geni_serial_set_mctrl"
+      },
+      {
+        "term": "msm_geni_serial",
+        "file_offset": "0x18ce785",
+        "context": "msm_geni_serial_get_mctrl"
+      },
+      {
+        "term": "msm_geni_serial",
+        "file_offset": "0x18ce7f3",
+        "context": "msm_geni_serial_stop_tx"
+      },
+      {
+        "term": "msm_geni_serial",
+        "file_offset": "0x18ce8bd",
+        "context": "msm_geni_serial_handle_isr"
+      },
+      {
+        "term": "msm_geni_serial",
+        "file_offset": "0x18ce950",
+        "context": "msm_geni_serial_handle_tx"
+      },
+      {
+        "term": "msm_geni_serial",
+        "file_offset": "0x18ce96a",
+        "context": "msm_geni_serial_handle_dma_tx"
+      },
+      {
+        "term": "msm_geni_serial",
+        "file_offset": "0x18ce997",
+        "context": "msm_geni_serial_prep_dma_tx"
+      },
+      {
+        "term": "msm_geni_serial",
+        "file_offset": "0x18ce9ff",
+        "context": "msm_geni_serial_handle_dma_rx"
+      },
+      {
+        "term": "msm_geni_serial",
+        "file_offset": "0x18cea88",
+        "context": "msm_geni_serial_power_off"
+      },
+      {
+        "term": "msm_geni_serial",
+        "file_offset": "0x18ceaa2",
+        "context": "msm_geni_serial_start_tx"
+      },
+      {
+        "term": "qcom,msm-geni-console",
+        "file_offset": "0x18cf1c8",
+        "context": "qcom,msm-geni-console"
+      },
+      {
+        "term": "qcom,msm-geni-serial",
+        "file_offset": "0x1503250",
+        "context": "qcom,msm-geni-serial-hs"
+      }
+    ],
+    "sde_kms": [
+      {
+        "term": "sde_kms",
+        "file_offset": "0x18e9f2e",
+        "context": "3[drm:%s:%d] [sde error]invalid sde_kms"
+      },
+      {
+        "term": "sde_kms",
+        "file_offset": "0x18efa1f",
+        "context": "o-r-stable-build-normal/kernel/msm-4.14/drivers/gpu/drm/msm/sde/sde_kms.c"
+      },
+      {
+        "term": "sde_kms",
+        "file_offset": "0x18efa8d",
+        "context": "sde_kms_timeline_status"
+      },
+      {
+        "term": "sde_kms",
+        "file_offset": "0x18efb4a",
+        "context": "sde_kms_init"
+      },
+      {
+        "term": "sde_kms",
+        "file_offset": "0x18efe71",
+        "context": "_sde_kms_splash_mem_put"
+      },
+      {
+        "term": "sde_kms",
+        "file_offset": "0x18efed7",
+        "context": "_sde_kms_release_splash_buffer"
+      },
+      {
+        "term": "sde_kms",
+        "file_offset": "0x18eff3d",
+        "context": "sde_kms_hw_init"
+      },
+      {
+        "term": "sde_kms",
+        "file_offset": "0x18f0245",
+        "context": "3[drm:%s:%d] [sde error]sde_kms_mmu_init failed: %d"
+      },
+      {
+        "term": "sde_kms",
+        "file_offset": "0x18f0418",
+        "context": "&sde_kms->secure_transition_lock"
+      },
+      {
+        "term": "sde_kms",
+        "file_offset": "0x18f04bb",
+        "context": "_sde_kms_get_splash_data"
+      },
+      {
+        "term": "sde_kms",
+        "file_offset": "0x18f067c",
+        "context": "_sde_kms_mmu_init"
+      },
+      {
+        "term": "sde_kms",
+        "file_offset": "0x18f072c",
+        "context": "_sde_kms_splash_mem_get"
+      },
+      {
+        "term": "qcom,sde-kms",
+        "file_offset": "0x151b128",
+        "context": "qcom,sde-kms"
+      },
+      {
+        "term": "qcom,sde-kms",
+        "file_offset": "0x151b448",
+        "context": "qcom,sde-kms"
+      },
+      {
+        "term": "qcom,sde-kms",
+        "file_offset": "0x190eb38",
+        "context": "qcom,sde-kms"
+      },
+      {
+        "term": "sde_crtc",
+        "file_offset": "0x18e6355",
+        "context": "o-r-stable-build-normal/kernel/msm-4.14/drivers/gpu/drm/msm/sde/sde_crtc.c"
+      },
+      {
+        "term": "sde_crtc",
+        "file_offset": "0x18e638d",
+        "context": "sde_crtc_res_add"
+      },
+      {
+        "term": "sde_crtc",
+        "file_offset": "0x18e639e",
+        "context": "sde_crtc_res_get"
+      },
+      {
+        "term": "sde_crtc",
+        "file_offset": "0x18e63ec",
+        "context": "sde_crtc_res_put"
+      },
+      {
+        "term": "sde_crtc",
+        "file_offset": "0x18e642a",
+        "context": "sde_crtc_get_sbuf_clk"
+      },
+      {
+        "term": "sde_crtc",
+        "file_offset": "0x18e6468",
+        "context": "sde_crtc_find_plane_fb_modes"
+      },
+      {
+        "term": "sde_crtc",
+        "file_offset": "0x18e6500",
+        "context": "sde_crtc_state_find_plane_fb_modes"
+      },
+      {
+        "term": "sde_crtc",
+        "file_offset": "0x18e654a",
+        "context": "sde_crtc_get_secure_transition_ops"
+      },
+      {
+        "term": "sde_crtc",
+        "file_offset": "0x18e664c",
+        "context": "sde_crtc_timeline_status"
+      },
+      {
+        "term": "sde_crtc",
+        "file_offset": "0x18e6665",
+        "context": "sde_crtc_prepare_commit"
+      },
+      {
+        "term": "sde_crtc",
+        "file_offset": "0x18e6692",
+        "context": "sde_crtc_get_intf_mode"
+      },
+      {
+        "term": "sde_crtc",
+        "file_offset": "0x18e66a9",
+        "context": "sde_crtc_complete_commit"
+      },
+      {
+        "term": "mdss_mdp",
+        "file_offset": "0x151b385",
+        "context": "qcom,mdss_mdp"
+      },
+      {
+        "term": "mdss_mdp",
+        "file_offset": "0x18b18c9",
+        "context": "disp_cc_mdss_mdp_clk"
+      },
+      {
+        "term": "mdss_mdp",
+        "file_offset": "0x18b18de",
+        "context": "disp_cc_mdss_mdp_lut_clk"
+      },
+      {
+        "term": "mdss_mdp",
+        "file_offset": "0x18b2ac8",
+        "context": "disp_cc_mdss_mdp_clk_src"
+      },
+      {
+        "term": "dsi_ctrl_hw",
+        "file_offset": "0x18fb3c5",
+        "context": "dsi_ctrl_hw_cmn_wait_for_cmd_mode_mdp_idle"
+      },
+      {
+        "term": "dsi_ctrl_hw",
+        "file_offset": "0x18fb44c",
+        "context": "dsi_ctrl_hw_14_wait_for_lane_idle"
+      },
+      {
+        "term": "dsi_ctrl_hw",
+        "file_offset": "0x18fbae8",
+        "context": "dsi_ctrl_hw_20_wait_for_lane_idle"
+      }
+    ],
+    "binder": [
+      {
+        "term": "binder_ioctl",
+        "file_offset": "0x1a46114",
+        "context": "binder_ioctl"
+      },
+      {
+        "term": "binder_ioctl",
+        "file_offset": "0x1a46149",
+        "context": "binder_ioctl_done"
+      },
+      {
+        "term": "binderfs",
+        "file_offset": "0x1a1bec6",
+        "context": "4binder: Unable to create file %s in binderfs (error %d)"
+      },
+      {
+        "term": "hwbinder",
+        "file_offset": "0x1a19cfe",
+        "context": "binder,hwbinder,vndbinder"
+      },
+      {
+        "term": "vndbinder",
+        "file_offset": "0x1a19d07",
+        "context": "binder,hwbinder,vndbinder"
+      },
+      {
+        "term": "binder_transaction",
+        "file_offset": "0x1a461a7",
+        "context": "binder_transaction"
+      },
+      {
+        "term": "binder_transaction",
+        "file_offset": "0x1a461ba",
+        "context": "binder_transaction_received"
+      },
+      {
+        "term": "binder_transaction",
+        "file_offset": "0x1a461d6",
+        "context": "binder_transaction_node_to_ref"
+      },
+      {
+        "term": "binder_transaction",
+        "file_offset": "0x1a461f5",
+        "context": "binder_transaction_ref_to_node"
+      },
+      {
+        "term": "binder_transaction",
+        "file_offset": "0x1a46214",
+        "context": "binder_transaction_ref_to_ref"
+      },
+      {
+        "term": "binder_transaction",
+        "file_offset": "0x1a46232",
+        "context": "binder_transaction_fd"
+      },
+      {
+        "term": "binder_transaction",
+        "file_offset": "0x1a46248",
+        "context": "binder_transaction_alloc_buf"
+      },
+      {
+        "term": "binder_transaction",
+        "file_offset": "0x1a46265",
+        "context": "binder_transaction_buffer_release"
+      },
+      {
+        "term": "binder_transaction",
+        "file_offset": "0x1a46287",
+        "context": "binder_transaction_failed_buffer_release"
+      }
+    ],
+    "ashmem": [],
+    "ion": [
+      {
+        "term": "ion_ioctl",
+        "file_offset": "0x19d4d53",
+        "context": "ion_ioctl"
+      },
+      {
+        "term": "msm_ion",
+        "file_offset": "0x19d5c0b",
+        "context": "le-build-normal/kernel/msm-4.14/drivers/staging/android/ion/msm/msm_ion_of.c"
+      },
+      {
+        "term": "msm_ion",
+        "file_offset": "0x19d5cc7",
+        "context": "msm_ion_parse_dt"
+      },
+      {
+        "term": "msm_ion",
+        "file_offset": "0x19d5d01",
+        "context": "msm_ion_populate_heap"
+      },
+      {
+        "term": "ion_alloc",
+        "file_offset": "0x19d4991",
+        "context": "ion_alloc"
+      },
+      {
+        "term": "ion_alloc",
+        "file_offset": "0x1a4268a",
+        "context": "ion_alloc_buffer_start"
+      },
+      {
+        "term": "ion_alloc",
+        "file_offset": "0x1a426a1",
+        "context": "ion_alloc_buffer_end"
+      },
+      {
+        "term": "ion_alloc",
+        "file_offset": "0x1a426b6",
+        "context": "ion_alloc_buffer_fallback"
+      },
+      {
+        "term": "ion_alloc",
+        "file_offset": "0x1a426d0",
+        "context": "ion_alloc_buffer_fail"
+      },
+      {
+        "term": "ion_alloc",
+        "file_offset": "0x1a46257",
+        "context": "binder_transaction_alloc_buf"
+      },
+      {
+        "term": "ion_alloc",
+        "file_offset": "0x1aa486c",
+        "context": "function_alloc_mtp_ptp"
+      },
+      {
+        "term": "ion_alloc",
+        "file_offset": "0x1aabb5f",
+        "context": "ion_alloc"
+      }
+    ],
+    "adsprpc": [
+      {
+        "term": "adsprpc-smd",
+        "file_offset": "0x18d7021",
+        "context": "adsprpc-smd"
+      },
+      {
+        "term": "adsprpc-smd",
+        "file_offset": "0x18d71e6",
+        "context": "adsprpc-smd-secure"
+      },
+      {
+        "term": "fastrpc",
+        "file_offset": "0x1505029",
+        "context": "qcom,msm-fastrpc-rpmsg"
+      },
+      {
+        "term": "fastrpc",
+        "file_offset": "0x1505170",
+        "context": "fastrpcglink-apps-dsp"
+      },
+      {
+        "term": "fastrpc",
+        "file_offset": "0x1505190",
+        "context": "fastrpcsmd-apps-dsp"
+      },
+      {
+        "term": "fastrpc",
+        "file_offset": "0x15052e9",
+        "context": "qcom,msm-fastrpc-adsp"
+      },
+      {
+        "term": "fastrpc",
+        "file_offset": "0x15053b1",
+        "context": "qcom,msm-fastrpc-compute"
+      },
+      {
+        "term": "fastrpc",
+        "file_offset": "0x1505479",
+        "context": "qcom,msm-fastrpc-compute-cb"
+      },
+      {
+        "term": "fastrpc",
+        "file_offset": "0x18d6daf",
+        "context": "fastrpc_release_current_dsp_process"
+      },
+      {
+        "term": "fastrpc",
+        "file_offset": "0x18d6e2f",
+        "context": "fastrpc_internal_invoke"
+      },
+      {
+        "term": "fastrpc",
+        "file_offset": "0x18d6edc",
+        "context": "fastrpc_mmap_create"
+      },
+      {
+        "term": "fastrpc",
+        "file_offset": "0x18d6fa0",
+        "context": "fastrpc_buf_alloc"
+      },
+      {
+        "term": "fastrpc",
+        "file_offset": "0x18d6fe6",
+        "context": "fastrpc_mmap_free"
+      },
+      {
+        "term": "fastrpc",
+        "file_offset": "0x18d70a5",
+        "context": "qcom,msm_fastrpc_rpmsg"
+      },
+      {
+        "term": "qcom,msm-adsprpc",
+        "file_offset": "0x1505538",
+        "context": "qcom,msm-adsprpc-mem-region"
+      },
+      {
+        "term": "qcom,msm-adsprpc",
+        "file_offset": "0x18d733c",
+        "context": "qcom,msm-adsprpc-mem-region"
+      }
+    ],
+    "wlan": [
+      {
+        "term": "icnss",
+        "file_offset": "0x14fe42e",
+        "context": "icnss.quirks"
+      },
+      {
+        "term": "icnss",
+        "file_offset": "0x14fe43b",
+        "context": "icnss.dynamic_feature_mask"
+      },
+      {
+        "term": "icnss",
+        "file_offset": "0x14fe49d",
+        "context": "qcom,icnss"
+      },
+      {
+        "term": "icnss",
+        "file_offset": "0x18bc093",
+        "context": "k/ginkgo-r-stable-build-normal/kernel/msm-4.14/drivers/soc/qcom/icnss.c"
+      },
+      {
+        "term": "icnss",
+        "file_offset": "0x18bc09d",
+        "context": "%sicnss: Posting event: %s(%d), %s, flags: 0x%x, state: 0x%lx"
+      },
+      {
+        "term": "icnss",
+        "file_offset": "0x18bc0dc",
+        "context": "%sicnss: Invalid Event type: %d, can't post"
+      },
+      {
+        "term": "icnss",
+        "file_offset": "0x18bc108",
+        "context": "%sicnss: Completed event: %s(%d), state: 0x%lx, ret: %d/%d"
+      },
+      {
+        "term": "icnss",
+        "file_offset": "0x18bc144",
+        "context": "%sicnss: Invalid drvdata: dev %pK, data %pK"
+      },
+      {
+        "term": "icnss",
+        "file_offset": "0x18bc171",
+        "context": "%sicnss: Power On: 0x%lx"
+      },
+      {
+        "term": "icnss",
+        "file_offset": "0x18bc18b",
+        "context": "%sicnss: Power Off: 0x%lx"
+      },
+      {
+        "term": "icnss",
+        "file_offset": "0x18bc1a6",
+        "context": "%sicnss: Calling driver uevent state: 0x%lx, uevent: %d"
+      },
+      {
+        "term": "icnss",
+        "file_offset": "0x18bc1df",
+        "context": "%sicnss: Registering driver, state: 0x%lx"
+      },
+      {
+        "term": "qcom,icnss",
+        "file_offset": "0x14fe498",
+        "context": "qcom,icnss"
+      },
+      {
+        "term": "qcom,icnss",
+        "file_offset": "0x18bcd5e",
+        "context": "qcom,icnss-adc_tm"
+      },
+      {
+        "term": "cnss_",
+        "file_offset": "0x18b10c9",
+        "context": "snoc_wcnss_a_clk"
+      },
+      {
+        "term": "cnss_",
+        "file_offset": "0x18b10da",
+        "context": "bimc_wcnss_a_clk"
+      },
+      {
+        "term": "cnss_",
+        "file_offset": "0x18bd116",
+        "context": "icnss_driver_event"
+      },
+      {
+        "term": "cnss_",
+        "file_offset": "0x18be92e",
+        "context": "icnss_long"
+      },
+      {
+        "term": "cnss_",
+        "file_offset": "0x18be967",
+        "context": "%sicnss_qmi: Sending MSA mem info, state: 0x%lx"
+      },
+      {
+        "term": "cnss_",
+        "file_offset": "0x18be998",
+        "context": "%sicnss_qmi: fatal: Fail to init txn for MSA Mem info resp %d"
+      },
+      {
+        "term": "cnss_",
+        "file_offset": "0x18be9d7",
+        "context": "%sicnss_qmi: fatal: Fail to send MSA Mem info req %d"
+      },
+      {
+        "term": "cnss_",
+        "file_offset": "0x18bea0d",
+        "context": "%sicnss_qmi: fatal: MSA Mem info resp wait failed ret %d"
+      },
+      {
+        "term": "cnss_",
+        "file_offset": "0x18bea47",
+        "context": "%sicnss_qmi: fatal: QMI MSA Mem info request rejected, result:%d error:%d"
+      },
+      {
+        "term": "cnss_",
+        "file_offset": "0x18bea92",
+        "context": "%sicnss_qmi: Receive mem_region_info_len: %d"
+      },
+      {
+        "term": "cnss_",
+        "file_offset": "0x18beac0",
+        "context": "%sicnss_qmi: fatal: Invalid memory region length received: %d"
+      },
+      {
+        "term": "cnss_",
+        "file_offset": "0x18beaff",
+        "context": "%sicnss_qmi: Received out of range Addr: 0x%llx Size: 0x%x"
+      }
+    ],
+    "goodix": [
+      {
+        "term": "goodix,fingerprint",
+        "file_offset": "0x1589c58",
+        "context": "goodix,fingerprint"
+      },
+      {
+        "term": "goodix_fp",
+        "file_offset": "0x196260c",
+        "context": "goodix_fp_spi"
+      },
+      {
+        "term": "goodix_fp",
+        "file_offset": "0x1962645",
+        "context": "goodix_fp"
+      }
+    ],
+    "nvt": [
+      {
+        "term": "novatek,NVT-ts",
+        "file_offset": "0x2083d68",
+        "context": "novatek,NVT-ts-spi"
+      },
+      {
+        "term": "NVT-ts-spi",
+        "file_offset": "0x2083d70",
+        "context": "novatek,NVT-ts-spi"
+      },
+      {
+        "term": "nvt_ts_",
+        "file_offset": "0x1956507",
+        "context": "nvt_ts_recovery_callback"
+      },
+      {
+        "term": "nvt_ts_",
+        "file_offset": "0x19568c7",
+        "context": "nvt_ts_wakeup_gesture_report"
+      },
+      {
+        "term": "nvt_ts_",
+        "file_offset": "0x1956b85",
+        "context": "nvt_ts_release_all_finger"
+      },
+      {
+        "term": "nvt_ts_",
+        "file_offset": "0x1956bc7",
+        "context": "nvt_ts_suspend"
+      },
+      {
+        "term": "nvt_ts_",
+        "file_offset": "0x1956c75",
+        "context": "nvt_ts_resume"
+      },
+      {
+        "term": "nvt_ts_",
+        "file_offset": "0x1956e17",
+        "context": "nvt_ts_enable_regulator"
+      },
+      {
+        "term": "nvt_ts_",
+        "file_offset": "0x1956ed7",
+        "context": "nvt_ts_probe"
+      },
+      {
+        "term": "nvt_ts_",
+        "file_offset": "0x1957448",
+        "context": "nvt_ts_workqueue"
+      },
+      {
+        "term": "nvt_ts_",
+        "file_offset": "0x195746e",
+        "context": "3[%s] %s %d: create nvt_ts_workqueue fail"
+      },
+      {
+        "term": "nvt_ts_",
+        "file_offset": "0x1957649",
+        "context": "nvt_ts_get_regulator"
+      },
+      {
+        "term": "nvt_ts_",
+        "file_offset": "0x19577de",
+        "context": "nvt_ts_check_chip_ver_trim"
+      },
+      {
+        "term": "nvt_ts_",
+        "file_offset": "0x1957866",
+        "context": "nvt_ts_work_func"
+      },
+      {
+        "term": "nvt_mp_",
+        "file_offset": "0x19589bd",
+        "context": "nvt_mp_parse_ain"
+      },
+      {
+        "term": "nvt_mp_",
+        "file_offset": "0x1958a1f",
+        "context": "nvt_mp_parse_u32"
+      },
+      {
+        "term": "nvt_mp_",
+        "file_offset": "0x1958a45",
+        "context": "nvt_mp_parse_array"
+      },
+      {
+        "term": "nvt_mp_",
+        "file_offset": "0x1958a99",
+        "context": "nvt_mp_parse_dt"
+      },
+      {
+        "term": "nvt_mp_",
+        "file_offset": "0x1958cbc",
+        "context": "nvt_mp_proc_init"
+      },
+      {
+        "term": "nvt_mp_",
+        "file_offset": "0x1958d2a",
+        "context": "nvt_mp_proc_deinit"
+      },
+      {
+        "term": "nvt_mp_",
+        "file_offset": "0x1959312",
+        "context": "nvt_mp_buffer_init"
+      }
+    ],
+    "fts": [
+      {
+        "term": "focaltech,fts",
+        "file_offset": "0x1588d10",
+        "context": "focaltech,fts"
+      },
+      {
+        "term": "fts_ts_",
+        "file_offset": "0x1959634",
+        "context": "fts_ts_recovery_callback"
+      },
+      {
+        "term": "fts_ts_",
+        "file_offset": "0x1959781",
+        "context": "fts_ts_enable_regulator"
+      },
+      {
+        "term": "fts_ts_",
+        "file_offset": "0x1959872",
+        "context": "fts_ts_suspend"
+      },
+      {
+        "term": "fts_ts_",
+        "file_offset": "0x1959925",
+        "context": "fts_ts_probe"
+      },
+      {
+        "term": "fts_ts_",
+        "file_offset": "0x1959a32",
+        "context": "fts_ts_probe_entry"
+      },
+      {
+        "term": "fts_ts_",
+        "file_offset": "0x195a293",
+        "context": "fts_ts_get_regulator"
+      },
+      {
+        "term": "fts_ts_",
+        "file_offset": "0x195a787",
+        "context": "fts_ts_remove_entry"
+      },
+      {
+        "term": "fts_ts_",
+        "file_offset": "0x195a817",
+        "context": "fts_ts_init"
+      },
+      {
+        "term": "fts_ts_",
+        "file_offset": "0x1aa521a",
+        "context": "fts_ts_recovery_callback"
+      }
+    ]
+  }
+}

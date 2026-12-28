@@ -1,0 +1,26 @@
+Rusnux
+======
+
+SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note
+
+Rusnux as a whole is distributed under the GNU General Public License,
+version 2 only. The full license is in LICENSE. The normal system call
+exception is reproduced in LICENSES/Linux-syscall-note.txt. For Rusnux
+the exception applies to programs using the Rusnux system call interface.
+Its historical attribution refers to the original Linux notice.
+
+Unless otherwise specified, the same terms apply to the files in this
+repository. The following packages retain their original licensing terms,
+including the Rust modules they include by path.
+
+  rusnux-arch-aarch64   arch/arm64/Cargo.toml    MIT OR Apache-2.0
+  rusnux-kernel-core    kernel/Cargo.toml        MIT OR Apache-2.0
+  rusnux-linux-compat   kernel/compat/Cargo.toml MPL-2.0
+  rusnux-security       security/Cargo.toml      MPL-2.0
+
+Nested packages use their own Cargo manifests. For example, the board
+packages under arch/arm64/boards are separate from rusnux-arch-aarch64.
+
+The corresponding license texts are in LICENSES/. The GPL distribution
+uses the MIT option for the dual-licensed components. Source files covered
+by MPL-2.0 remain available under that license.

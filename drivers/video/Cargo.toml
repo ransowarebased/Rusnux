@@ -1,0 +1,13 @@
+[package]
+name = "rusnux-drv-display"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Zero-Linux framebuffer, 8x8 boot console, and Qualcomm MDSS/SDE DPU layer"
+
+[lib]
+name = "rusnux_drv_display"
+path = "lib.rs"
+
+[lints]
+workspace = true

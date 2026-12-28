@@ -1,0 +1,18 @@
+[package]
+name = "rusnux-board-sm6125-ginkgo"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+rusnux-arch-aarch64 = { path = "../.." }
+rusnux-kernel-core = { path = "../../../../kernel" }
+rusnux-drv-console = { path = "../../../../drivers/tty/serial" }
+rusnux-drv-display = { path = "../../../../drivers/video" }
+rusnux-drv-usb = { path = "../../../../drivers/usb" }
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,458 @@
+//! Callable boot-time kernel self-tests returning a structured pass/fail summary.
+
+use alloc::boxed::Box;
+use core::alloc::Layout;
+
+use rusnux_arch_aarch64::timer;
+
+use crate::elf::{Elf64Image, AT_ENTRY, AT_NULL, AT_PHNUM, EM_AARCH64, ET_DYN};
+use crate::fdt::Fdt;
+use crate::mm::heap::LinkedListHeap;
+use crate::mm::pmm::FrameAllocator;
+use crate::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
+use crate::task::Scheduler;
+use crate::vfs::{DevFs, ProcFs, SysFs, Vfs};
+
+/// Total number of core self-tests executed by [`run_selftests`].
+pub const SELFTEST_COUNT: usize = 10;
+
+/// Outcome of an individual boot-time self-test.
+#[derive(Clone, Copy, Debug)]
+pub struct SelfTestResult {
+    /// Short identifier for the subsystem under test.
+    pub name: &'static str,
+    /// `true` if the self-test met all assertions.
+    pub passed: bool,
+    /// Brief human-readable explanation of the pass or failure reason.
+    pub detail: &'static str,
+}
+
+impl SelfTestResult {
+    const fn pass(name: &'static str, detail: &'static str) -> Self {
+        Self {
+            name,
+            passed: true,
+            detail,
+        }
+    }
+
+    const fn fail(name: &'static str, detail: &'static str) -> Self {
+        Self {
+            name,
+            passed: false,
+            detail,
+        }
+    }
+}
+
+/// Aggregate result returned by [`run_selftests`].
+#[derive(Clone, Copy, Debug)]
+pub struct SelfTestSummary {
+    /// Total number of tests recorded in `results`.
+    pub total: usize,
+    /// Number of tests that passed.
+    pub passed: usize,
+    /// Number of tests that failed.
+    pub failed: usize,
+    /// Per-test outcomes in execution order.
+    pub results: [SelfTestResult; SELFTEST_COUNT],
+}
+
+impl SelfTestSummary {
+    /// Returns `true` if every executed self-test passed.
+    pub const fn all_passed(&self) -> bool {
+        self.failed == 0
+    }
+}
+
+/// Runs core kernel self-tests.
+///
+/// If `dtb_ptr` is provided and points to a valid FDT, the FDT self-test
+/// validates that real device tree; otherwise it validates an embedded minimal FDT.
+pub fn run_selftests(dtb_ptr: Option<usize>) -> SelfTestSummary {
+    let results = [
+        test_heap_coalescing(),
+        test_pmm_reserved(),
+        test_vmm_tracking(),
+        test_fdt_parser(dtb_ptr),
+        test_vfs_devfs_procfs(),
+        test_elf64_parser(),
+        test_timer_monotonic(),
+        test_scheduler_rr(),
+        test_runtime_syscalls(),
+        test_devfs_core_char_devices(),
+    ];
+
+    let mut passed = 0usize;
+    for r in &results {
+        if r.passed {
+            passed += 1;
+        }
+    }
+
+    SelfTestSummary {
+        total: SELFTEST_COUNT,
+        passed,
+        failed: SELFTEST_COUNT - passed,
+        results,
+    }
+}
+
+fn test_heap_coalescing() -> SelfTestResult {
+    #[repr(align(16))]
+    struct Buf([u8; 4096]);
+    let mut backing = Buf([0u8; 4096]);
+    let mut heap = LinkedListHeap::empty();
+    // SAFETY: `backing.0` is a live, 16-byte-aligned 4096-byte stack buffer
+    // owned exclusively by this test for the lifetime of `heap`.
+    unsafe { heap.init(backing.0.as_mut_ptr(), backing.0.len()) };
+
+    let l1 = Layout::from_size_align(128, 16).unwrap();
+    let l2 = Layout::from_size_align(256, 64).unwrap();
+    let l_big = Layout::from_size_align(3840, 16).unwrap();
+
+    let Some(p1) = heap.allocate(l1) else {
+        return SelfTestResult::fail("heap", "alloc p1 failed");
+    };
+    let Some(p2) = heap.allocate(l2) else {
+        return SelfTestResult::fail("heap", "alloc p2 failed");
+    };
+    if (p2.as_ptr() as usize) % 64 != 0 {
+        return SelfTestResult::fail("heap", "alignment violated");
+    }
+    // SAFETY: `p2` and `p1` were returned by `heap.allocate` with matching
+    // layouts `l2` and `l1` and have not been freed yet.
+    unsafe {
+        heap.deallocate(p2, l2);
+        heap.deallocate(p1, l1);
+    }
+    let stats = heap.stats();
+    if stats.free_blocks != 1 || stats.used_bytes != 0 {
+        return SelfTestResult::fail("heap", "coalescing failed");
+    }
+    let Some(pb) = heap.allocate(l_big) else {
+        return SelfTestResult::fail("heap", "post-coalesce big alloc failed");
+    };
+    // SAFETY: `pb` was returned by `heap.allocate(l_big)` and has not been freed.
+    unsafe { heap.deallocate(pb, l_big) };
+    SelfTestResult::pass("heap", "alloc/align/coalesce ok")
+}
+
+fn test_pmm_reserved() -> SelfTestResult {
+    let mut pmm = FrameAllocator::new();
+    if !pmm.add_ram_region(0x4000_0000, 0x0010_0000) {
+        return SelfTestResult::fail("pmm", "add_ram failed");
+    }
+    // Reserve the first 64 KiB (e.g. hyp/smem/kernel stub).
+    if !pmm.reserve_region(0x4000_0000, 0x0001_0000) {
+        return SelfTestResult::fail("pmm", "reserve failed");
+    }
+    let Some(f1) = pmm.alloc_frame() else {
+        return SelfTestResult::fail("pmm", "alloc_frame returned None");
+    };
+    if f1 < 0x4001_0000 {
+        return SelfTestResult::fail("pmm", "allocated inside reserved range");
+    }
+    if !pmm.free_frame(f1) {
+        return SelfTestResult::fail("pmm", "free_frame failed");
+    }
+    let Some(f2) = pmm.alloc_frame() else {
+        return SelfTestResult::fail("pmm", "re-alloc returned None");
+    };
+    if f2 != f1 {
+        return SelfTestResult::fail("pmm", "recycled frame mismatch");
+    }
+    SelfTestResult::pass("pmm", "alloc/free/reserved exclusion ok")
+}
+
+fn test_vmm_tracking() -> SelfTestResult {
+    let mut vmm = AddressSpace::new_va39();
+    let a1 = VmArea::new(0x10_0000, 0x10_4000, VmProt::rx(), VmKind::FileBacked, "text");
+    let overlap = VmArea::new(0x10_2000, 0x10_6000, VmProt::rw(), VmKind::Anonymous, "bad");
+    if vmm.add_area(a1).is_err() {
+        return SelfTestResult::fail("vmm", "add_area failed");
+    }
+    if vmm.add_area(overlap).is_ok() {
+        return SelfTestResult::fail("vmm", "overlap not rejected");
+    }
+    let Some(gap) = vmm.find_free_gap(0x4000, 0x1000, 0x10_0000) else {
+        return SelfTestResult::fail("vmm", "find_free_gap returned None");
+    };
+    if gap != 0x10_4000 {
+        return SelfTestResult::fail("vmm", "unexpected gap address");
+    }
+    SelfTestResult::pass("vmm", "area/overlap/gap ok")
+}
+
+/// Minimal synthetic FDT with root + `/chosen` (`bootargs="ok"`) for fallback testing.
+const SYNTH_FDT: [u8; 116] = [
+    // Header (40 bytes, 0..40)
+    0xd0, 0x0d, 0xfe, 0xed, // magic
+    0x00, 0x00, 0x00, 0x74, // totalsize = 116
+    0x00, 0x00, 0x00, 0x38, // off_dt_struct = 56
+    0x00, 0x00, 0x00, 0x68, // off_dt_strings = 104
+    0x00, 0x00, 0x00, 0x28, // off_mem_rsvmap = 40
+    0x00, 0x00, 0x00, 0x11, // version = 17
+    0x00, 0x00, 0x00, 0x10, // last_comp_version = 16
+    0x00, 0x00, 0x00, 0x00, // boot_cpuid_phys = 0
+    0x00, 0x00, 0x00, 0x09, // size_dt_strings = 9
+    0x00, 0x00, 0x00, 0x30, // size_dt_struct = 48
+    // Mem reserve map terminator (16 bytes, 40..56)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // Struct block (48 bytes, 56..104)
+    0x00, 0x00, 0x00, 0x01, // FDT_BEGIN_NODE
+    0x00, 0x00, 0x00, 0x00, // "" root node
+    0x00, 0x00, 0x00, 0x01, // FDT_BEGIN_NODE
+    b'c', b'h', b'o', b's', b'e', b'n', 0, 0, // "chosen\0" padded
+    0x00, 0x00, 0x00, 0x03, // FDT_PROP
+    0x00, 0x00, 0x00, 0x03, // len = 3 ("ok\0")
+    0x00, 0x00, 0x00, 0x00, // nameoff = 0 ("bootargs")
+    b'o', b'k', 0, 0,       // value + pad
+    0x00, 0x00, 0x00, 0x02, // FDT_END_NODE (chosen)
+    0x00, 0x00, 0x00, 0x02, // FDT_END_NODE (root)
+    0x00, 0x00, 0x00, 0x09, // FDT_END
+    // Strings block (12 bytes, 104..116): "bootargs\0" + 3 pad bytes
+    b'b', b'o', b'o', b't', b'a', b'r', b'g', b's', 0, 0, 0, 0,
+];
+
+fn test_fdt_parser(dtb_ptr: Option<usize>) -> SelfTestResult {
+    if let Some(ptr) = dtb_ptr {
+        if ptr != 0 {
+            // SAFETY: Caller of `run_selftests` is responsible for passing a
+            // readable DTB address (or `None`).
+            if let Ok(fdt) = unsafe { Fdt::from_raw(ptr as *const u8) } {
+                if fdt.find_node("/").is_some() {
+                    return SelfTestResult::pass("fdt", "live DTB parsed ok");
+                }
+                return SelfTestResult::fail("fdt", "live DTB missing root node");
+            }
+        }
+    }
+    match Fdt::from_bytes(&SYNTH_FDT) {
+        Ok(fdt) => match fdt.chosen_bootargs() {
+            Some("ok") => SelfTestResult::pass("fdt", "synthetic DTB ok"),
+            _ => SelfTestResult::fail("fdt", "synthetic bootargs mismatch"),
+        },
+        Err(_) => SelfTestResult::fail("fdt", "synthetic DTB parse error"),
+    }
+}
+
+fn test_vfs_devfs_procfs() -> SelfTestResult {
+    let mut vfs = Vfs::new();
+    let mut dev = DevFs::new();
+    dev.register_default_miui_nodes();
+    let proc = ProcFs::new();
+    let mut sys = SysFs::new();
+    sys.set_attr("kernel/name", "rusnux\n");
+
+    if vfs.mount("/dev", Box::new(dev)).is_err()
+        || vfs.mount("/proc", Box::new(proc)).is_err()
+        || vfs.mount("/sys", Box::new(sys)).is_err()
+    {
+        return SelfTestResult::fail("vfs", "mount failed");
+    }
+    if vfs.stat("/dev/binder").is_err() || vfs.stat("/dev/ashmem").is_err() {
+        return SelfTestResult::fail("vfs", "missing core devfs nodes");
+    }
+    let mut buf = [0u8; 64];
+    match vfs.read("/proc/version", 0, &mut buf) {
+        Ok(n) if n > 0 => {}
+        _ => return SelfTestResult::fail("vfs", "/proc/version read failed"),
+    }
+    match vfs.read("/sys/kernel/name", 0, &mut buf) {
+        Ok(n) if n > 0 => SelfTestResult::pass("vfs", "devfs/procfs/sysfs ok"),
+        _ => SelfTestResult::fail("vfs", "/sys read failed"),
+    }
+}
+
+fn test_elf64_parser() -> SelfTestResult {
+    // 64-byte ELF64 header + 56-byte PT_LOAD program header = 120 bytes.
+    let mut img = [0u8; 120];
+    img[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    img[4] = 2; // ELFCLASS64
+    img[5] = 1; // ELFDATA2LSB
+    img[6] = 1; // EV_CURRENT
+    img[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+    img[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+    img[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
+    img[24..32].copy_from_slice(&0x1000u64.to_le_bytes()); // e_entry
+    img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    img[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+    // PT_LOAD covering [0..120]
+    img[64..68].copy_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
+    img[68..72].copy_from_slice(&5u32.to_le_bytes()); // p_flags = PF_R | PF_X
+    img[72..80].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+    img[80..88].copy_from_slice(&0x0u64.to_le_bytes()); // p_vaddr
+    img[96..104].copy_from_slice(&120u64.to_le_bytes()); // p_filesz
+    img[104..112].copy_from_slice(&4096u64.to_le_bytes()); // p_memsz
+    img[112..120].copy_from_slice(&4096u64.to_le_bytes()); // p_align
+
+    let Ok(parsed) = Elf64Image::parse(&img) else {
+        return SelfTestResult::fail("elf64", "parse failed");
+    };
+    if parsed.load_segments().len() != 1 || parsed.relocated_entry(0x40_0000) != 0x40_1000 {
+        return SelfTestResult::fail("elf64", "segment/entry mismatch");
+    }
+    let auxv = parsed.build_auxv(0x40_0000, 0, 4096, 0x7fff_0000, 0);
+    let has_entry = auxv.iter().any(|e| e.key == AT_ENTRY && e.value == 0x40_1000);
+    let has_phnum = auxv.iter().any(|e| e.key == AT_PHNUM && e.value == 1);
+    let has_null = auxv.last().map(|e| e.key == AT_NULL).unwrap_or(false);
+    if !(has_entry && has_phnum && has_null) {
+        return SelfTestResult::fail("elf64", "auxv mismatch");
+    }
+    SelfTestResult::pass("elf64", "header/phdr/auxv ok")
+}
+
+fn test_timer_monotonic() -> SelfTestResult {
+    let freq = timer::frequency_hz();
+    if freq == 0 {
+        return SelfTestResult::pass("timer", "skipped (CNTFRQ_EL0 == 0)");
+    }
+    let t0 = timer::ticks();
+    for _ in 0..64 {
+        core::hint::spin_loop();
+    }
+    let t1 = timer::ticks();
+    if t1 >= t0 {
+        SelfTestResult::pass("timer", "monotonic ok")
+    } else {
+        SelfTestResult::fail("timer", "counter moved backward")
+    }
+}
+
+fn test_scheduler_rr() -> SelfTestResult {
+    let mut sched = Scheduler::new();
+    sched.set_timeslice(2);
+    let a = sched.spawn("idle", 0x1000, 0x4000);
+    let b = sched.spawn("init", 0x2000, 0x8000);
+    if sched.pick_next() != Some(a) {
+        return SelfTestResult::fail("sched", "first pick != a");
+    }
+    if sched.on_timer_tick() || !sched.on_timer_tick() {
+        return SelfTestResult::fail("sched", "timeslice preemption mismatch");
+    }
+    if sched.pick_next() != Some(b) {
+        return SelfTestResult::fail("sched", "round-robin pick != b");
+    }
+    SelfTestResult::pass("sched", "round-robin tick ok")
+}
+
+fn test_runtime_syscalls() -> SelfTestResult {
+    use rusnux_linux_compat::dispatch::dispatch_syscall;
+    use rusnux_linux_compat::syscall_nr::{
+        SYS_CLOSE, SYS_EPOLL_CREATE1, SYS_FUTEX, SYS_GETPID, SYS_GETTID, SYS_OPENAT, SYS_UNAME,
+    };
+    use rusnux_linux_compat::types::UtsName;
+
+    let mut rt = crate::runtime::KernelSyscallRuntime::new();
+    rt.unwind_on_exit = false;
+    rt.attach_vfs(crate::runtime::init_vfs_mounts());
+
+    if dispatch_syscall(&mut rt, SYS_GETPID, [0; 6]) != 1
+        || dispatch_syscall(&mut rt, SYS_GETTID, [0; 6]) != 1
+    {
+        return SelfTestResult::fail("runtime", "pid/tid mismatch");
+    }
+    let mut uts = UtsName::default();
+    let uts_ptr = core::ptr::addr_of_mut!(uts) as usize;
+    if dispatch_syscall(&mut rt, SYS_UNAME, [uts_ptr, 0, 0, 0, 0, 0]) != 0
+        || !uts.sysname.starts_with(b"Rusnux\0")
+    {
+        return SelfTestResult::fail("runtime", "uname mismatch");
+    }
+    let epfd = dispatch_syscall(&mut rt, SYS_EPOLL_CREATE1, [0; 6]);
+    if epfd < 3 || dispatch_syscall(&mut rt, SYS_CLOSE, [epfd as usize, 0, 0, 0, 0, 0]) != 0 {
+        return SelfTestResult::fail("runtime", "epoll_create1/close failed");
+    }
+    let futex_word: u32 = 0;
+    let woken = dispatch_syscall(
+        &mut rt,
+        SYS_FUTEX,
+        [
+            core::ptr::addr_of!(futex_word) as usize,
+            0x81,
+            1,
+            0,
+            0,
+            0,
+        ],
+    );
+    if woken != 0 {
+        return SelfTestResult::fail("runtime", "futex wake mismatch");
+    }
+    let path = b"/dev/binder\0";
+    let bfd = dispatch_syscall(
+        &mut rt,
+        SYS_OPENAT,
+        [
+            crate::runtime::AT_FDCWD as usize,
+            path.as_ptr() as usize,
+            0,
+            0,
+            0,
+            0,
+        ],
+    );
+    if bfd < 3 || dispatch_syscall(&mut rt, SYS_CLOSE, [bfd as usize, 0, 0, 0, 0, 0]) != 0 {
+        return SelfTestResult::fail("runtime", "openat /dev/binder failed");
+    }
+    SelfTestResult::pass("runtime", "syscalls/epoll/futex/devfs ok")
+}
+
+fn test_devfs_core_char_devices() -> SelfTestResult {
+    let vfs = crate::runtime::init_vfs_mounts();
+
+    // /dev/null: write succeeds, read returns EOF (0)
+    let mut buf = [0xAAu8; 32];
+    if vfs.write("/dev/null", 0, b"hello") != Ok(5) || vfs.read("/dev/null", 0, &mut buf) != Ok(0) {
+        return SelfTestResult::fail("devfs-char", "/dev/null mismatch");
+    }
+
+    // /dev/zero: read fills with zeroes
+    if vfs.read("/dev/zero", 0, &mut buf) != Ok(32) || buf.iter().any(|&b| b != 0) {
+        return SelfTestResult::fail("devfs-char", "/dev/zero mismatch");
+    }
+
+    // /dev/urandom: non-zero, non-repeating, accepts entropy writes
+    if vfs.write("/dev/urandom", 0, b"selftest-entropy-seed") != Ok(21) {
+        return SelfTestResult::fail("devfs-char", "/dev/urandom write failed");
+    }
+    let mut r1 = [0u8; 32];
+    let mut r2 = [0u8; 32];
+    if vfs.read("/dev/urandom", 0, &mut r1) != Ok(32)
+        || vfs.read("/dev/urandom", 0, &mut r2) != Ok(32)
+    {
+        return SelfTestResult::fail("devfs-char", "/dev/urandom read failed");
+    }
+    if r1.iter().all(|&b| b == 0) || r2.iter().all(|&b| b == 0) || r1 == r2 {
+        return SelfTestResult::fail("devfs-char", "/dev/urandom weak/repeating output");
+    }
+
+    // /dev/kmsg: write appends to log ring, read returns bytes, EOF works
+    let marker = b"selftest-kmsg-marker";
+    if vfs.write("/dev/kmsg", 0, marker) != Ok(marker.len()) {
+        return SelfTestResult::fail("devfs-char", "/dev/kmsg write failed");
+    }
+    let mut kbuf = [0u8; 128];
+    let n = match vfs.read("/dev/kmsg", 0, &mut kbuf) {
+        Ok(n) => n,
+        Err(_) => return SelfTestResult::fail("devfs-char", "/dev/kmsg read failed"),
+    };
+    let ring_total = crate::log::ring_len() as u64;
+    if n == 0 || vfs.read("/dev/kmsg", ring_total, &mut kbuf) != Ok(0) {
+        return SelfTestResult::fail("devfs-char", "/dev/kmsg EOF mismatch");
+    }
+
+    // /dev/diag: read EOF, write ok, ioctl returns NotSupported
+    if vfs.read("/dev/diag", 0, &mut buf) != Ok(0)
+        || vfs.write("/dev/diag", 0, b"x") != Ok(1)
+        || vfs.ioctl("/dev/diag", 0x1234, 0) != Err(crate::vfs::VfsError::NotSupported)
+    {
+        return SelfTestResult::fail("devfs-char", "/dev/diag stub mismatch");
+    }
+
+    SelfTestResult::pass("devfs-char", "null/zero/urandom/kmsg/diag ok")
+}

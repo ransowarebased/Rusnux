@@ -1,0 +1,134 @@
+use alloc::vec::Vec;
+use rusnux_linux_compat::errno::Errno;
+
+use super::{ByteRing, MAX_PIPES, PIPE_BUF_CAP};
+
+struct PipeEntry {
+    ring: ByteRing,
+    readers: usize,
+    writers: usize,
+}
+
+/// Bounded in-kernel pipe table backing `SYS_PIPE2`.
+pub struct PipeTable {
+    slots: Vec<Option<PipeEntry>>,
+}
+
+impl Default for PipeTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PipeTable {
+    /// Allocates an empty pipe table with capacity for `MAX_PIPES` concurrent pipes.
+    pub fn new() -> Self {
+        let mut slots = Vec::with_capacity(MAX_PIPES);
+        for _ in 0..MAX_PIPES {
+            slots.push(None);
+        }
+        Self { slots }
+    }
+
+    /// Creates a new pipe with one reader and one writer reference and returns its slot ID.
+    pub fn create(&mut self) -> Result<usize, Errno> {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(PipeEntry {
+                    ring: ByteRing::new(PIPE_BUF_CAP),
+                    readers: 1,
+                    writers: 1,
+                });
+                return Ok(i);
+            }
+        }
+        Err(Errno::EMFILE)
+    }
+
+    /// Increments the reader reference count for pipe `id`.
+    pub fn inc_reader(&mut self, id: usize) {
+        if let Some(Some(p)) = self.slots.get_mut(id) {
+            p.readers = p.readers.saturating_add(1);
+        }
+    }
+
+    /// Increments the writer reference count for pipe `id`.
+    pub fn inc_writer(&mut self, id: usize) {
+        if let Some(Some(p)) = self.slots.get_mut(id) {
+            p.writers = p.writers.saturating_add(1);
+        }
+    }
+
+    /// Drops one reader reference and reclaims the slot when both counts reach zero.
+    pub fn close_reader(&mut self, id: usize) {
+        let drop_slot = if let Some(Some(p)) = self.slots.get_mut(id) {
+            p.readers = p.readers.saturating_sub(1);
+            p.readers == 0 && p.writers == 0
+        } else {
+            false
+        };
+        if drop_slot {
+            self.slots[id] = None;
+        }
+    }
+
+    /// Drops one writer reference and reclaims the slot when both counts reach zero.
+    pub fn close_writer(&mut self, id: usize) {
+        let drop_slot = if let Some(Some(p)) = self.slots.get_mut(id) {
+            p.writers = p.writers.saturating_sub(1);
+            p.readers == 0 && p.writers == 0
+        } else {
+            false
+        };
+        if drop_slot {
+            self.slots[id] = None;
+        }
+    }
+
+    /// Reads buffered bytes from pipe `id`, returning `Ok(0)` on EOF or `EAGAIN` if empty with active writers.
+    pub fn read(&mut self, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
+        let Some(Some(p)) = self.slots.get_mut(id) else {
+            return Err(Errno::EBADF);
+        };
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if p.ring.is_empty() {
+            return if p.writers == 0 {
+                Ok(0) // EOF
+            } else {
+                Err(Errno::EAGAIN)
+            };
+        }
+        Ok(p.ring.read(out))
+    }
+
+    /// Writes bytes into pipe `id`, returning `EPIPE` with no readers or `EAGAIN` when full.
+    pub fn write(&mut self, id: usize, data: &[u8]) -> Result<usize, Errno> {
+        let Some(Some(p)) = self.slots.get_mut(id) else {
+            return Err(Errno::EBADF);
+        };
+        if p.readers == 0 {
+            return Err(Errno::EPIPE);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if p.ring.is_full() {
+            return Err(Errno::EAGAIN);
+        }
+        let n = p.ring.write(data);
+        let _ = p.ring.cap();
+        Ok(n)
+    }
+
+    /// Returns `true` if pipe `id` has unread data or has reached EOF (zero writers).
+    pub fn readable(&self, id: usize) -> bool {
+        matches!(self.slots.get(id), Some(Some(p)) if !p.ring.is_empty() || p.writers == 0)
+    }
+
+    /// Returns `true` if pipe `id` has free buffer space or would fail with `EPIPE`.
+    pub fn writable(&self, id: usize) -> bool {
+        matches!(self.slots.get(id), Some(Some(p)) if !p.ring.is_full() || p.readers == 0)
+    }
+}

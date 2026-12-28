@@ -1,0 +1,491 @@
+//! AArch64 2 KiB-aligned exception vector table and Rust trap dispatch.
+//!
+//! Covers all 16 vector entries (SP0 / SPx / Lower64 / Lower32 × Sync / IRQ /
+//! FIQ / SError). Saves a full 288-byte [`TrapFrame`] onto the stack, calls
+//! into registered Rust handlers (with a dedicated hook for AArch64 `SVC`
+//! where `ESR.EC == 0x15`), restores the frame, and executes `eret`.
+
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+/// Exception Class for `SVC` instruction execution in AArch64 state.
+pub const EC_SVC_AARCH64: u8 = 0x15;
+/// Exception Class for unknown reason.
+pub const EC_UNKNOWN: u8 = 0x00;
+/// Exception Class for trapped SVE/SIMD/FP access.
+pub const EC_FP_SIMD: u8 = 0x07;
+/// Instruction abort from a lower exception level.
+pub const EC_IABT_LOWER: u8 = 0x20;
+/// Instruction abort taken without a change in exception level.
+pub const EC_IABT_CUR: u8 = 0x21;
+/// PC alignment fault.
+pub const EC_PC_ALIGN: u8 = 0x22;
+/// Data abort from a lower exception level.
+pub const EC_DABT_LOWER: u8 = 0x24;
+/// Data abort taken without a change in exception level.
+pub const EC_DABT_CUR: u8 = 0x25;
+/// SP alignment fault.
+pub const EC_SP_ALIGN: u8 = 0x26;
+/// `BRK` instruction execution in AArch64 state.
+pub const EC_BRK_AARCH64: u8 = 0x3c;
+
+/// Source slot (0..=15) of an AArch64 exception vector entry.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExceptionSource {
+    /// Synchronous exception from the current EL using `SP_EL0`.
+    CurSp0Sync = 0,
+    /// IRQ exception from the current EL using `SP_EL0`.
+    CurSp0Irq = 1,
+    /// FIQ exception from the current EL using `SP_EL0`.
+    CurSp0Fiq = 2,
+    /// SError exception from the current EL using `SP_EL0`.
+    CurSp0SError = 3,
+    /// Synchronous exception from the current EL using `SP_ELx`.
+    CurSpxSync = 4,
+    /// IRQ exception from the current EL using `SP_ELx`.
+    CurSpxIrq = 5,
+    /// FIQ exception from the current EL using `SP_ELx`.
+    CurSpxFiq = 6,
+    /// SError exception from the current EL using `SP_ELx`.
+    CurSpxSError = 7,
+    /// Synchronous exception from a lower EL executing in AArch64 state.
+    Lower64Sync = 8,
+    /// IRQ exception from a lower EL executing in AArch64 state.
+    Lower64Irq = 9,
+    /// FIQ exception from a lower EL executing in AArch64 state.
+    Lower64Fiq = 10,
+    /// SError exception from a lower EL executing in AArch64 state.
+    Lower64SError = 11,
+    /// Synchronous exception from a lower EL executing in AArch32 state.
+    Lower32Sync = 12,
+    /// IRQ exception from a lower EL executing in AArch32 state.
+    Lower32Irq = 13,
+    /// FIQ exception from a lower EL executing in AArch32 state.
+    Lower32Fiq = 14,
+    /// SError exception from a lower EL executing in AArch32 state.
+    Lower32SError = 15,
+}
+
+impl ExceptionSource {
+    /// Converts a raw vector slot index (masked to `0..=15`) into an [`ExceptionSource`].
+    pub const fn from_u32(v: u32) -> Self {
+        match v & 0x0f {
+            0 => Self::CurSp0Sync,
+            1 => Self::CurSp0Irq,
+            2 => Self::CurSp0Fiq,
+            3 => Self::CurSp0SError,
+            4 => Self::CurSpxSync,
+            5 => Self::CurSpxIrq,
+            6 => Self::CurSpxFiq,
+            7 => Self::CurSpxSError,
+            8 => Self::Lower64Sync,
+            9 => Self::Lower64Irq,
+            10 => Self::Lower64Fiq,
+            11 => Self::Lower64SError,
+            12 => Self::Lower32Sync,
+            13 => Self::Lower32Irq,
+            14 => Self::Lower32Fiq,
+            _ => Self::Lower32SError,
+        }
+    }
+
+    /// Returns `true` if this vector slot represents a synchronous exception.
+    pub const fn is_sync(self) -> bool {
+        matches!(
+            self,
+            Self::CurSp0Sync | Self::CurSpxSync | Self::Lower64Sync | Self::Lower32Sync
+        )
+    }
+
+    /// Returns `true` if this vector slot represents an IRQ exception.
+    pub const fn is_irq(self) -> bool {
+        matches!(
+            self,
+            Self::CurSp0Irq | Self::CurSpxIrq | Self::Lower64Irq | Self::Lower32Irq
+        )
+    }
+
+    /// Returns `true` if this vector slot represents an FIQ exception.
+    pub const fn is_fiq(self) -> bool {
+        matches!(
+            self,
+            Self::CurSp0Fiq | Self::CurSpxFiq | Self::Lower64Fiq | Self::Lower32Fiq
+        )
+    }
+
+    /// Returns `true` if this vector slot represents an SError exception.
+    pub const fn is_serror(self) -> bool {
+        matches!(
+            self,
+            Self::CurSp0SError | Self::CurSpxSError | Self::Lower64SError | Self::Lower32SError
+        )
+    }
+}
+
+/// Full saved register context pushed on the stack by `exception_vectors`.
+///
+/// Exact size: 288 bytes (36 × 8-byte slots, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TrapFrame {
+    /// General-purpose registers `x0`..`x30` (`x[30]` is `lr`).
+    pub x: [u64; 31],
+    /// Saved `SP_EL0`.
+    pub sp_el0: u64,
+    /// Saved `ELR_EL1` (or `ELR_EL2` when taken at EL2).
+    pub elr: u64,
+    /// Saved `SPSR_EL1` (or `SPSR_EL2` when taken at EL2).
+    pub spsr: u64,
+    /// Saved `ESR_EL1` (or `ESR_EL2` when taken at EL2).
+    pub esr: u64,
+    /// Saved `FAR_EL1` (or `FAR_EL2` when taken at EL2).
+    pub far: u64,
+}
+
+impl TrapFrame {
+    /// Exception Class (`ESR[31:26]`).
+    #[inline(always)]
+    pub const fn ec(&self) -> u8 {
+        ((self.esr >> 26) & 0x3f) as u8
+    }
+
+    /// Instruction Specific Syndrome (`ESR[24:0]`).
+    #[inline(always)]
+    pub const fn iss(&self) -> u32 {
+        (self.esr & 0x01ff_ffff) as u32
+    }
+
+    /// Instruction length bit (`ESR[25]`: true = 32-bit, false = 16-bit).
+    #[inline(always)]
+    pub const fn il(&self) -> bool {
+        ((self.esr >> 25) & 1) != 0
+    }
+
+    /// True if this trap was caused by an AArch64 `SVC` instruction.
+    #[inline(always)]
+    pub const fn is_svc_aarch64(&self) -> bool {
+        self.ec() == EC_SVC_AARCH64
+    }
+
+    /// Linux/AArch64 syscall number (`x8`).
+    #[inline(always)]
+    pub const fn svc_nr(&self) -> usize {
+        self.x[8] as usize
+    }
+
+    /// Linux/AArch64 syscall arguments (`x0..x5`).
+    #[inline(always)]
+    pub const fn svc_args(&self) -> [usize; 6] {
+        [
+            self.x[0] as usize,
+            self.x[1] as usize,
+            self.x[2] as usize,
+            self.x[3] as usize,
+            self.x[4] as usize,
+            self.x[5] as usize,
+        ]
+    }
+
+    /// Writes a syscall return value into `x0`.
+    #[inline(always)]
+    pub fn set_return_val(&mut self, val: isize) {
+        self.x[0] = val as u64;
+    }
+}
+
+/// Callback signature for generic synchronous, IRQ, FIQ, and SError traps.
+pub type TrapHandler = fn(&mut TrapFrame, ExceptionSource);
+/// Callback signature for AArch64 `SVC` (`EC == 0x15`) syscall dispatch.
+pub type SvcHandler = fn(&mut TrapFrame) -> isize;
+
+static SYNC_HANDLER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static IRQ_HANDLER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static FIQ_HANDLER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static SERROR_HANDLER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static SVC_HANDLER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Registers the handler invoked for synchronous traps (excluding handled AArch64 `SVC`).
+#[inline]
+pub fn register_sync_handler(handler: TrapHandler) {
+    SYNC_HANDLER.store(handler as *mut (), Ordering::Release);
+}
+
+/// Registers the handler invoked for IRQ exceptions.
+#[inline]
+pub fn register_irq_handler(handler: TrapHandler) {
+    IRQ_HANDLER.store(handler as *mut (), Ordering::Release);
+}
+
+/// Registers the handler invoked for FIQ exceptions.
+#[inline]
+pub fn register_fiq_handler(handler: TrapHandler) {
+    FIQ_HANDLER.store(handler as *mut (), Ordering::Release);
+}
+
+/// Registers the handler invoked for SError (asynchronous abort) exceptions.
+#[inline]
+pub fn register_serror_handler(handler: TrapHandler) {
+    SERROR_HANDLER.store(handler as *mut (), Ordering::Release);
+}
+
+/// Registers the syscall dispatcher invoked for AArch64 `SVC` (`EC == 0x15`) traps.
+#[inline]
+pub fn register_svc_handler(handler: SvcHandler) {
+    SVC_HANDLER.store(handler as *mut (), Ordering::Release);
+}
+
+/// Installs the built-in 2 KiB-aligned `exception_vectors` at the current EL.
+pub fn install_vectors() {
+    extern "C" {
+        static exception_vectors: u8;
+    }
+    let addr = core::ptr::addr_of!(exception_vectors) as usize;
+    if crate::sysregs::current_el() == 2 {
+        // SAFETY: `exception_vectors` is aligned to 2048 bytes in `.text.vectors`,
+        // and we confirmed execution is currently at EL2.
+        unsafe { crate::sysregs::write_vbar_el2(addr) };
+    } else {
+        // SAFETY: `exception_vectors` is aligned to 2048 bytes in `.text.vectors`;
+        // assumes execution is at EL1 (not EL0/EL3).
+        unsafe { crate::sysregs::write_vbar_el1(addr) };
+    }
+}
+
+/// Invokes a registered [`TrapHandler`] stored in `slot`, returning `false` if unset.
+///
+/// # Safety
+/// If non-null, the pointer in `slot` must have been stored from a valid
+/// [`TrapHandler`] function pointer (as enforced by `register_*_handler`).
+#[inline]
+unsafe fn call_trap_handler(slot: &AtomicPtr<()>, frame: &mut TrapFrame, src: ExceptionSource) -> bool {
+    let ptr = slot.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees `slot` only holds registered `TrapHandler` pointers.
+    let handler: TrapHandler = unsafe { core::mem::transmute(ptr) };
+    handler(frame, src);
+    true
+}
+
+/// Central Rust exception dispatcher called by the assembly vector stub.
+#[no_mangle]
+pub extern "C" fn __rusnux_exception_dispatch(frame: &mut TrapFrame, source: u32) {
+    let src = ExceptionSource::from_u32(source);
+    match src {
+        ExceptionSource::CurSp0Sync
+        | ExceptionSource::CurSpxSync
+        | ExceptionSource::Lower64Sync
+        | ExceptionSource::Lower32Sync => {
+            if frame.is_svc_aarch64() {
+                let svc_ptr = SVC_HANDLER.load(Ordering::Acquire);
+                if !svc_ptr.is_null() {
+                    // SAFETY: Only `register_svc_handler` writes to `SVC_HANDLER`,
+                    // guaranteeing a valid `SvcHandler` function pointer.
+                    let svc: SvcHandler = unsafe { core::mem::transmute(svc_ptr) };
+                    let ret = svc(frame);
+                    frame.set_return_val(ret);
+                    return;
+                }
+            }
+            // SAFETY: Only `register_sync_handler` writes `TrapHandler` pointers into `SYNC_HANDLER`.
+            if !unsafe { call_trap_handler(&SYNC_HANDLER, frame, src) } {
+                crate::boot::park_cpu();
+            }
+        }
+        ExceptionSource::CurSp0Irq
+        | ExceptionSource::CurSpxIrq
+        | ExceptionSource::Lower64Irq
+        | ExceptionSource::Lower32Irq => {
+            // SAFETY: Only `register_irq_handler` writes `TrapHandler` pointers into `IRQ_HANDLER`.
+            let _ = unsafe { call_trap_handler(&IRQ_HANDLER, frame, src) };
+        }
+        ExceptionSource::CurSp0Fiq
+        | ExceptionSource::CurSpxFiq
+        | ExceptionSource::Lower64Fiq
+        | ExceptionSource::Lower32Fiq => {
+            // SAFETY: Only `register_fiq_handler` writes `TrapHandler` pointers into `FIQ_HANDLER`.
+            let _ = unsafe { call_trap_handler(&FIQ_HANDLER, frame, src) };
+        }
+        ExceptionSource::CurSp0SError
+        | ExceptionSource::CurSpxSError
+        | ExceptionSource::Lower64SError
+        | ExceptionSource::Lower32SError => {
+            // SAFETY: Only `register_serror_handler` writes `TrapHandler` pointers into `SERROR_HANDLER`.
+            if !unsafe { call_trap_handler(&SERROR_HANDLER, frame, src) } {
+                crate::boot::park_cpu();
+            }
+        }
+    }
+}
+
+core::arch::global_asm!(
+    ".section .text.vectors, \"ax\", %progbits",
+    ".balign 2048",
+    ".global exception_vectors",
+    "exception_vectors:",
+
+    // Each vector slot is aligned to 128 bytes (0x80).
+    // Current EL with SP0
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #0",
+    "    b .Ltrap_save_rest",
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #1",
+    "    b .Ltrap_save_rest",
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #2",
+    "    b .Ltrap_save_rest",
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #3",
+    "    b .Ltrap_save_rest",
+
+    // Current EL with SPx
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #4",
+    "    b .Ltrap_save_rest",
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #5",
+    "    b .Ltrap_save_rest",
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #6",
+    "    b .Ltrap_save_rest",
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #7",
+    "    b .Ltrap_save_rest",
+
+    // Lower EL using AArch64
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #8",
+    "    b .Ltrap_save_rest",
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #9",
+    "    b .Ltrap_save_rest",
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #10",
+    "    b .Ltrap_save_rest",
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #11",
+    "    b .Ltrap_save_rest",
+
+    // Lower EL using AArch32
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #12",
+    "    b .Ltrap_save_rest",
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #13",
+    "    b .Ltrap_save_rest",
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #14",
+    "    b .Ltrap_save_rest",
+    ".balign 128",
+    "    sub sp, sp, #288",
+    "    stp x0, x1, [sp, #0]",
+    "    mov x1, #15",
+    "    b .Ltrap_save_rest",
+
+    ".Ltrap_save_rest:",
+    "    stp x2, x3, [sp, #16]",
+    "    stp x4, x5, [sp, #32]",
+    "    stp x6, x7, [sp, #48]",
+    "    stp x8, x9, [sp, #64]",
+    "    stp x10, x11, [sp, #80]",
+    "    stp x12, x13, [sp, #96]",
+    "    stp x14, x15, [sp, #112]",
+    "    stp x16, x17, [sp, #128]",
+    "    stp x18, x19, [sp, #144]",
+    "    stp x20, x21, [sp, #160]",
+    "    stp x22, x23, [sp, #176]",
+    "    stp x24, x25, [sp, #192]",
+    "    stp x26, x27, [sp, #208]",
+    "    stp x28, x29, [sp, #224]",
+    "    mrs x2, sp_el0",
+    "    stp x30, x2, [sp, #240]",
+
+    // Save ELR/SPSR/ESR/FAR from EL2 if running at EL2, else EL1.
+    "    mrs x2, CurrentEL",
+    "    lsr x2, x2, #2",
+    "    and x2, x2, #3",
+    "    cmp x2, #2",
+    "    b.eq .Ltrap_read_el2",
+    "    mrs x2, elr_el1",
+    "    mrs x3, spsr_el1",
+    "    mrs x4, esr_el1",
+    "    mrs x5, far_el1",
+    "    b .Ltrap_store_sys",
+    ".Ltrap_read_el2:",
+    "    mrs x2, elr_el2",
+    "    mrs x3, spsr_el2",
+    "    mrs x4, esr_el2",
+    "    mrs x5, far_el2",
+    ".Ltrap_store_sys:",
+    "    stp x2, x3, [sp, #256]",
+    "    stp x4, x5, [sp, #272]",
+
+    "    mov x0, sp",
+    "    bl __rusnux_exception_dispatch",
+
+    // Restore ELR/SPSR (may have been updated by handler).
+    "    ldp x2, x3, [sp, #256]",
+    "    mrs x4, CurrentEL",
+    "    lsr x4, x4, #2",
+    "    and x4, x4, #3",
+    "    cmp x4, #2",
+    "    b.eq .Ltrap_write_el2",
+    "    msr elr_el1, x2",
+    "    msr spsr_el1, x3",
+    "    b .Ltrap_restore_gprs",
+    ".Ltrap_write_el2:",
+    "    msr elr_el2, x2",
+    "    msr spsr_el2, x3",
+    ".Ltrap_restore_gprs:",
+    "    ldp x30, x2, [sp, #240]",
+    "    msr sp_el0, x2",
+    "    ldp x28, x29, [sp, #224]",
+    "    ldp x26, x27, [sp, #208]",
+    "    ldp x24, x25, [sp, #192]",
+    "    ldp x22, x23, [sp, #176]",
+    "    ldp x20, x21, [sp, #160]",
+    "    ldp x18, x19, [sp, #144]",
+    "    ldp x16, x17, [sp, #128]",
+    "    ldp x14, x15, [sp, #112]",
+    "    ldp x12, x13, [sp, #96]",
+    "    ldp x10, x11, [sp, #80]",
+    "    ldp x8, x9, [sp, #64]",
+    "    ldp x6, x7, [sp, #48]",
+    "    ldp x4, x5, [sp, #32]",
+    "    ldp x2, x3, [sp, #16]",
+    "    ldp x0, x1, [sp, #0]",
+    "    add sp, sp, #288",
+    "    eret",
+);

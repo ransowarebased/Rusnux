@@ -1,0 +1,99 @@
+use alloc::vec::Vec;
+use rusnux_linux_compat::errno::Errno;
+
+use super::{MAX_MEMFDS, MAX_MEMFD_SIZE};
+
+struct MemfdEntry {
+    data: Vec<u8>,
+    refs: usize,
+}
+
+pub(super) struct MemfdTable {
+    slots: Vec<Option<MemfdEntry>>,
+}
+
+impl MemfdTable {
+    pub(super) fn new() -> Self {
+        let mut slots = Vec::with_capacity(MAX_MEMFDS);
+        for _ in 0..MAX_MEMFDS {
+            slots.push(None);
+        }
+        Self { slots }
+    }
+
+    pub(super) fn create(&mut self) -> Result<usize, Errno> {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(MemfdEntry {
+                    data: Vec::new(),
+                    refs: 1,
+                });
+                return Ok(i);
+            }
+        }
+        Err(Errno::EMFILE)
+    }
+
+    pub(super) fn inc_ref(&mut self, id: usize) {
+        if let Some(Some(m)) = self.slots.get_mut(id) {
+            m.refs = m.refs.saturating_add(1);
+        }
+    }
+
+    pub(super) fn close(&mut self, id: usize) {
+        let drop_slot = if let Some(Some(m)) = self.slots.get_mut(id) {
+            m.refs = m.refs.saturating_sub(1);
+            m.refs == 0
+        } else {
+            false
+        };
+        if drop_slot {
+            self.slots[id] = None;
+        }
+    }
+
+    pub(super) fn size(&self, id: usize) -> Result<usize, Errno> {
+        match self.slots.get(id) {
+            Some(Some(m)) => Ok(m.data.len()),
+            _ => Err(Errno::EBADF),
+        }
+    }
+
+    pub(super) fn truncate(&mut self, id: usize, new_len: usize) -> Result<(), Errno> {
+        if new_len > MAX_MEMFD_SIZE {
+            return Err(Errno::EINVAL);
+        }
+        let Some(Some(m)) = self.slots.get_mut(id) else {
+            return Err(Errno::EBADF);
+        };
+        m.data.resize(new_len, 0);
+        Ok(())
+    }
+
+    pub(super) fn read(&self, id: usize, offset: usize, out: &mut [u8]) -> Result<usize, Errno> {
+        let Some(Some(m)) = self.slots.get(id) else {
+            return Err(Errno::EBADF);
+        };
+        if offset >= m.data.len() {
+            return Ok(0);
+        }
+        let n = out.len().min(m.data.len() - offset);
+        out[..n].copy_from_slice(&m.data[offset..offset + n]);
+        Ok(n)
+    }
+
+    pub(super) fn write(&mut self, id: usize, offset: usize, data: &[u8]) -> Result<usize, Errno> {
+        let Some(Some(m)) = self.slots.get_mut(id) else {
+            return Err(Errno::EBADF);
+        };
+        let end = offset.checked_add(data.len()).ok_or(Errno::EFBIG)?;
+        if end > MAX_MEMFD_SIZE {
+            return Err(Errno::ENOSPC);
+        }
+        if end > m.data.len() {
+            m.data.resize(end, 0);
+        }
+        m.data[offset..end].copy_from_slice(data);
+        Ok(data.len())
+    }
+}

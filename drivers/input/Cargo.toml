@@ -1,0 +1,13 @@
+[package]
+name = "rusnux-drv-input"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Zero-Linux evdev-compatible input events, touch variants, GPIO keys, and haptics"
+
+[lib]
+name = "rusnux_drv_input"
+path = "lib.rs"
+
+[lints]
+workspace = true

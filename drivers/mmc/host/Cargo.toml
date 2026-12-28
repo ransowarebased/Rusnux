@@ -1,0 +1,14 @@
+[package]
+name = "rusnux-drv-storage"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+rusnux-block = { path = "../../../block" }
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,192 @@
+# Redmi Note 8 (`ginkgo` / SM6125) RAM-Only Boot Guide
+
+This document describes the exact stock `boot.img` header extracted from
+`..\devices\redminote8\stockfirmware\images\boot.img`,
+the safe **RAM-only** `fastboot boot` workflow, the early visual/persistent
+proof path (`cont_splash_region@5c000000` + `ramoops@61600000`), and ABL
+position-independence caveats verified on `out/rusnux-sm6125-ginkgo.elf`.
+
+> **Safety invariant:** Never run `fastboot flash` during bring-up.
+> `tools/boot-ginkgo-ram.ps1` only ever invokes `fastboot boot`, which loads
+> the image into DDR RAM without touching eMMC. Holding the **Power** button
+> for ~10 seconds reboots straight back into stock MIUI.
+
+---
+
+## 1. Stock `boot.img` Header vs Recommended `mkbootimg.py` Parameters
+
+Unpacked with `..\devices\redminote8\tools\unpack_bootimg.py`
+into `re-work/stock_boot_unpack/` (gitignored).
+
+| Field | Stock `boot.img` (`V12.5.2.0.RCOMIXM`) | Recommended `mkbootimg.py` Flag |
+|---|---|---|
+| Boot magic | `ANDROID!` | *(automatic)* |
+| `header_version` | `2` | `--header_version 2` |
+| `header_size` | `1660` | *(automatic for v2)* |
+| `page_size` | `4096` | `--pagesize 4096` |
+| `kernel_size` | `15,014,973` bytes (gzip of `35,795,456`-byte `Image`, `text_offset=0x80000`, `image_size=0x2525000`, `flags=0xa`, `ARM\x64` magic) | `--kernel out/rusnux-sm6125-ginkgo.Image` (uncompressed or `.gz`) |
+| `kernel_load_address` | `0x00008000` (`base=0x00000000` + `kernel_offset=0x00008000`) | `--base 0x00000000 --kernel_offset 0x00008000` |
+| `ramdisk_size` | `0` | *(omit)* |
+| `ramdisk_load_address` | `0x00000000` *(differs from current `tools/build.ps1` `0x01000000`)* | `--ramdisk_offset 0x00000000` |
+| `second_size` | `0` | *(omit)* |
+| `second_load_address` | `0x00000000` | `--second_offset 0x00000000` |
+| `tags_load_address` | `0x00000100` | `--tags_offset 0x00000100` |
+| `dtb_size` | `1,172,101` bytes (concatenated FDTs; device selects `ro.boot.dtb_idx=8`, `ro.boot.dtbo_idx=14`) | `--dtb ..\devices\redminote8\work\stock_boot\dtb` |
+| `dtb_load_address` | `0x0000000001f00000` | `--dtb_offset 0x01f00000` |
+| `os_version` | `11.0.0` | `--os_version 11.0.0` |
+| `os_patch_level` | `2022-02` | `--os_patch_level 2022-02` |
+| `product_name` | `""` (empty) | *(omit)* |
+| `recovery_dtbo_size` | `0` | *(omit)* |
+| `cmdline` | `console=ttyMSM0,115200n8 androidboot.hardware=qcom androidboot.console=ttyMSM0 androidboot.memcg=1 lpm_levels.sleep_disabled=1 video=vfb:640x400,bpp=32,memsize=3072000 msm_rtb.filter=0x237 service_locator.enable=1 swiotlb=1 earlycon=msm_geni_serial,0x4a90000 loop.max_part=7 cgroup.memory=nokmem,nosocket buildvariant=user` | `--cmdline "console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x4a90000 androidboot.hardware=qcom androidboot.console=ttyMSM0"` |
+
+Live device read-only ADB check (`DEVICE_SERIAL`):
+- `ro.boot.dtb_idx` = `8`
+- `ro.boot.dtbo_idx` = `14`
+- `ro.boot.console` = `ttyMSM0`
+- `ro.boot.flash.locked` = `0` (unlocked)
+- `ro.boot.secureboot` = `1` (hardware eFuse secure boot active; EL2 owned by `hyp`)
+- `ro.boot.verifiedbootstate` = `orange`
+- `ro.boot.hardware` = `qcom`
+- `/proc/cmdline` and `/sys/fs/pstore`: denied to unprivileged `shell`
+
+### Note on `tools/build.ps1` differences
+Current `tools/build.ps1` uses:
+- `--ramdisk_offset 0x01000000` (stock is `0x00000000`; harmless when `ramdisk_size=0`, but matching stock `0x00000000` is cleaner).
+- Missing `--os_version 11.0.0 --os_patch_level 2022-02` (recommended to match stock v2 header).
+- Missing `--second_offset 0x00000000` (default in `mkbootimg.py` is `0x00f00000`).
+- Uses `earlycon=qcom_geni,0x04a90000` (stock uses `earlycon=msm_geni_serial,0x4a90000`; irrelevant to `rusnux` itself, which reads hardware directly, but good to align).
+- Stock `boot.img` stores a **gzip-compressed** `Image` (`15,014,973` bytes -> `35,795,456` bytes). Qualcomm ABL accepts both uncompressed `Image` and gzipped `Image.gz` when `ARM\x64` magic is valid.
+
+---
+
+## 2. Position-Independence & ABL Load-Address Verification
+
+Verified on `out/rusnux-sm6125-ginkgo.elf` with `llvm-objdump` and `llvm-readelf`:
+
+- **Entry header (`_head` at `0x80080000`)**:
+  - `b _start` (`0x80081000`)
+  - `text_offset = 0x80000`, `image_size = 0x140000`, `flags = 0x0a` (LE, 4K pages, place anywhere at 2 MiB-aligned base), `magic = ARM\x64` (`0x644d5241`)
+- **`_start` (`0x80081000`)**: **100% PC-relative** (`adr` / `adrp`+`add :lo12:` for `__stack_top`, `__bss_start`, `__bss_end`, and `exception_vectors`).
+- **`exception_vectors` (`0x80081800`)**: **100% PC-relative** (2 KiB aligned, relative branches into common trampoline).
+- **ELF relocations**: `0` dynamic relocations (`ET_EXEC`).
+
+### **Critical ABL Caveat — Baked `.rodata` Pointers**
+Because the kernel is linked as static `ET_EXEC` at `0x80080000` (without `-C relocation-model=pic` or an early MMU identity/offset map), the `.rodata` section contains **~771 baked absolute `0x8009xxxx` pointers** (static `&'static str` tables such as `RESERVED_MEMORY`, `SM6125_CLOCKS`, `miui_contracts`, and panic location structs).
+
+- Static DTB #8 leaves `/memory reg` all zeros because ABL populates DDR base/size dynamically at boot.
+- On SM6125, `hyp_region` is `0x45700000`, `cont_splash_region` is `0x5c000000`, and `ramoops` is `0x61600000`.
+- If ABL places our `ARM64 Image` at any 2 MiB-aligned physical address **other than `0x80080000`** (for example `0x40080000`, `0x80008000`, or another UEFI pool address), then:
+  - `_head`, `_start`, `exception_vectors`, and direct PC-relative code (including the `cont_splash_region` visual banner pixels and `ramoops` `BOOT_MARKER`) still execute properly!
+  - However, dereferencing any baked `0x8009xxxx` `.rodata` pointer (such as `RESERVED_MEMORY[i].name` or `log_info!` format descriptors) will read wrong memory or trigger a Data Abort until either:
+    1. The kernel is built as PIE (`-C relocation-model=pic`) with a tiny `R_AARCH64_RELATIVE` self-relocator in `_start`, **or**
+    2. An early EL1 MMU trampoline maps link-time VA `0x80080000` -> runtime PA before entering Rust code that dereferences static slices.
+
+---
+
+## 3. Early Visual Proof & Persistent Log Path
+
+Implemented in `arch/arm64/boards/sm6125-ginkgo/lib.rs`:
+
+1. **Stage 1 — `cont_splash_region@5c000000` visual banner (runs FIRST, zero UART dependency)**:
+   - Region: `0x5C00_0000..0x5CF0_0000` (15 MiB, `no_map: false` in DTB #8).
+   - Framebuffer footprint: `1080 × 2340 × 4 = 10,108,800` bytes (`0x009A_3F00` < 15 MiB), never touches `dfps_data_region@5cf00000`.
+   - Clears screen to dark slate (`#0F172A`), draws **GREEN** top bar (`y = 0..28`), large centered text:
+     - `RUSNUX SM6125/GINKGO EL1` (`scale = 4`, white)
+     - `RAM-ONLY BOOT | EMMC UNTOUCHED` (`scale = 3`, green)
+     - `FB 0x5C000000  RAMOOPS 0x61600000` (`scale = 2`, amber)
+   - Flushes modified lines to DRAM PoC with `rusnux_arch_aarch64::sysregs::clean_dcache_range` (`dc cvac` + `dsb sy`) so the MDP/DSI DMA scanout engine immediately sees the new pixels.
+   - Note: even if ABL configures `RGB888` (3 bpp) or `BGR` instead of `XRGB8888`, full-width colored bars and high-contrast text remain unmistakably visible on screen.
+
+2. **Stage 2 — `ramoops@61600000` persistent marker**:
+   - Region: `0x6160_0000..0x61A0_0000` (4 MiB, `no_map: false` in DTB #8).
+   - Initializes `"DBGC"` (`0x43474244`) circular buffer header and appends `"\n=== RUSNUX_BOOT_MARKER SM6125/GINKGO EL1 ===\n"`.
+   - Cleans D-cache lines for both the header (`0x6160_0000`) and the newly written ring slice so logs survive a warm reboot.
+   - Draws **CYAN** second status bar (`y = 28..56`) and cleans D-cache.
+
+3. **Stage 3 — Timeout-guarded `GENI_UART` (`0x04A9_0000`)**:
+   - Draws **AMBER** third status bar (`y = 56..84`) **before** touching UART MMIO. If gated clocks cause an SError on hardware, the Amber bar visually confirms Stages 1 and 2 completed.
+   - Reads `fw_revision()`; if `0xFFFF_FFFF`, skips UART cleanly and paints a **RED** indicator on the right end of the Amber bar.
+   - Otherwise calls `uart.init()`, paints a **GREEN** indicator on the right end of the Amber bar, and sends burst TX with automatic disable on the first timeout (`ConsoleError::Timeout`) so a dead serial bus can never stall boot logs.
+
+4. **Future MMU mapping requirements**:
+   - `cont_splash_region@5c000000`: map Normal Non-Cacheable (or Normal WB with explicit `clean_dcache_range`).
+   - `ramoops@61600000`: map Normal Non-Cacheable (or Normal WB with explicit `clean_dcache_range` before reset).
+
+---
+
+## 4. RAM-Only Boot Procedure (`fastboot boot`)
+
+1. **Build and validate (dry-run by default)**:
+   ```powershell
+   .\tools\build.ps1 -Board sm6125-ginkgo -PackBootImg
+   .\tools\boot-ginkgo-ram.ps1
+   ```
+   Dry-run validates `ANDROID!` magic, header version, page size, DTB size, and embedded `ARM\x64` magic (supports both uncompressed `Image` and gzipped `Image.gz`).
+
+2. **Reboot phone to fastboot mode (manually, when ready)**:
+   ```powershell
+   adb -s DEVICE_SERIAL reboot bootloader
+   ```
+
+3. **Execute temporary RAM-only boot**:
+   ```powershell
+   .\tools\boot-ginkgo-ram.ps1 -Execute
+   ```
+
+4. **What to look for on the LCD**:
+   - Dark slate background replacing the Redmi/Mi logo.
+   - **GREEN** bar (row 0..28): EL1 entered & framebuffer writable.
+   - **CYAN** bar (row 28..56): `ramoops` `"DBGC"` ring + `RUSNUX_BOOT_MARKER` flushed.
+   - **AMBER** bar (row 56..84): about to probe `GENI_UART@0x04a90000` (right-edge **GREEN** = probed, **RED** = skipped).
+   - Large text: `RUSNUX SM6125/GINKGO EL1`.
+   - Boot logs scrolling below `y = 320` (plus `GENI_UART` if attached).
+
+5. **Rollback / Recovery**:
+   - Because eMMC is never touched, **hold the Power button for ~10 seconds** to force a reboot directly back into stock MIUI.
+   - After booting into recovery/rooted shell/pstore-capable kernel, inspect `ramoops@61600000` for `"DBGC"` (`0x43474244`) and `RUSNUX_BOOT_MARKER`.
+
+
+---
+
+## Verified Real-Hardware Boot Result (2026-12-26)
+
+- **Device**: Redmi Note 8 (`ginkgo` / `SM6125` / `trinket`, `DEVICE_SERIAL`, unlocked bootloader, `ro.boot.secureboot=1`).
+- **Command**: `fastboot boot out/rusnux-ginkgo-boot.img` (RAM-only, `1224 KB`, `OKAY [0.194s]`).
+- **Build**: Commit `0877868` (AArch64 PIE, link base `0x0`, 416 `R_AARCH64_RELATIVE` relocations).
+- **Observed on 1080x2340 LCD**:
+  - `cont_splash_region@5c000000` banner + scrolling `FbConsole` rendered cleanly.
+  - **`[SELFTEST] ALL PASSED (9/9)`**.
+  - Entered `entering low-power WFI loop` (before auto-reset was added in `a879de8`).
+- **Next build (`a879de8`+)**: mandatory **auto-reset** (`PSCI SYSTEM_RESET` + `PS_HOLD @ 0x0440_B000 = 0` fallback) and reset-on-panic/exception so a broken Power button is never stuck again, plus `drivers/usb` (`snps,dwc3` console/LKDB framing).
+
+## Verified Live USB CDC-ACM (`COM3`) Serial Console Result (2026-12-28)
+
+- **Host enumeration**: `USB\VID_1D6B&PID_0104\GINKGO-001` bound natively to Windows `usbser.sys` as **`COM3`** in **`4.76s`** (zero Zadig, zero custom INF).
+- **Captured output**: `4,107` bytes live via `tools/capture-ginkgo-usb.ps1 -Execute` (RAM-only `fastboot boot`, eMMC untouched).
+- **Root-cause fixes verified against `work/stock_boot/Image` (`qusb_phy_init @ 0x8cc0a8..0x8cc67c`, `dwc3_msm`, `gcc_trinket`)**:
+  1. `usb30_prim_gdsc` (`GCC + 0x1A004`): clear `SW_COLLAPSE` (bit 0) and poll `PWR_ON` (bit 31).
+  2. `QUSB2 v1` (`0x0161_3000`): `tcsr_clamp_dig_n_1p8 (0x003C_B250) &= !1`, pulse `gcc_qusb2phy_prim_bcr (GCC + 0x1C000)` bit 0, `+0xB4 = 0x23`, `+0xC4 = 0`, 11 DTB #8 tuning pairs, `+0xB4 = 0x22`, `"cmos"` `+0x04 |= 0x80`, poll `+0x38` bit 5.
+  3. `QSCRATCH` (`0x04EF_8800`): `RAM1 (0xF8828) |= 0x18`, `GENERAL_CFG (0xF8808)` UTMI clk mux (`|= 0x06 | 0x100` → `|= 0x009` → `&= !0x100`), removed unverified `SW_SESSVLD_SEL` (bit 28).
+  4. `DWC3` (`0x04E0_0000`): execute `DCTL_CSFTRST` (`reuse_bootloader_phy = false`), clear `PHYIF` + set `USBTRDTIM = 9` (8-bit 60 MHz UTMI), preserve armed `EP0_OUT` `SETUP` on `DeviceReset`.
+- **Key live hardware readings**:
+  - `[ginkgo] DWC3 CDC-ACM ready gdsc=1 phy=1 stg=5 hlt_to=0 err=None`
+  - `[ginkgo] DWC3 ID=0x5533330a GCTL=0x00112001 DSTS=0x00820001 DCTL=0x90f00000`
+  - `[ginkgo] QSCRATCH GCFG=0x0000000f HSPHY=0x00100000`
+  - `entry_el=EL1 mpidr=0x80000000 midr=0x51af8014 (impl=0x51 part=0x801) dtb=0x454fe000`
+  - `CNTFRQ_EL0=19200000 Hz`, `psci: conduit=Smc version=1.0`, `ram=4061 MiB reserved=675200 KiB`
+  - `image=0x40080000..0x40230000 (1728 KiB)` (PIE self-relocated cleanly)
+  - `[SELFTEST] ALL PASSED (10/10)`
+  - `drv-test: gpio_keys=true vibrator=true ashmem=true backlight=true rtc=true ext4=true`
+  - `drv-test-r4: touch=true binder=true power_supply=true seccomp=true verity=true dlkm_stubs=true sensors=true usb=true`
+
+## Verified Phase-1 Live Silicon Result: 8/8 SMP + Real eMMC + MIUI `ext4`/`f2fs` (2026-12-28)
+
+- Captured live over **`COM3`** (`6,866` bytes, RAM-only `fastboot boot`, eMMC strictly read-only, `last_err=0`, `blocks_read=380`):
+  - **SMP**: `smp: attempted=7 online=8/8 mask=0xff errs=0` (4x LITTLE + 4x BIG Kryo 260 via `PSCI CPU_ON`, 100% PIE PC-relative trampoline, `LDAR`/`STLR` when `SCTLR_EL1.C == 0`).
+  - **eMMC (`4744000.sdhci`, `sdhc_1` v5)**: `ver=0x7202 caps0=0x742dc8b2` (`base_clk=200 MHz`, `v1_8=1` only -> `PWR=0x0B`), `total_blocks=122142720 (59640 MiB)`, `clk=0x0407` (~25 MHz), `CMD0→CMD1→CMD2→CMD3→CMD7→CMD8(EXT_CSD)→CMD17` PIO, writes/erases strictly rejected (`CMD24/25/26/27/35/36/38/42/43`).
+  - **GPT**: `crc_ok=true total=88 live=87 stored=87` (`metadata`, `persist`, `boot`, `vendor`, `system`, `userdata`).
+  - **MIUI `system` (`ext4`, LBA `10059776`, 4608 MiB)**: `bs=4096 inodes=290304 blocks=1161015 entries=46 init=true build_prop=true`.
+  - **MIUI `vendor` (`ext4`, LBA `6914048`, 1536 MiB)**: `bs=4096 inodes=96768 blocks=386991 entries=22 init=false build_prop=true`.
+  - **MIUI `metadata` (`ext4`, LBA `200704`, 16 MiB)**: `bs=4096 inodes=4096 blocks=4096 entries=10` (`vold`).
+  - **MIUI `userdata` (LBA `19496960`, 50119 MiB)**: `f2fs_magic=0xf2f52010 match=true`.
+  - **Phase-1 selftests**: `selinux=true sdhci=true gpt_view=true smp_layout=true android_rt=true`.

@@ -1,0 +1,78 @@
+[workspace]
+resolver = "2"
+members = [
+    "arch/arm64",
+    "arch/arm64/boards/qemu-virt",
+    "arch/arm64/boards/sm6125-ginkgo",
+    "block",
+    "drivers/bus",
+    "drivers/dma-buf",
+    "drivers/firmware/qcom",
+    "drivers/gpu",
+    "drivers/input",
+    "drivers/mmc/host",
+    "drivers/net",
+    "drivers/remoteproc",
+    "drivers/tty/serial",
+    "drivers/usb",
+    "drivers/video",
+    "fs",
+    "init",
+    "ipc",
+    "kernel",
+    "kernel/compat",
+    "mm",
+    "net",
+    "security",
+    "sound/soc/qcom",
+]
+
+[workspace.package]
+license = "GPL-2.0-only WITH Linux-syscall-note"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1
+
+# Linux Kbuild rust_common_flags. scripts/lint.py adds the missing_docs audit.
+[workspace.lints.rust]
+stable_features = "allow"
+unused_features = "allow"
+non_ascii_idents = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[workspace.lints.rustdoc]
+missing_crate_level_docs = "warn"
+unescaped_backticks = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+as_ptr_cast_mut = "warn"
+as_underscore = "warn"
+cast_lossless = "warn"
+collapsible_if = "allow"
+collapsible_match = "allow"
+comparison_chain = "allow"
+ignored_unit_patterns = "warn"
+incompatible_msrv = "allow"
+mut_mut = "warn"
+needless_bitwise_bool = "warn"
+needless_lifetimes = "allow"
+no_mangle_with_rust_abi = "warn"
+ptr_as_ptr = "warn"
+ptr_cast_constness = "warn"
+ref_as_ptr = "warn"
+undocumented_unsafe_blocks = "warn"
+uninlined_format_args = "allow"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+unwrap_or_default = "allow"
+float_arithmetic = "warn"

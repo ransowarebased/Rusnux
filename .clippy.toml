@@ -1,0 +1,3 @@
+# Check internal kernel code too, as in Linux. No Linux-only CStr extensions here.
+check-private-items = true
+msrv = "1.85.0"

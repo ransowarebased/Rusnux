@@ -1,0 +1,12 @@
+[package]
+name = "rusnux-drv-modem"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Clean-room no_std Qualcomm subsystem PIL, QMI/QMUX, GLINK/SMD framing, and RIL bridge"
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

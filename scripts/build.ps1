@@ -1,0 +1,129 @@
+param(
+    [ValidateSet("qemu-virt", "sm6125-ginkgo", "all")]
+    [string]$Board = "all",
+    [switch]$Release,
+    [switch]$PackBootImg
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$OutDir = Join-Path $RepoRoot "out"
+$ObjCopy = "llvm-objcopy"
+$ReadElf = "llvm-readelf"
+$MkBootImg = Join-Path $RepoRoot "..\devices\redminote8\tools\mkbootimg.py"
+$StockDtb = Join-Path $RepoRoot "..\devices\redminote8\work\stock_boot\dtb"
+
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+function Compress-GzipFile {
+    param([string]$InputPath, [string]$OutputPath)
+    $InBytes = [System.IO.File]::ReadAllBytes($InputPath)
+    $Fs = [System.IO.File]::Create($OutputPath)
+    try {
+        $Gz = New-Object System.IO.Compression.GZipStream($Fs, [System.IO.Compression.CompressionLevel]::Optimal)
+        try {
+            $Gz.Write($InBytes, 0, $InBytes.Length)
+        } finally {
+            $Gz.Dispose()
+        }
+    } finally {
+        $Fs.Dispose()
+    }
+}
+
+function Build-Board {
+    param([string]$BoardName)
+    Write-Host "=== Building rusnux ($BoardName) ===" -ForegroundColor Cyan
+
+    $CargoArgs = @(
+        "build",
+        "-p", "rusnux",
+        "--target", "aarch64-unknown-none",
+        "--no-default-features",
+        "--features", "board-$BoardName"
+    )
+    if ($Release) {
+        $CargoArgs += "--release"
+        $ProfileDir = "release"
+    } else {
+        $ProfileDir = "debug"
+    }
+
+    Push-Location $RepoRoot
+    try {
+        & cargo @CargoArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed for $BoardName ($LASTEXITCODE)"
+        }
+    } finally {
+        Pop-Location
+    }
+
+    $ElfSrc = Join-Path $RepoRoot "target\aarch64-unknown-none\$ProfileDir\rusnux"
+    $ElfOut = Join-Path $OutDir "rusnux-$BoardName.elf"
+    $ImgOut = Join-Path $OutDir "rusnux-$BoardName.Image"
+
+    Copy-Item -Force $ElfSrc $ElfOut
+    & $ObjCopy -O binary $ElfOut $ImgOut
+    if ($LASTEXITCODE -ne 0) {
+        throw "llvm-objcopy failed for $BoardName"
+    }
+
+    # Verify ARM64 Image header ("ARM\x64" magic at offset 0x38).
+    $Bytes = [System.IO.File]::ReadAllBytes($ImgOut)
+    if ($Bytes.Length -lt 64) {
+        throw "Image too small: $($Bytes.Length) bytes"
+    }
+    $Magic = [System.Text.Encoding]::ASCII.GetString($Bytes, 0x38, 4)
+    $TextOffset = [System.BitConverter]::ToUInt64($Bytes, 0x08)
+    $ImageSize = [System.BitConverter]::ToUInt64($Bytes, 0x10)
+    $Flags = [System.BitConverter]::ToUInt64($Bytes, 0x18)
+
+    if ($Magic -ne ("ARM" + [char]0x64)) {
+        throw "Invalid ARM64 Image magic in $ImgOut"
+    }
+
+    Write-Host ("  ELF:   {0} ({1} bytes)" -f $ElfOut, (Get-Item $ElfOut).Length)
+    Write-Host ("  Image: {0} ({1} bytes, text_offset=0x{2:x}, image_size=0x{3:x}, flags=0x{4:x})" -f $ImgOut, $Bytes.Length, $TextOffset, $ImageSize, $Flags)
+    & $ReadElf -S $ElfOut | Select-Object -First 18
+
+    if ($PackBootImg -and $BoardName -eq "sm6125-ginkgo") {
+        if ((Test-Path $MkBootImg) -and (Test-Path $StockDtb)) {
+            $GzOut = Join-Path $OutDir "rusnux-sm6125-ginkgo.Image.gz"
+            $BootOut = Join-Path $OutDir "rusnux-ginkgo-boot.img"
+            Compress-GzipFile -InputPath $ImgOut -OutputPath $GzOut
+            Write-Host ("  Gzip:  {0} ({1} bytes)" -f $GzOut, (Get-Item $GzOut).Length)
+            Write-Host "  Packing RAM-test Android boot.img (stock V12.5.2.0 header match, never auto-flashed)..." -ForegroundColor Yellow
+            & python $MkBootImg `
+                --kernel $GzOut `
+                --dtb $StockDtb `
+                --header_version 2 `
+                --base 0x00000000 `
+                --kernel_offset 0x00008000 `
+                --ramdisk_offset 0x00000000 `
+                --second_offset 0x00000000 `
+                --tags_offset 0x00000100 `
+                --dtb_offset 0x01f00000 `
+                --pagesize 4096 `
+                --os_version 11.0.0 `
+                --os_patch_level 2022-02 `
+                --cmdline "console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x4a90000 androidboot.hardware=qcom androidboot.console=ttyMSM0" `
+                -o $BootOut
+            if ($LASTEXITCODE -ne 0) {
+                throw "mkbootimg.py failed"
+            }
+            Write-Host ("  Boot:  {0} ({1} bytes) -- use .\tools\boot-ginkgo-ram.ps1" -f $BootOut, (Get-Item $BootOut).Length)
+        } else {
+            Write-Warning "mkbootimg.py or stock DTB not found; skipping boot.img packing."
+        }
+    }
+}
+
+if ($Board -eq "all") {
+    Build-Board "qemu-virt"
+    Build-Board "sm6125-ginkgo"
+} else {
+    Build-Board $Board
+}
+Write-Host "=== Build complete ===" -ForegroundColor Green

@@ -1,0 +1,14 @@
+[package]
+name = "rusnux-drv-ipc"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+rusnux-ipc = { path = "../../ipc" }
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

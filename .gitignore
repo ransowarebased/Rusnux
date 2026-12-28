@@ -1,0 +1,35 @@
+# Rust build outputs
+/target/
+**/target/
+
+# Generated kernel / boot images
+*.elf
+*.bin
+*.img
+!Documentation/**
+/out/
+/build/
+
+# Reverse engineering databases & large extracted dumps
+*.i64
+*.idb
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+*.dmp
+/re-work/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+Desktop.ini
+.DS_Store

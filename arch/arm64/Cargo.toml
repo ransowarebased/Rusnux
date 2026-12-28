@@ -1,0 +1,16 @@
+[package]
+name = "rusnux-arch-aarch64"
+version = "0.1.0"
+edition = "2021"
+description = "Generic AArch64 HAL for Rusnux (no_std, zero Linux dependency)"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["boot-stub"]
+boot-stub = []
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

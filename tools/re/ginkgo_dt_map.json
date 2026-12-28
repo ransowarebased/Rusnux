@@ -1,0 +1,3981 @@
+{
+  "target_dtb_index": 8,
+  "target_dtbo_index": 14,
+  "dtb_meta": {
+    "index": 8,
+    "offset": 508370,
+    "size": 331775,
+    "version": 17,
+    "model": "Qualcomm Technologies, Inc. TRINKET SoC",
+    "compatible": [
+      "qcom,trinket"
+    ],
+    "qcom_msm_id": [
+      394,
+      65536
+    ],
+    "qcom_board_id": [
+      0,
+      0
+    ]
+  },
+  "all_dtbs": [
+    {
+      "index": 0,
+      "offset": 0,
+      "size": 54818,
+      "version": 17,
+      "model": "Qualcomm Technologies, Inc. APQ 8016 SBC",
+      "compatible": [
+        "qcom,apq8016-sbc",
+        "qcom,apq8016",
+        "qcom,sbc"
+      ],
+      "qcom_msm_id": [],
+      "qcom_board_id": []
+    },
+    {
+      "index": 1,
+      "offset": 54818,
+      "size": 33416,
+      "version": 17,
+      "model": "Qualcomm Technologies, Inc. DB820c",
+      "compatible": [
+        "arrow,apq8096-db820c",
+        "qcom,apq8096-sbc"
+      ],
+      "qcom_msm_id": [],
+      "qcom_board_id": []
+    },
+    {
+      "index": 2,
+      "offset": 88234,
+      "size": 4065,
+      "version": 17,
+      "model": "Qualcomm Technologies, Inc. IPQ8074-HK01",
+      "compatible": [
+        "qcom,ipq8074-hk01",
+        "qcom,ipq8074"
+      ],
+      "qcom_msm_id": [],
+      "qcom_board_id": []
+    },
+    {
+      "index": 3,
+      "offset": 92299,
+      "size": 46749,
+      "version": 17,
+      "model": "Qualcomm Technologies, Inc. MSM 8916 MTP",
+      "compatible": [
+        "qcom,msm8916-mtp",
+        "qcom,msm8916-mtp/1",
+        "qcom,msm8916",
+        "qcom,mtp"
+      ],
+      "qcom_msm_id": [],
+      "qcom_board_id": []
+    },
+    {
+      "index": 4,
+      "offset": 139048,
+      "size": 5306,
+      "version": 17,
+      "model": "LG Nexus 5X",
+      "compatible": [
+        "lg,bullhead",
+        "qcom,msm8992"
+      ],
+      "qcom_msm_id": [
+        251,
+        0,
+        252,
+        0
+      ],
+      "qcom_board_id": [
+        2916,
+        0
+      ]
+    },
+    {
+      "index": 5,
+      "offset": 144354,
+      "size": 4753,
+      "version": 17,
+      "model": "Huawei Nexus 6P",
+      "compatible": [
+        "huawei,angler",
+        "qcom,msm8994"
+      ],
+      "qcom_msm_id": [
+        207,
+        131072
+      ],
+      "qcom_board_id": [
+        8026,
+        0
+      ]
+    },
+    {
+      "index": 6,
+      "offset": 149107,
+      "size": 27476,
+      "version": 17,
+      "model": "Qualcomm Technologies, Inc. MSM 8996 MTP",
+      "compatible": [
+        "qcom,msm8996-mtp"
+      ],
+      "qcom_msm_id": [],
+      "qcom_board_id": []
+    },
+    {
+      "index": 7,
+      "offset": 176583,
+      "size": 331787,
+      "version": 17,
+      "model": "Qualcomm Technologies, Inc. TRINKET IOT IDP SoC",
+      "compatible": [
+        "qcom,trinket-iot"
+      ],
+      "qcom_msm_id": [
+        467,
+        0
+      ],
+      "qcom_board_id": [
+        0,
+        0
+      ]
+    },
+    {
+      "index": 8,
+      "offset": 508370,
+      "size": 331775,
+      "version": 17,
+      "model": "Qualcomm Technologies, Inc. TRINKET SoC",
+      "compatible": [
+        "qcom,trinket"
+      ],
+      "qcom_msm_id": [
+        394,
+        65536
+      ],
+      "qcom_board_id": [
+        0,
+        0
+      ]
+    },
+    {
+      "index": 9,
+      "offset": 840145,
+      "size": 331783,
+      "version": 17,
+      "model": "Qualcomm Technologies, Inc. TRINKETP SoC",
+      "compatible": [
+        "qcom,trinketp-iot"
+      ],
+      "qcom_msm_id": [
+        468,
+        0
+      ],
+      "qcom_board_id": [
+        0,
+        0
+      ]
+    },
+    {
+      "index": 10,
+      "offset": 1171928,
+      "size": 173,
+      "version": 17,
+      "model": null,
+      "compatible": [],
+      "qcom_msm_id": [],
+      "qcom_board_id": []
+    }
+  ],
+  "root": {
+    "model": "Qualcomm Technologies, Inc. TRINKET SoC",
+    "compatible": [
+      "qcom,trinket"
+    ],
+    "qcom_msm_id": [
+      394,
+      65536
+    ],
+    "qcom_board_id": [
+      0,
+      0
+    ],
+    "qcom_msm_name": "trinket",
+    "qcom_pmic_name": "pm6125 + pmi632"
+  },
+  "memory": [
+    {
+      "name": "memory",
+      "device_type": "memory",
+      "reg": [
+        {
+          "base": "0x00000000",
+          "base_int": 0,
+          "size": "0x0",
+          "size_int": 0
+        }
+      ]
+    }
+  ],
+  "reserved_memory": [
+    {
+      "name": "hyp_region@45700000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x45700000",
+          "base_int": 1164967936,
+          "size": "0x600000",
+          "size_int": 6291456,
+          "end": "0x45d00000"
+        }
+      ]
+    },
+    {
+      "name": "xbl_aop_mem@45e00000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x45e00000",
+          "base_int": 1172307968,
+          "size": "0x140000",
+          "size_int": 1310720,
+          "end": "0x45f40000"
+        }
+      ]
+    },
+    {
+      "name": "sec_apps_region@45fff000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x45fff000",
+          "base_int": 1174401024,
+          "size": "0x1000",
+          "size_int": 4096,
+          "end": "0x46000000"
+        }
+      ]
+    },
+    {
+      "name": "smem@46000000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x46000000",
+          "base_int": 1174405120,
+          "size": "0x200000",
+          "size_int": 2097152,
+          "end": "0x46200000"
+        }
+      ]
+    },
+    {
+      "name": "removed_region@46200000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x46200000",
+          "base_int": 1176502272,
+          "size": "0x2d00000",
+          "size_int": 47185920,
+          "end": "0x48f00000"
+        }
+      ]
+    },
+    {
+      "name": "modem_region@4b000000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x4b000000",
+          "base_int": 1258291200,
+          "size": "0x7e00000",
+          "size_int": 132120576,
+          "end": "0x52e00000"
+        }
+      ]
+    },
+    {
+      "name": "pil_video_region@52e00000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x52e00000",
+          "base_int": 1390411776,
+          "size": "0x500000",
+          "size_int": 5242880,
+          "end": "0x53300000"
+        }
+      ]
+    },
+    {
+      "name": "wlan_msa_region@53300000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x53300000",
+          "base_int": 1395654656,
+          "size": "0x200000",
+          "size_int": 2097152,
+          "end": "0x53500000"
+        }
+      ]
+    },
+    {
+      "name": "cdsp_regions@53500000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x53500000",
+          "base_int": 1397751808,
+          "size": "0x1e00000",
+          "size_int": 31457280,
+          "end": "0x55300000"
+        }
+      ]
+    },
+    {
+      "name": "pil_adsp_region@55300000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x55300000",
+          "base_int": 1429209088,
+          "size": "0x2200000",
+          "size_int": 35651584,
+          "end": "0x57500000"
+        }
+      ]
+    },
+    {
+      "name": "ips_fw_region@57500000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x57500000",
+          "base_int": 1464860672,
+          "size": "0x10000",
+          "size_int": 65536,
+          "end": "0x57510000"
+        }
+      ]
+    },
+    {
+      "name": "ipa_gsi_region@57510000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x57510000",
+          "base_int": 1464926208,
+          "size": "0x5000",
+          "size_int": 20480,
+          "end": "0x57515000"
+        }
+      ]
+    },
+    {
+      "name": "gpu_region@57515000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x57515000",
+          "base_int": 1464946688,
+          "size": "0x2000",
+          "size_int": 8192,
+          "end": "0x57517000"
+        }
+      ]
+    },
+    {
+      "name": "cdsp_sec_regions@5f800000",
+      "compatible": [
+        "removed-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x5f800000",
+          "base_int": 1602224128,
+          "size": "0x1e00000",
+          "size_int": 31457280,
+          "end": "0x61600000"
+        }
+      ]
+    },
+    {
+      "name": "qseecom_region@5e400000",
+      "compatible": [
+        "shared-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": true,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x5e400000",
+          "base_int": 1581252608,
+          "size": "0x1400000",
+          "size_int": 20971520,
+          "end": "0x5f800000"
+        }
+      ]
+    },
+    {
+      "name": "qseecom_ta_region",
+      "compatible": [
+        "shared-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": false,
+      "reusable": true,
+      "dynamic_size": "0x1000000",
+      "dynamic_size_int": 16777216,
+      "alignment": "0x400000",
+      "alloc_ranges": [
+        {
+          "base": "0x00000000",
+          "size": "0xffffffff"
+        }
+      ]
+    },
+    {
+      "name": "secure_display_region",
+      "compatible": [
+        "shared-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": false,
+      "reusable": true,
+      "dynamic_size": "0x8c00000",
+      "dynamic_size_int": 146800640,
+      "alignment": "0x400000",
+      "alloc_ranges": [
+        {
+          "base": "0x00000000",
+          "size": "0xffffffff"
+        }
+      ]
+    },
+    {
+      "name": "adsp_region",
+      "compatible": [
+        "shared-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": false,
+      "reusable": true,
+      "dynamic_size": "0x800000",
+      "dynamic_size_int": 8388608,
+      "alignment": "0x400000",
+      "alloc_ranges": [
+        {
+          "base": "0x00000000",
+          "size": "0xffffffff"
+        }
+      ]
+    },
+    {
+      "name": "sdsp_region",
+      "compatible": [
+        "shared-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": false,
+      "reusable": true,
+      "dynamic_size": "0x400000",
+      "dynamic_size_int": 4194304,
+      "alignment": "0x400000",
+      "alloc_ranges": [
+        {
+          "base": "0x00000000",
+          "size": "0xffffffff"
+        }
+      ]
+    },
+    {
+      "name": "mem_dump_region",
+      "compatible": [
+        "shared-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": false,
+      "reusable": true,
+      "dynamic_size": "0x400000",
+      "dynamic_size_int": 4194304,
+      "alloc_ranges": [
+        {
+          "base": "0x00000000",
+          "size": "0xffffffff"
+        }
+      ]
+    },
+    {
+      "name": "cont_splash_region@5c000000",
+      "compatible": [],
+      "status": "okay",
+      "no_map": false,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x5c000000",
+          "base_int": 1543503872,
+          "size": "0xf00000",
+          "size_int": 15728640,
+          "end": "0x5cf00000"
+        }
+      ]
+    },
+    {
+      "name": "dfps_data_region@5cf00000",
+      "compatible": [],
+      "status": "okay",
+      "no_map": false,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x5cf00000",
+          "base_int": 1559232512,
+          "size": "0x100000",
+          "size_int": 1048576,
+          "end": "0x5d000000"
+        }
+      ]
+    },
+    {
+      "name": "disp_rdump_region@5c000000",
+      "compatible": [],
+      "status": "okay",
+      "no_map": false,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x5c000000",
+          "base_int": 1543503872,
+          "size": "0xf00000",
+          "size_int": 15728640,
+          "end": "0x5cf00000"
+        }
+      ]
+    },
+    {
+      "name": "linux,cma",
+      "compatible": [
+        "shared-dma-pool"
+      ],
+      "status": "okay",
+      "no_map": false,
+      "reusable": true,
+      "dynamic_size": "0x2000000",
+      "dynamic_size_int": 33554432,
+      "alignment": "0x400000",
+      "alloc_ranges": [
+        {
+          "base": "0x00000000",
+          "size": "0xffffffff"
+        }
+      ],
+      "cma_default": true
+    },
+    {
+      "name": "ramoops@61600000",
+      "compatible": [
+        "ramoops"
+      ],
+      "status": "okay",
+      "no_map": false,
+      "reusable": false,
+      "reg": [
+        {
+          "base": "0x61600000",
+          "base_int": 1633681408,
+          "size": "0x400000",
+          "size_int": 4194304,
+          "end": "0x61a00000"
+        }
+      ]
+    }
+  ],
+  "cpus": [
+    {
+      "name": "cpu@0",
+      "mpidr": "0x0",
+      "compatible": [
+        "arm,armv8"
+      ],
+      "enable_method": "psci",
+      "capacity_dmips_mhz": 1024
+    },
+    {
+      "name": "cpu@1",
+      "mpidr": "0x1",
+      "compatible": [
+        "arm,armv8"
+      ],
+      "enable_method": "psci",
+      "capacity_dmips_mhz": 1024
+    },
+    {
+      "name": "cpu@2",
+      "mpidr": "0x2",
+      "compatible": [
+        "arm,armv8"
+      ],
+      "enable_method": "psci",
+      "capacity_dmips_mhz": 1024
+    },
+    {
+      "name": "cpu@3",
+      "mpidr": "0x3",
+      "compatible": [
+        "arm,armv8"
+      ],
+      "enable_method": "psci",
+      "capacity_dmips_mhz": 1024
+    },
+    {
+      "name": "cpu@100",
+      "mpidr": "0x100",
+      "compatible": [
+        "arm,armv8"
+      ],
+      "enable_method": "psci",
+      "capacity_dmips_mhz": 1638
+    },
+    {
+      "name": "cpu@101",
+      "mpidr": "0x101",
+      "compatible": [
+        "arm,armv8"
+      ],
+      "enable_method": "psci",
+      "capacity_dmips_mhz": 1638
+    },
+    {
+      "name": "cpu@102",
+      "mpidr": "0x102",
+      "compatible": [
+        "arm,armv8"
+      ],
+      "enable_method": "psci",
+      "capacity_dmips_mhz": 1638
+    },
+    {
+      "name": "cpu@103",
+      "mpidr": "0x103",
+      "compatible": [
+        "arm,armv8"
+      ],
+      "enable_method": "psci",
+      "capacity_dmips_mhz": 1638
+    }
+  ],
+  "psci": {
+    "compatible": [
+      "arm,psci-1.0"
+    ],
+    "method": "smc",
+    "cpu_suspend": null,
+    "cpu_off": null,
+    "cpu_on": null
+  },
+  "gic": {
+    "name": "interrupt-controller@f200000",
+    "path": "/soc/interrupt-controller@f200000",
+    "compatible": [
+      "arm,gic-v3"
+    ],
+    "status": "okay",
+    "reg": [
+      {
+        "base": "0x0f200000",
+        "base_int": 253755392,
+        "size": "0x10000",
+        "size_int": 65536
+      },
+      {
+        "base": "0x0f300000",
+        "base_int": 254803968,
+        "size": "0x100000",
+        "size_int": 1048576
+      }
+    ],
+    "interrupts": [
+      {
+        "type": "PPI",
+        "num": 9,
+        "hwirq": 25,
+        "flags": "0x4"
+      }
+    ],
+    "redistributor_regions": 1,
+    "redistributor_stride": "0x0",
+    "interrupt_controller": true
+  },
+  "timers": [
+    {
+      "name": "timer",
+      "path": "/soc/timer",
+      "compatible": [
+        "arm,armv8-timer"
+      ],
+      "status": "okay",
+      "interrupts": [
+        {
+          "type": "PPI",
+          "num": 1,
+          "hwirq": 17,
+          "flags": "0xf08"
+        },
+        {
+          "type": "PPI",
+          "num": 2,
+          "hwirq": 18,
+          "flags": "0xf08"
+        },
+        {
+          "type": "PPI",
+          "num": 3,
+          "hwirq": 19,
+          "flags": "0xf08"
+        },
+        {
+          "type": "PPI",
+          "num": 0,
+          "hwirq": 16,
+          "flags": "0xf08"
+        }
+      ],
+      "clock_frequency": 19200000
+    },
+    {
+      "name": "timer@f120000",
+      "path": "/soc/timer@f120000",
+      "compatible": [
+        "arm,armv7-timer-mem"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x0f120000",
+          "base_int": 252837888,
+          "size": "0x1000",
+          "size_int": 4096
+        }
+      ],
+      "clock_frequency": 19200000
+    }
+  ],
+  "uart_geni": [
+    {
+      "name": "qcom,qup_uart@0x4a8c000",
+      "path": "/soc/qcom,qup_uart@0x4a8c000",
+      "compatible": [
+        "qcom,msm-geni-serial-hs"
+      ],
+      "status": "disabled",
+      "reg": [
+        {
+          "base": "0x04a8c000",
+          "base_int": 78168064,
+          "size": "0x4000",
+          "size_int": 16384,
+          "name": "se_phys"
+        }
+      ],
+      "interrupts_extended_raw": [
+        "0x12",
+        "0x0",
+        "0x14a",
+        "0x0",
+        "0xac",
+        "0xf",
+        "0x0"
+      ]
+    },
+    {
+      "name": "qcom,qup_uart@0x4a90000",
+      "path": "/soc/qcom,qup_uart@0x4a90000",
+      "compatible": [
+        "qcom,msm-geni-console"
+      ],
+      "status": "ok",
+      "reg": [
+        {
+          "base": "0x04a90000",
+          "base_int": 78184448,
+          "size": "0x4000",
+          "size_int": 16384,
+          "name": "se_phys"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 331,
+          "hwirq": 363,
+          "flags": "0x0"
+        }
+      ]
+    },
+    {
+      "name": "qcom,qup_uart@0x4c90000",
+      "path": "/soc/qcom,qup_uart@0x4c90000",
+      "compatible": [
+        "qcom,msm-geni-serial-hs"
+      ],
+      "status": "ok",
+      "reg": [
+        {
+          "base": "0x04c90000",
+          "base_int": 80281600,
+          "size": "0x4000",
+          "size_int": 16384,
+          "name": "se_phys"
+        }
+      ],
+      "interrupts_extended_raw": [
+        "0x12",
+        "0x0",
+        "0x138",
+        "0x0",
+        "0xac",
+        "0xd",
+        "0x0"
+      ]
+    }
+  ],
+  "storage": [
+    {
+      "name": "sdhci@4744000",
+      "path": "/soc/sdhci@4744000",
+      "compatible": [
+        "qcom,sdhci-msm-v5"
+      ],
+      "status": "disabled",
+      "reg": [
+        {
+          "base": "0x04744000",
+          "base_int": 74727424,
+          "size": "0x1000",
+          "size_int": 4096,
+          "name": "hc_mem"
+        },
+        {
+          "base": "0x04745000",
+          "base_int": 74731520,
+          "size": "0x1000",
+          "size_int": 4096,
+          "name": "cmdq_mem"
+        },
+        {
+          "base": "0x04748000",
+          "base_int": 74743808,
+          "size": "0x8000",
+          "size_int": 32768,
+          "name": "cmdq_ice"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 348,
+          "hwirq": 380,
+          "flags": "0x0",
+          "name": "hc_irq"
+        },
+        {
+          "type": "SPI",
+          "num": 352,
+          "hwirq": 384,
+          "flags": "0x0",
+          "name": "pwr_irq"
+        }
+      ]
+    },
+    {
+      "name": "sdhci@4784000",
+      "path": "/soc/sdhci@4784000",
+      "compatible": [
+        "qcom,sdhci-msm-v5"
+      ],
+      "status": "disabled",
+      "reg": [
+        {
+          "base": "0x04784000",
+          "base_int": 74989568,
+          "size": "0x1000",
+          "size_int": 4096,
+          "name": "hc_mem"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 350,
+          "hwirq": 382,
+          "flags": "0x0",
+          "name": "hc_irq"
+        },
+        {
+          "type": "SPI",
+          "num": 353,
+          "hwirq": 385,
+          "flags": "0x0",
+          "name": "pwr_irq"
+        }
+      ]
+    }
+  ],
+  "display": [
+    {
+      "name": "qcom,mdss_dsi_pll@5e94400",
+      "path": "/soc/qcom,mdss_dsi_pll@5e94400",
+      "compatible": [
+        "qcom,mdss_dsi_pll_14nm"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x05e94400",
+          "base_int": 99173376,
+          "size": "0x588",
+          "size_int": 1416,
+          "name": "pll_base"
+        },
+        {
+          "base": "0x05f03000",
+          "base_int": 99627008,
+          "size": "0x8",
+          "size_int": 8,
+          "name": "gdsc_base"
+        },
+        {
+          "base": "0x05e94200",
+          "base_int": 99172864,
+          "size": "0x100",
+          "size_int": 256,
+          "name": "dynamic_pll_base"
+        }
+      ]
+    },
+    {
+      "name": "qcom,mdss_dp_pll@1616000",
+      "path": "/soc/qcom,mdss_dp_pll@1616000",
+      "compatible": [
+        "qcom,mdss_dp_pll_14nm"
+      ],
+      "status": "disabled",
+      "reg": [
+        {
+          "base": "0x01616c00",
+          "base_int": 23161856,
+          "size": "0x1c4",
+          "size_int": 452,
+          "name": "pll_base"
+        },
+        {
+          "base": "0x01616000",
+          "base_int": 23158784,
+          "size": "0x17c",
+          "size_int": 380,
+          "name": "phy_base"
+        },
+        {
+          "base": "0x01616400",
+          "base_int": 23159808,
+          "size": "0x10c",
+          "size_int": 268,
+          "name": "ln_tx0_base"
+        },
+        {
+          "base": "0x01616800",
+          "base_int": 23160832,
+          "size": "0x10c",
+          "size_int": 268,
+          "name": "ln_tx1_base"
+        },
+        {
+          "base": "0x05f03000",
+          "base_int": 99627008,
+          "size": "0xc",
+          "size_int": 12,
+          "name": "gdsc_base"
+        }
+      ]
+    },
+    {
+      "name": "qcom,mdss_mdp@5e00000",
+      "path": "/soc/qcom,mdss_mdp@5e00000",
+      "compatible": [
+        "qcom,sde-kms"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x05e00000",
+          "base_int": 98566144,
+          "size": "0x84208",
+          "size_int": 541192,
+          "name": "mdp_phys"
+        },
+        {
+          "base": "0x05eb0000",
+          "base_int": 99287040,
+          "size": "0x2008",
+          "size_int": 8200,
+          "name": "vbif_phys"
+        },
+        {
+          "base": "0x05eac000",
+          "base_int": 99270656,
+          "size": "0x214",
+          "size_int": 532,
+          "name": "regdma_phys"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 186,
+          "hwirq": 218,
+          "flags": "0x0"
+        }
+      ]
+    },
+    {
+      "name": "qcom,mdss_dsi_ctrl0@5e94000",
+      "path": "/soc/qcom,mdss_dsi_ctrl0@5e94000",
+      "compatible": [
+        "qcom,dsi-ctrl-hw-v2.3"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x05e94000",
+          "base_int": 99172352,
+          "size": "0x400",
+          "size_int": 1024,
+          "name": "dsi_ctrl"
+        },
+        {
+          "base": "0x05f08000",
+          "base_int": 99647488,
+          "size": "0x4",
+          "size_int": 4,
+          "name": "disp_cc_base"
+        }
+      ],
+      "interrupts": [
+        {
+          "raw": [
+            "0x4",
+            "0x0"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "qcom,mdss_dsi_phy0@5e94400",
+      "path": "/soc/qcom,mdss_dsi_phy0@5e94400",
+      "compatible": [
+        "qcom,dsi-phy-v2.0"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x05e94400",
+          "base_int": 99173376,
+          "size": "0x588",
+          "size_int": 1416,
+          "name": "dsi_phy"
+        },
+        {
+          "base": "0x05e01400",
+          "base_int": 98571264,
+          "size": "0x100",
+          "size_int": 256,
+          "name": "phy_clamp_base"
+        },
+        {
+          "base": "0x05e94200",
+          "base_int": 99172864,
+          "size": "0x100",
+          "size_int": 256,
+          "name": "dyn_refresh_base"
+        }
+      ]
+    }
+  ],
+  "gpu": [
+    {
+      "name": "qcom,gpupcc@5990000",
+      "path": "/soc/qcom,gpupcc@5990000",
+      "compatible": [
+        "qcom,gpucc-trinket",
+        "syscon"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x05990000",
+          "base_int": 93913088,
+          "size": "0x9000",
+          "size_int": 36864,
+          "name": "cc_base"
+        }
+      ]
+    },
+    {
+      "name": "kgsl-smmu@0x59a0000",
+      "path": "/soc/kgsl-smmu@0x59a0000",
+      "compatible": [
+        "qcom,qsmmu-v500"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x059a0000",
+          "base_int": 93978624,
+          "size": "0x10000",
+          "size_int": 65536,
+          "name": "base"
+        },
+        {
+          "base": "0x059c2000",
+          "base_int": 94117888,
+          "size": "0x20",
+          "size_int": 32,
+          "name": "tcu-base"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 163,
+          "hwirq": 195,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 167,
+          "hwirq": 199,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 168,
+          "hwirq": 200,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 169,
+          "hwirq": 201,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 170,
+          "hwirq": 202,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 171,
+          "hwirq": 203,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 172,
+          "hwirq": 204,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 173,
+          "hwirq": 205,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 174,
+          "hwirq": 206,
+          "flags": "0x4"
+        }
+      ]
+    },
+    {
+      "name": "qcom,kgsl-3d0@5900000",
+      "path": "/soc/qcom,kgsl-3d0@5900000",
+      "compatible": [
+        "qcom,kgsl-3d0",
+        "qcom,kgsl-3d"
+      ],
+      "status": "ok",
+      "reg": [
+        {
+          "base": "0x05900000",
+          "base_int": 93323264,
+          "size": "0x90000",
+          "size_int": 589824,
+          "name": "kgsl_3d0_reg_memory"
+        },
+        {
+          "base": "0x05961000",
+          "base_int": 93720576,
+          "size": "0x800",
+          "size_int": 2048,
+          "name": "cx_dbgc"
+        },
+        {
+          "base": "0x01b40000",
+          "base_int": 28573696,
+          "size": "0x6fff",
+          "size_int": 28671,
+          "name": "qfprom_memory"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 177,
+          "hwirq": 209,
+          "flags": "0x4",
+          "name": "kgsl_3d0_irq"
+        }
+      ]
+    },
+    {
+      "name": "qcom,kgsl-iommu@59a0000",
+      "path": "/soc/qcom,kgsl-iommu@59a0000",
+      "compatible": [
+        "qcom,kgsl-smmu-v2"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x059a0000",
+          "base_int": 93978624,
+          "size": "0x10000",
+          "size_int": 65536
+        }
+      ]
+    }
+  ],
+  "smmu": [
+    {
+      "name": "ipa_smmu_ap",
+      "path": "/soc/ipa_smmu_ap",
+      "compatible": [
+        "qcom,ipa-smmu-ap-cb"
+      ],
+      "status": "okay"
+    },
+    {
+      "name": "ipa_smmu_wlan",
+      "path": "/soc/ipa_smmu_wlan",
+      "compatible": [
+        "qcom,ipa-smmu-wlan-cb"
+      ],
+      "status": "okay"
+    },
+    {
+      "name": "ipa_smmu_uc",
+      "path": "/soc/ipa_smmu_uc",
+      "compatible": [
+        "qcom,ipa-smmu-uc-cb"
+      ],
+      "status": "okay"
+    },
+    {
+      "name": "qcom,cam_smmu",
+      "path": "/soc/qcom,cam_smmu",
+      "compatible": [
+        "qcom,msm-cam-smmu"
+      ],
+      "status": "ok"
+    },
+    {
+      "name": "kgsl-smmu@0x59a0000",
+      "path": "/soc/kgsl-smmu@0x59a0000",
+      "compatible": [
+        "qcom,qsmmu-v500"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x059a0000",
+          "base_int": 93978624,
+          "size": "0x10000",
+          "size_int": 65536,
+          "name": "base"
+        },
+        {
+          "base": "0x059c2000",
+          "base_int": 94117888,
+          "size": "0x20",
+          "size_int": 32,
+          "name": "tcu-base"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 163,
+          "hwirq": 195,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 167,
+          "hwirq": 199,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 168,
+          "hwirq": 200,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 169,
+          "hwirq": 201,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 170,
+          "hwirq": 202,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 171,
+          "hwirq": 203,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 172,
+          "hwirq": 204,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 173,
+          "hwirq": 205,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 174,
+          "hwirq": 206,
+          "flags": "0x4"
+        }
+      ]
+    },
+    {
+      "name": "gfx_0_tbu@0x59c5000",
+      "path": "/soc/kgsl-smmu@0x59a0000/gfx_0_tbu@0x59c5000",
+      "compatible": [
+        "qcom,qsmmuv500-tbu"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x059c5000",
+          "base_int": 94130176,
+          "size": "0x1000",
+          "size_int": 4096,
+          "name": "base"
+        },
+        {
+          "base": "0x059c2200",
+          "base_int": 94118400,
+          "size": "0x8",
+          "size_int": 8,
+          "name": "status-reg"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 176,
+          "hwirq": 208,
+          "flags": "0x4"
+        }
+      ]
+    },
+    {
+      "name": "apps-smmu@0xc600000",
+      "path": "/soc/apps-smmu@0xc600000",
+      "compatible": [
+        "qcom,qsmmu-v500"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x0c600000",
+          "base_int": 207618048,
+          "size": "0x80000",
+          "size_int": 524288,
+          "name": "base"
+        },
+        {
+          "base": "0x0c782000",
+          "base_int": 209199104,
+          "size": "0x20",
+          "size_int": 32,
+          "name": "tcu-base"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 81,
+          "hwirq": 113,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 88,
+          "hwirq": 120,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 89,
+          "hwirq": 121,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 90,
+          "hwirq": 122,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 91,
+          "hwirq": 123,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 92,
+          "hwirq": 124,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 93,
+          "hwirq": 125,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 94,
+          "hwirq": 126,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 95,
+          "hwirq": 127,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 96,
+          "hwirq": 128,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 97,
+          "hwirq": 129,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 98,
+          "hwirq": 130,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 99,
+          "hwirq": 131,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 100,
+          "hwirq": 132,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 101,
+          "hwirq": 133,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 102,
+          "hwirq": 134,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 103,
+          "hwirq": 135,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 104,
+          "hwirq": 136,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 105,
+          "hwirq": 137,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 106,
+          "hwirq": 138,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 107,
+          "hwirq": 139,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 108,
+          "hwirq": 140,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 109,
+          "hwirq": 141,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 110,
+          "hwirq": 142,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 111,
+          "hwirq": 143,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 112,
+          "hwirq": 144,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 113,
+          "hwirq": 145,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 114,
+          "hwirq": 146,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 115,
+          "hwirq": 147,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 116,
+          "hwirq": 148,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 117,
+          "hwirq": 149,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 118,
+          "hwirq": 150,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 119,
+          "hwirq": 151,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 120,
+          "hwirq": 152,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 121,
+          "hwirq": 153,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 122,
+          "hwirq": 154,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 123,
+          "hwirq": 155,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 124,
+          "hwirq": 156,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 125,
+          "hwirq": 157,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 126,
+          "hwirq": 158,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 127,
+          "hwirq": 159,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 128,
+          "hwirq": 160,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 129,
+          "hwirq": 161,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 130,
+          "hwirq": 162,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 131,
+          "hwirq": 163,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 132,
+          "hwirq": 164,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 133,
+          "hwirq": 165,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 134,
+          "hwirq": 166,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 135,
+          "hwirq": 167,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 136,
+          "hwirq": 168,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 137,
+          "hwirq": 169,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 138,
+          "hwirq": 170,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 139,
+          "hwirq": 171,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 140,
+          "hwirq": 172,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 141,
+          "hwirq": 173,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 142,
+          "hwirq": 174,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 143,
+          "hwirq": 175,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 144,
+          "hwirq": 176,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 145,
+          "hwirq": 177,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 146,
+          "hwirq": 178,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 147,
+          "hwirq": 179,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 148,
+          "hwirq": 180,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 149,
+          "hwirq": 181,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 150,
+          "hwirq": 182,
+          "flags": "0x4"
+        },
+        {
+          "type": "SPI",
+          "num": 151,
+          "hwirq": 183,
+          "flags": "0x4"
+        }
+      ]
+    },
+    {
+      "name": "anoc_1_tbu@0xc785000",
+      "path": "/soc/apps-smmu@0xc600000/anoc_1_tbu@0xc785000",
+      "compatible": [
+        "qcom,qsmmuv500-tbu"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x0c785000",
+          "base_int": 209211392,
+          "size": "0x1000",
+          "size_int": 4096,
+          "name": "base"
+        },
+        {
+          "base": "0x0c782200",
+          "base_int": 209199616,
+          "size": "0x8",
+          "size_int": 8,
+          "name": "status-reg"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 157,
+          "hwirq": 189,
+          "flags": "0x4"
+        }
+      ]
+    },
+    {
+      "name": "mm_rt_tbu@0xc789000",
+      "path": "/soc/apps-smmu@0xc600000/mm_rt_tbu@0xc789000",
+      "compatible": [
+        "qcom,qsmmuv500-tbu"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x0c789000",
+          "base_int": 209227776,
+          "size": "0x1000",
+          "size_int": 4096,
+          "name": "base"
+        },
+        {
+          "base": "0x0c782208",
+          "base_int": 209199624,
+          "size": "0x8",
+          "size_int": 8,
+          "name": "status-reg"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 158,
+          "hwirq": 190,
+          "flags": "0x4"
+        }
+      ]
+    },
+    {
+      "name": "mm_nrt_tbu@0xc78d000",
+      "path": "/soc/apps-smmu@0xc600000/mm_nrt_tbu@0xc78d000",
+      "compatible": [
+        "qcom,qsmmuv500-tbu"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x0c78d000",
+          "base_int": 209244160,
+          "size": "0x1000",
+          "size_int": 4096,
+          "name": "base"
+        },
+        {
+          "base": "0x0c782210",
+          "base_int": 209199632,
+          "size": "0x8",
+          "size_int": 8,
+          "name": "status-reg"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 159,
+          "hwirq": 191,
+          "flags": "0x4"
+        }
+      ]
+    },
+    {
+      "name": "cdsp_tbu@0xc791000",
+      "path": "/soc/apps-smmu@0xc600000/cdsp_tbu@0xc791000",
+      "compatible": [
+        "qcom,qsmmuv500-tbu"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x0c791000",
+          "base_int": 209260544,
+          "size": "0x1000",
+          "size_int": 4096,
+          "name": "base"
+        },
+        {
+          "base": "0x0c782218",
+          "base_int": 209199640,
+          "size": "0x8",
+          "size_int": 8,
+          "name": "status-reg"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 160,
+          "hwirq": 192,
+          "flags": "0x4"
+        }
+      ]
+    }
+  ],
+  "trustzone": [
+    {
+      "name": "qcom,msm-eud@1610000",
+      "path": "/soc/qcom,msm-eud@1610000",
+      "compatible": [
+        "qcom,msm-eud"
+      ],
+      "status": "ok",
+      "reg": [
+        {
+          "base": "0x01610000",
+          "base_int": 23134208,
+          "size": "0x2000",
+          "size_int": 8192,
+          "name": "eud_base"
+        },
+        {
+          "base": "0x01612000",
+          "base_int": 23142400,
+          "size": "0x1000",
+          "size_int": 4096,
+          "name": "eud_mode_mgr2"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 189,
+          "hwirq": 221,
+          "flags": "0x4",
+          "name": "eud_irq"
+        }
+      ]
+    },
+    {
+      "name": "qcom,mss@6080000",
+      "path": "/soc/qcom,mss@6080000",
+      "compatible": [
+        "qcom,pil-tz-generic"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x06080000",
+          "base_int": 101187584,
+          "size": "0x100",
+          "size_int": 256
+        }
+      ],
+      "interrupts_extended_raw": [
+        "0x1",
+        "0x0",
+        "0x133",
+        "0x1",
+        "0x5d",
+        "0x0",
+        "0x0",
+        "0x5d",
+        "0x2",
+        "0x0",
+        "0x5d",
+        "0x1",
+        "0x0",
+        "0x5d",
+        "0x3",
+        "0x0",
+        "0x5d",
+        "0x7",
+        "0x0"
+      ],
+      "interrupt_names": [
+        "qcom,wdog",
+        "qcom,err-fatal",
+        "qcom,proxy-unvote",
+        "qcom,err-ready",
+        "qcom,stop-ack",
+        "qcom,shutdown-ack"
+      ]
+    },
+    {
+      "name": "qcom,lpass@ab00000",
+      "path": "/soc/qcom,lpass@ab00000",
+      "compatible": [
+        "qcom,pil-tz-generic"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x0ab00000",
+          "base_int": 179306496,
+          "size": "0x100",
+          "size_int": 256
+        }
+      ],
+      "interrupts_extended_raw": [
+        "0x1",
+        "0x0",
+        "0x18c",
+        "0x1",
+        "0x64",
+        "0x0",
+        "0x0",
+        "0x64",
+        "0x2",
+        "0x0",
+        "0x64",
+        "0x1",
+        "0x0",
+        "0x64",
+        "0x3",
+        "0x0"
+      ],
+      "interrupt_names": [
+        "qcom,wdog",
+        "qcom,err-fatal",
+        "qcom,proxy-unvote",
+        "qcom,err-ready",
+        "qcom,stop-ack"
+      ]
+    },
+    {
+      "name": "qcom,turing@b300000",
+      "path": "/soc/qcom,turing@b300000",
+      "compatible": [
+        "qcom,pil-tz-generic"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x0b300000",
+          "base_int": 187695104,
+          "size": "0x100000",
+          "size_int": 1048576
+        }
+      ],
+      "interrupts_extended_raw": [
+        "0x1",
+        "0x0",
+        "0x109",
+        "0x1",
+        "0x67",
+        "0x0",
+        "0x0",
+        "0x67",
+        "0x2",
+        "0x0",
+        "0x67",
+        "0x1",
+        "0x0",
+        "0x67",
+        "0x3",
+        "0x0"
+      ],
+      "interrupt_names": [
+        "qcom,wdog",
+        "qcom,err-fatal",
+        "qcom,proxy-unvote",
+        "qcom,err-ready",
+        "qcom,stop-ack"
+      ]
+    },
+    {
+      "name": "qseecom@46d00000",
+      "path": "/soc/qseecom@46d00000",
+      "compatible": [
+        "qcom,qseecom"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x46d00000",
+          "base_int": 1188036608,
+          "size": "0x2200000",
+          "size_int": 35651584,
+          "name": "secapp-region"
+        }
+      ]
+    },
+    {
+      "name": "smcinvoke@46d00000",
+      "path": "/soc/smcinvoke@46d00000",
+      "compatible": [
+        "qcom,smcinvoke"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x46d00000",
+          "base_int": 1188036608,
+          "size": "0x2200000",
+          "size_int": 35651584,
+          "name": "secapp-region"
+        }
+      ]
+    },
+    {
+      "name": "tz-log@0c125720",
+      "path": "/soc/tz-log@0c125720",
+      "compatible": [
+        "qcom,tz-log"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x0c125720",
+          "base_int": 202528544,
+          "size": "0x3000",
+          "size_int": 12288
+        }
+      ]
+    },
+    {
+      "name": "qcedev@1b20000",
+      "path": "/soc/qcedev@1b20000",
+      "compatible": [
+        "qcom,qcedev"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x01b20000",
+          "base_int": 28442624,
+          "size": "0x20000",
+          "size_int": 131072,
+          "name": "crypto-base"
+        },
+        {
+          "base": "0x01b04000",
+          "base_int": 28327936,
+          "size": "0x24000",
+          "size_int": 147456,
+          "name": "crypto-bam-base"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 247,
+          "hwirq": 279,
+          "flags": "0x0"
+        }
+      ]
+    },
+    {
+      "name": "qcrypto@1b20000",
+      "path": "/soc/qcrypto@1b20000",
+      "compatible": [
+        "qcom,qcrypto"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x01b20000",
+          "base_int": 28442624,
+          "size": "0x20000",
+          "size_int": 131072,
+          "name": "crypto-base"
+        },
+        {
+          "base": "0x01b04000",
+          "base_int": 28327936,
+          "size": "0x24000",
+          "size_int": 147456,
+          "name": "crypto-bam-base"
+        }
+      ],
+      "interrupts": [
+        {
+          "type": "SPI",
+          "num": 247,
+          "hwirq": 279,
+          "flags": "0x0"
+        }
+      ]
+    },
+    {
+      "name": "qcom,ipa_fws",
+      "path": "/soc/qcom,ipa_fws",
+      "compatible": [
+        "qcom,pil-tz-generic"
+      ],
+      "status": "okay"
+    },
+    {
+      "name": "qcom,venus@5ae0000",
+      "path": "/soc/qcom,venus@5ae0000",
+      "compatible": [
+        "qcom,pil-tz-generic"
+      ],
+      "status": "okay",
+      "reg": [
+        {
+          "base": "0x05ae0000",
+          "base_int": 95289344,
+          "size": "0x4000",
+          "size_int": 16384
+        }
+      ]
+    },
+    {
+      "name": "qcom,kgsl-hyp",
+      "path": "/soc/qcom,kgsl-hyp",
+      "compatible": [
+        "qcom,pil-tz-generic"
+      ],
+      "status": "okay"
+    }
+  ],
+  "buses": {
+    "spmi_pmic": [
+      {
+        "name": "qcom,spmi@1c40000",
+        "path": "/soc/qcom,spmi@1c40000",
+        "compatible": [
+          "qcom,spmi-pmic-arb"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x01c40000",
+            "base_int": 29622272,
+            "size": "0x1100",
+            "size_int": 4352,
+            "name": "core"
+          },
+          {
+            "base": "0x01e00000",
+            "base_int": 31457280,
+            "size": "0x2000000",
+            "size_int": 33554432,
+            "name": "chnls"
+          },
+          {
+            "base": "0x03e00000",
+            "base_int": 65011712,
+            "size": "0x100000",
+            "size_int": 1048576,
+            "name": "obsrvr"
+          },
+          {
+            "base": "0x03f00000",
+            "base_int": 66060288,
+            "size": "0xa0000",
+            "size_int": 655360,
+            "name": "intr"
+          },
+          {
+            "base": "0x01c0a000",
+            "base_int": 29401088,
+            "size": "0x26000",
+            "size_int": 155648,
+            "name": "cnfg"
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 183,
+            "hwirq": 215,
+            "flags": "0x0",
+            "name": "periph_irq"
+          }
+        ]
+      },
+      {
+        "name": "qcom,pmi632@2",
+        "path": "/soc/qcom,spmi@1c40000/qcom,pmi632@2",
+        "compatible": [
+          "qcom,spmi-pmic"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x00000002",
+            "base_int": 2,
+            "size": "0x0",
+            "size_int": 0
+          }
+        ]
+      },
+      {
+        "name": "qcom,pmi632@3",
+        "path": "/soc/qcom,spmi@1c40000/qcom,pmi632@3",
+        "compatible": [
+          "qcom,spmi-pmic"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x00000003",
+            "base_int": 3,
+            "size": "0x0",
+            "size_int": 0
+          }
+        ]
+      },
+      {
+        "name": "qcom,pm6125@0",
+        "path": "/soc/qcom,spmi@1c40000/qcom,pm6125@0",
+        "compatible": [
+          "qcom,spmi-pmic"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x00000000",
+            "base_int": 0,
+            "size": "0x0",
+            "size_int": 0
+          }
+        ]
+      },
+      {
+        "name": "qcom,pm6125@1",
+        "path": "/soc/qcom,spmi@1c40000/qcom,pm6125@1",
+        "compatible": [
+          "qcom,spmi-pmic"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x00000001",
+            "base_int": 1,
+            "size": "0x0",
+            "size_int": 0
+          }
+        ]
+      }
+    ],
+    "geni_qupv3": [
+      {
+        "name": "qcom,qupv3_0_geni_se@4ac0000",
+        "path": "/soc/qcom,qupv3_0_geni_se@4ac0000",
+        "compatible": [
+          "qcom,qupv3-geni-se"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x04ac0000",
+            "base_int": 78381056,
+            "size": "0x2000",
+            "size_int": 8192
+          }
+        ]
+      },
+      {
+        "name": "qcom,iommu_qupv3_0_geni_se_cb",
+        "path": "/soc/qcom,qupv3_0_geni_se@4ac0000/qcom,iommu_qupv3_0_geni_se_cb",
+        "compatible": [
+          "qcom,qupv3-geni-se-cb"
+        ],
+        "status": "okay"
+      },
+      {
+        "name": "i2c@4a80000",
+        "path": "/soc/i2c@4a80000",
+        "compatible": [
+          "qcom,i2c-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04a80000",
+            "base_int": 78118912,
+            "size": "0x4000",
+            "size_int": 16384
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 327,
+            "hwirq": 359,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "i2c@4a84000",
+        "path": "/soc/i2c@4a84000",
+        "compatible": [
+          "qcom,i2c-geni"
+        ],
+        "status": "ok",
+        "reg": [
+          {
+            "base": "0x04a84000",
+            "base_int": 78135296,
+            "size": "0x4000",
+            "size_int": 16384
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 328,
+            "hwirq": 360,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "i2c@4a88000",
+        "path": "/soc/i2c@4a88000",
+        "compatible": [
+          "qcom,i2c-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04a88000",
+            "base_int": 78151680,
+            "size": "0x4000",
+            "size_int": 16384
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 329,
+            "hwirq": 361,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "i2c@4a8c000",
+        "path": "/soc/i2c@4a8c000",
+        "compatible": [
+          "qcom,i2c-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04a8c000",
+            "base_int": 78168064,
+            "size": "0x4000",
+            "size_int": 16384
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 330,
+            "hwirq": 362,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "i2c@4a90000",
+        "path": "/soc/i2c@4a90000",
+        "compatible": [
+          "qcom,i2c-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04a90000",
+            "base_int": 78184448,
+            "size": "0x4000",
+            "size_int": 16384
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 331,
+            "hwirq": 363,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "spi@4a80000",
+        "path": "/soc/spi@4a80000",
+        "compatible": [
+          "qcom,spi-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04a80000",
+            "base_int": 78118912,
+            "size": "0x4000",
+            "size_int": 16384,
+            "name": "se_phys"
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 327,
+            "hwirq": 359,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "spi@4a88000",
+        "path": "/soc/spi@4a88000",
+        "compatible": [
+          "qcom,spi-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04a88000",
+            "base_int": 78151680,
+            "size": "0x4000",
+            "size_int": 16384,
+            "name": "se_phys"
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 329,
+            "hwirq": 361,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "qcom,qupv3_1_geni_se@4cc0000",
+        "path": "/soc/qcom,qupv3_1_geni_se@4cc0000",
+        "compatible": [
+          "qcom,qupv3-geni-se"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x04cc0000",
+            "base_int": 80478208,
+            "size": "0x2000",
+            "size_int": 8192
+          }
+        ]
+      },
+      {
+        "name": "qcom,iommu_qupv3_1_geni_se_cb",
+        "path": "/soc/qcom,qupv3_1_geni_se@4cc0000/qcom,iommu_qupv3_1_geni_se_cb",
+        "compatible": [
+          "qcom,qupv3-geni-se-cb"
+        ],
+        "status": "okay"
+      },
+      {
+        "name": "i2c@4c80000",
+        "path": "/soc/i2c@4c80000",
+        "compatible": [
+          "qcom,i2c-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04c80000",
+            "base_int": 80216064,
+            "size": "0x4000",
+            "size_int": 16384
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 308,
+            "hwirq": 340,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "i2c@4c84000",
+        "path": "/soc/i2c@4c84000",
+        "compatible": [
+          "qcom,i2c-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04c84000",
+            "base_int": 80232448,
+            "size": "0x4000",
+            "size_int": 16384
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 309,
+            "hwirq": 341,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "i2c@4c88000",
+        "path": "/soc/i2c@4c88000",
+        "compatible": [
+          "qcom,i2c-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04c88000",
+            "base_int": 80248832,
+            "size": "0x4000",
+            "size_int": 16384
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 310,
+            "hwirq": 342,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "i2c@4c8c000",
+        "path": "/soc/i2c@4c8c000",
+        "compatible": [
+          "qcom,i2c-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04c8c000",
+            "base_int": 80265216,
+            "size": "0x4000",
+            "size_int": 16384
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 311,
+            "hwirq": 343,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "i2c@4c90000",
+        "path": "/soc/i2c@4c90000",
+        "compatible": [
+          "qcom,i2c-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04c90000",
+            "base_int": 80281600,
+            "size": "0x4000",
+            "size_int": 16384
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 312,
+            "hwirq": 344,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "spi@4c80000",
+        "path": "/soc/spi@4c80000",
+        "compatible": [
+          "qcom,spi-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04c80000",
+            "base_int": 80216064,
+            "size": "0x4000",
+            "size_int": 16384,
+            "name": "se_phys"
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 308,
+            "hwirq": 340,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "spi@4c84000",
+        "path": "/soc/spi@4c84000",
+        "compatible": [
+          "qcom,spi-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04c84000",
+            "base_int": 80232448,
+            "size": "0x4000",
+            "size_int": 16384,
+            "name": "se_phys"
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 309,
+            "hwirq": 341,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "spi@4c8c000",
+        "path": "/soc/spi@4c8c000",
+        "compatible": [
+          "qcom,spi-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04c8c000",
+            "base_int": 80265216,
+            "size": "0x4000",
+            "size_int": 16384,
+            "name": "se_phys"
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 311,
+            "hwirq": 343,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "spi@4c90000",
+        "path": "/soc/spi@4c90000",
+        "compatible": [
+          "qcom,spi-geni"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x04c90000",
+            "base_int": 80281600,
+            "size": "0x4000",
+            "size_int": 16384,
+            "name": "se_phys"
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 312,
+            "hwirq": 344,
+            "flags": "0x0"
+          }
+        ]
+      }
+    ],
+    "usb": [
+      {
+        "name": "ssusb@4e00000",
+        "path": "/soc/ssusb@4e00000",
+        "compatible": [
+          "qcom,dwc-usb3-msm"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x04e00000",
+            "base_int": 81788928,
+            "size": "0x100000",
+            "size_int": 1048576,
+            "name": "core_base"
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 302,
+            "hwirq": 334,
+            "flags": "0x0",
+            "name": "pwr_event_irq"
+          },
+          {
+            "type": "SPI",
+            "num": 422,
+            "hwirq": 454,
+            "flags": "0x0",
+            "name": "ss_phy_irq"
+          },
+          {
+            "type": "SPI",
+            "num": 260,
+            "hwirq": 292,
+            "flags": "0x0",
+            "name": "hs_phy_irq"
+          }
+        ]
+      },
+      {
+        "name": "dwc3@4e00000",
+        "path": "/soc/ssusb@4e00000/dwc3@4e00000",
+        "compatible": [
+          "snps,dwc3"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x04e00000",
+            "base_int": 81788928,
+            "size": "0xcd00",
+            "size_int": 52480
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 255,
+            "hwirq": 287,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "qusb@1613000",
+        "path": "/soc/qusb@1613000",
+        "compatible": [
+          "qcom,qusb2phy"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x01613000",
+            "base_int": 23146496,
+            "size": "0x180",
+            "size_int": 384,
+            "name": "qusb_phy_base"
+          },
+          {
+            "base": "0x003cb250",
+            "base_int": 3977808,
+            "size": "0x4",
+            "size_int": 4,
+            "name": "tcsr_clamp_dig_n_1p8"
+          },
+          {
+            "base": "0x01b44258",
+            "base_int": 28590680,
+            "size": "0x4",
+            "size_int": 4,
+            "name": "tune2_efuse_addr"
+          }
+        ]
+      },
+      {
+        "name": "ssphy@1615000",
+        "path": "/soc/ssphy@1615000",
+        "compatible": [
+          "qcom,usb-ssphy-qmp-usb3-or-dp"
+        ],
+        "status": "disabled",
+        "reg": [
+          {
+            "base": "0x01615000",
+            "base_int": 23154688,
+            "size": "0x1000",
+            "size_int": 4096,
+            "name": "qmp_phy_base"
+          },
+          {
+            "base": "0x003cb244",
+            "base_int": 3977796,
+            "size": "0x4",
+            "size_int": 4,
+            "name": "vls_clamp_reg"
+          }
+        ]
+      }
+    ],
+    "ipa_gsi": [
+      {
+        "name": "qcom,rmnet-ipa",
+        "path": "/soc/qcom,rmnet-ipa",
+        "compatible": [
+          "qcom,rmnet-ipa3"
+        ],
+        "status": "okay"
+      },
+      {
+        "name": "qcom,ipa@5800000",
+        "path": "/soc/qcom,ipa@5800000",
+        "compatible": [
+          "qcom,ipa"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x05800000",
+            "base_int": 92274688,
+            "size": "0x34000",
+            "size_int": 212992,
+            "name": "ipa-base"
+          },
+          {
+            "base": "0x05804000",
+            "base_int": 92291072,
+            "size": "0x2c000",
+            "size_int": 180224,
+            "name": "gsi-base"
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 257,
+            "hwirq": 289,
+            "flags": "0x0",
+            "name": "ipa-irq"
+          },
+          {
+            "type": "SPI",
+            "num": 259,
+            "hwirq": 291,
+            "flags": "0x0",
+            "name": "gsi-irq"
+          }
+        ]
+      },
+      {
+        "name": "ipa_smmu_ap",
+        "path": "/soc/ipa_smmu_ap",
+        "compatible": [
+          "qcom,ipa-smmu-ap-cb"
+        ],
+        "status": "okay"
+      },
+      {
+        "name": "ipa_smmu_wlan",
+        "path": "/soc/ipa_smmu_wlan",
+        "compatible": [
+          "qcom,ipa-smmu-wlan-cb"
+        ],
+        "status": "okay"
+      },
+      {
+        "name": "ipa_smmu_uc",
+        "path": "/soc/ipa_smmu_uc",
+        "compatible": [
+          "qcom,ipa-smmu-uc-cb"
+        ],
+        "status": "okay"
+      }
+    ]
+  },
+  "peripherals": {
+    "touchscreen": [],
+    "sensors": [
+      {
+        "name": "qcom,msm-ssc-sensors",
+        "path": "/soc/qcom,msm-ssc-sensors",
+        "compatible": [
+          "qcom,msm-ssc-sensors"
+        ],
+        "status": "ok"
+      }
+    ],
+    "audio": [
+      {
+        "name": "qcom,msm-audio-apr",
+        "path": "/soc/qcom,msm-audio-apr",
+        "compatible": [
+          "qcom,msm-audio-apr"
+        ],
+        "status": "okay"
+      },
+      {
+        "name": "qcom,msm-audio-ion",
+        "path": "/soc/qcom,msm-audio-apr/qcom,msm-audio-ion",
+        "compatible": [
+          "qcom,msm-audio-ion"
+        ],
+        "status": "okay"
+      },
+      {
+        "name": "qcom,q6core-audio",
+        "path": "/soc/qcom,msm-audio-apr/qcom,q6core-audio",
+        "compatible": [
+          "qcom,q6core-audio"
+        ],
+        "status": "okay"
+      },
+      {
+        "name": "bolero-cdc",
+        "path": "/soc/qcom,msm-audio-apr/qcom,q6core-audio/bolero-cdc",
+        "compatible": [
+          "qcom,bolero-codec"
+        ],
+        "status": "okay"
+      },
+      {
+        "name": "qcom,msm-adsp-loader",
+        "path": "/soc/qcom,msm-adsp-loader",
+        "compatible": [
+          "qcom,adsp-loader"
+        ],
+        "status": "ok"
+      }
+    ],
+    "wlan": [
+      {
+        "name": "ipa_smmu_wlan",
+        "path": "/soc/ipa_smmu_wlan",
+        "compatible": [
+          "qcom,ipa-smmu-wlan-cb"
+        ],
+        "status": "okay"
+      },
+      {
+        "name": "qcom,icnss@C800000",
+        "path": "/soc/qcom,icnss@C800000",
+        "compatible": [
+          "qcom,icnss"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x0c800000",
+            "base_int": 209715200,
+            "size": "0x800000",
+            "size_int": 8388608,
+            "name": "membase"
+          },
+          {
+            "base": "0xa0000000",
+            "base_int": 2684354560,
+            "size": "0x10000000",
+            "size_int": 268435456,
+            "name": "smmu_iova_base"
+          },
+          {
+            "base": "0xb0000000",
+            "base_int": 2952790016,
+            "size": "0x10000",
+            "size_int": 65536,
+            "name": "smmu_iova_ipa"
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 358,
+            "hwirq": 390,
+            "flags": "0x0"
+          },
+          {
+            "type": "SPI",
+            "num": 359,
+            "hwirq": 391,
+            "flags": "0x0"
+          },
+          {
+            "type": "SPI",
+            "num": 360,
+            "hwirq": 392,
+            "flags": "0x0"
+          },
+          {
+            "type": "SPI",
+            "num": 361,
+            "hwirq": 393,
+            "flags": "0x0"
+          },
+          {
+            "type": "SPI",
+            "num": 362,
+            "hwirq": 394,
+            "flags": "0x0"
+          },
+          {
+            "type": "SPI",
+            "num": 363,
+            "hwirq": 395,
+            "flags": "0x0"
+          },
+          {
+            "type": "SPI",
+            "num": 364,
+            "hwirq": 396,
+            "flags": "0x0"
+          },
+          {
+            "type": "SPI",
+            "num": 365,
+            "hwirq": 397,
+            "flags": "0x0"
+          },
+          {
+            "type": "SPI",
+            "num": 366,
+            "hwirq": 398,
+            "flags": "0x0"
+          },
+          {
+            "type": "SPI",
+            "num": 367,
+            "hwirq": 399,
+            "flags": "0x0"
+          },
+          {
+            "type": "SPI",
+            "num": 368,
+            "hwirq": 400,
+            "flags": "0x0"
+          },
+          {
+            "type": "SPI",
+            "num": 369,
+            "hwirq": 401,
+            "flags": "0x0"
+          }
+        ]
+      }
+    ],
+    "bluetooth": [
+      {
+        "name": "wcn3990",
+        "path": "/soc/slim@a340000/wcn3990",
+        "compatible": [
+          "qcom,btfmslim_slave"
+        ],
+        "status": "okay"
+      }
+    ],
+    "clock_reset": [
+      {
+        "name": "qcom,rpmcc",
+        "path": "/soc/qcom,rpmcc",
+        "compatible": [
+          "qcom,rpmcc-trinket"
+        ],
+        "status": "okay"
+      },
+      {
+        "name": "qcom,gcc@1400000",
+        "path": "/soc/qcom,gcc@1400000",
+        "compatible": [
+          "qcom,gcc-trinket",
+          "syscon"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x01400000",
+            "base_int": 20971520,
+            "size": "0x1f0000",
+            "size_int": 2031616,
+            "name": "cc_base"
+          }
+        ]
+      },
+      {
+        "name": "qcom,dispcc@5f00000",
+        "path": "/soc/qcom,dispcc@5f00000",
+        "compatible": [
+          "qcom,dispcc-trinket",
+          "syscon"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x05f00000",
+            "base_int": 99614720,
+            "size": "0x20000",
+            "size_int": 131072,
+            "name": "cc_base"
+          }
+        ]
+      },
+      {
+        "name": "qcom,gpupcc@5990000",
+        "path": "/soc/qcom,gpupcc@5990000",
+        "compatible": [
+          "qcom,gpucc-trinket",
+          "syscon"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x05990000",
+            "base_int": 93913088,
+            "size": "0x9000",
+            "size_int": 36864,
+            "name": "cc_base"
+          }
+        ]
+      },
+      {
+        "name": "qcom,msm-imem@c125000",
+        "path": "/soc/qcom,msm-imem@c125000",
+        "compatible": [
+          "qcom,msm-imem"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x0c125000",
+            "base_int": 202526720,
+            "size": "0x1000",
+            "size_int": 4096
+          }
+        ]
+      },
+      {
+        "name": "mem_dump_table@10",
+        "path": "/soc/qcom,msm-imem@c125000/mem_dump_table@10",
+        "compatible": [
+          "qcom,msm-imem-mem_dump_table"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x0c125010",
+            "base_int": 202526736,
+            "size": "0x8",
+            "size_int": 8,
+            "raw_base": "0x10"
+          }
+        ]
+      },
+      {
+        "name": "restart_reason@65c",
+        "path": "/soc/qcom,msm-imem@c125000/restart_reason@65c",
+        "compatible": [
+          "qcom,msm-imem-restart_reason"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x0c12565c",
+            "base_int": 202528348,
+            "size": "0x4",
+            "size_int": 4,
+            "raw_base": "0x65c"
+          }
+        ]
+      },
+      {
+        "name": "dload_type@1c",
+        "path": "/soc/qcom,msm-imem@c125000/dload_type@1c",
+        "compatible": [
+          "qcom,msm-imem-dload-type"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x0c12501c",
+            "base_int": 202526748,
+            "size": "0x4",
+            "size_int": 4,
+            "raw_base": "0x1c"
+          }
+        ]
+      },
+      {
+        "name": "boot_stats@6b0",
+        "path": "/soc/qcom,msm-imem@c125000/boot_stats@6b0",
+        "compatible": [
+          "qcom,msm-imem-boot_stats"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x0c1256b0",
+            "base_int": 202528432,
+            "size": "0x20",
+            "size_int": 32,
+            "raw_base": "0x6b0"
+          }
+        ]
+      },
+      {
+        "name": "kaslr_offset@6d0",
+        "path": "/soc/qcom,msm-imem@c125000/kaslr_offset@6d0",
+        "compatible": [
+          "qcom,msm-imem-kaslr_offset"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x0c1256d0",
+            "base_int": 202528464,
+            "size": "0xc",
+            "size_int": 12,
+            "raw_base": "0x6d0"
+          }
+        ]
+      },
+      {
+        "name": "pil@94c",
+        "path": "/soc/qcom,msm-imem@c125000/pil@94c",
+        "compatible": [
+          "qcom,msm-imem-pil"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x0c12594c",
+            "base_int": 202529100,
+            "size": "0xc8",
+            "size_int": 200,
+            "raw_base": "0x94c"
+          }
+        ]
+      },
+      {
+        "name": "diag_dload@c8",
+        "path": "/soc/qcom,msm-imem@c125000/diag_dload@c8",
+        "compatible": [
+          "qcom,msm-imem-diag-dload"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x0c1250c8",
+            "base_int": 202526920,
+            "size": "0xc8",
+            "size_int": 200,
+            "raw_base": "0xc8"
+          }
+        ]
+      },
+      {
+        "name": "restart@440b000",
+        "path": "/soc/restart@440b000",
+        "compatible": [
+          "qcom,pshold"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x0440b000",
+            "base_int": 71348224,
+            "size": "0x4",
+            "size_int": 4,
+            "name": "pshold-base"
+          },
+          {
+            "base": "0x003d3000",
+            "base_int": 4009984,
+            "size": "0x4",
+            "size_int": 4,
+            "name": "tcsr-boot-misc-detect"
+          }
+        ]
+      },
+      {
+        "name": "tsens@4410000",
+        "path": "/soc/tsens@4410000",
+        "compatible": [
+          "qcom,sm6150-tsens"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x04410000",
+            "base_int": 71368704,
+            "size": "0x8",
+            "size_int": 8,
+            "name": "tsens_srot_physical"
+          },
+          {
+            "base": "0x04411000",
+            "base_int": 71372800,
+            "size": "0x1ff",
+            "size_int": 511,
+            "name": "tsens_tm_physical"
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 275,
+            "hwirq": 307,
+            "flags": "0x0",
+            "name": "tsens-upper-lower"
+          },
+          {
+            "type": "SPI",
+            "num": 190,
+            "hwirq": 222,
+            "flags": "0x0",
+            "name": "tsens-critical"
+          }
+        ]
+      },
+      {
+        "name": "qcom,wdt@f017000",
+        "path": "/soc/qcom,wdt@f017000",
+        "compatible": [
+          "qcom,msm-watchdog"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x0f017000",
+            "base_int": 251752448,
+            "size": "0x1000",
+            "size_int": 4096,
+            "name": "wdt-base"
+          }
+        ],
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 3,
+            "hwirq": 35,
+            "flags": "0x0"
+          },
+          {
+            "type": "SPI",
+            "num": 4,
+            "hwirq": 36,
+            "flags": "0x0"
+          }
+        ]
+      },
+      {
+        "name": "hwlock",
+        "path": "/soc/hwlock",
+        "compatible": [
+          "qcom,tcsr-mutex"
+        ],
+        "status": "okay"
+      },
+      {
+        "name": "qcom,smem",
+        "path": "/soc/qcom,smem",
+        "compatible": [
+          "qcom,smem"
+        ],
+        "status": "okay"
+      },
+      {
+        "name": "mailbox@0F111000",
+        "path": "/soc/mailbox@0F111000",
+        "compatible": [
+          "qcom,trinket-apcs-hmss-global"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x0f111000",
+            "base_int": 252776448,
+            "size": "0x1000",
+            "size_int": 4096
+          }
+        ]
+      },
+      {
+        "name": "rpm-glink",
+        "path": "/soc/rpm-glink",
+        "compatible": [
+          "qcom,glink-rpm"
+        ],
+        "status": "okay",
+        "interrupts": [
+          {
+            "type": "SPI",
+            "num": 194,
+            "hwirq": 226,
+            "flags": "0x1"
+          }
+        ]
+      },
+      {
+        "name": "qfprom@1b46018",
+        "path": "/soc/qfprom@1b46018",
+        "compatible": [
+          "qcom,qfprom"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x01b46018",
+            "base_int": 28598296,
+            "size": "0x4",
+            "size_int": 4
+          }
+        ]
+      },
+      {
+        "name": "pinctrl@400000",
+        "path": "/soc/pinctrl@400000",
+        "compatible": [
+          "qcom,trinket-pinctrl"
+        ],
+        "status": "okay",
+        "reg": [
+          {
+            "base": "0x00400000",
+            "base_int": 4194304,
+            "size": "0xc00000",
+            "size_int": 12582912,
+            "name": "pinctrl"
+          }
+        ],
+        "interrupts_extended_raw": [
+          "0x1",
+          "0x0",
+          "0xe3",
+          "0x0"
+        ]
+      }
+    ]
+  },
+  "chosen": {
+    "props": [
+      "bootargs"
+    ],
+    "bootargs": "rcupdate.rcu_expedited=1 rcu_nocbs=0-7"
+  },
+  "dtbo_overlay": {
+    "index": 14,
+    "offset": "0x209725",
+    "size": 277853,
+    "id": "0x0",
+    "rev": "0x0",
+    "model": "IDP",
+    "compatible": [
+      "qcom,trinket-idp",
+      "qcom,trinket",
+      "qcom,idp"
+    ],
+    "qcom_board_id": [
+      34,
+      0
+    ],
+    "qcom_msm_id": [
+      394,
+      65536
+    ],
+    "interesting_nodes": [
+      {
+        "path": "/fragment@10/__overlay__/dsi_panel_pwr_supply/qcom,panel-supply-entry@0",
+        "name": "qcom,panel-supply-entry@0",
+        "compatible": [],
+        "reg": [
+          "0x0"
+        ],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@10/__overlay__/dsi_panel_pwr_supply/qcom,panel-supply-entry@1",
+        "name": "qcom,panel-supply-entry@1",
+        "compatible": [],
+        "reg": [
+          "0x1"
+        ],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@10/__overlay__/dsi_panel_pwr_supply/qcom,panel-supply-entry@2",
+        "name": "qcom,panel-supply-entry@2",
+        "compatible": [],
+        "reg": [
+          "0x2"
+        ],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@10/__overlay__/dsi_panel_pwr_supply_no_labibb/qcom,panel-supply-entry@0",
+        "name": "qcom,panel-supply-entry@0",
+        "compatible": [],
+        "reg": [
+          "0x0"
+        ],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@10/__overlay__/dsi_panel_pwr_supply_labibb_amoled/qcom,panel-supply-entry@0",
+        "name": "qcom,panel-supply-entry@0",
+        "compatible": [],
+        "reg": [
+          "0x0"
+        ],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@10/__overlay__/dsi_panel_pwr_supply_labibb_amoled/qcom,panel-supply-entry@1",
+        "name": "qcom,panel-supply-entry@1",
+        "compatible": [],
+        "reg": [
+          "0x1"
+        ],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@10/__overlay__/qcom,dsi-display",
+        "name": "qcom,dsi-display",
+        "compatible": [
+          "qcom,dsi-display"
+        ],
+        "reg": [],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@14/__overlay__/qcom,smb1355@c",
+        "name": "qcom,smb1355@c",
+        "compatible": [
+          "qcom,i2c-pmic"
+        ],
+        "reg": [
+          "0xc"
+        ],
+        "status": "disable"
+      },
+      {
+        "path": "/fragment@14/__overlay__/qcom,smb1355@c/qcom,smb1355-charger@1000",
+        "name": "qcom,smb1355-charger@1000",
+        "compatible": [
+          "qcom,smb1355"
+        ],
+        "reg": [
+          "0x1000",
+          "0x700"
+        ],
+        "status": "disable"
+      },
+      {
+        "path": "/fragment@15/__overlay__/device@1",
+        "name": "device@1",
+        "compatible": [
+          "qcom,spi-msm-codec-slave"
+        ],
+        "reg": [
+          "0x1"
+        ],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@30/__overlay__/goodix_fp",
+        "name": "goodix_fp",
+        "compatible": [
+          "goodix,fingerprint"
+        ],
+        "reg": [],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@30/__overlay__/fpc1020",
+        "name": "fpc1020",
+        "compatible": [
+          "fpc,fpc1020"
+        ],
+        "reg": [],
+        "status": "ok"
+      },
+      {
+        "path": "/fragment@35/__overlay__/tx-macro@0a460000/tx_swr_master/wcd937x-tx-slave",
+        "name": "wcd937x-tx-slave",
+        "compatible": [
+          "qcom,wcd937x-slave"
+        ],
+        "reg": [
+          "0x0",
+          "0x1170223"
+        ],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@35/__overlay__/rx-macro@0a440000/rx_swr_master/wcd937x-rx-slave",
+        "name": "wcd937x-rx-slave",
+        "compatible": [
+          "qcom,wcd937x-slave"
+        ],
+        "reg": [
+          "0x0",
+          "0x1170224"
+        ],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@35/__overlay__/wcd937x-codec",
+        "name": "wcd937x-codec",
+        "compatible": [
+          "qcom,wcd937x-codec"
+        ],
+        "reg": [],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@37/__overlay__/max98927@3a",
+        "name": "max98927@3a",
+        "compatible": [
+          "maxim,max98927L"
+        ],
+        "reg": [
+          "0x3a"
+        ],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@39/__overlay__/wsa_core_clk",
+        "name": "wsa_core_clk",
+        "compatible": [
+          "qcom,audio-ref-clk"
+        ],
+        "reg": [],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@39/__overlay__/wsa_npl_clk",
+        "name": "wsa_npl_clk",
+        "compatible": [
+          "qcom,audio-ref-clk"
+        ],
+        "reg": [],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@39/__overlay__/va_core_clk",
+        "name": "va_core_clk",
+        "compatible": [
+          "qcom,audio-ref-clk"
+        ],
+        "reg": [],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@39/__overlay__/rx_core_clk",
+        "name": "rx_core_clk",
+        "compatible": [
+          "qcom,audio-ref-clk"
+        ],
+        "reg": [],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@39/__overlay__/rx_npl_clk",
+        "name": "rx_npl_clk",
+        "compatible": [
+          "qcom,audio-ref-clk"
+        ],
+        "reg": [],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@39/__overlay__/tx_core_clk",
+        "name": "tx_core_clk",
+        "compatible": [
+          "qcom,audio-ref-clk"
+        ],
+        "reg": [],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@39/__overlay__/tx_npl_clk",
+        "name": "tx_npl_clk",
+        "compatible": [
+          "qcom,audio-ref-clk"
+        ],
+        "reg": [],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@39/__overlay__/wcd9xxx-irq",
+        "name": "wcd9xxx-irq",
+        "compatible": [
+          "qcom,wcd9xxx-irq"
+        ],
+        "reg": [],
+        "status": "disabled"
+      },
+      {
+        "path": "/fragment@39/__overlay__/audio_ext_clk_native",
+        "name": "audio_ext_clk_native",
+        "compatible": [
+          "qcom,audio-ref-clk"
+        ],
+        "reg": [],
+        "status": "disabled"
+      },
+      {
+        "path": "/fragment@39/__overlay__/audio_ext_clk",
+        "name": "audio_ext_clk",
+        "compatible": [
+          "qcom,audio-ref-clk"
+        ],
+        "reg": [],
+        "status": "disabled"
+      },
+      {
+        "path": "/fragment@41/__overlay__/touchpad",
+        "name": "touchpad",
+        "compatible": [
+          "focaltech,fts",
+          "novatek,NVT-ts-spi"
+        ],
+        "reg": [
+          "0x0"
+        ],
+        "status": "ok"
+      },
+      {
+        "path": "/fragment@41/__overlay__/touchpad/novatek-mp-criteria-5923@0",
+        "name": "novatek-mp-criteria-5923@0",
+        "compatible": [
+          "novatek-mp-criteria-5923"
+        ],
+        "reg": [],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@41/__overlay__/touchpad/novatek-mp-criteria-591F@0",
+        "name": "novatek-mp-criteria-591F@0",
+        "compatible": [
+          "novatek-mp-criteria-591F"
+        ],
+        "reg": [],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@41/__overlay__/touchpad/novatek-mp-criteria-5927@0",
+        "name": "novatek-mp-criteria-5927@0",
+        "compatible": [
+          "novatek-mp-criteria-5927"
+        ],
+        "reg": [],
+        "status": "okay"
+      },
+      {
+        "path": "/fragment@41/__overlay__/touchpad/novatek-mp-criteria-5929@0",
+        "name": "novatek-mp-criteria-5929@0",
+        "compatible": [
+          "novatek-mp-criteria-5929"
+        ],
+        "reg": [],
+        "status": "okay"
+      }
+    ]
+  }
+}

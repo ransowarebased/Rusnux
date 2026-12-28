@@ -1,0 +1,13 @@
+[package]
+name = "rusnux-drv-bus"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Zero-Linux I2C/SPI traits, QCOM GENI I2C, SPMI Arbiter v5, SMEM, and SM6125 GCC"
+
+[lib]
+name = "rusnux_drv_bus"
+path = "lib.rs"
+
+[lints]
+workspace = true
