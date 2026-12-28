@@ -15,6 +15,11 @@ pub const QSEECOM_DEV_SIZE: u64 = 0x0220_0000;
 pub const QSEECOM_REGION_BASE: u64 = 0x5e40_0000;
 /// Default size in bytes of the SM6125 `qseecom_region` pool (20 MiB).
 pub const QSEECOM_REGION_DEFAULT_SIZE: u64 = 0x0140_0000;
+/// Verified DTB #8 flag: `/reserved-memory/qseecom_region@5e400000` specifies `no-map`.
+///
+/// Do NOT dereference `0x5e40_0000` directly on SM6125 silicon unless firmware explicitly maps
+/// and grants read access; otherwise an unmapped/XPU-protected read can trigger an SError.
+pub const QSEECOM_REGION_NO_MAP: bool = true;
 
 /// Maximum length in bytes of a trusted application image name.
 pub const QSEECOM_MAX_IMG_NAME_LEN: usize = 32;
@@ -273,4 +278,246 @@ impl QseecomMemPool {
     pub fn reset(&mut self) {
         self.cursor = 0;
     }
+}
+
+/// Strictly read-only descriptor and optional header inspection report for `qseecom_region`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QseecomProbeReport {
+    /// Region base physical address.
+    pub base: u64,
+    /// Region size in bytes.
+    pub size: u64,
+    /// Whether `base` and `size` are non-zero, 4 KiB-aligned, and overflow-free.
+    pub aligned_4k: bool,
+    /// Whether `base` and `size` are 1 MiB-aligned.
+    pub aligned_1m: bool,
+    /// Whether SM6125 DTB #8 marks `qseecom_region@5e400000` as `no-map`.
+    pub dtb_no_map: bool,
+    /// Whether `header_bytes` were read from memory.
+    pub mem_inspected: bool,
+    /// First 16 bytes of the region when `mem_inspected` is true, else zeros.
+    pub header_bytes: [u8; 16],
+    /// Whether all inspected header bytes were zero (valid only when `mem_inspected` is true).
+    pub header_all_zero: bool,
+}
+
+/// Safe metadata-only probe for `qseecom_region`.
+///
+/// Never reads memory at `base`, avoiding SError on `no-map` / TZ-protected SM6125 RAM
+/// (`qseecom_region@5e400000` has `no-map` in stock DTB #8).
+pub fn probe_qseecom_region(base: u64, size: u64) -> QseecomProbeReport {
+    let valid_range = base != 0 && size != 0 && base.checked_add(size).is_some();
+    let aligned_4k = valid_range && (base & 0xfff) == 0 && (size & 0xfff) == 0;
+    let aligned_1m = valid_range && (base & 0xf_ffff) == 0 && (size & 0xf_ffff) == 0;
+    QseecomProbeReport {
+        base,
+        size,
+        aligned_4k,
+        aligned_1m,
+        dtb_no_map: QSEECOM_REGION_NO_MAP,
+        mem_inspected: false,
+        header_bytes: [0; 16],
+        header_all_zero: true,
+    }
+}
+
+/// Read-only probe for `qseecom_region` that optionally reads the first 16 header bytes.
+///
+/// # Safety
+///
+/// If `inspect_mem` is `true`, the caller must guarantee that `[base, base + 16)` is mapped,
+/// readable, and NOT XPU/TZ-protected (on SM6125 `qseecom_region@5e400000` carries `no-map`
+/// in DTB #8, so callers must pass `inspect_mem = false` on bare metal unless verified safe).
+pub unsafe fn probe_qseecom_region_inspect(
+    base: u64,
+    size: u64,
+    inspect_mem: bool,
+) -> QseecomProbeReport {
+    let mut report = probe_qseecom_region(base, size);
+    if inspect_mem && size >= 16 && base != 0 {
+        let mut hdr = [0u8; 16];
+        let mut all_zero = true;
+        let ptr = base as *const u8;
+        for (i, slot) in hdr.iter_mut().enumerate() {
+            // SAFETY: Propagated by caller when `inspect_mem` is true.
+            let b = unsafe { core::ptr::read_volatile(ptr.add(i)) };
+            *slot = b;
+            if b != 0 {
+                all_zero = false;
+            }
+        }
+        report.mem_inspected = true;
+        report.header_bytes = hdr;
+        report.header_all_zero = all_zero;
+    }
+    report
+}
+
+/// Self-test for QSEECOM region probe/pool and SCM read-only PAS probing over a mock `SmcFn`.
+pub fn selftest_qseecom_scm() -> bool {
+    use core::cell::Cell;
+
+    use crate::scm::{
+        probe_scm_readonly, scm_args, scm_call_id, scm_fn_id, ScmArgType, ScmClient, SmcCall,
+        SmcFn, SmcResult, OWNER_SIP, SCM_INFO_IS_CALL_AVAIL, SCM_PIL_PAS_AUTH_AND_RESET,
+        SCM_PIL_PAS_INIT_IMAGE, SCM_PIL_PAS_IS_SUPPORTED, SCM_PIL_PAS_MEM_SETUP,
+        SCM_PIL_PAS_SHUTDOWN, SCM_SVC_INFO, SCM_SVC_PIL, SM6125_PAS_ID_A610_ZAP,
+        SM6125_PAS_ID_ADSP, SM6125_PAS_ID_CDSP, SM6125_PAS_ID_IPA_FWS, SM6125_PAS_ID_MODEM,
+        SM6125_PAS_ID_VENUS,
+    };
+
+    // Verify SMCCC vs raw SCM call ID encoding.
+    if scm_call_id(OWNER_SIP, SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL) != 0x0200_0601
+        || scm_fn_id(OWNER_SIP, SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL, true) != 0xC200_0601
+        || scm_call_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_IS_SUPPORTED) != 0x0200_0207
+        || scm_fn_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_IS_SUPPORTED, true) != 0xC200_0207
+    {
+        return false;
+    }
+    if scm_args(&[ScmArgType::Val]) != 0x01
+        || scm_args(&[ScmArgType::Val, ScmArgType::Rw]) != 0x82
+    {
+        return false;
+    }
+
+    // Mock SmcFn enforcing zero mutating PAS calls and checking unflagged args[0] call IDs.
+    struct MockScm {
+        mutating_called: Cell<bool>,
+        bad_arg_id: Cell<bool>,
+        pas_avail: bool,
+    }
+    impl SmcFn for MockScm {
+        fn invoke(&self, call: SmcCall) -> SmcResult {
+            let fn_info = scm_fn_id(OWNER_SIP, SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL, true);
+            let fn_pas_sup = scm_fn_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_IS_SUPPORTED, true);
+            if call.fn_id == fn_info {
+                if (call.args[0] & 0xC000_0000) != 0 {
+                    self.bad_arg_id.set(true);
+                }
+                let avail = match call.args[0] as u32 {
+                    x if x == scm_call_id(OWNER_SIP, SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL) => 1,
+                    x if x == scm_call_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_IS_SUPPORTED) => {
+                        u64::from(self.pas_avail)
+                    }
+                    x if x == scm_call_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_INIT_IMAGE) => 1,
+                    x if x == scm_call_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_MEM_SETUP) => 1,
+                    x if x == scm_call_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_AUTH_AND_RESET) => 1,
+                    x if x == scm_call_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_SHUTDOWN) => 1,
+                    _ => 0,
+                };
+                SmcResult {
+                    a0: 0,
+                    a1: avail,
+                    ..SmcResult::default()
+                }
+            } else if call.fn_id == fn_pas_sup {
+                let sup = matches!(
+                    call.args[0] as u32,
+                    SM6125_PAS_ID_ADSP | SM6125_PAS_ID_A610_ZAP | SM6125_PAS_ID_CDSP
+                );
+                SmcResult {
+                    a0: 0,
+                    a1: u64::from(sup),
+                    ..SmcResult::default()
+                }
+            } else {
+                self.mutating_called.set(true);
+                SmcResult {
+                    a0: (-1i64) as u64,
+                    ..SmcResult::default()
+                }
+            }
+        }
+    }
+
+    struct RefSmc<'a>(&'a MockScm);
+    impl SmcFn for RefSmc<'_> {
+        fn invoke(&self, call: SmcCall) -> SmcResult {
+            self.0.invoke(call)
+        }
+    }
+
+    let mock_ok = MockScm {
+        mutating_called: Cell::new(false),
+        bad_arg_id: Cell::new(false),
+        pas_avail: true,
+    };
+    let rep = probe_scm_readonly(&ScmClient::new(RefSmc(&mock_ok)));
+    let expected_mask = (1u32 << SM6125_PAS_ID_ADSP)
+        | (1u32 << SM6125_PAS_ID_A610_ZAP)
+        | (1u32 << SM6125_PAS_ID_CDSP);
+    if mock_ok.mutating_called.get()
+        || mock_ok.bad_arg_id.get()
+        || !rep.info_avail_ok
+        || !rep.pas_supported_call_avail
+        || !rep.pas_init_avail
+        || !rep.pas_mem_setup_avail
+        || !rep.pas_auth_reset_avail
+        || !rep.pas_shutdown_avail
+        || rep.pas_probed_count != 6
+        || rep.pas_supported_count != 3
+        || rep.pas_supported_mask != expected_mask
+        || rep.errors != 0
+    {
+        return false;
+    }
+
+    // Verify per-ID queries are skipped when `PAS_IS_SUPPORTED` is unavailable.
+    let mock_no_pas = MockScm {
+        mutating_called: Cell::new(false),
+        bad_arg_id: Cell::new(false),
+        pas_avail: false,
+    };
+    let rep_no_pas = probe_scm_readonly(&ScmClient::new(RefSmc(&mock_no_pas)));
+    if mock_no_pas.mutating_called.get()
+        || mock_no_pas.bad_arg_id.get()
+        || rep_no_pas.pas_supported_call_avail
+        || rep_no_pas.pas_probed_count != 0
+        || rep_no_pas.pas_supported_count != 0
+    {
+        return false;
+    }
+
+    // Verify metadata-only QSEECOM region probe never touches memory and reports `no-map`.
+    let qrep = probe_qseecom_region(QSEECOM_REGION_BASE, QSEECOM_REGION_DEFAULT_SIZE);
+    if !qrep.aligned_4k || !qrep.aligned_1m || !qrep.dtb_no_map || qrep.mem_inspected {
+        return false;
+    }
+
+    // Verify optional inspect on a stack-local buffer.
+    let sample: [u8; 16] = [
+        0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    // SAFETY: `sample` is a live, readable 16-byte stack array.
+    let qinsp = unsafe { probe_qseecom_region_inspect(sample.as_ptr() as u64, 16, true) };
+    if !qinsp.mem_inspected || qinsp.header_all_zero || qinsp.header_bytes != sample {
+        return false;
+    }
+
+    // Verify QseecomMemPool allocation, alignment, overflow guard, and reset.
+    let mut pool = QseecomMemPool::sm6125_default();
+    let p0 = match pool.alloc(0x100, 0x1000) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let p1 = match pool.alloc(0x200, 0x1000) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if p0 != QSEECOM_REGION_BASE || p1 != QSEECOM_REGION_BASE + 0x1000 {
+        return false;
+    }
+    if pool.alloc(16, 3) != Err(QseecomError::InvalidAlignment) {
+        return false;
+    }
+    if pool.alloc(u64::MAX, 16) != Err(QseecomError::OutOfMemory) {
+        return false;
+    }
+    pool.reset();
+    if pool.used() != 0 {
+        return false;
+    }
+
+    let _ = (SM6125_PAS_ID_MODEM, SM6125_PAS_ID_VENUS, SM6125_PAS_ID_IPA_FWS);
+    true
 }

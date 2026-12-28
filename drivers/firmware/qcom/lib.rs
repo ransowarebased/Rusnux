@@ -18,10 +18,16 @@ pub use qce::{
     QCEDEV_DRIVER_TAG, QCEDEV_IOC_MAGIC,
 };
 pub use qseecom::{
-    QseecomError, QseecomLoadImgReq, QseecomMemPool, QseecomRegisterListenerReq, QseecomSendCmdReq,
-    QSEECOM_REGION_BASE,
+    probe_qseecom_region, probe_qseecom_region_inspect, selftest_qseecom_scm, QseecomError,
+    QseecomLoadImgReq, QseecomMemPool, QseecomProbeReport, QseecomRegisterListenerReq,
+    QseecomSendCmdReq, QSEECOM_REGION_BASE, QSEECOM_REGION_DEFAULT_SIZE, QSEECOM_REGION_NO_MAP,
 };
-pub use scm::{scm_args, scm_fn_id, ScmArgType, ScmClient, ScmError, SmcCall, SmcFn, SmcResult};
+pub use scm::{
+    probe_scm_readonly, scm_args, scm_call_id, scm_fn_id, ScmArgType, ScmClient, ScmError,
+    ScmProbeReport, SmcCall, SmcFn, SmcResult, SM6125_PAS_IDS, SM6125_PAS_ID_A610_ZAP,
+    SM6125_PAS_ID_ADSP, SM6125_PAS_ID_CDSP, SM6125_PAS_ID_IPA_FWS, SM6125_PAS_ID_MODEM,
+    SM6125_PAS_ID_VENUS,
+};
 pub use smcinvoke::{
     SmcInvokeAcceptReq, SmcInvokeArg, SmcInvokeObjTable, SmcInvokeObjectType, SmcInvokeReq,
     SmcInvokeServerReq, SMCINVOKE_IOC_MAGIC, SMCINVOKE_IOCTL_ACCEPT_REQ,
