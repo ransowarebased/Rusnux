@@ -1,6 +1,6 @@
 //! Build the initial task, including its credentials and standard descriptors.
 
-use crate::ashmem_file::AshmemRuntimeTable;
+use rusnux_ipc::ashmem::AshmemRuntimeTable;
 use crate::file::{FdEntry, FdKind};
 use crate::futex::FutexQueue;
 use crate::itimer::ItimerVal;
@@ -116,7 +116,7 @@ impl KernelSyscallRuntime {
             fds,
             pipes: PipeTable::new(),
             memfds: MemfdTable::new(),
-            ashmem: AshmemRuntimeTable::new(),
+            ashmem: AshmemRuntimeTable::new(MAX_ASHMEM),
             binders: [None, None, None],
             binders_open: [0; 3],
             ro_fs: None,

@@ -481,7 +481,11 @@ fn test_devfs_binderfs_separation() -> SelfTestResult {
         "/dev/ashmem",
     ] {
         match ipc_vfs.stat(node) {
-            Ok(st) if st.kind == NodeKind::CharDevice => {}
+            Ok(st) if st.kind == NodeKind::CharDevice => {
+                if node == "/dev/ashmem" && st.rdev != 0x0a04 {
+                    return SelfTestResult::fail("binderfs", "/dev/ashmem rdev mismatch");
+                }
+            }
             _ => return SelfTestResult::fail("binderfs", "missing binderfs/ashmem char node"),
         }
     }

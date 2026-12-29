@@ -1,4 +1,6 @@
+use super::ashmem_to_errno;
 use super::file::{FdEntry, FdKind};
+use super::mmap::{copy_from_phys_page, copy_to_phys_page, zero_phys_page};
 use super::namespace::vfs_to_errno;
 use super::selinuxfs::selinux_to_errno;
 use super::{
@@ -6,6 +8,7 @@ use super::{
     SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use crate::console;
+use crate::mm::pmm::pmm_alloc_frame_reclaim;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use rusnux_arch_aarch64::usermode;
@@ -188,12 +191,16 @@ pub(super) fn sys_write(
                 if off >= cap {
                     return Err(Errno::ENOSPC);
                 }
-                let n = chunk.len().min(cap - off);
-                let end = off + n;
-                if end > entry.backing.len() {
-                    entry.backing.resize(end, 0);
-                }
-                entry.backing[off..end].copy_from_slice(&chunk[..n]);
+                let max_n = chunk.len().min(cap - off);
+                let n = entry
+                    .write_at(
+                        off,
+                        &chunk[..max_n],
+                        pmm_alloc_frame_reclaim,
+                        zero_phys_page,
+                        copy_to_phys_page,
+                    )
+                    .map_err(ashmem_to_errno)?;
                 if let Some(Some(FdEntry {
                     kind: FdKind::Ashmem { offset: o, .. },
                     ..
@@ -438,19 +445,9 @@ pub(super) fn sys_read(
                     _ => return Err(Errno::EBADF),
                 };
                 let entry = rt.ashmem.get(*id).ok_or(Errno::EBADF)?;
-                let region_size = entry.region.size();
-                if off >= region_size {
-                    return Ok(0);
-                }
-                let n = chunk.len().min(region_size - off);
-                let avail_backing = entry.backing.len().saturating_sub(off).min(n);
-                if avail_backing > 0 {
-                    chunk[..avail_backing]
-                        .copy_from_slice(&entry.backing[off..off + avail_backing]);
-                }
-                if avail_backing < n {
-                    chunk[avail_backing..n].fill(0);
-                }
+                let n = entry
+                    .read_at(off, chunk, copy_from_phys_page)
+                    .map_err(ashmem_to_errno)?;
                 if let Some(Some(FdEntry {
                     kind: FdKind::Ashmem { offset: o, .. },
                     ..

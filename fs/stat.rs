@@ -149,12 +149,6 @@ pub(super) fn sys_newfstatat(
         uaccess::write_user_val(statbuf, st)?;
         return Ok(0);
     }
-    if path == "/dev/ashmem" {
-        st.st_ino = 6000;
-        st.st_mode = 0o020_666;
-        uaccess::write_user_val(statbuf, st)?;
-        return Ok(0);
-    }
     if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
         let size = rt.selinux_node_size(node).ok_or(Errno::ENOENT)?;
         st.st_ino = 7000;
@@ -196,6 +190,13 @@ pub(super) fn sys_newfstatat(
             uaccess::write_user_val(statbuf, st)?;
             return Ok(0);
         }
+    }
+    if path == "/dev/ashmem" {
+        st.st_ino = 6000;
+        st.st_mode = 0o020_666;
+        st.st_rdev = crate::vfs::ASHMEM_CHAR_RDEV;
+        uaccess::write_user_val(statbuf, st)?;
+        return Ok(0);
     }
     if let Some(ref mut backend) = rt.ro_fs {
         if let Some(size) = backend.stat_size(&path) {
@@ -276,6 +277,7 @@ pub(super) fn sys_fstat(
         FdKind::Ashmem { id, .. } => {
             st.st_ino = 6000 + *id as u64;
             st.st_mode = 0o020_666; // S_IFCHR | 0666
+            st.st_rdev = crate::vfs::ASHMEM_CHAR_RDEV;
             st.st_size = rt.ashmem.get(*id).ok_or(Errno::EBADF)?.region.size() as i64;
         }
         FdKind::SelinuxNode { name, .. } => {
@@ -445,6 +447,7 @@ impl KernelSyscallRuntime {
             FdKind::Ashmem { id, .. } => {
                 st.st_ino = 6000 + *id as u64;
                 st.st_mode = 0o020_666;
+                st.st_rdev = crate::vfs::ASHMEM_CHAR_RDEV;
                 st.st_size = self.ashmem.get(*id).ok_or(Errno::EBADF)?.region.size() as i64;
             }
             FdKind::SelinuxNode { name, .. } => {
@@ -511,11 +514,6 @@ impl KernelSyscallRuntime {
             st.st_mode = 0o020_666;
             return Ok(st);
         }
-        if path == "/dev/ashmem" {
-            st.st_ino = 6000;
-            st.st_mode = 0o020_666;
-            return Ok(st);
-        }
         if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
             let size = self.selinux_node_size(node).ok_or(Errno::ENOENT)?;
             st.st_ino = 7000;
@@ -555,6 +553,12 @@ impl KernelSyscallRuntime {
                 st.st_ctime_nsec = vst.ctime_nsec as i64;
                 return Ok(st);
             }
+        }
+        if path == "/dev/ashmem" {
+            st.st_ino = 6000;
+            st.st_mode = 0o020_666;
+            st.st_rdev = crate::vfs::ASHMEM_CHAR_RDEV;
+            return Ok(st);
         }
         if let Some(ref mut backend) = self.ro_fs {
             if let Some(size) = backend.stat_size(&path) {

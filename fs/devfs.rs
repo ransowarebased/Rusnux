@@ -14,6 +14,58 @@ use crate::log_info;
 
 const TMPFS_MAGIC: i64 = 0x0102_1994;
 
+/// Character device number for `/dev/ashmem` (misc major 10, minor 4).
+pub const ASHMEM_CHAR_RDEV: u64 = 0x0a04;
+
+/// `/dev/ashmem` character device registration implementing [`FileOps`].
+///
+/// Advertises `/dev/ashmem` metadata (`S_IFCHR | 0666`, `rdev = 0x0a04`).
+/// Per-open `AshmemRegion` instances are bound to individual file descriptors
+/// in the process runtime rather than sharing a single global VFS offset, so
+/// stateless VFS `read`/`write`/`ioctl` calls return [`VfsError::NotSupported`].
+pub struct AshmemDevOps {
+    ino: u64,
+}
+
+impl AshmemDevOps {
+    /// Creates a new `/dev/ashmem` device node descriptor with inode `ino`.
+    pub const fn new(ino: u64) -> Self {
+        Self { ino }
+    }
+}
+
+impl FileOps for AshmemDevOps {
+    fn open(&self, _flags: super::OpenFlags) -> Result<(), VfsError> {
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), VfsError> {
+        Ok(())
+    }
+
+    fn read(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, VfsError> {
+        Err(VfsError::NotSupported)
+    }
+
+    fn write(&self, _offset: u64, _buf: &[u8]) -> Result<usize, VfsError> {
+        Err(VfsError::NotSupported)
+    }
+
+    fn ioctl(&self, _cmd: u32, _arg: usize) -> Result<isize, VfsError> {
+        Err(VfsError::NotSupported)
+    }
+
+    fn stat(&self) -> Result<Stat, VfsError> {
+        Ok(Stat::new(
+            self.ino,
+            NodeKind::CharDevice,
+            0o666,
+            ASHMEM_CHAR_RDEV,
+            0,
+        ))
+    }
+}
+
 /// Default no-op device node placeholder used until a real driver binds.
 pub struct StubDeviceOps {
     stat: Stat,
@@ -365,7 +417,8 @@ impl DevFs {
         self.register_device("binderfs/binder", NodeKind::CharDevice, 0o666, 0x0a01);
         self.register_device("binderfs/hwbinder", NodeKind::CharDevice, 0o666, 0x0a02);
         self.register_device("binderfs/vndbinder", NodeKind::CharDevice, 0o666, 0x0a03);
-        self.register_device("ashmem", NodeKind::CharDevice, 0o666, 0x0a04);
+        let ino = self.alloc_ino();
+        self.register_with_ops("ashmem", Box::new(AshmemDevOps::new(ino)));
     }
 
     /// Returns the number of registered device nodes.

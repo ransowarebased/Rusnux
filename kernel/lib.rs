@@ -58,9 +58,7 @@ use kfifo::ByteRing;
 mod uaccess;
 #[path = "../block/ioprio.rs"]
 mod ioprio;
-#[path = "../drivers/android/ashmem_file.rs"]
-mod ashmem_file;
-#[path = "../drivers/android/binder_file.rs"]
+#[path = "../drivers/android/binder/file.rs"]
 mod binder_file;
 #[path = "../drivers/tty/tty_io.rs"]
 mod tty_io;

@@ -1,3 +1,4 @@
+use super::ashmem_to_errno;
 use super::binder_file::binder_to_errno;
 use super::file::{FdEntry, FdKind};
 use super::namespace::vfs_to_errno;
@@ -84,11 +85,11 @@ pub(super) fn sys_openat(
     }
 
     if path == "/dev/ashmem" {
-        let id = rt.ashmem.create()?;
+        let id = rt.ashmem.create().map_err(ashmem_to_errno)?;
         match rt.alloc_fd_from(0, FdKind::Ashmem { id, offset: 0 }, fd_flags, status_flags) {
             Ok(fd) => return Ok(fd as usize),
             Err(e) => {
-                rt.ashmem.close(id);
+                let _ = rt.ashmem.close_with(id, crate::mm::pmm::pmm_free_frame);
                 return Err(e);
             }
         }
@@ -200,7 +201,7 @@ pub(super) fn sys_faccessat(
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
-    if KernelSyscallRuntime::parse_binder_domain(&path).is_some() || path == "/dev/ashmem" {
+    if KernelSyscallRuntime::parse_binder_domain(&path).is_some() {
         return Ok(0);
     }
     if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
@@ -214,6 +215,9 @@ pub(super) fn sys_faccessat(
         if vfs.stat(&path).is_ok() {
             return Ok(0);
         }
+    }
+    if path == "/dev/ashmem" {
+        return Ok(0);
     }
     if let Some(ref mut backend) = rt.ro_fs {
         if backend.stat_size(&path).is_some() {

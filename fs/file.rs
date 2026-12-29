@@ -125,6 +125,38 @@ impl KernelSyscallRuntime {
         self.alloc_fd_from(0, kind, 0, 0)
     }
 
+    /// Validates `src_fd`, clones its [`FdKind`], and increments its underlying reference count
+    /// for transfer over Binder or `AF_UNIX` `SCM_RIGHTS`.
+    pub(super) fn dup_fd_kind(&mut self, src_fd: i32) -> Result<FdKind, Errno> {
+        if src_fd < 0 {
+            return Err(Errno::EBADF);
+        }
+        let kind = match self.fds.get(src_fd as usize).and_then(Option::as_ref) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        Ok(self.clone_fd_ref(&kind))
+    }
+
+    /// Installs a previously duplicated [`FdKind`] into the lowest free FD slot.
+    ///
+    /// Drops the transferred reference cleanly if the FD table is full (`EMFILE`).
+    pub(super) fn install_transferred_fd(
+        &mut self,
+        kind: FdKind,
+        cloexec: bool,
+    ) -> Result<i32, Errno> {
+        let fd_flags = if cloexec { FD_CLOEXEC } else { 0 };
+        for i in 0..self.fds.len() {
+            if self.fds[i].is_none() {
+                self.fds[i] = Some(FdEntry::new(kind, fd_flags, 0));
+                return Ok(i as i32);
+            }
+        }
+        self.drop_fd_kind(kind);
+        Err(Errno::EMFILE)
+    }
+
     pub(super) fn alloc_fd_from(
         &mut self,
         min_fd: usize,
@@ -197,26 +229,34 @@ impl KernelSyscallRuntime {
     }
 
     pub(super) fn drop_fd_kind(&mut self, kind: FdKind) {
-        match kind {
-            FdKind::PipeRead { id } => self.pipes.close_reader(id),
-            FdKind::PipeWrite { id } => self.pipes.close_writer(id),
-            FdKind::Memfd { id, .. } => self.memfds.close(id),
-            FdKind::UnixSock { id } => self.unix_socks.close(id),
-            FdKind::NetlinkSock { id } => self.netlink_socks.close(id),
-            FdKind::InetSock { id } => self.inet_socks.close(id),
-            FdKind::Ashmem { id, .. } => self.ashmem.close(id),
-            FdKind::EventFd { id } => self.posix.close_eventfd(id),
-            FdKind::Binder { domain, .. } => {
-                let idx = Self::binder_index(domain);
-                self.binders_open[idx] = self.binders_open[idx].saturating_sub(1);
-                if self.binders_open[idx] == 0 {
-                    let pid = self.pid as i32;
-                    if let Some(ref mut ctx) = self.binders[idx] {
-                        let _ = ctx.unregister_process(pid);
+        let mut pending = alloc::vec![kind];
+        while let Some(cur) = pending.pop() {
+            match cur {
+                FdKind::PipeRead { id } => self.pipes.close_reader(id),
+                FdKind::PipeWrite { id } => self.pipes.close_writer(id),
+                FdKind::Memfd { id, .. } => self.memfds.close(id),
+                FdKind::UnixSock { id } => {
+                    let drained = self.unix_socks.close_take_fds(id);
+                    pending.extend(drained);
+                }
+                FdKind::NetlinkSock { id } => self.netlink_socks.close(id),
+                FdKind::InetSock { id } => self.inet_socks.close(id),
+                FdKind::Ashmem { id, .. } => {
+                    let _ = self.ashmem.close_with(id, crate::mm::pmm::pmm_free_frame);
+                }
+                FdKind::EventFd { id } => self.posix.close_eventfd(id),
+                FdKind::Binder { domain, .. } => {
+                    let idx = Self::binder_index(domain);
+                    self.binders_open[idx] = self.binders_open[idx].saturating_sub(1);
+                    if self.binders_open[idx] == 0 {
+                        let pid = self.pid as i32;
+                        if let Some(ref mut ctx) = self.binders[idx] {
+                            let _ = ctx.unregister_process(pid);
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 }

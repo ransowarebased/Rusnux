@@ -13,7 +13,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-pub use devfs::DevFs;
+pub use devfs::{AshmemDevOps, DevFs, ASHMEM_CHAR_RDEV};
 pub use procfs::ProcFs;
 pub use sysfs::SysFs;
 pub use tmpfs::TmpFs;

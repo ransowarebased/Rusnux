@@ -345,11 +345,18 @@ pub fn selftest_runtime_phase2() -> bool {
     let _ = rt.sys_close(hwfd);
     let _ = rt.sys_close(bfd);
 
-    // 2. /dev/ashmem ioctls + R/W
+    // 2. /dev/ashmem ioctls + R/W + MAP_SHARED + prot_mask + shrinker + SCM_RIGHTS
     let apath = b"/dev/ashmem\0";
     let afd = match rt.sys_openat(AT_FDCWD, apath.as_ptr() as usize, 0, 0) {
         Ok(fd) => fd as i32,
         Err(_) => return false,
+    };
+    let ashmem_id = match rt.fds.get(afd as usize).and_then(Option::as_ref) {
+        Some(entry) => match entry.kind {
+            super::file::FdKind::Ashmem { id, .. } => id,
+            _ => return false,
+        },
+        None => return false,
     };
     let mut aname = [0u8; ASHMEM_NAME_LEN];
     let src_name = b"rusnux-phase2\0";
@@ -370,6 +377,8 @@ pub fn selftest_runtime_phase2() -> bool {
     }
     if rt.sys_ioctl(afd, ASHMEM_SET_PROT_MASK, 3) != Ok(0)
         || rt.sys_ioctl(afd, ASHMEM_GET_PROT_MASK, 0) != Ok(3)
+        // Widening prot_mask (3 -> 7) must be rejected.
+        || rt.sys_ioctl(afd, ASHMEM_SET_PROT_MASK, 7) != Err(Errno::EINVAL)
     {
         return false;
     }
@@ -403,7 +412,286 @@ pub fn selftest_runtime_phase2() -> bool {
     {
         return false;
     }
-    let _ = rt.sys_close(afd);
+
+    // 2a. Real MAP_SHARED mmap (shared PA between two mappings, write visible via PA,
+    //     SET_NAME/SET_SIZE rejected post-mmap, mprotect cannot widen past prot_mask,
+    //     munmap decrements map_count).
+    {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use rusnux_arch_aarch64::mmu::PageFlags;
+
+        static LAST_MAP_PA: AtomicUsize = AtomicUsize::new(0);
+        fn record_map_pa(_va: usize, pa: usize, _flags: PageFlags) -> Result<(), ()> {
+            LAST_MAP_PA.store(pa, Ordering::Release);
+            Ok(())
+        }
+
+        LAST_MAP_PA.store(0, Ordering::Release);
+        rt.set_map_page_cb(record_map_pa);
+
+        // Requesting EXEC when prot_mask is R|W (3) must fail EACCES.
+        if rt.sys_mmap(
+            0,
+            PAGE_SIZE,
+            MmapProt::READ | MmapProt::WRITE | MmapProt::EXEC,
+            MmapFlags::SHARED,
+            afd,
+            0,
+        ) != Err(Errno::EACCES)
+        {
+            return false;
+        }
+        let va1 = match rt.sys_mmap(
+            0,
+            PAGE_SIZE,
+            MmapProt::READ | MmapProt::WRITE,
+            MmapFlags::SHARED,
+            afd,
+            0,
+        ) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let pa1 = LAST_MAP_PA.load(Ordering::Acquire);
+        if pa1 == 0 || rt.ashmem.get(ashmem_id).map(|e| e.map_count()) != Some(1) {
+            return false;
+        }
+
+        // SET_NAME and SET_SIZE must fail after the region has been mapped.
+        if rt.sys_ioctl(afd, ASHMEM_SET_NAME, aname.as_ptr() as usize) != Err(Errno::EINVAL)
+            || rt.sys_ioctl(afd, ASHMEM_SET_SIZE, 4096) != Err(Errno::EINVAL)
+        {
+            return false;
+        }
+
+        let va2 = match rt.sys_mmap(
+            0,
+            PAGE_SIZE,
+            MmapProt::READ | MmapProt::WRITE,
+            MmapFlags::SHARED,
+            afd,
+            0,
+        ) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let pa2 = LAST_MAP_PA.load(Ordering::Acquire);
+        if va2 == va1
+            || pa2 != pa1
+            || rt.ashmem.get(ashmem_id).map(|e| e.map_count()) != Some(2)
+        {
+            return false;
+        }
+
+        // Bytes written via sys_write must be visible directly in the shared PA.
+        let mut snap = [0u8; 9];
+        super::mmap::copy_from_phys_page(pa1 as u64, 0, &mut snap);
+        if &snap != apayload {
+            return false;
+        }
+
+        // mprotect downgrade succeeds, re-widening past prot_mask (R|W) fails EACCES.
+        if rt.sys_mprotect(va1, PAGE_SIZE, MmapProt::READ) != Ok(0)
+            || rt.sys_mprotect(
+                va1,
+                PAGE_SIZE,
+                MmapProt::READ | MmapProt::WRITE | MmapProt::EXEC,
+            ) != Err(Errno::EACCES)
+        {
+            return false;
+        }
+
+        if rt.sys_munmap(va1, PAGE_SIZE) != Ok(0)
+            || rt.ashmem.get(ashmem_id).map(|e| e.map_count()) != Some(1)
+            || rt.sys_munmap(va2, PAGE_SIZE) != Ok(0)
+            || rt.ashmem.get(ashmem_id).map(|e| e.map_count()) != Some(0)
+        {
+            return false;
+        }
+
+        // Region narrowed to PROT_READ before mmap must reject RW mmap and RW mprotect.
+        let afd_ro = match rt.sys_openat(AT_FDCWD, apath.as_ptr() as usize, 0, 0) {
+            Ok(fd) => fd as i32,
+            Err(_) => return false,
+        };
+        if rt.sys_ioctl(afd_ro, ASHMEM_SET_SIZE, PAGE_SIZE) != Ok(0)
+            || rt.sys_ioctl(afd_ro, ASHMEM_SET_PROT_MASK, MmapProt::READ as usize) != Ok(0)
+            || rt.sys_mmap(
+                0,
+                PAGE_SIZE,
+                MmapProt::READ | MmapProt::WRITE,
+                MmapFlags::SHARED,
+                afd_ro,
+                0,
+            ) != Err(Errno::EACCES)
+        {
+            return false;
+        }
+        let va_ro = match rt.sys_mmap(0, PAGE_SIZE, MmapProt::READ, MmapFlags::SHARED, afd_ro, 0) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        if rt.sys_mprotect(va_ro, PAGE_SIZE, MmapProt::READ | MmapProt::WRITE)
+            != Err(Errno::EACCES)
+            || rt.sys_munmap(va_ro, PAGE_SIZE) != Ok(0)
+        {
+            return false;
+        }
+        let _ = rt.sys_close(afd_ro);
+    }
+
+    // 2b. Unpin + shrinker purge frees pages, returns ASHMEM_WAS_PURGED, and reads back zeroed.
+    if rt.sys_ioctl(afd, ASHMEM_UNPIN, core::ptr::from_ref(&pin) as usize)
+        != Ok(ASHMEM_NOT_PURGED as usize)
+        || rt.ashmem.count_reclaimable_pages() < 1
+        || rt.ashmem.shrink_unpinned(1, crate::mm::pmm::pmm_free_frame) < 1
+        || rt.sys_ioctl(afd, ASHMEM_PIN, core::ptr::from_ref(&pin) as usize)
+            != Ok(rusnux_ipc::ashmem::ASHMEM_WAS_PURGED as usize)
+    {
+        return false;
+    }
+    if rt.sys_lseek(afd, 0, SEEK_SET) != Ok(0)
+        || rt.sys_read(afd, rbuf.as_mut_ptr() as usize, apayload.len()) != Ok(apayload.len())
+        || rbuf[..apayload.len()].iter().any(|&b| b != 0)
+    {
+        return false;
+    }
+
+    // 2c. AF_UNIX socketpair + sendmsg/recvmsg SCM_RIGHTS transferring the ashmem FD.
+    {
+        use super::af_unix::{
+            CmsgHdr, MSG_CMSG_CLOEXEC, MSG_CTRUNC, SCM_RIGHTS, SOL_SOCKET,
+        };
+
+        let scm_data = b"scm-ashmem";
+        if rt.sys_lseek(afd, 0, SEEK_SET) != Ok(0)
+            || rt.sys_write(afd, scm_data.as_ptr() as usize, scm_data.len()) != Ok(scm_data.len())
+        {
+            return false;
+        }
+        let mut sv = [-1i32; 2];
+        if rt
+            .sys_socketpair(
+                AF_UNIX,
+                SOCK_STREAM | SOCK_CLOEXEC,
+                0,
+                core::ptr::from_mut(&mut sv) as usize,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let tag = b"fd";
+        let send_iov = IoVec {
+            iov_base: tag.as_ptr() as usize,
+            iov_len: tag.len(),
+        };
+        let mut send_cmsg = [0u8; 24];
+        let shdr_cmsg = CmsgHdr {
+            cmsg_len: core::mem::size_of::<CmsgHdr>() + core::mem::size_of::<i32>(),
+            cmsg_level: SOL_SOCKET,
+            cmsg_type: SCM_RIGHTS,
+        };
+        send_cmsg[0..8].copy_from_slice(&shdr_cmsg.cmsg_len.to_ne_bytes());
+        send_cmsg[8..12].copy_from_slice(&shdr_cmsg.cmsg_level.to_ne_bytes());
+        send_cmsg[12..16].copy_from_slice(&shdr_cmsg.cmsg_type.to_ne_bytes());
+        send_cmsg[16..20].copy_from_slice(&afd.to_ne_bytes());
+
+        let mut send_msg = [0u8; 56];
+        send_msg[16..24].copy_from_slice(&(core::ptr::from_ref(&send_iov) as u64).to_ne_bytes());
+        send_msg[24..32].copy_from_slice(&1u64.to_ne_bytes());
+        send_msg[32..40].copy_from_slice(&(send_cmsg.as_ptr() as u64).to_ne_bytes());
+        send_msg[40..48].copy_from_slice(&(send_cmsg.len() as u64).to_ne_bytes());
+
+        if rt.sys_sendmsg(sv[0], send_msg.as_ptr() as usize, 0) != Ok(tag.len())
+            || rt.ashmem.get(ashmem_id).map(|e| e.refs()) != Some(2)
+        {
+            return false;
+        }
+
+        let mut recv_tag = [0u8; 2];
+        let recv_iov = IoVec {
+            iov_base: recv_tag.as_mut_ptr() as usize,
+            iov_len: recv_tag.len(),
+        };
+        let mut recv_cmsg = [0u8; 24];
+        let mut recv_msg = [0u8; 56];
+        recv_msg[16..24].copy_from_slice(&(core::ptr::from_ref(&recv_iov) as u64).to_ne_bytes());
+        recv_msg[24..32].copy_from_slice(&1u64.to_ne_bytes());
+        recv_msg[32..40].copy_from_slice(&(recv_cmsg.as_mut_ptr() as u64).to_ne_bytes());
+        recv_msg[40..48].copy_from_slice(&(recv_cmsg.len() as u64).to_ne_bytes());
+
+        if rt.sys_recvmsg(sv[1], recv_msg.as_mut_ptr() as usize, MSG_CMSG_CLOEXEC) != Ok(tag.len())
+            || &recv_tag != tag
+        {
+            return false;
+        }
+        let r_controllen = u64::from_ne_bytes(recv_msg[40..48].try_into().unwrap_or([0; 8]));
+        let r_cmsg_len = usize::from_ne_bytes(recv_cmsg[0..8].try_into().unwrap_or([0; 8]));
+        let r_cmsg_level = i32::from_ne_bytes(recv_cmsg[8..12].try_into().unwrap_or([0; 4]));
+        let r_cmsg_type = i32::from_ne_bytes(recv_cmsg[12..16].try_into().unwrap_or([0; 4]));
+        let recv_fd = i32::from_ne_bytes(recv_cmsg[16..20].try_into().unwrap_or([0; 4]));
+        if r_controllen < 20
+            || r_cmsg_len != 20
+            || r_cmsg_level != SOL_SOCKET
+            || r_cmsg_type != SCM_RIGHTS
+            || recv_fd < 3
+            || recv_fd == afd
+            || rt.sys_fcntl(recv_fd, F_GETFD, 0) != Ok(FD_CLOEXEC as usize)
+            || rt.ashmem.get(ashmem_id).map(|e| e.refs()) != Some(2)
+        {
+            return false;
+        }
+
+        // Receiver reads the exact same ashmem payload.
+        if rt.sys_lseek(recv_fd, 0, SEEK_SET) != Ok(0)
+            || rt.sys_read(recv_fd, rbuf.as_mut_ptr() as usize, scm_data.len())
+                != Ok(scm_data.len())
+            || &rbuf[..scm_data.len()] != scm_data
+        {
+            return false;
+        }
+
+        // Truncated control buffer sets MSG_CTRUNC and drops the unreceived FD ref cleanly.
+        if rt.sys_sendmsg(sv[0], send_msg.as_ptr() as usize, 0) != Ok(tag.len())
+            || rt.ashmem.get(ashmem_id).map(|e| e.refs()) != Some(3)
+        {
+            return false;
+        }
+        let mut trunc_msg = [0u8; 56];
+        trunc_msg[16..24].copy_from_slice(&(core::ptr::from_ref(&recv_iov) as u64).to_ne_bytes());
+        trunc_msg[24..32].copy_from_slice(&1u64.to_ne_bytes());
+        trunc_msg[32..40].copy_from_slice(&(recv_cmsg.as_mut_ptr() as u64).to_ne_bytes());
+        trunc_msg[40..48].copy_from_slice(&8u64.to_ne_bytes());
+        if rt.sys_recvmsg(sv[1], trunc_msg.as_mut_ptr() as usize, 0) != Ok(tag.len()) {
+            return false;
+        }
+        let trunc_clen = u64::from_ne_bytes(trunc_msg[40..48].try_into().unwrap_or([0; 8]));
+        let trunc_flags = i32::from_ne_bytes(trunc_msg[48..52].try_into().unwrap_or([0; 4]));
+        if trunc_clen != 0
+            || (trunc_flags & MSG_CTRUNC) == 0
+            || rt.ashmem.get(ashmem_id).map(|e| e.refs()) != Some(2)
+        {
+            return false;
+        }
+
+        // Closing original fd leaves receiver alive; closing receiver frees ashmem entry.
+        let _ = rt.sys_close(afd);
+        if rt.ashmem.get(ashmem_id).map(|e| e.refs()) != Some(1)
+            || rt.sys_lseek(recv_fd, 0, SEEK_SET) != Ok(0)
+            || rt.sys_read(recv_fd, rbuf.as_mut_ptr() as usize, scm_data.len())
+                != Ok(scm_data.len())
+            || &rbuf[..scm_data.len()] != scm_data
+        {
+            return false;
+        }
+        let _ = rt.sys_close(recv_fd);
+        if rt.ashmem.get(ashmem_id).is_some() {
+            return false;
+        }
+        let _ = rt.sys_close(sv[0]);
+        let _ = rt.sys_close(sv[1]);
+    }
 
     // 3. /sys/fs/selinux/{enforce,policyvers,status,load}
     let mut sbuf = [0u8; 32];

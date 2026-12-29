@@ -2,7 +2,7 @@
 //!
 //! These types are exported through the kernel runtime API.
 
-use crate::ashmem_file::AshmemRuntimeTable;
+use rusnux_ipc::ashmem::{AshmemError, AshmemRuntimeTable};
 use crate::eventfd::EventFdState;
 use crate::file::FdEntry;
 use crate::futex::FutexQueue;
@@ -221,6 +221,23 @@ pub struct KernelSyscallRuntime {
     pub(crate) next_child_pid: u64,
     pub(crate) execve_hook: Option<ExecveHookFn>,
     pub(crate) posix: Box<PosixState>,
+}
+
+/// Maps an [`AshmemError`] from `rusnux-ipc` to a Linux [`Errno`].
+pub(crate) fn ashmem_to_errno(err: AshmemError) -> Errno {
+    match err {
+        AshmemError::UnsupportedIoctl => Errno::ENOTTY,
+        AshmemError::TableFull => Errno::EMFILE,
+        AshmemError::RangeTableFull | AshmemError::NoMemory => Errno::ENOMEM,
+        AshmemError::NotFound => Errno::EBADF,
+        AshmemError::AlreadySized
+        | AshmemError::NotSized
+        | AshmemError::InvalidRange
+        | AshmemError::InvalidProtMask
+        | AshmemError::InvalidArg
+        | AshmemError::NameTooLong
+        | AshmemError::NoBacking => Errno::EINVAL,
+    }
 }
 
 /// Unique task/thread identifier.
