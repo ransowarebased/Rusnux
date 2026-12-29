@@ -49,12 +49,12 @@
 | Linux `errno` table (`EPERM`..`EHWPOISON`) | Negative `-errno` returns in `x0` (`-4095..=-1`), `from_code`, `name`, aliases | `Implemented` | `include/uapi/asm-generic/errno.rs` | `cargo check --target aarch64-unknown-none` |
 | AArch64 syscall numbers (`asm-generic`) | `0..=294`, `424..=440` (`io_setup`..`clone3`, `faccessat2`, `process_madvise`), `syscall_name()` | `Implemented` | `arch/arm64/include/uapi/asm/unistd.rs` | `cargo check --target aarch64-unknown-none` |
 | ABI-exact `#[repr(C)]` structs & ioctl codecs | `UtsName` (390B), `Timespec` (16B), `Timeval` (16B), `Stat` (128B arm64), `StatFs` (120B), `IoVec` (16B), `Sysinfo` (112B), `LinuxDirent64`, `Rlimit` (16B), `EpollEvent` (16B aligned), `KernelSigAction` (32B), `SigAltStack` (24B), `AuxvType`, `CloneFlags`, `MmapProt`, `MmapFlags`, `FutexOp`, `_IO`/`_IOR`/`_IOW`/`_IOWR` | `Implemented` | `include/uapi/linux/types.rs` | Compile-time `size_of` assertions on `aarch64-unknown-none` |
-| Syscall dispatcher & trace hooks | `SyscallHandler` trait, `dispatch_syscall(handler, nr, args)`, default `Rusnux` `uname`, enter/exit hooks | `Implemented` (dispatch layer) / `Scaffold` (kernel backends) | `kernel/compat/dispatch.rs`, `kernel/` | Unit/QEMU SVC dispatch test; bionic static binary smoke test |
+| Syscall dispatcher & trace hooks | `SyscallHandler` trait, `dispatch_syscall(handler, nr, args)`, default `Rusnux` `uname`, enter/exit hooks | `Implemented` (dispatch layer) / `Scaffold` (kernel backends) | `kernel/compat/dispatch.rs`, `kernel/compat/syscalls.rs`, `kernel/trace/trace_syscalls.rs` | Unit/QEMU SVC dispatch test; bionic static binary smoke test |
 | MIUI `/dev`, `/proc`, `/sys` contracts | Registry of 18 `/dev/*`, 11 `/proc/*`, and 7 `/sys/*` entries with stock owner/mode & ioctl magics | `Implemented` (contract registry) / `Scaffold` (VFS nodes) | `kernel/compat/miui_contracts.rs`, `fs/vfs.rs` | Cross-check vs `devices/redminote8/docs/kernel-and-mitigations.md` |
 | ELF64 loader & `linker64` auxv | `EM_AARCH64`, `PT_LOAD`, `PT_INTERP`, `PT_PHDR`, `PT_DYNAMIC`, `AT_PHDR`/`AT_BASE`/`AT_ENTRY`/`AT_RANDOM`/`AT_SYSINFO_EHDR` | `Scaffold` | `fs/binfmt_elf.rs` | QEMU `virt` load static & PIE ELF64 test binary |
 | Userspace `[vdso]` / `[vvar]` | Fast `clock_gettime`/`gettimeofday` mapped in ASLR region (verified active on stock) | `Needs RE / HardwareBringup` | `kernel/compat/`, `mm/` | Run stock Android 11 bionic `/system/bin/toybox` |
 | ASLR (`mmap_rnd_bits=18`) & KASLR | Stock uses `CONFIG_ARCH_MMAP_RND_BITS=18`, `CONFIG_RANDOMIZE_BASE=y`, `chosen/kaslr-seed` | `Needs RE / HardwareBringup` | `mm/mmap.rs`, `arch/arm64/` | Verify randomized `/proc/self/maps` across runs |
-| `futex`, `epoll`, signals, `clone`/`execve`, `prctl` | Core Android ART / bionic runtime primitives | `Scaffold` (ABI decoded) / `Needs RE / HardwareBringup` (runtime) | `kernel/compat/dispatch.rs`, `kernel/sched/core.rs` | Execute bionic test suite / Android `init` stage 1 |
+| `futex`, `epoll`, signals, `clone`/`execve`, `prctl` | Core Android ART / bionic runtime primitives | `Scaffold` (ABI decoded) / `Needs RE / HardwareBringup` (runtime) | `kernel/futex.rs`, `fs/eventpoll.rs`, `kernel/signal.rs`, `kernel/fork.rs`, `fs/exec.rs`, `kernel/sys.rs` | Execute bionic test suite / Android `init` stage 1 |
 | `bpf` (`BPF_SYSCALL`), `io_uring`, `perf_event_open` | Used by Android 11 `netd`/`statsd`/traffic accounting (`CONFIG_BPF_SYSCALL=y`, `BPF_JIT_ALWAYS_ON=y`) | `Needs RE / HardwareBringup` | `arch/arm64/include/uapi/asm/unistd.rs`, `kernel/` | Test Android 11 `netd` & `bpfloader` startup |
 
 ---
@@ -66,7 +66,7 @@
 | Binder / HwBinder / VndBinder (`binderfs`) | `/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder` symlinks → `/dev/binderfs/*`; protocol 8, magic `b'b'` | `Scaffold` | `drivers/android/binder.rs` | Host/QEMU `BINDER_VERSION` + transaction round-trip test |
 | `ashmem` (`/dev/ashmem`) | `crw-rw-rw- root:root`, magic `0x77` (`__ASHMEMIOC`), pin/unpin/purge | `Scaffold` | `drivers/android/ashmem.rs` | QEMU userspace mmap + pin/unpin test |
 | ION / `dma-buf` (`/dev/ion`) | `crw-rw-r-- system:system`, magic `b'I'`, system/CMA/QSEECOM secure heaps | `Scaffold` | `drivers/dma-buf/` | QEMU alloc/share test; on-device secure heap check |
-| `memfd_create` & Unix domain sockets | Used by Android 11 Framework, `logd`, `lmkd`, Zygote | `Needs RE / HardwareBringup` | `kernel/compat/`, `kernel/`, `drivers/net/` | Bionic socket/memfd test |
+| `memfd_create` & Unix domain sockets | Used by Android 11 Framework, `logd`, `lmkd`, Zygote | `Needs RE / HardwareBringup` | `mm/shmem.rs`, `net/socket.rs`, `net/unix/af_unix.rs` | Bionic socket/memfd test |
 
 ---
 
@@ -126,7 +126,7 @@
 
 | Component | Stock / Hardware Fact | Status | Source Crate / Path | Verification Method |
 |---|---|---|---|---|
-| Core sockets & `AF_NETLINK` | Required by `netd`, `ueventd`, `wpa_supplicant`, `init` | `Scaffold` | `drivers/net/`, `kernel/compat/` | Host/QEMU netlink message codec test |
+| Core sockets & `AF_NETLINK` | Required by `netd`, `ueventd`, `wpa_supplicant`, `init` | `Scaffold` | `net/socket.rs`, `net/netlink/` | Host/QEMU netlink message codec test |
 | IPA / GSI offload | `ips_fw_region@57500000`, `ipa_gsi_region@57510000`, `soc:ipa_smmu_{ap,uc,wlan}` | `Scaffold` | `drivers/net/` | `parse_dtb.py` + IDA 9.5 |
 | WLAN (`qca_cld3` / `wlan.ko`) | Out-of-tree `wlan` (`7335936` bytes), `wlan_msa_region@53300000`, `cfg80211`/`nl80211` | `Scaffold` / `Needs RE / HardwareBringup` | `drivers/net/` | IDA 9.5 RE of stock `wlan.ko` |
 | Bluetooth | Dedicated `bluetooth` partition, UART/slimbus HCI | `Needs RE / HardwareBringup` | *(not yet created)* | `parse_dtb.py` + vendor BT HAL |

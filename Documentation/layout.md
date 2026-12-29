@@ -10,15 +10,15 @@ platforms into the same image and selects one at boot.
 | --- | --- |
 | Boot sequence, root discovery and first process | [init/main.rs](../init/main.rs), [init/do_mounts.rs](../init/do_mounts.rs), [init/exec.rs](../init/exec.rs) |
 | Android partition labels, policy header and init paths | [kernel/compat/android_boot.rs](../kernel/compat/android_boot.rs) |
-| ELF reads and interpretation | [fs/exec.rs](../fs/exec.rs), [fs/binfmt_elf.rs](../fs/binfmt_elf.rs) |
+| Initial executable, ELF parsing and loading | [init/elf_files.rs](../init/elf_files.rs), [fs/binfmt_elf.rs](../fs/binfmt_elf.rs), [fs/elf_load.rs](../fs/elf_load.rs) |
 | ARM64 exception handling and EL0 supervision | [traps.rs](../arch/arm64/kernel/traps.rs), [watchdog.rs](../arch/arm64/kernel/watchdog.rs), [process.rs](../arch/arm64/kernel/process.rs) |
 | AArch64 CPU, exceptions, translation tables | [arch/arm64/kernel](../arch/arm64/kernel), [arch/arm64/mm](../arch/arm64/mm) |
 | Device Tree and ARM64 setup | [drivers/of/platform.rs](../drivers/of/platform.rs), [setup.rs](../arch/arm64/kernel/setup.rs), [board code](../arch/arm64/boards), [vmlinux.lds](../arch/arm64/kernel/vmlinux.lds) |
-| Early userspace | [initramfs.rs](../init/initramfs.rs), [userspace.rs](../init/userspace.rs), [user.rs](../arch/arm64/mm/user.rs), [fork.rs](../kernel/syscall/fork.rs) |
+| Early userspace | [initramfs.rs](../init/initramfs.rs), [userspace.rs](../init/userspace.rs), [user.rs](../arch/arm64/mm/user.rs), [fork.rs](../kernel/fork.rs) |
 | Tasks, credentials, kernel log | [kernel/sched/core.rs](../kernel/sched/core.rs), [kernel/cred.rs](../kernel/cred.rs), [kernel/printk](../kernel/printk) |
 | Page allocation, heap, process address spaces | [mm](../mm) |
 | Linux syscall numbers, layouts and dispatch | [unistd.rs](../arch/arm64/include/uapi/asm/unistd.rs), [include/uapi](../include/uapi), [kernel/compat](../kernel/compat) |
-| Runtime state, syscall handlers and ELF loading | [kernel/syscall](../kernel/syscall), [fs/binfmt_elf.rs](../fs/binfmt_elf.rs) |
+| Process state and syscall implementations | [kernel/runtime.rs](../kernel/runtime.rs), [kernel/compat/syscalls.rs](../kernel/compat/syscalls.rs), [subsystem map](#system-calls) |
 | Pipes and local sockets | [fs/pipe.rs](../fs/pipe.rs), [net/unix/af_unix.rs](../net/unix/af_unix.rs) |
 | Block interface and GPT | [block](../block), [block/partitions/efi.rs](../block/partitions/efi.rs) |
 | MMC protocol and eMMC reads | [drivers/mmc/core](../drivers/mmc/core), [block.rs](../drivers/mmc/core/block.rs), [mmc.rs](../drivers/mmc/core/mmc.rs) |
@@ -26,6 +26,42 @@ platforms into the same image and selects one at boot.
 | Filesystems and virtual nodes | [fs/vfs.rs](../fs/vfs.rs), [fs/proc](../fs/proc), [fs/sysfs](../fs/sysfs), [fs/ext4](../fs/ext4), [fs/f2fs](../fs/f2fs) |
 | Android IPC, buffer sharing and audio | [drivers/android](../drivers/android), [drivers/dma-buf](../drivers/dma-buf), [sound/soc/qcom](../sound/soc/qcom) |
 | Kernel self-checks and EL0 test | [init/selftests.rs](../init/selftests.rs), [kernel/selftest.rs](../kernel/selftest.rs), [tools/testing/selftests](../tools/testing/selftests) |
+
+## System calls
+
+For a `read` from EL0, [the ARM64 trap handler](../arch/arm64/kernel/traps.rs)
+passes the syscall number in `x8` and arguments in `x0..x5` to
+[the ABI dispatcher](../kernel/compat/dispatch.rs). It decodes `SYS_READ`
+and calls `SyscallHandler::sys_read`. The [runtime binding](../kernel/compat/syscalls.rs)
+forwards the typed arguments to [fs/read_write.rs](../fs/read_write.rs).
+The [process runner](../init/userspace.rs) also handles calls that need to
+replace or restore a saved EL0 frame.
+
+| Operation | Implementation |
+| --- | --- |
+| Identity, resource limits, groups, capabilities | [kernel/sys.rs](../kernel/sys.rs), [groups.rs](../kernel/groups.rs), [capability.rs](../kernel/capability.rs) |
+| Process creation, image replacement, exit and wait | [kernel/fork.rs](../kernel/fork.rs), [fs/exec.rs](../fs/exec.rs), [kernel/exit.rs](../kernel/exit.rs) |
+| Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), [futex.rs](../kernel/futex.rs) |
+| Clocks, sleep and interval timers | [kernel/time/posix_timers.rs](../kernel/time/posix_timers.rs), [hrtimer.rs](../kernel/time/hrtimer.rs), [itimer.rs](../kernel/time/itimer.rs) |
+| Syscall filters and tracing | [kernel/seccomp.rs](../kernel/seccomp.rs), [kernel/trace/trace_syscalls.rs](../kernel/trace/trace_syscalls.rs) |
+| Descriptors, paths, open and close | [fs/file.rs](../fs/file.rs), [namei.rs](../fs/namei.rs), [open.rs](../fs/open.rs) |
+| File I/O, metadata and device control | [fs/read_write.rs](../fs/read_write.rs), [stat.rs](../fs/stat.rs), [ioctl.rs](../fs/ioctl.rs) |
+| Polling and notifications | [fs/select.rs](../fs/select.rs), [eventpoll.rs](../fs/eventpoll.rs), [eventfd.rs](../fs/eventfd.rs) |
+| Mappings, protection and anonymous files | [mm/mmap_syscalls.rs](../mm/mmap_syscalls.rs), [mprotect.rs](../mm/mprotect.rs), [shmem.rs](../mm/shmem.rs) |
+| Socket operations and UNIX endpoints | [net/socket.rs](../net/socket.rs), [net/unix/af_unix.rs](../net/unix/af_unix.rs) |
+| User pointer validation and copy helpers | [arch/arm64/include/asm/uaccess.rs](../arch/arm64/include/asm/uaccess.rs) |
+
+The reference for these locations is [upstream Linux v4.14](https://github.com/torvalds/linux/tree/v4.14).
+Its [ARM64 mmap entry](https://github.com/torvalds/linux/blob/v4.14/arch/arm64/kernel/sys.c#L28)
+converts a byte offset before calling the generic memory code. Rusnux keeps
+the mapping handlers together and builds [the VMA tracker](../mm/mmap.rs)
+in the separate memory crate. The newer `close_range` follows
+[Linux v5.10 fs/open.c](https://github.com/torvalds/linux/blob/v5.10/fs/open.c#L1242).
+
+To add a handler, define the ABI number and decoding in the compatibility
+layer, implement the function in its subsystem and register its signature in
+`forward!`. Add a regression case in [the runtime tests](../kernel/compat/selftest.rs)
+or [the EL0 smoke test](../tools/testing/selftests/init-smoke/init.S).
 
 ## Boot sequence
 
@@ -89,9 +125,10 @@ by different crates. The `#[path]` declarations in their entry files make
 those relationships explicit.
 
 - [kernel/lib.rs](../kernel/lib.rs) builds the VFS and ELF parser with the
-  core services. [kernel/syscall/mod.rs](../kernel/syscall/mod.rs) owns the
-  descriptor tables, pipes and UNIX sockets. Keep the `SyscallHandler` trait
-  implementation together in [handler.rs](../kernel/syscall/handler.rs).
+  core services. [kernel/runtime.rs](../kernel/runtime.rs) owns process state
+  and includes the syscall modules in `rusnux-kernel-core`. This lets the
+  handlers access private state without adding a dependency on the kernel
+  crate to the filesystem, networking or memory crates.
 - [mm/lib.rs](../mm/lib.rs) supplies the same allocator to core and board code.
   The `rusnux-kernel-core/global-alloc` feature forwards to `rusnux-mm`.
 - [block/lib.rs](../block/lib.rs) supplies a shared block interface to the

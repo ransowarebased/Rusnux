@@ -49,7 +49,7 @@ exit 0
 
 The shell runs as PID 1 on the serial port. Job control is unavailable.
 The current fork implementation runs children to completion before resuming
-the parent. Keep pipelines small enough to fit the 16 KiB pipe buffer.
+the parent. Keep pipelines small enough to fit the 64 KiB pipe buffer.
 See the [boot sequence](Documentation/layout.md#boot-sequence) for limits.
 
 ### Automated checks
@@ -80,7 +80,8 @@ See the [hardware bring-up notes](Documentation/ginkgo-ram-boot.md).
   [kernel initialization](init/main.rs), then follow the [BusyBox runner](init/userspace.rs), [embedded EL0 test](init/init_smoke.rs)
   or [root partition discovery](init/do_mounts.rs) and [first process](init/exec.rs).
 - Trace a syscall through [ABI dispatch](kernel/compat/dispatch.rs) and
-  [the runtime handlers](kernel/syscall/handler.rs).
+  [the runtime bindings](kernel/compat/syscalls.rs) to its
+  [subsystem implementation](Documentation/layout.md#system-calls).
 - Browse the [source map](Documentation/layout.md), [hardware map](Documentation/ginkgo-dt-map.md)
   and [Android compatibility matrix](Documentation/miui-compat-matrix.md).
 
