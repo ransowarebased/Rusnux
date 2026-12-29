@@ -525,6 +525,119 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
         Ok(())
     }
 
+    /// Unmaps a single 4 KiB L3 user page at `va`, returning the previously
+    /// mapped physical address if present.
+    ///
+    /// Does not split block mappings; returns [`MmuError::ConflictWithBlock`] if
+    /// `va` falls inside an L1/L2 block descriptor. Caller must issue TLB
+    /// maintenance (e.g. `tlbi_vaae1is(va)`) when modifying an active table.
+    pub fn unmap_user_page(&mut self, va: usize) -> Result<Option<usize>, MmuError> {
+        self.check_va(va)?;
+        if (va & (PAGE_SIZE - 1)) != 0 {
+            return Err(MmuError::UnalignedAddress);
+        }
+        // SAFETY: Per `PageTableBuilder::new`, `self.root` and linked child tables
+        // are valid, 4 KiB-aligned, uniquely owned, and identity-mapped.
+        unsafe {
+            let l1 = match self.va_bits {
+                VaBits::Bits39 => self.root,
+                VaBits::Bits48 => {
+                    let d0 = (*self.root).entries[(va >> 39) & 0x1ff];
+                    if !d0.is_valid() {
+                        return Ok(None);
+                    }
+                    if !d0.is_table() {
+                        return Err(MmuError::ConflictWithBlock);
+                    }
+                    d0.addr() as *mut TranslationTable
+                }
+            };
+            let d1 = (*l1).entries[(va >> 30) & 0x1ff];
+            if !d1.is_valid() {
+                return Ok(None);
+            }
+            if !d1.is_table() {
+                return Err(MmuError::ConflictWithBlock);
+            }
+            let l2 = d1.addr() as *mut TranslationTable;
+            let d2 = (*l2).entries[(va >> 21) & 0x1ff];
+            if !d2.is_valid() {
+                return Ok(None);
+            }
+            if !d2.is_table() {
+                return Err(MmuError::ConflictWithBlock);
+            }
+            let l3 = d2.addr() as *mut TranslationTable;
+            let l3_idx = (va >> 12) & 0x1ff;
+            let old = (*l3).entries[l3_idx];
+            if !old.is_valid() {
+                return Ok(None);
+            }
+            let old_pa = old.addr();
+            (*l3).entries[l3_idx] = PageDesc::invalid();
+            Ok(Some(old_pa))
+        }
+    }
+
+    /// Updates permissions on an existing 4 KiB L3 user page mapping at `va`
+    /// while preserving its physical address. Forces `flags.user = true`.
+    ///
+    /// Returns `Ok(true)` if the descriptor was updated, `Ok(false)` if `va` is
+    /// not currently mapped, or [`MmuError::ConflictWithBlock`] if mapped by an
+    /// L1/L2 block. Caller must issue TLB maintenance when modifying an active
+    /// table.
+    pub fn protect_user_page(
+        &mut self,
+        va: usize,
+        mut flags: PageFlags,
+    ) -> Result<bool, MmuError> {
+        self.check_va(va)?;
+        if (va & (PAGE_SIZE - 1)) != 0 {
+            return Err(MmuError::UnalignedAddress);
+        }
+        flags.user = true;
+        // SAFETY: Per `PageTableBuilder::new`, `self.root` and linked child tables
+        // are valid, 4 KiB-aligned, uniquely owned, and identity-mapped.
+        unsafe {
+            let l1 = match self.va_bits {
+                VaBits::Bits39 => self.root,
+                VaBits::Bits48 => {
+                    let d0 = (*self.root).entries[(va >> 39) & 0x1ff];
+                    if !d0.is_valid() {
+                        return Ok(false);
+                    }
+                    if !d0.is_table() {
+                        return Err(MmuError::ConflictWithBlock);
+                    }
+                    d0.addr() as *mut TranslationTable
+                }
+            };
+            let d1 = (*l1).entries[(va >> 30) & 0x1ff];
+            if !d1.is_valid() {
+                return Ok(false);
+            }
+            if !d1.is_table() {
+                return Err(MmuError::ConflictWithBlock);
+            }
+            let l2 = d1.addr() as *mut TranslationTable;
+            let d2 = (*l2).entries[(va >> 21) & 0x1ff];
+            if !d2.is_valid() {
+                return Ok(false);
+            }
+            if !d2.is_table() {
+                return Err(MmuError::ConflictWithBlock);
+            }
+            let l3 = d2.addr() as *mut TranslationTable;
+            let l3_idx = (va >> 12) & 0x1ff;
+            let old = (*l3).entries[l3_idx];
+            if !old.is_valid() {
+                return Ok(false);
+            }
+            (*l3).entries[l3_idx] = PageDesc::page(old.addr(), flags);
+            Ok(true)
+        }
+    }
+
     fn split_or_alloc_l2(
         &mut self,
         l1: *mut TranslationTable,

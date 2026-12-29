@@ -28,6 +28,12 @@ impl VmProt {
     pub const NOCACHE: Self = Self(1 << 5);
     /// Shared mapping (`MAP_SHARED`, displayed as `'s'` in `/proc/<pid>/maps`).
     pub const SHARED: Self = Self(1 << 6);
+    /// Maximum allowed read permission ceiling (`VM_MAYREAD`).
+    pub const MAY_READ: Self = Self(1 << 7);
+    /// Maximum allowed write permission ceiling (`VM_MAYWRITE`).
+    pub const MAY_WRITE: Self = Self(1 << 8);
+    /// Maximum allowed execute permission ceiling (`VM_MAYEXEC`).
+    pub const MAY_EXEC: Self = Self(1 << 9);
 
     /// Returns `true` if all bits in `other` are set in `self`.
     pub const fn contains(self, other: Self) -> bool {
@@ -114,6 +120,10 @@ pub struct VmArea {
     pub kind: VmKind,
     /// Byte offset into the backing file or object (0 for anonymous mappings).
     pub offset: u64,
+    /// Backing `ashmem` runtime slot ID when `kind == VmKind::SharedMem`.
+    pub ashmem_id: Option<usize>,
+    /// Allowed protection bitmask captured at `mmap` time for `ashmem` enforcement.
+    pub prot_mask: u32,
     /// UTF-8 label buffer displayed in `/proc/<pid>/maps`.
     pub name: [u8; 32],
     /// Number of valid bytes stored in [`Self::name`].
@@ -133,6 +143,8 @@ impl VmArea {
             prot,
             kind,
             offset: 0,
+            ashmem_id: None,
+            prot_mask: 0,
             name,
             name_len: n,
         }

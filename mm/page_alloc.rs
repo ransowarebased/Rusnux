@@ -14,7 +14,79 @@ use super::{align_down, align_up, PAGE_SIZE};
 pub const MAX_RAM_REGIONS: usize = 16;
 /// Maximum number of reserved physical memory ranges tracked by [`FrameAllocator`].
 pub const MAX_RESERVED_REGIONS: usize = 64;
+/// Maximum number of memory-pressure shrinker callbacks registered in the PMM.
+pub const MAX_SHRINKERS: usize = 8;
 const FREE_STACK_CAP: usize = 1024;
+
+/// Callback invoked under memory pressure to reclaim up to `target_pages`
+/// 4 KiB physical frames.
+///
+/// Implementers MUST avoid blocking on locks that can re-enter allocation
+/// (prefer `try_lock` on driver/LRU locks) and MUST NOT assume [`PMM`] is held.
+pub type ShrinkerScanFn = fn(target_pages: usize) -> usize;
+
+static SHRINKERS: IrqSafeSpinLock<[Option<ShrinkerScanFn>; MAX_SHRINKERS]> =
+    IrqSafeSpinLock::new([None; MAX_SHRINKERS]);
+
+/// Registers a memory-pressure shrinker callback.
+///
+/// Returns `false` if the shrinker registry is full.
+pub fn register_shrinker(cb: ShrinkerScanFn) -> bool {
+    let mut reg = SHRINKERS.lock();
+    if let Some(slot) = reg.iter_mut().find(|s| s.is_none()) {
+        *slot = Some(cb);
+        return true;
+    }
+    false
+}
+
+/// Invokes all registered shrinkers outside any PMM/registry lock until at least
+/// `target_pages` frames have been reclaimed (or all shrinkers have run once).
+///
+/// Returns the total number of reclaimed 4 KiB pages.
+pub fn shrink_memory(target_pages: usize) -> usize {
+    if target_pages == 0 {
+        return 0;
+    }
+    // Snapshot callbacks under the registry lock, then drop the lock before
+    // invoking any shrinker so callbacks may freely call `PMM.lock().free_frame`.
+    let snapshot = *SHRINKERS.lock();
+    let mut remaining = target_pages;
+    let mut total = 0usize;
+    for cb in snapshot.into_iter().flatten() {
+        if remaining == 0 {
+            break;
+        }
+        let freed = cb(remaining);
+        total = total.saturating_add(freed);
+        remaining = remaining.saturating_sub(freed);
+    }
+    total
+}
+
+/// Allocates a single 4 KiB frame from the global [`PMM`].
+pub fn pmm_alloc_frame() -> Option<u64> {
+    PMM.lock().alloc_frame()
+}
+
+/// Returns a 4 KiB frame to the global [`PMM`] free stack.
+pub fn pmm_free_frame(pa: u64) -> bool {
+    PMM.lock().free_frame(pa)
+}
+
+/// Allocates a single 4 KiB frame from the global [`PMM`], invoking registered
+/// shrinkers once **after dropping the PMM lock** if initial allocation fails,
+/// then retrying allocation once.
+pub fn pmm_alloc_frame_reclaim() -> Option<u64> {
+    if let Some(pa) = PMM.lock().alloc_frame() {
+        return Some(pa);
+    }
+    let reclaimed = shrink_memory(1);
+    if reclaimed == 0 {
+        return None;
+    }
+    PMM.lock().alloc_frame()
+}
 
 /// Half-open physical address interval `[base, base + size)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -147,6 +219,28 @@ impl FrameAllocator {
         self.ram[..self.ram_count]
             .iter()
             .any(|r| base >= r.base && end <= r.end())
+    }
+
+    /// True if `pa` is 4 KiB-aligned, inside a registered usable RAM region,
+    /// and does not intersect any reserved region.
+    pub fn is_ram_frame(&self, pa: u64) -> bool {
+        (pa & (PAGE_SIZE - 1)) == 0 && self.is_usable(pa, PAGE_SIZE)
+    }
+
+    /// Allocates a single 4 KiB frame, falling back to the supplied `reclaim`
+    /// callback (without holding any internal lock beyond `&mut self`) if
+    /// exhausted.
+    ///
+    /// Note: callers using the global [`PMM`] MUST use [`pmm_alloc_frame_reclaim`]
+    /// instead so the `PMM` lock is dropped before shrinkers call `free_frame`.
+    pub fn alloc_frame_reclaim<F: FnOnce(usize) -> usize>(&mut self, reclaim: F) -> Option<u64> {
+        if let Some(pa) = self.alloc_frame() {
+            return Some(pa);
+        }
+        if reclaim(1) == 0 {
+            return None;
+        }
+        self.alloc_frame()
     }
 
     /// Allocates a single 4 KiB physical frame.

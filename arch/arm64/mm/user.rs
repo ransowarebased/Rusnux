@@ -38,8 +38,17 @@ impl PageTableAllocator for Alloc {
 fn map(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()> {
     let base = ROOT_PT_PA.load(Ordering::Acquire);
     if !(PAGE_SIZE..0x0800_0000).contains(&va)
-        || !(base + TABLES * PAGE_SIZE..base + SIZE).contains(&pa)
+        || (va & (PAGE_SIZE - 1)) != 0
+        || (pa & (PAGE_SIZE - 1)) != 0
     {
+        return Err(());
+    }
+    // Never allow userspace to map this process's own page-table prefix.
+    if (base..base + TABLES * PAGE_SIZE).contains(&pa) {
+        return Err(());
+    }
+    let in_private_arena = (base + TABLES * PAGE_SIZE..base + SIZE).contains(&pa);
+    if !in_private_arena && !PMM.lock().is_ram_frame(pa as u64) {
         return Err(());
     }
     let mut a = Alloc {
@@ -54,6 +63,64 @@ fn map(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()> {
     sysregs::dsb_ish();
     sysregs::tlbi_vmalle1is();
     res.map_err(|_| ())
+}
+
+fn unmap_at(base: usize, count: usize, va: usize) -> Result<Option<usize>, ()> {
+    if !(PAGE_SIZE..0x0800_0000).contains(&va) || (va & (PAGE_SIZE - 1)) != 0 {
+        return Err(());
+    }
+    let mut a = Alloc { base, count };
+    // SAFETY: Caller serializes updates to `base`; `unmap_user_page` never allocates.
+    let mut pt =
+        unsafe { PageTableBuilder::new(base as *mut TranslationTable, VaBits::Bits39, &mut a) };
+    let res = pt.unmap_user_page(va);
+    sysregs::dsb_ish();
+    sysregs::tlbi_vaae1is(va);
+    res.map_err(|_| ())
+}
+
+fn protect_at(
+    base: usize,
+    count: usize,
+    va: usize,
+    writable: bool,
+    executable: bool,
+) -> Result<bool, ()> {
+    if !(PAGE_SIZE..0x0800_0000).contains(&va) || (va & (PAGE_SIZE - 1)) != 0 {
+        return Err(());
+    }
+    let flags = PageFlags {
+        writable,
+        executable,
+        user: true,
+        global: false,
+        attr: mmu::MemAttr::NormalWb,
+    };
+    let mut a = Alloc { base, count };
+    // SAFETY: Caller serializes updates to `base`; `protect_user_page` never allocates.
+    let mut pt =
+        unsafe { PageTableBuilder::new(base as *mut TranslationTable, VaBits::Bits39, &mut a) };
+    let res = pt.protect_user_page(va, flags);
+    sysregs::dsb_ish();
+    sysregs::tlbi_vaae1is(va);
+    if executable {
+        sysregs::icache_inv_all();
+    }
+    res.map_err(|_| ())
+}
+
+fn unmap(va: usize) -> Result<Option<usize>, ()> {
+    unmap_at(ROOT_PT_PA.load(Ordering::Acquire), USED.load(Ordering::Acquire), va)
+}
+
+fn protect(va: usize, writable: bool, executable: bool) -> Result<bool, ()> {
+    protect_at(
+        ROOT_PT_PA.load(Ordering::Acquire),
+        USED.load(Ordering::Acquire),
+        va,
+        writable,
+        executable,
+    )
 }
 
 pub(super) struct Space {
@@ -164,6 +231,20 @@ impl Space {
             rt.set_user_page_pool(self.heap, self.base + SIZE - self.heap);
         }
         rt.set_map_page_cb(map);
+        rt.set_unmap_page_cb(unmap);
+        rt.set_protect_page_cb(protect);
+    }
+
+    /// Unmaps a single 4 KiB L3 user page from this address space.
+    #[allow(dead_code)]
+    pub(super) fn unmap(&self, va: usize) -> Result<Option<usize>, ()> {
+        unmap_at(self.base, self.tables, va)
+    }
+
+    /// Updates permissions on an existing 4 KiB L3 user page in this address space.
+    #[allow(dead_code)]
+    pub(super) fn protect(&self, va: usize, writable: bool, executable: bool) -> Result<bool, ()> {
+        protect_at(self.base, self.tables, va, writable, executable)
     }
 
     pub(super) fn copy_to(&mut self, child: &mut Self, used_end: usize) {
@@ -178,6 +259,9 @@ impl Space {
             .clamp(data_start, SIZE);
         // SAFETY: Source and destination are separate PMM allocations. The child root
         // is inactive until every table and leaf has been rebased.
+        // Shared PMM frames (e.g. `ashmem` `MAP_SHARED` pages) reside outside
+        // `[self.base, self.base + SIZE)`, so they are intentionally NOT copied
+        // or rebased — parent and child keep pointing at the exact same physical frame.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 self.base as *const u8,
