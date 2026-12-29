@@ -54,6 +54,10 @@ fn wait_ms_polling_usb(ms: u64) {
         if freq == 0 {
             for _ in 0..ms.saturating_mul(10) {
                 board::poll_usb_console();
+                if board::read_buttons().any_pressed() {
+                    kprintln!("[BTN] emergency reset requested");
+                    board::emergency_reset();
+                }
             }
             return;
         }
@@ -61,6 +65,10 @@ fn wait_ms_polling_usb(ms: u64) {
         let start = timer::ticks();
         while timer::ticks().wrapping_sub(start) < target {
             board::poll_usb_console();
+            if board::read_buttons().any_pressed() {
+                kprintln!("[BTN] emergency reset requested");
+                board::emergency_reset();
+            }
             timer::delay_us(100);
         }
         board::poll_usb_console();
@@ -135,6 +143,7 @@ fn init_pmm(boot: &BootInfo) -> (u64, u64) {
 #[no_mangle]
 pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     exceptions::register_sync_handler(traps::on_sync_exception);
+    exceptions::register_irq_handler(traps::on_irq);
     exceptions::register_serror_handler(traps::on_serror_exception);
     exceptions::register_svc_handler(traps::on_svc);
 
@@ -214,6 +223,15 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     );
 
     let _gic = board::init_irq();
+    #[cfg(feature = "board-sm6125-ginkgo")]
+    {
+        use rusnux_arch_aarch64::gic::InterruptController;
+        let (pon_apid, vol_up_apid) = board::init_button_poll();
+        log_info!("btn", "pon_apid={:?} vol_up_apid={:?}", pon_apid, vol_up_apid);
+        _gic.set_priority(timer::VIRTUAL_TIMER_PPI, 0x80);
+        _gic.enable_irq(timer::VIRTUAL_TIMER_PPI);
+        traps::arm_hard_reset_watchdog(35);
+    }
     log_info!("irq", "GIC initialized (SCTLR_EL1=0x{:x})", sysregs::read_sctlr_el1());
 
     // Initialize VFS mounts and global syscall runtime before smoke tests / EL0.
@@ -252,7 +270,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
             smp.online_mask,
             smp.errors
         );
-        ginkgo::probe_emmc_readonly();
+        ginkgo::probe_emmc_readonly(boot.dtb_ptr);
     }
 
     #[cfg(feature = "board-qemu-virt")]

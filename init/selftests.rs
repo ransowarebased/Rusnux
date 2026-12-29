@@ -14,10 +14,15 @@ use rusnux_drv_trustzone::{
     qce::QCEDEV_IOC_MAGIC, selftest_qseecom_scm, QceProfile, QSEECOM_REGION_BASE,
 };
 use rusnux_drv_usb::selftest_usb;
-use rusnux_fs::{selftest_ext4, selftest_partition_view, selftest_verity, GptHeader};
+use rusnux_fs::{
+    ext4_selftest::selftest_ext4_phase3, selftest_ext4, selftest_partition_view, selftest_verity,
+    GptHeader,
+};
 use rusnux_ipc::{selftest_ashmem, selftest_binder, AshmemRegion, BinderContext, BinderDomain};
 use rusnux_kernel_core::elf::selftest_elf_dynamic;
-use rusnux_kernel_core::runtime::{selftest_runtime_android, selftest_runtime_phase2};
+use rusnux_kernel_core::runtime::{
+    selftest_runtime_android, selftest_runtime_phase2, selftest_runtime_phase3,
+};
 use rusnux_kernel_core::{log_info, log_warn};
 use rusnux_security::{selftest_seccomp, selftest_selinux, selftest_selinux_phase2};
 use rusnux_linux_compat::dispatch::dispatch_syscall;
@@ -145,6 +150,14 @@ pub(super) fn run_driver_smoke_checks() {
         selftest_spmi(),
         selftest_qseecom_scm(),
         selftest_runtime_phase2()
+    );
+
+    // Run clean-room selftests for Phase-3 subsystems.
+    log_info!(
+        "phase3-test",
+        "ext4_phase3={} runtime_phase3={}",
+        selftest_ext4_phase3(),
+        selftest_runtime_phase3()
     );
 
     log_info!(

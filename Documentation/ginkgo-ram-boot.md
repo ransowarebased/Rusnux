@@ -204,3 +204,16 @@ Implemented in `arch/arm64/boards/sm6125-ginkgo/lib.rs`:
   - **SCM / PAS (EL3 TrustZone, read-only)**: `info=1 pas=1 init=1 mem=1 auth=1 shut=1 n=6 sup=0 mask=0x0 err=0 last=None` (note: `pas_is_supported` arg/return convention to double-check in Phase 3).
   - **QSEECOM (`0x5e400000`, `20 MiB`)**: `a4k=1 a1m=1 no_map=1 mem=0` (metadata-only; respects DTB #8 `no-map`).
   - **Phase-2 selftests**: `selinux_phase2=true elf_dynamic=true spmi=true qseecom_scm=true runtime_phase2=true`, `[SELFTEST] ALL PASSED (10/10)`.
+
+## Verified Phase-3 + 3.1 Live Silicon Result: Anti-Hang Safety Net, Real MMU & First EL0 Entry (2026-12-28)
+
+- Captured live over **`COM3`** (`5,903` bytes, RAM-only `fastboot boot`, eMMC/PMIC/TZ strictly read-only, zero `Errno 31`, zero hangs):
+  - **Real PM6125 hardware button discovery (`DTB #8` + `DTBO #14` + `core + 0x0900`)**: `btn: pon_apid=Some(1) vol_up_apid=Some(124)` (`volume_up` = SPMI GPIO5 `ppid=0x00C4` reg `0x10` active-low; `volume_down`/`power` = PON `ppid=0x0008` `PON_INT_RT_STS` `0x10` bits `1`/`0`).
+  - **SCM SMC64 probe**: `s64=Ok(true) info=1 pas=1 sup=0 mask=0x0 err=0 r0=0 r1=0x0 r2=0x0` (standard yielding `0x4200_xxxx` confirmed working; `PAS_IS_SUPPORTED` still reports `r1=0` on SM6125 TZ for these IDs — investigate next if needed).
+  - **Chunked PMM ELF load**: `heap: used=5K free=1018K init=1054024B interp=1441536B` (`16 KiB` chunks with `poll_usb_console()` + `read_buttons()` completely eliminated `SetCommState` `Errno 31`).
+  - **EL1 MMU enabled safely on real Kryo 260**: `mmu: ON ttbr0=0x404e2000 wb2m=516 nc2m=10 sctlr=0xc0180d` (`0x0..0x4000_0000` Device-nGnRnE, DDR 2 MiB NormalWb skipping `no-map`, `cont_splash`/`ramoops` NormalNc, user VA at `0x0010_0000_0000..0x0010_8000_0000`).
+  - **First live EL0 entry + GICv3 PPI 27 watchdog proof**:
+    - `el0-init: enter /system/bin/bootstrap/linker64 e=0x102004cc60 exe_e=0x100002f000 sp=0x107fffee70 pgs=516`
+    - `el0-init: exit rc=-3 why=timer_timeout sc=0 unh=0 f_unh=None h=0 t=0` (preempted cleanly at `+10.34s` via `SPSR_EL0T_IRQ_UNMASKED = 0x340`, EOI-before-unwind, clean return to EL1 and `AUTO-RESET` countdown).
+  - **Phase-3 selftests**: `phase3-test: ext4_phase3=true runtime_phase3=true`, `[SELFTEST] ALL PASSED (10/10)`.
+  - **Next (Phase 4)**: save & log `frame.elr`/`far`/`sp_el0`/`x0..x7` on `timer_timeout` inside `traps::on_irq` to pinpoint why `linker64` spun before its first `svc #0`.

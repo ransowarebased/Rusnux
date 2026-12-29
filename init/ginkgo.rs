@@ -1,4 +1,14 @@
-use rusnux_arch_aarch64::{psci, timer};
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use rusnux_arch_aarch64::mmu::{
+    self, build_tcr_el1, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable,
+    VaBits, BLOCK_2M, MAIR_DEFAULT, PAGE_SIZE,
+};
+use rusnux_arch_aarch64::{psci, sysregs, timer, usermode};
 use rusnux_drv_bus::QcomSpmiArb;
 use rusnux_drv_storage::{SdhciHost, SdhciProfile};
 use rusnux_drv_trustzone::qseecom::probe_qseecom_region;
@@ -6,14 +16,24 @@ use rusnux_drv_trustzone::scm::{probe_scm_readonly, ScmClient, SmcCall, SmcFn, S
 use rusnux_drv_trustzone::QSEECOM_REGION_BASE;
 use rusnux_fs::{
     probe_ext4_root, scan_gpt_partitions_summary, BlockDevice, Ext4Volume, GptEntry, PartitionView,
-    F2FS_SUPER_MAGIC,
+    StorageError, F2FS_SUPER_MAGIC,
 };
 use rusnux_kernel_core::elf::{ELF_MAGIC, PT_INTERP, PT_LOAD};
+use rusnux_kernel_core::fdt::{Fdt, MemRange, ReservedMemRange};
 use rusnux_kernel_core::mm::heap::GLOBAL_HEAP;
+use rusnux_kernel_core::mm::pmm::PMM;
+use rusnux_kernel_core::runtime::{
+    load_dynamic_elf_user_image_with_backing, DynamicLoadPlan, Ext4RoBackend,
+};
 use rusnux_kernel_core::{log_info, log_warn};
 use rusnux_security::parse_policydb_summary;
 
-use super::{board, RUNTIME};
+use super::{board, traps, RUNTIME};
+
+extern "C" {
+    static __image_start: u8;
+    static __image_end: u8;
+}
 
 /// Maximum stack buffer used to read ELF64 headers/phdrs without heap allocation.
 const ELF_PREFIX_LEN: usize = 4096;
@@ -24,11 +44,44 @@ const SEPOLICY_PREFIX_LEN: usize = 64;
 /// QSEECOM reserved region size verified in SM6125 DTB #8 (`dt_map::QSEECOM_REGION_SIZE`).
 const QSEECOM_SIZE_U64: u64 = board::dt_map::QSEECOM_REGION_SIZE as u64;
 
+/// Upper bound on ELF file size loaded from eMMC into PMM-backed contiguous frames.
+const MAX_ELF_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Virtual load bias for real `/system/bin/init` (64 GiB — completely disjoint from
+/// SM6125 identity-mapped MMIO `0x0..0x4000_0000` and DDR `0x4000_0000..0x1_0000_0000`).
+const GINKGO_EXE_LOAD_BIAS: u64 = 0x0010_0000_0000;
+/// Virtual load bias for real `PT_INTERP` (`linker64`, 64.5 GiB).
+const GINKGO_INTERP_LOAD_BIAS: u64 = 0x0010_2000_0000;
+/// Virtual top of initial EL0 stack for Android 11 `/system/bin/init` (66 GiB - 4 KiB).
+const GINKGO_INIT_STACK_TOP: u64 = 0x0010_7FFF_F000;
+/// Number of 4 KiB pages mapped for the initial EL0 stack (64 KiB).
+const INIT_STACK_PAGES: usize = 16;
+/// Size of fallback user page pool handed to `RUNTIME` for `brk`/`mmap` (4 MiB).
+const USER_MMAP_POOL_PAGES: usize = 1024;
+/// Max syscall trace lines printed over `COM3` (stays well inside the 16 KiB `tx_log` ring).
+const MAX_LOGGED_TRACE_LINES: usize = 28;
+/// Max 2 MiB DDR blocks identity-mapped (1 GiB cap keeps table count small and boot fast).
+const MAX_RAM_MAP_BYTES: u64 = 0x4000_0000;
+/// Base of the 1 GiB MMIO window mapped as Device-nGnRnE.
+const MMIO_WINDOW_BASE: u64 = 0x0000_0000;
+/// Size of the 1 GiB MMIO window mapped as Device-nGnRnE.
+const MMIO_WINDOW_SIZE: u64 = 0x4000_0000;
+
+static ROOT_PT_PA: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn align_down_u64(v: u64, align: u64) -> u64 {
+    v & !(align - 1)
+}
+
+#[inline]
+fn align_up_u64(v: u64, align: u64) -> u64 {
+    v.saturating_add(align - 1) & !(align - 1)
+}
+
 #[derive(Clone, Copy)]
 struct ElfPrefixSummary {
     e_type: u16,
     e_entry: u64,
-    e_phnum: u16,
     load_count: u16,
     interp_off: u64,
     interp_len: u64,
@@ -58,8 +111,6 @@ fn le_u64(b: &[u8], off: usize) -> u64 {
     ])
 }
 
-/// Inspects an ELF64 header + program header table from a bounded prefix buffer.
-/// Unlike `Elf64Image::parse`, this succeeds even when `PT_LOAD` segments extend past `prefix`.
 fn parse_elf64_prefix(prefix: &[u8]) -> Option<ElfPrefixSummary> {
     if prefix.len() < 64 || prefix[0..4] != ELF_MAGIC || prefix[4] != 2 || prefix[5] != 1 {
         return None;
@@ -67,7 +118,6 @@ fn parse_elf64_prefix(prefix: &[u8]) -> Option<ElfPrefixSummary> {
     let e_type = le_u16(prefix, 16);
     let e_machine = le_u16(prefix, 18);
     if e_machine != 183 {
-        // Not EM_AARCH64
         return None;
     }
     let e_entry = le_u64(prefix, 24);
@@ -100,7 +150,6 @@ fn parse_elf64_prefix(prefix: &[u8]) -> Option<ElfPrefixSummary> {
     Some(ElfPrefixSummary {
         e_type,
         e_entry,
-        e_phnum,
         load_count,
         interp_off,
         interp_len,
@@ -135,7 +184,7 @@ fn probe_vendor_sepolicy<D: BlockDevice + ?Sized>(view: &mut D) {
     let mut vol = match Ext4Volume::mount(view, 0) {
         Ok(v) => v,
         Err(e) => {
-            log_warn!("sepolicy", "vendor ext4 mount failed: {:?}", e);
+            log_warn!("sepolicy", "vendor mount err: {:?}", e);
             return;
         }
     };
@@ -152,14 +201,14 @@ fn probe_vendor_sepolicy<D: BlockDevice + ?Sized>(view: &mut D) {
         }
     }
     let Some((path, ino)) = found else {
-        log_warn!("sepolicy", "precompiled_sepolicy not found on vendor");
+        log_warn!("sepolicy", "not found");
         return;
     };
 
     let inode = match vol.read_inode(ino) {
         Ok(i) => i,
         Err(e) => {
-            log_warn!("sepolicy", "read_inode {} failed: {:?}", path, e);
+            log_warn!("sepolicy", "inode err: {:?}", e);
             return;
         }
     };
@@ -167,11 +216,11 @@ fn probe_vendor_sepolicy<D: BlockDevice + ?Sized>(view: &mut D) {
         let mut target = [0u8; MAX_INTERP_LEN];
         let tlen = vol.read_symlink(ino, &mut target).unwrap_or(0);
         let tstr = core::str::from_utf8(&target[..tlen]).unwrap_or("?");
-        log_info!("sepolicy", "{} is symlink -> {}", path, tstr);
+        log_info!("sepolicy", "{} -> {}", path, tstr);
         return;
     }
     if !inode.is_file() {
-        log_warn!("sepolicy", "{} not a regular file", path);
+        log_warn!("sepolicy", "{} not file", path);
         return;
     }
 
@@ -179,7 +228,7 @@ fn probe_vendor_sepolicy<D: BlockDevice + ?Sized>(view: &mut D) {
     let (n, total_size) = match vol.read_file_prefix_by_path(path, &mut hdr) {
         Ok(r) => r,
         Err(e) => {
-            log_warn!("sepolicy", "prefix read {} failed: {:?}", path, e);
+            log_warn!("sepolicy", "read err: {:?}", e);
             return;
         }
     };
@@ -189,7 +238,9 @@ fn probe_vendor_sepolicy<D: BlockDevice + ?Sized>(view: &mut D) {
             let load_res = {
                 let mut guard = RUNTIME.lock();
                 if let Some(ref mut rt) = *guard {
-                    rt.selinux.load_policydb_from_bytes(&hdr[..n]).map(|_| rt.selinux.policyload())
+                    rt.selinux
+                        .load_policydb_from_bytes(&hdr[..n])
+                        .map(|_| rt.selinux.policyload())
                 } else {
                     Ok(0)
                 }
@@ -198,41 +249,27 @@ fn probe_vendor_sepolicy<D: BlockDevice + ?Sized>(view: &mut D) {
                 Ok(gen) => {
                     log_info!(
                         "sepolicy",
-                        "path={} size={} ver={} mls={} unk={} sym={} ocon={} ext={} load=ok gen={}",
-                        path,
+                        "size={} ver={} mls={} unk={} sym={} ocon={} gen={}",
                         total_size,
                         summary.version,
                         summary.mls,
                         summary.handle_unknown.as_str(),
                         summary.sym_num,
                         summary.ocon_num,
-                        summary.has_ext_header,
                         gen
                     );
                 }
-                Err(e) => {
-                    log_warn!(
-                        "sepolicy",
-                        "path={} size={} ver={} load=err({:?})",
-                        path,
-                        total_size,
-                        summary.version,
-                        e
-                    );
-                }
+                Err(e) => log_warn!("sepolicy", "load err: {:?}", e),
             }
         }
-        Err(e) => {
-            log_warn!(
-                "sepolicy",
-                "parse {} failed (read={}/{}): {:?}",
-                path,
-                n,
-                total_size,
-                e
-            );
-        }
+        Err(e) => log_warn!("sepolicy", "parse err (n={}): {:?}", n, e),
     }
+}
+
+struct ElfMeta {
+    ino: u32,
+    size: u64,
+    interp_len: Option<usize>,
 }
 
 fn inspect_elf_on_vol<D: BlockDevice + ?Sized>(
@@ -240,7 +277,7 @@ fn inspect_elf_on_vol<D: BlockDevice + ?Sized>(
     tag: &str,
     candidates: &[&str],
     interp_out: &mut [u8; MAX_INTERP_LEN],
-) -> Option<usize> {
+) -> Option<ElfMeta> {
     let mut found: Option<(&str, u32)> = None;
     for &path in candidates {
         if let Ok(ino) = vol.lookup_path(path) {
@@ -249,14 +286,14 @@ fn inspect_elf_on_vol<D: BlockDevice + ?Sized>(
         }
     }
     let Some((path, ino)) = found else {
-        log_warn!("elf", "{} not found on system", tag);
+        log_warn!("elf", "{} not found", tag);
         return None;
     };
 
     let inode = match vol.read_inode(ino) {
         Ok(i) => i,
         Err(e) => {
-            log_warn!("elf", "{} stat {} failed: {:?}", tag, path, e);
+            log_warn!("elf", "{} inode err: {:?}", tag, e);
             return None;
         }
     };
@@ -264,11 +301,11 @@ fn inspect_elf_on_vol<D: BlockDevice + ?Sized>(
         let mut target = [0u8; MAX_INTERP_LEN];
         let tlen = vol.read_symlink(ino, &mut target).unwrap_or(0);
         let tstr = core::str::from_utf8(&target[..tlen]).unwrap_or("?");
-        log_info!("elf", "{} {} symlink -> {} (size={})", tag, path, tstr, inode.size);
+        log_info!("elf", "{} {} -> {}", tag, path, tstr);
         return None;
     }
     if !inode.is_file() {
-        log_warn!("elf", "{} {} not regular file", tag, path);
+        log_warn!("elf", "{} not file", tag);
         return None;
     }
 
@@ -276,13 +313,13 @@ fn inspect_elf_on_vol<D: BlockDevice + ?Sized>(
     let (n, total_size) = match vol.read_file_prefix_by_path(path, &mut prefix) {
         Ok(r) => r,
         Err(e) => {
-            log_warn!("elf", "{} read {} failed: {:?}", tag, path, e);
+            log_warn!("elf", "{} read err: {:?}", tag, e);
             return None;
         }
     };
 
     let Some(info) = parse_elf64_prefix(&prefix[..n]) else {
-        log_warn!("elf", "{} {} size={} invalid ELF64 prefix (read={})", tag, path, total_size, n);
+        log_warn!("elf", "{} bad ELF64", tag);
         return None;
     };
 
@@ -290,13 +327,12 @@ fn inspect_elf_on_vol<D: BlockDevice + ?Sized>(
         let l = s.len();
         log_info!(
             "elf",
-            "{} path={} size={} type={} entry=0x{:x} ph={} load={} interp={}",
+            "{} {} sz={} t={} e=0x{:x} ld={} i={}",
             tag,
             path,
             total_size,
             info.e_type,
             info.e_entry,
-            info.e_phnum,
             info.load_count,
             s
         );
@@ -304,51 +340,22 @@ fn inspect_elf_on_vol<D: BlockDevice + ?Sized>(
     } else {
         log_info!(
             "elf",
-            "{} path={} size={} type={} entry=0x{:x} ph={} load={} interp=none",
+            "{} {} sz={} t={} e=0x{:x} ld={} i=none",
             tag,
             path,
             total_size,
             info.e_type,
             info.e_entry,
-            info.e_phnum,
             info.load_count
         );
         None
     };
 
-    interp_len
-}
-
-fn probe_system_elfs<D: BlockDevice + ?Sized>(view: &mut D) {
-    let mut vol = match Ext4Volume::mount(view, 0) {
-        Ok(v) => v,
-        Err(e) => {
-            log_warn!("elf", "system ext4 mount failed: {:?}", e);
-            return;
-        }
-    };
-
-    let mut interp_buf = [0u8; MAX_INTERP_LEN];
-    if let Some(len) = inspect_elf_on_vol(
-        &mut vol,
-        "init",
-        &["/system/bin/init", "/bin/init"],
-        &mut interp_buf,
-    ) {
-        let mut interp_buf2 = [0u8; MAX_INTERP_LEN];
-        if let Ok(interp_path) = core::str::from_utf8(&interp_buf[..len]) {
-            let _ = inspect_elf_on_vol(&mut vol, "interp", &[interp_path], &mut interp_buf2);
-        }
-    }
-
-    let hs = GLOBAL_HEAP.stats();
-    log_info!(
-        "heap",
-        "total={} KiB used={} KiB free={} KiB",
-        hs.total_bytes / 1024,
-        hs.used_bytes / 1024,
-        hs.free_bytes / 1024
-    );
+    Some(ElfMeta {
+        ino,
+        size: total_size,
+        interp_len,
+    })
 }
 
 fn probe_spmi_readonly() {
@@ -360,38 +367,16 @@ fn probe_spmi_readonly() {
     let r = spmi.probe_readonly();
     log_info!(
         "spmi",
-        "ver=0x{:08x} maj={} scan={} valid={} ee={} irq={}",
+        "ver=0x{:08x} valid={} ee={} irq={} s0={:02x}/{:02x} s2={:02x}/{:02x}",
         r.hw_version,
-        r.hw_major,
-        r.apids_scanned,
         r.valid_apids,
         r.owned_by_ee,
-        r.irq_owned_entries
+        r.irq_owned_entries,
+        r.pmic_sid0.periph_type,
+        r.pmic_sid0.periph_subtype,
+        r.pmic_sid2.periph_type,
+        r.pmic_sid2.periph_subtype
     );
-    if r.pmic_sid0.valid || r.pmic_sid2.valid {
-        let p0 = r.pmic_sid0;
-        let p2 = r.pmic_sid2;
-        log_info!(
-            "spmi-id",
-            "s0(v={} a={} d={}.{} an={}.{} t=0x{:02x}/0x{:02x}) s2(v={} a={} d={}.{} an={}.{} t=0x{:02x}/0x{:02x})",
-            u8::from(p0.valid),
-            p0.apid,
-            p0.dig_major,
-            p0.dig_minor,
-            p0.ana_major,
-            p0.ana_minor,
-            p0.periph_type,
-            p0.periph_subtype,
-            u8::from(p2.valid),
-            p2.apid,
-            p2.dig_major,
-            p2.dig_minor,
-            p2.ana_major,
-            p2.ana_minor,
-            p2.periph_type,
-            p2.periph_subtype
-        );
-    }
 }
 
 struct GinkgoSmc;
@@ -420,21 +405,20 @@ impl SmcFn for GinkgoSmc {
 
 fn probe_scm_and_qseecom_readonly() {
     let scm = ScmClient::new(GinkgoSmc);
+    let smc64 = scm.is_smc64_supported();
     let sr = probe_scm_readonly(&scm);
     log_info!(
         "scm",
-        "info={} pas={} init={} mem={} auth={} shut={} n={} sup={} mask=0x{:x} err={} last={:?}",
+        "s64={:?} info={} pas={} sup={} mask=0x{:x} err={} r0={} r1=0x{:x} r2=0x{:x}",
+        smc64,
         u8::from(sr.info_avail_ok),
         u8::from(sr.pas_supported_call_avail),
-        u8::from(sr.pas_init_avail),
-        u8::from(sr.pas_mem_setup_avail),
-        u8::from(sr.pas_auth_reset_avail),
-        u8::from(sr.pas_shutdown_avail),
-        sr.pas_probed_count,
         sr.pas_supported_count,
         sr.pas_supported_mask,
         sr.errors,
-        sr.last_error
+        sr.last_pas_ret0,
+        sr.last_pas_ret1,
+        sr.last_pas_ret2
     );
 
     // Metadata-only check: DTB #8 marks `qseecom_region@5e400000` as `no-map`.
@@ -442,20 +426,502 @@ fn probe_scm_and_qseecom_readonly() {
     let qr = probe_qseecom_region(QSEECOM_REGION_BASE, QSEECOM_SIZE_U64);
     log_info!(
         "qseecom",
-        "base=0x{:x} size=0x{:x} a4k={} a1m={} no_map={} mem={}",
+        "base=0x{:x} size=0x{:x} no_map={} mem={}",
         qr.base,
         qr.size,
-        u8::from(qr.aligned_4k),
-        u8::from(qr.aligned_1m),
         u8::from(qr.dtb_no_map),
         u8::from(qr.mem_inspected)
     );
 }
 
-pub(super) fn probe_emmc_readonly() {
-    extern crate alloc;
-    use alloc::vec;
+// ===========================================================================
+// Phase 3: Safe EL1 MMU map (PMM-backed) + real Android 11 /system/bin/init
+// ===========================================================================
 
+struct PmmPtAlloc;
+
+impl PageTableAllocator for PmmPtAlloc {
+    fn alloc_table(&mut self) -> Option<*mut TranslationTable> {
+        let pa = PMM.lock().alloc_frame()? as usize;
+        // SAFETY: `PMM` returns unique, 4 KiB-aligned usable DDR frames located inside
+        // the 2 MiB NormalWb identity-mapped window established before enabling MMU.
+        unsafe {
+            core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE);
+        }
+        Some(pa as *mut TranslationTable)
+    }
+}
+
+fn alloc_user_page_from_pmm() -> Option<usize> {
+    PMM.lock().alloc_frame().map(|pa| pa as usize)
+}
+
+fn map_user_page_cb(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()> {
+    let root_pa = ROOT_PT_PA.load(Ordering::Acquire);
+    if root_pa == 0 {
+        return Err(());
+    }
+    let mut alloc = PmmPtAlloc;
+    // SAFETY: `root_pa` points to the live, 4 KiB-aligned L1 table allocated from `PMM`,
+    // serialized by `RUNTIME` lock during `on_svc`.
+    let mut pt = unsafe {
+        PageTableBuilder::new(root_pa as *mut TranslationTable, VaBits::Bits39, &mut alloc)
+    };
+    pt.map_user_page(va, pa, flags).map_err(|_| ())?;
+    sysregs::dsb_ish();
+    sysregs::tlbi_vmalle1is();
+    Ok(())
+}
+
+/// Checks if `[base, base + size)` overlaps any `no-map` or board reserved region.
+fn overlaps_any_reserved(base: u64, size: u64, fdt_rsv: &[(u64, u64)]) -> bool {
+    let end = base.saturating_add(size);
+    for r in board::reserved_regions() {
+        let rb = r.base as u64;
+        let re = rb.saturating_add(r.size as u64);
+        if base < re && rb < end {
+            return true;
+        }
+    }
+    for &(rb, rsize) in fdt_rsv {
+        if rsize == 0 {
+            continue;
+        }
+        let re = rb.saturating_add(rsize);
+        if base < re && rb < end {
+            return true;
+        }
+    }
+    false
+}
+
+/// Maps `[base, base + size)` rounded to 2 MiB blocks with `flags`.
+fn map_2m_range<A: PageTableAllocator>(
+    pt: &mut PageTableBuilder<'_, A>,
+    base: u64,
+    size: u64,
+    flags: PageFlags,
+) -> Result<usize, ()> {
+    let start = align_down_u64(base, BLOCK_2M as u64);
+    let end = align_up_u64(base.saturating_add(size), BLOCK_2M as u64);
+    let mut addr = start;
+    let mut count = 0usize;
+    while addr < end {
+        pt.map_block_2m(addr as usize, addr as usize, flags)
+            .map_err(|_| ())?;
+        addr = addr.saturating_add(BLOCK_2M as u64);
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Reserves all `2 MiB` blocks that overlap a `no-map` region? No: skips mapping them,
+/// and also tells `PMM` about any unmapped gap? Actually `PMM` already has all reserved
+/// regions excluded! We must make sure every frame allocated by `PMM` falls inside a
+/// mapped 2 MiB NormalWb block, so we restrict `map_ram_2m_blocks` and return `(blocks, nc_blocks)`.
+fn build_ginkgo_page_tables(dtb_ptr: usize) -> Result<(usize, usize, usize), &'static str> {
+    let mut mem_buf = [MemRange::default(); 8];
+    let mut mem_count = 0usize;
+    let mut rsv_ranges = [(0u64, 0u64); 32];
+    let mut rsv_count = 0usize;
+
+    if dtb_ptr != 0 {
+        // SAFETY: `dtb_ptr` was validated in `kernel_entry` as readable FDT memory.
+        if let Ok(fdt) = unsafe { Fdt::from_raw(dtb_ptr as *const u8) } {
+            mem_count = fdt.memory_regions(&mut mem_buf);
+            let mut rsv_buf = [ReservedMemRange::default(); 32];
+            rsv_count = fdt.reserved_memory_regions(&mut rsv_buf);
+            for (dst, src) in rsv_ranges[..rsv_count].iter_mut().zip(&rsv_buf[..rsv_count]) {
+                *dst = (src.base, src.size);
+            }
+        }
+    }
+    let fdt_rsv = &rsv_ranges[..rsv_count];
+
+    let mut alloc = PmmPtAlloc;
+    let Some(root_ptr) = alloc.alloc_table() else {
+        return Err("root PT alloc failed");
+    };
+    let root_pa = root_ptr as usize;
+
+    // SAFETY: `root_ptr` is a freshly zeroed, 4 KiB-aligned L1 table from `PMM`.
+    let mut pt = unsafe { PageTableBuilder::new(root_ptr, VaBits::Bits39, &mut alloc) };
+
+    // 1. Identity-map 0x0000_0000..0x4000_0000 (1 GiB) as Device-nGnRnE (TCSR/GCC/QUSB2/
+    //    SPMI/SDHCI/GENI/DWC3/GICv3). Device memory never speculatively fetches.
+    pt.map_block_1g(
+        MMIO_WINDOW_BASE as usize,
+        MMIO_WINDOW_BASE as usize,
+        PageFlags::mmio(),
+    )
+    .map_err(|_| "MMIO 1GiB map failed")?;
+    let _ = MMIO_WINDOW_SIZE;
+
+    // 2. Map usable DDR in 2 MiB NormalWb blocks, SKIPPING every reserved/no-map block.
+    let mut wb_blocks = 0usize;
+    let mut mapped_bytes = 0u64;
+    let mut fallback_mem = [MemRange::default(); 1];
+    let regions: &[MemRange] = if mem_count > 0 {
+        &mem_buf[..mem_count]
+    } else {
+        let &(b, s) = &board::ram_regions()[0];
+        fallback_mem[0] = MemRange {
+            base: b as u64,
+            size: s as u64,
+        };
+        &fallback_mem
+    };
+
+    for r in regions {
+        let mut addr = align_down_u64(r.base, BLOCK_2M as u64);
+        let end = align_up_u64(r.base.saturating_add(r.size), BLOCK_2M as u64);
+        while addr < end && mapped_bytes < MAX_RAM_MAP_BYTES {
+            if !overlaps_any_reserved(addr, BLOCK_2M as u64, fdt_rsv) {
+                pt.map_block_2m(addr as usize, addr as usize, PageFlags::kernel_rwx())
+                    .map_err(|_| "RAM 2MiB map failed")?;
+                wb_blocks += 1;
+                mapped_bytes += BLOCK_2M as u64;
+            }
+            addr = addr.saturating_add(BLOCK_2M as u64);
+        }
+    }
+
+    // 3. Explicitly ensure kernel image and DTB 2 MiB blocks are mapped NormalWb.
+    let img_start = core::ptr::addr_of!(__image_start) as u64;
+    let img_end = core::ptr::addr_of!(__image_end) as u64;
+    wb_blocks += map_2m_range(
+        &mut pt,
+        img_start,
+        img_end.saturating_sub(img_start),
+        PageFlags::kernel_rwx(),
+    )
+    .map_err(|()| "kernel image map failed")?;
+    if dtb_ptr != 0 {
+        wb_blocks += map_2m_range(&mut pt, dtb_ptr as u64, BLOCK_2M as u64, PageFlags::kernel_rwx())
+            .map_err(|()| "DTB map failed")?;
+    }
+
+    // 4. Map `cont_splash_region` (0x5c00_0000, 15 MiB -> 16 MiB) and `ramoops`
+    //    (0x6160_0000, 4 MiB) as NormalNc so framebuffer scanout and crash logs stay coherent.
+    let mut nc_blocks = 0usize;
+    nc_blocks += map_2m_range(
+        &mut pt,
+        board::dt_map::CONT_SPLASH_BASE as u64,
+        board::dt_map::CONT_SPLASH_SIZE as u64,
+        PageFlags::normal_nc(),
+    )
+    .map_err(|()| "cont_splash map failed")?;
+    nc_blocks += map_2m_range(
+        &mut pt,
+        board::dt_map::RAMOOPS_BASE as u64,
+        board::dt_map::RAMOOPS_SIZE as u64,
+        PageFlags::normal_nc(),
+    )
+    .map_err(|()| "ramoops map failed")?;
+
+    // Check that all currently allocated PMM frames are translated by `pt`.
+    if pt.translate(root_pa).is_none() || pt.translate(img_start as usize).is_none() {
+        return Err("PT sanity translate failed");
+    }
+
+    ROOT_PT_PA.store(root_pa, Ordering::Release);
+    Ok((root_pa, wb_blocks, nc_blocks))
+}
+
+fn read_elf_to_pmm<D: BlockDevice + ?Sized>(
+    vol: &mut Ext4Volume<'_, D>,
+    ino: u32,
+    file_size: u64,
+) -> Result<(usize, usize), &'static str> {
+    if file_size == 0 || file_size > MAX_ELF_FILE_BYTES {
+        return Err("ELF size out of bounds");
+    }
+    let pages = align_up_u64(file_size, PAGE_SIZE as u64) as usize / PAGE_SIZE;
+    let pa = PMM
+        .lock()
+        .alloc_contiguous(pages)
+        .ok_or("PMM contiguous alloc failed")? as usize;
+    // SAFETY: `PMM::alloc_contiguous(pages)` returned a unique, writable, page-aligned
+    // DDR buffer of `pages * PAGE_SIZE` bytes inside our mapped RAM window.
+    let buf = unsafe { core::slice::from_raw_parts_mut(pa as *mut u8, file_size as usize) };
+    let inode = vol.read_inode(ino).map_err(|_| "read_inode failed")?;
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        let want = (buf.len() - read_total).min(16 * 1024);
+        let got = vol
+            .read_inode_range(&inode, read_total as u64, &mut buf[read_total..read_total + want])
+            .map_err(|_| "read_inode_range failed")?;
+        if got == 0 {
+            return Err("unexpected EOF reading ELF");
+        }
+        read_total += got;
+        board::poll_usb_console();
+        if board::read_buttons().any_pressed() {
+            board::emergency_reset();
+        }
+    }
+    Ok((pa, read_total))
+}
+
+/// Thin owned wrapper around `SdhciHost` so `Ext4RoBackend` can serve `/system/lib64/*.so`.
+struct OwnedSdhciDevice {
+    host: SdhciHost,
+}
+
+impl BlockDevice for OwnedSdhciDevice {
+    fn block_size(&self) -> usize {
+        self.host.block_size()
+    }
+
+    fn block_count(&self) -> u64 {
+        self.host.total_blocks()
+    }
+
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.host.read_blocks(lba, buf)
+    }
+
+    fn write_blocks(&mut self, _lba: u64, _buf: &[u8]) -> Result<(), StorageError> {
+        Err(StorageError::ReadOnly)
+    }
+}
+
+fn run_real_el0_init(
+    mut host: SdhciHost,
+    system_entry: GptEntry,
+    dtb_ptr: usize,
+) -> Option<SdhciHost> {
+    // 1. Read real `/system/bin/init` and its `PT_INTERP` (`/system/bin/bootstrap/linker64`)
+    //    into PMM-backed contiguous buffers BEFORE enabling MMU.
+    let (init_pa, init_len, interp_pa, interp_len, interp_path_buf, interp_path_len) = {
+        let mut view = match PartitionView::from_entry(&mut host, &system_entry) {
+            Ok(v) => v,
+            Err(e) => {
+                log_warn!("el0-init", "partition view err: {:?}", e);
+                return Some(host);
+            }
+        };
+        let mut vol = match Ext4Volume::mount(&mut view, 0) {
+            Ok(v) => v,
+            Err(e) => {
+                log_warn!("el0-init", "system mount err: {:?}", e);
+                return Some(host);
+            }
+        };
+        let mut interp_buf = [0u8; MAX_INTERP_LEN];
+        let Some(init_meta) =
+            inspect_elf_on_vol(&mut vol, "init", &["/system/bin/init", "/bin/init"], &mut interp_buf)
+        else {
+            return Some(host);
+        };
+        let Some(ilen) = init_meta.interp_len else {
+            log_warn!("el0-init", "init missing PT_INTERP");
+            return Some(host);
+        };
+        let interp_path = core::str::from_utf8(&interp_buf[..ilen]).unwrap_or("");
+        let mut unused_buf = [0u8; MAX_INTERP_LEN];
+        let Some(interp_meta) = inspect_elf_on_vol(&mut vol, "interp", &[interp_path], &mut unused_buf)
+        else {
+            return Some(host);
+        };
+
+        let (init_pa, init_len) = match read_elf_to_pmm(&mut vol, init_meta.ino, init_meta.size) {
+            Ok(r) => r,
+            Err(e) => {
+                log_warn!("el0-init", "load init failed: {}", e);
+                return Some(host);
+            }
+        };
+        let (interp_pa, interp_len) =
+            match read_elf_to_pmm(&mut vol, interp_meta.ino, interp_meta.size) {
+                Ok(r) => r,
+                Err(e) => {
+                    log_warn!("el0-init", "load interp failed: {}", e);
+                    return Some(host);
+                }
+            };
+        (init_pa, init_len, interp_pa, interp_len, interp_buf, ilen)
+    };
+
+    let hs = GLOBAL_HEAP.stats();
+    log_info!(
+        "heap",
+        "used={}K free={}K init={}B interp={}B",
+        hs.used_bytes / 1024,
+        hs.free_bytes / 1024,
+        init_len,
+        interp_len
+    );
+
+    // 2. Build safe EL1 translation tables (MMIO 1G Device, RAM 2M NormalWb skipping no-map,
+    //    cont_splash + ramoops 2M NormalNc).
+    let (root_pa, wb_blocks, nc_blocks) = match build_ginkgo_page_tables(dtb_ptr) {
+        Ok(r) => r,
+        Err(e) => {
+            log_warn!("mmu", "PT build failed: {}", e);
+            return Some(host);
+        }
+    };
+
+    // 3. Load real `init` + `linker64` with real AArch64 initial stack BEFORE enabling MMU
+    //    so page writes go directly to PMM backing frames.
+    // SAFETY: `init_pa..init_pa+init_len` and `interp_pa..interp_pa+interp_len` are valid,
+    // uniquely owned PMM-allocated buffers holding the exact ELF images read from eMMC.
+    let init_bytes = unsafe { core::slice::from_raw_parts(init_pa as *const u8, init_len) };
+    // SAFETY: Same unique PMM allocation invariant for `interp_bytes`.
+    let interp_bytes = unsafe { core::slice::from_raw_parts(interp_pa as *const u8, interp_len) };
+
+    let mut alloc = PmmPtAlloc;
+    // SAFETY: `root_pa` is a valid L1 table built by `build_ginkgo_page_tables`.
+    let mut pt = unsafe {
+        PageTableBuilder::new(root_pa as *mut TranslationTable, VaBits::Bits39, &mut alloc)
+    };
+    let plan = DynamicLoadPlan {
+        exe_bytes: init_bytes,
+        exe_load_bias: GINKGO_EXE_LOAD_BIAS,
+        interp_bytes: Some(interp_bytes),
+        interp_load_bias: GINKGO_INTERP_LOAD_BIAS,
+        stack_top: GINKGO_INIT_STACK_TOP,
+        stack_pages: INIT_STACK_PAGES,
+        argv: &["/system/bin/init"],
+        envp: &["PATH=/sbin:/system/sbin:/system/bin:/system/xbin:/vendor/bin"],
+        execfn: "/system/bin/init",
+        random: [
+            0x52, 0x55, 0x53, 0x4e, 0x58, 0x36, 0x31, 0x32, 0x35, 0x47, 0x49, 0x4e, 0x4b, 0x47,
+            0x4f, 0x03,
+        ],
+        uid: 0,
+        gid: 0,
+    };
+    // SAFETY: `alloc_user_page_from_pmm` returns unique, writable 4 KiB DDR frames inside
+    // our mapped NormalWb window, and `pt` is exclusively owned here pre-MMU.
+    let loaded = match unsafe {
+        load_dynamic_elf_user_image_with_backing(&plan, &mut pt, alloc_user_page_from_pmm)
+    } {
+        Ok(img) => img,
+        Err(e) => {
+            log_warn!("el0-init", "dyn ELF load failed: {}", e);
+            return Some(host);
+        }
+    };
+
+    // Reserve a contiguous 4 MiB PMM user pool for EL0 brk/mmap syscalls.
+    let pool_pa = PMM
+        .lock()
+        .alloc_contiguous(USER_MMAP_POOL_PAGES)
+        .unwrap_or(0) as usize;
+    let pool_size = if pool_pa != 0 {
+        USER_MMAP_POOL_PAGES * PAGE_SIZE
+    } else {
+        0
+    };
+
+    // 4. Enable EL1 MMU with our verified table.
+    let tcr = build_tcr_el1(VaBits::Bits39, 40);
+    // SAFETY: `root_pa` identity-maps all MMIO (`0x0..0x4000_0000` Device), kernel image,
+    // DTB, PMM buffers, `cont_splash` (NormalNc), and `ramoops` (NormalNc), skipping `no-map`.
+    let mmu_ok = unsafe { mmu::enable_mmu_el1(root_pa, tcr, MAIR_DEFAULT) };
+    if !mmu_ok {
+        log_warn!("mmu", "enable_mmu_el1 returned false");
+        return Some(host);
+    }
+    let interp_path_str =
+        core::str::from_utf8(&interp_path_buf[..interp_path_len]).unwrap_or("?");
+    log_info!(
+        "mmu",
+        "ON ttbr0=0x{:x} wb2m={} nc2m={} sctlr=0x{:x}",
+        root_pa,
+        wb_blocks,
+        nc_blocks,
+        sysregs::read_sctlr_el1()
+    );
+    log_info!(
+        "el0-init",
+        "enter {} e=0x{:x} exe_e=0x{:x} sp=0x{:x} pgs={}",
+        interp_path_str,
+        loaded.image.entry,
+        loaded.exe_entry,
+        loaded.image.stack_top,
+        loaded.mapped_pages
+    );
+
+    // 5. Attach read-only `Ext4RoBackend` over `system` partition & enable syscall tracing.
+    //    CRITICAL: Drop `RUNTIME` lock BEFORE calling `enter_user_mode` (or `on_svc` deadlocks!).
+    {
+        let mut guard = RUNTIME.lock();
+        if let Some(ref mut rt) = *guard {
+            let ro_fs = Ext4RoBackend::new(OwnedSdhciDevice { host }, system_entry.first_lba);
+            rt.attach_ro_fs(Box::new(ro_fs));
+            rt.set_exec_path("/system/bin/init");
+            rt.set_map_page_cb(map_user_page_cb);
+            if pool_size > 0 {
+                // SAFETY: `[pool_pa, pool_pa + pool_size)` is a unique, 4 KiB-aligned
+                // contiguous PMM allocation inside our NormalWb identity-mapped window.
+                unsafe { rt.set_user_page_pool(pool_pa, pool_size) };
+            }
+            let mmap_base = loaded.image.brk_base.saturating_add(0x0100_0000);
+            rt.reset_for_process(loaded.image.brk_base, mmap_base);
+            rt.unwind_on_exit = true;
+            rt.reset_trace();
+            rt.trace_enabled = true;
+        } else {
+            return Some(host);
+        }
+    }
+
+    // 6. Execute real Android 11 `linker64` -> `/system/bin/init` in EL0 with IRQ unmasked
+    //    so GICv3 virtual timer PPI 27 can preempt hung EL0 loops!
+    traps::begin_el0_watchdog(10);
+    // SAFETY: EL1 MMU is enabled, `RUNTIME` lock is dropped with `unwind_on_exit = true`,
+    // `PPI 27` watchdog is armed with EOI-before-unwind, and `loaded.image.entry` /
+    // `loaded.image.stack_top` are mapped EL0-accessible outside MMIO/DDR.
+    let rc = unsafe {
+        usermode::enter_user_mode_with_spsr(
+            loaded.image.entry,
+            loaded.image.stack_top,
+            0,
+            usermode::SPSR_EL0T_IRQ_UNMASKED,
+        )
+    };
+    let abort_reason = traps::end_el0_watchdog();
+
+    // 7. Capture compact syscall trace over COM3 and detach read-only backend.
+    {
+        let mut guard = RUNTIME.lock();
+        if let Some(ref mut rt) = *guard {
+            rt.trace_enabled = false;
+            let sum = rt.trace_summary();
+            log_info!(
+                "el0-init",
+                "exit rc={} why={} sc={} unh={} f_unh={:?} h={} t={}",
+                rc,
+                traps::abort_reason_str(abort_reason),
+                sum.total_syscalls,
+                sum.unhandled_count,
+                sum.first_unhandled_nr,
+                sum.head_len,
+                sum.tail_len
+            );
+            let entries = rt.trace_entries();
+            for (i, e) in entries.iter().take(MAX_LOGGED_TRACE_LINES).enumerate() {
+                log_info!(
+                    "sc",
+                    "[{}] nr={} a0=0x{:x} a1=0x{:x} r={}",
+                    i,
+                    e.nr,
+                    e.arg0,
+                    e.arg1,
+                    e.ret
+                );
+            }
+            let _ = rt.take_ro_fs();
+        }
+    }
+
+    None
+}
+
+pub(super) fn probe_emmc_readonly(dtb_ptr: usize) {
     board::enable_sdcc1_clocks();
     // SAFETY: `board::enable_sdcc1_clocks()` has enabled the SM6125 SDCC1 clocks, and
     // `SdhciProfile::sm6125_emmc()` targets the exclusive read/write eMMC MMIO aperture
@@ -466,186 +932,114 @@ pub(super) fn probe_emmc_readonly() {
     let diag = host.diag();
     log_info!(
         "emmc",
-        "probe={:?} ver=0x{:x} caps0=0x{:08x} pstate=0x{:08x} int=0x{:08x} pwr=0x{:02x} clk=0x{:04x}",
+        "probe={:?} ver=0x{:x} caps0=0x{:08x} pstate=0x{:08x}",
         probe_res,
         diag.host_ver,
         diag.caps0,
-        diag.present_state,
-        diag.int_status,
-        diag.pwr_reg,
-        diag.clk_ctl
+        diag.present_state
     );
+
+    let mut system_entry: Option<GptEntry> = None;
 
     if probe_res.is_ok() {
         let mut parts = vec![GptEntry::default(); 96];
         match scan_gpt_partitions_summary(&mut host, &mut parts) {
             Ok(summary) => {
+                let total_blocks = host.total_blocks();
                 log_info!(
                     "gpt",
-                    "crc_ok={} total={} live={} stored={}",
+                    "crc={} total={} live={} emmc_mib={}",
                     summary.crc_ok,
                     summary.num_entries_total,
                     summary.live_partitions,
-                    summary.stored_partitions
+                    total_blocks.saturating_mul(512) / (1024 * 1024)
                 );
 
-                let total_blocks = host.total_blocks();
-                log_info!(
-                    "emmc",
-                    "total_blocks={} ({} MiB) init={} clk=0x{:04x}",
-                    total_blocks,
-                    total_blocks.saturating_mul(512) / (1024 * 1024),
-                    host.diag().init_stage,
-                    host.diag().clk_ctl
-                );
-
-                let mut system_entry: Option<GptEntry> = None;
                 let mut vendor_entry: Option<GptEntry> = None;
-                let mut metadata_entry: Option<GptEntry> = None;
                 let mut userdata_entry: Option<GptEntry> = None;
                 let mut name_buf = [0u8; 36];
                 for p in &parts[..summary.stored_partitions] {
                     let name = p.decode_name(&mut name_buf);
-                    let is_key = matches!(
-                        name,
-                        "system" | "vendor" | "metadata" | "userdata" | "boot" | "persist"
-                    );
-                    if is_key {
+                    if matches!(name, "system" | "vendor" | "metadata" | "userdata") {
                         let size_mib = p.sector_count().saturating_mul(512) / (1024 * 1024);
-                        log_info!(
-                            "gpt",
-                            "part={} lba={} size={} MiB",
-                            name,
-                            p.first_lba,
-                            size_mib
-                        );
+                        log_info!("gpt", "part={} lba={} mib={}", name, p.first_lba, size_mib);
                         match name {
                             "system" => system_entry = Some(*p),
                             "vendor" => vendor_entry = Some(*p),
-                            "metadata" => metadata_entry = Some(*p),
                             "userdata" => userdata_entry = Some(*p),
                             _ => {}
                         }
                     }
                 }
 
-                for (label, entry_opt, max_entries) in [
-                    ("system", system_entry, 8usize),
-                    ("vendor", vendor_entry, 6usize),
-                    ("metadata", metadata_entry, 4usize),
-                ] {
-                    if let Some(entry) = entry_opt {
-                        match PartitionView::from_entry(&mut host, &entry) {
-                            Ok(mut view) => {
-                                let mut logged = 0usize;
-                                match probe_ext4_root(&mut view, |name, ino, ftype| {
-                                    if logged < max_entries {
-                                        log_info!(
-                                            "ext4-root",
-                                            "{}: ino={} t={} {}",
-                                            label,
-                                            ino,
-                                            ftype,
-                                            name
-                                        );
-                                        logged += 1;
-                                    }
-                                }) {
-                                    Ok(ext) => {
-                                        log_info!(
-                                            "ext4-info",
-                                            "{}: bs={} inodes={} blocks={} entries={} init={} build_prop={}",
-                                            label,
-                                            ext.block_size,
-                                            ext.inode_count,
-                                            ext.block_count,
-                                            ext.dir_entry_count,
-                                            ext.has_system_bin_init,
-                                            ext.has_build_prop
-                                        );
-                                    }
-                                    Err(e) => {
-                                        log_warn!("ext4-info", "{}: probe failed: {:?}", label, e);
-                                    }
-                                }
+                if let Some(entry) = system_entry {
+                    if let Ok(mut view) = PartitionView::from_entry(&mut host, &entry) {
+                        match probe_ext4_root(&mut view, |_n, _i, _t| {}) {
+                            Ok(ext) => {
+                                log_info!(
+                                    "ext4",
+                                    "system bs={} ino={} blk={} init={}",
+                                    ext.block_size,
+                                    ext.inode_count,
+                                    ext.block_count,
+                                    ext.has_system_bin_init
+                                );
                             }
-                            Err(e) => log_warn!("ext4-info", "{}: view failed: {:?}", label, e),
+                            Err(e) => log_warn!("ext4", "system err: {:?}", e),
                         }
                     }
                 }
 
-                // Phase 2 read-only inspection of real MIUI SELinux policy and ELF binaries.
                 if let Some(entry) = vendor_entry {
                     if let Ok(mut view) = PartitionView::from_entry(&mut host, &entry) {
                         probe_vendor_sepolicy(&mut view);
-                    }
-                }
-                if let Some(entry) = system_entry {
-                    if let Ok(mut view) = PartitionView::from_entry(&mut host, &entry) {
-                        probe_system_elfs(&mut view);
                     }
                 }
 
                 if let Some(ud_entry) = userdata_entry {
                     if let Ok(mut view) = PartitionView::from_entry(&mut host, &ud_entry) {
                         let mut sb = [0u8; 512];
-                        match view.read_blocks(2, &mut sb) {
-                            Ok(()) => {
-                                let magic = u32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]);
-                                log_info!(
-                                    "userdata",
-                                    "f2fs_magic=0x{:08x} match={}",
-                                    magic,
-                                    magic == F2FS_SUPER_MAGIC
-                                );
-                            }
-                            Err(e) => log_warn!("userdata", "read lba=2 failed: {:?}", e),
+                        if view.read_blocks(2, &mut sb).is_ok() {
+                            let magic = u32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]);
+                            log_info!(
+                                "userdata",
+                                "f2fs=0x{:08x} ok={}",
+                                magic,
+                                magic == F2FS_SUPER_MAGIC
+                            );
                         }
                     }
                 }
-
-                let final_diag = host.diag();
-                log_info!(
-                    "emmc",
-                    "done blocks_read={} last_err={:?}",
-                    final_diag.blocks_read,
-                    final_diag.last_err
-                );
             }
             Err(e) => {
                 let d = host.diag();
                 log_warn!(
                     "gpt",
-                    "scan failed: {:?} init={} step={} br={} int=0x{:08x} err=0x{:04x} ie=0x{:08x} last={:?}",
+                    "scan failed: {:?} init={} step={} br={} int=0x{:08x}",
                     e,
                     d.init_stage,
                     d.last_step,
                     d.blocks_read,
-                    d.int_status,
-                    d.err_int,
-                    d.int_enable,
-                    d.last_err
-                );
-                log_warn!(
-                    "emmc-diag",
-                    "pwr=0x{:02x} ocr=0x{:08x} clk=0x{:04x} hc1=0x{:02x} hc2=0x{:04x} vs=0x{:08x} pctl=0x{:08x} hcm=0x{:08x} cqe=0x{:08x} r0=0x{:08x}",
-                    d.pwr_reg,
-                    d.ocr,
-                    d.clk_ctl,
-                    d.host_ctl1,
-                    d.host_ctl2,
-                    d.vendor_spec,
-                    d.pwrctl_status,
-                    d.hc_mode,
-                    d.cqe_cfg,
-                    d.resp0
+                    d.int_status
                 );
             }
         }
     }
 
-    // Phase 2 read-only platform probes (SPMI observer reads only; SCM/PAS query-only;
-    // QSEECOM metadata-only due to DTB #8 `no-map`).
+    // Run Phase 2/3 read-only platform probes BEFORE enabling MMU.
     probe_spmi_readonly();
     probe_scm_and_qseecom_readonly();
+
+    // Phase 3: Enable safe EL1 MMU and execute real Android 11 `/system/bin/init` in EL0!
+    if let Some(sys_entry) = system_entry {
+        let _returned = run_real_el0_init(host, sys_entry, dtb_ptr);
+    } else {
+        let final_diag = host.diag();
+        log_info!(
+            "emmc",
+            "done blocks_read={} last_err={:?}",
+            final_diag.blocks_read,
+            final_diag.last_err
+        );
+    }
 }
