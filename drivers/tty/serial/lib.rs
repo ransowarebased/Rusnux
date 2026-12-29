@@ -9,11 +9,8 @@ pub mod ramoops;
 use core::fmt;
 
 pub use pl011::{Pl011Uart, QEMU_VIRT_PL011_BASE};
-pub use qcom_geni::{GeniUartConfig, QcomGeniUart, SM6125_UART_BASE_PLACEHOLDER};
-pub use ramoops::{
-    RamoopsConsole, RamoopsHeader, RAMOOPS_CONSOLE_SIG, SM6125_RAMOOPS_BASE,
-    SM6125_RAMOOPS_DEFAULT_SIZE,
-};
+pub use qcom_geni::{GeniUartConfig, QcomGeniUart};
+pub use ramoops::{RamoopsConsole, RamoopsHeader, RAMOOPS_CONSOLE_SIG};
 
 /// Error codes returned by polled serial and console drivers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

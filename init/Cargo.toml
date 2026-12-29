@@ -11,11 +11,6 @@ path = "main.rs"
 test = false
 bench = false
 
-[features]
-default = ["board-qemu-virt"]
-board-qemu-virt = ["dep:rusnux-board-qemu-virt"]
-board-sm6125-ginkgo = ["dep:rusnux-board-sm6125-ginkgo"]
-
 [dependencies]
 rusnux-arch-aarch64 = { path = "../arch/arm64" }
 rusnux-kernel-core = { path = "../kernel", features = ["global-alloc"] }
@@ -25,18 +20,17 @@ rusnux-security = { path = "../security" }
 rusnux-linux-compat = { path = "../kernel/compat" }
 rusnux-drv-console = { path = "../drivers/tty/serial" }
 rusnux-drv-display = { path = "../drivers/video" }
-rusnux-drv-storage = { path = "../drivers/mmc/host" }
+rusnux-drv-storage = { path = "../drivers/mmc" }
 rusnux-drv-bus = { path = "../drivers/bus" }
 rusnux-drv-input = { path = "../drivers/input" }
 rusnux-drv-ipc = { path = "../drivers/dma-buf" }
 rusnux-drv-trustzone = { path = "../drivers/firmware/qcom" }
 rusnux-drv-gpu = { path = "../drivers/gpu" }
-rusnux-drv-net = { path = "../drivers/net" }
 rusnux-drv-audio = { path = "../sound/soc/qcom" }
 rusnux-drv-modem = { path = "../drivers/remoteproc" }
 rusnux-drv-usb = { path = "../drivers/usb" }
-rusnux-board-qemu-virt = { path = "../arch/arm64/boards/qemu-virt", optional = true }
-rusnux-board-sm6125-ginkgo = { path = "../arch/arm64/boards/sm6125-ginkgo", optional = true }
+rusnux-board-qemu-virt = { path = "../arch/arm64/boards/qemu-virt" }
+rusnux-board-sm6125-ginkgo = { path = "../arch/arm64/boards/sm6125-ginkgo" }
 
 [lints]
 workspace = true

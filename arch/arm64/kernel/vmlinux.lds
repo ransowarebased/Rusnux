@@ -1,9 +1,8 @@
-/* Position-independent (PIE) linker script for rusnux on Redmi Note 8 (SM6125 / ginkgo).
+/* Position-independent (PIE) linker script for rusnux on ARM64.
  *
  * Linked at virtual base 0x0 with `.rela.dyn` retained inside the flat Image.
  * `_start` applies all `R_AARCH64_RELATIVE` relocations using the true runtime
- * address of `_head`, so the kernel runs cleanly at ANY 4 KiB / 2 MiB-aligned PA
- * chosen by Qualcomm ABL (or Samsung/other ARM64 bootloaders).
+ * address of `_head`, so the kernel runs cleanly at ANY 4 KiB / 2 MiB-aligned PA.
  */
 ENTRY(_head)
 

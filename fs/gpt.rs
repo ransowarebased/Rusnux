@@ -1,7 +1,7 @@
 //! Compatibility exports and the GPT-to-ext4 integration test.
 
-pub use rusnux_block::gpt::*;
 use crate::{BlockDevice, StorageError};
+pub use rusnux_block::gpt::*;
 
 /// Hardware-free self-test verifying `scan_gpt_partitions`, `PartitionView` bounds
 /// and read-only enforcement, CRC32 tamper rejection, and `probe_ext4_root` over a
@@ -103,10 +103,11 @@ fn test_gpt_and_view_bounds() -> bool {
     scan_gpt_partitions(&mut tampered_dev, &mut entries) == Err(StorageError::BadChecksum)
 }
 
+/// Run a boot check on a temporary GPT disk with an ext4 system partition and an empty init.
 #[inline(never)]
-fn test_probe_ext4_over_partition_view() -> bool {
+pub fn with_ext4_test_disk(check: impl FnOnce(&mut dyn BlockDevice) -> bool) -> bool {
     use crate::ext4::{
-        probe_ext4_root, EXT4_EXTENTS_FL, EXT4_EXTENT_MAGIC, EXT4_FEATURE_INCOMPAT_EXTENTS,
+        EXT4_EXTENTS_FL, EXT4_EXTENT_MAGIC, EXT4_FEATURE_INCOMPAT_EXTENTS,
         EXT4_FEATURE_INCOMPAT_FILETYPE, EXT4_FT_DIR, EXT4_FT_REG_FILE, EXT4_ROOT_INO,
         EXT4_SUPER_MAGIC, S_IFDIR, S_IFREG,
     };
@@ -209,33 +210,40 @@ fn test_probe_ext4_over_partition_view() -> bool {
     let Ok(mut dev) = RamBlockDevice::new(&mut disk, SEC) else {
         return false;
     };
-    let mut parts = [GptEntry::default(); 1];
-    let Ok(n) = scan_gpt_partitions(&mut dev, &mut parts) else {
-        return false;
-    };
-    if n != 1 {
-        return false;
-    }
-    let Ok(mut view) = PartitionView::from_entry(&mut dev, &parts[0]) else {
-        return false;
-    };
+    check(&mut dev)
+}
 
-    let mut saw_system = false;
-    let Ok(root) = probe_ext4_root(&mut view, |name, ino, ft| {
-        if name == "system" && ino == 3 && ft == EXT4_FT_DIR {
-            saw_system = true;
+fn test_probe_ext4_over_partition_view() -> bool {
+    use crate::ext4::{probe_ext4_root, EXT4_FT_DIR};
+    with_ext4_test_disk(|dev| {
+        let mut parts = [GptEntry::default(); 1];
+        let Ok(n) = scan_gpt_partitions(dev, &mut parts) else {
+            return false;
+        };
+        if n != 1 {
+            return false;
         }
-    }) else {
-        return false;
-    };
+        let Ok(mut view) = PartitionView::from_entry(dev, &parts[0]) else {
+            return false;
+        };
 
-    saw_system
-        && root.block_size == FS_BS as u32
-        && root.inode_count == 8
-        && root.block_count == FS_BLOCKS as u64
-        && root.dir_entry_count == 3
-        && root.has_system_bin_init
-        && root.has_build_prop
+        let mut saw_system = false;
+        let Ok(root) = probe_ext4_root(&mut view, |name, ino, ft| {
+            if name == "system" && ino == 3 && ft == EXT4_FT_DIR {
+                saw_system = true;
+            }
+        }) else {
+            return false;
+        };
+
+        saw_system
+            && root.block_size == 1024
+            && root.inode_count == 8
+            && root.block_count == 8
+            && root.dir_entry_count == 3
+            && root.has_system_bin_init
+            && root.has_build_prop
+    })
 }
 
 fn write_test_gpt(disk: &mut [u8], parts: &[(&str, u64, u64)], total_sectors: u64) {

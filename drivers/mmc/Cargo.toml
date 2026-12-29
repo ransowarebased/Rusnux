@@ -5,7 +5,7 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
-rusnux-block = { path = "../../../block" }
+rusnux-block = { path = "../../block" }
 
 [lib]
 path = "lib.rs"

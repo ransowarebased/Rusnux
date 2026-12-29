@@ -4,13 +4,6 @@ use core::ptr::{read_volatile, write_volatile};
 
 use crate::{Color, Framebuffer, PixelFormat};
 
-/// Verified reserved-memory node base on Redmi Note 8 (`ginkgo`).
-pub const CONT_SPLASH_BASE_SM6125: usize = 0x5C00_0000;
-
-/// Verified splash buffer size (`0xf00000` = 15 MiB) from SM6125 / `ginkgo` stock DTB index 8.
-// TODO(re): verify on SM6125 — confirm ABL pixel format and stride inside cont_splash_region.
-pub const CONT_SPLASH_DEFAULT_SIZE: usize = 0x00F0_0000;
-
 /// Redmi Note 8 (`ginkgo`) IPS LCD panel width in pixels.
 pub const GINKGO_WIDTH: usize = 1080;
 /// Redmi Note 8 (`ginkgo`) IPS LCD panel height in pixels.
@@ -33,9 +26,9 @@ pub struct FbInfo {
 
 impl FbInfo {
     /// Returns the provisional continuous-splash descriptor for Redmi Note 8 (`ginkgo`).
-    pub const fn ginkgo_splash() -> Self {
+    pub const fn ginkgo_splash(base: usize) -> Self {
         Self {
-            base: CONT_SPLASH_BASE_SM6125,
+            base,
             width: GINKGO_WIDTH,
             height: GINKGO_HEIGHT,
             // TODO(re): verify on SM6125 — confirm ABL uses XRGB8888/ARGB8888 (vs RGB888/BGR).
@@ -69,19 +62,6 @@ impl SimpleFb {
     /// - The region must not be aliased by unsynchronized concurrent CPU accesses.
     pub const unsafe fn new(info: FbInfo) -> Self {
         Self { info }
-    }
-
-    /// Creates a framebuffer handle targeting SM6125 `cont_splash_region@5c000000`.
-    ///
-    /// # Safety
-    ///
-    /// - [`CONT_SPLASH_BASE_SM6125`] must be mapped readable and writable for at least
-    ///   `FbInfo::ginkgo_splash().size_bytes()` bytes for the lifetime of the returned `SimpleFb`.
-    /// - The mapped region must be 4-byte aligned and exclusively accessed by this handle (no
-    ///   unsynchronized concurrent CPU accesses).
-    pub const unsafe fn ginkgo_cont_splash() -> Self {
-        // SAFETY: Caller guarantees the SM6125 `cont_splash_region` invariants match `SimpleFb::new`.
-        unsafe { Self::new(FbInfo::ginkgo_splash()) }
     }
 
     #[inline]

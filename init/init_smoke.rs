@@ -1,8 +1,12 @@
-use core::sync::atomic::{AtomicUsize, Ordering};
+//! Boot the embedded syscall test using statically allocated backing pages.
+
+use crate::virt::boot;
+use crate::memory::{map_user_page_cb, ROOT_PT_PA};
+use core::sync::atomic::Ordering;
 
 use rusnux_arch_aarch64::mmu::{
-    self, build_tcr_el1, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable,
-    VaBits, MAIR_DEFAULT, PAGE_SIZE,
+    self, build_tcr_el1, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits,
+    MAIR_DEFAULT, PAGE_SIZE,
 };
 use rusnux_arch_aarch64::{sysregs, usermode, IrqSafeSpinLock};
 use rusnux_kernel_core::runtime::{self, DEFAULT_USER_STACK_PAGES, DEFAULT_USER_STACK_TOP};
@@ -53,8 +57,7 @@ static USER_BACKING: IrqSafeSpinLock<UserBackingState> = IrqSafeSpinLock::new(Us
     next: 0,
 });
 
-static ROOT_PT_PA: AtomicUsize = AtomicUsize::new(0);
-
+#[derive(Default)]
 struct StaticPtAlloc;
 
 impl PageTableAllocator for StaticPtAlloc {
@@ -83,23 +86,6 @@ fn alloc_user_backing_page() -> Option<usize> {
     Some(ptr as usize)
 }
 
-fn map_user_page_cb(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()> {
-    let root_pa = ROOT_PT_PA.load(Ordering::Acquire);
-    if root_pa == 0 {
-        return Err(());
-    }
-    let mut alloc = StaticPtAlloc;
-    // SAFETY: `root_pa` points to the live, page-aligned L0 translation table allocated
-    // from `PT_POOL`, serialized while `RUNTIME` is locked.
-    let mut pt = unsafe {
-        PageTableBuilder::new(root_pa as *mut TranslationTable, VaBits::Bits39, &mut alloc)
-    };
-    pt.map_user_page(va, pa, flags).map_err(|_| ())?;
-    sysregs::dsb_ish();
-    sysregs::tlbi_vmalle1is();
-    Ok(())
-}
-
 pub(super) fn run_el0_init_smoke() -> bool {
     let mut alloc = StaticPtAlloc;
     let Some(root_ptr) = alloc.alloc_table() else {
@@ -113,19 +99,14 @@ pub(super) fn run_el0_init_smoke() -> bool {
     // and exclusively owned by `pt` for the duration of this block.
     let mut pt = unsafe { PageTableBuilder::new(root_ptr, VaBits::Bits39, &mut alloc) };
 
-    // Identity-map QEMU virt MMIO peripherals (GICv2 0x0800_0000, PL011 0x0900_0000).
-    if pt
-        .identity_map_range(0x0800_0000, 0x0800_0000, PageFlags::mmio())
-        .is_err()
-    {
-        log_warn!("el0", "MMIO identity map failed");
-        return false;
+    for &(base, size) in boot::MMIO {
+        if pt.identity_map_mmio(base, size).is_err() {
+            log_warn!("el0", "MMIO identity map failed");
+            return false;
+        }
     }
-    // Identity-map DRAM (kernel + heap + DTB at 0x4800_0000) as EL1 Normal WB.
-    if pt
-        .identity_map_range(0x4000_0000, 0x4000_0000, PageFlags::kernel_rwx())
-        .is_err()
-    {
+    let (base, size) = boot::RAM_WINDOW;
+    if pt.identity_map_ram(base, size).is_err() {
         log_warn!("el0", "RAM identity map failed");
         return false;
     }
@@ -183,7 +164,7 @@ pub(super) fn run_el0_init_smoke() -> bool {
         let mut guard = RUNTIME.lock();
         if let Some(ref mut rt) = *guard {
             let mmap_base = loaded.brk_base.saturating_add(0x10_0000);
-            rt.set_map_page_cb(map_user_page_cb);
+            rt.set_map_page_cb(map_user_page_cb::<StaticPtAlloc>);
             // SAFETY: `[pool_base, pool_base + pool_size)` is the `'static`, 4 KiB-aligned,
             // identity-mapped tail of `USER_BACKING` detached under lock (`state.next` set
             // to `USER_PAGE_POOL_PAGES`), so it is writable, directly addressable, and unaliased.

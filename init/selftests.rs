@@ -1,18 +1,15 @@
 use rusnux_arch_aarch64::smp::selftest_smp_layout;
 use rusnux_drv_audio::{selftest_dlkm_stubs, GINKGO_AUDIO_CODECS};
 use rusnux_drv_bus::{selftest_power_supply, selftest_rtc, selftest_spmi, SM6125_CLOCKS};
-use rusnux_drv_display::{selftest_backlight, CONT_SPLASH_BASE_SM6125};
-use rusnux_drv_gpu::{AdrenoProfile, GmuStateMachine, GPU_REGION_BASE};
+use rusnux_drv_display::selftest_backlight;
+use rusnux_drv_gpu::{AdrenoProfile, GmuStateMachine};
 use rusnux_drv_input::{
     selftest_gpio_keys, selftest_sensors, selftest_touch, selftest_vibrator, GINKGO_TOUCH_VARIANTS,
 };
 use rusnux_drv_ipc::IonHeapProfile;
 use rusnux_drv_modem::SM6125_SUBSYSTEMS;
-use rusnux_drv_net::IPA_GSI_REGION_BASE;
 use rusnux_drv_storage::selftest_sdhci;
-use rusnux_drv_trustzone::{
-    qce::QCEDEV_IOC_MAGIC, selftest_qseecom_scm, QceProfile, QSEECOM_REGION_BASE,
-};
+use rusnux_drv_trustzone::{qce::QCEDEV_IOC_MAGIC, selftest_qseecom_scm};
 use rusnux_drv_usb::selftest_usb;
 use rusnux_fs::{
     ext4_selftest::selftest_ext4_phase3, selftest_ext4, selftest_partition_view, selftest_verity,
@@ -24,11 +21,11 @@ use rusnux_kernel_core::runtime::{
     selftest_runtime_android, selftest_runtime_phase2, selftest_runtime_phase3,
 };
 use rusnux_kernel_core::{log_info, log_warn};
-use rusnux_security::{selftest_seccomp, selftest_selinux, selftest_selinux_phase2};
 use rusnux_linux_compat::dispatch::dispatch_syscall;
 use rusnux_linux_compat::miui_contracts;
 use rusnux_linux_compat::syscall_nr::SYS_UNAME;
 use rusnux_linux_compat::types::UtsName;
+use rusnux_security::{selftest_seccomp, selftest_selinux, selftest_selinux_phase2};
 
 use super::RUNTIME;
 
@@ -85,15 +82,13 @@ pub(super) fn run_driver_smoke_checks() {
 
     let a610 = AdrenoProfile::a610();
     let gmu = GmuStateMachine::from_profile(&a610);
-    let qce = QceProfile::sm6125();
     log_info!(
         "profiles",
-        "adreno=0x{:08x} gmu={:?} zap_pas={} qce_magic=0x{:02x} qce_base=0x{:x}",
+        "adreno=0x{:08x} gmu={:?} zap_pas={} qce_magic=0x{:02x}",
         a610.chip_id,
         gmu.mode(),
         a610.zap_pas_id,
-        QCEDEV_IOC_MAGIC,
-        qce.crypto_base
+        QCEDEV_IOC_MAGIC
     );
 
     let zero_sector = [0u8; 512];
@@ -155,21 +150,48 @@ pub(super) fn run_driver_smoke_checks() {
     // Run clean-room selftests for Phase-3 subsystems.
     log_info!(
         "phase3-test",
-        "ext4_phase3={} runtime_phase3={}",
+        "ext4_phase3={} runtime_phase3={} boot_root={}",
         selftest_ext4_phase3(),
-        selftest_runtime_phase3()
+        selftest_runtime_phase3(),
+        selftest_boot_root()
     );
 
     log_info!(
         "drivers",
-        "subsys={} audio_codecs={} clocks={} touch={} qseecom=0x{:x} gpu_rsv=0x{:x} ipa=0x{:x} splash=0x{:x}",
+        "subsys={} audio_codecs={} clocks={} touch={}",
         SM6125_SUBSYSTEMS.len(),
         GINKGO_AUDIO_CODECS.len(),
         SM6125_CLOCKS.len(),
         GINKGO_TOUCH_VARIANTS.len(),
-        QSEECOM_REGION_BASE,
-        GPU_REGION_BASE,
-        IPA_GSI_REGION_BASE,
-        CONT_SPLASH_BASE_SM6125
     );
+}
+
+/// Exercise the same root selection path on both boards, without touching a controller.
+fn selftest_boot_root() -> bool {
+    use crate::{
+        do_mounts::{prepare_namespace, RootSpec},
+        profile,
+    };
+    use rusnux_fs::{Ext4Volume, PartitionView};
+    rusnux_fs::gpt::with_ext4_test_disk(|dev| {
+        let absent = RootSpec {
+            label: "missing",
+            probes: &[],
+        };
+        if !matches!(prepare_namespace(dev, &absent), Ok(None)) {
+            return false;
+        }
+        let Ok(Some(entry)) = prepare_namespace(dev, &profile::ROOT) else {
+            return false;
+        };
+        let Ok(mut view) = PartitionView::from_entry(dev, &entry) else {
+            return false;
+        };
+        let Ok(mut vol) = Ext4Volume::mount(&mut view, 0) else {
+            return false;
+        };
+        profile::INIT_PATHS
+            .iter()
+            .any(|path| vol.lookup_path(path).is_ok())
+    })
 }

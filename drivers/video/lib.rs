@@ -11,14 +11,14 @@ pub use backlight::{
     selftest_backlight, Backlight, BacklightBackend, BacklightBackendKind, WledProfile,
 };
 
-pub use fb_console::FbConsole;
+pub use fb_console::{DirtyBand, FbConsole};
 pub use font8x8::{glyph_8x8, FONT_8X8, FONT_HEIGHT, FONT_WIDTH};
 pub use mdss_sde::{
     DisplayController, DsiPanelTiming, MdssSde, SdeCtlDesc, SdeError, SdeMixerDesc,
     SdePipeFormat, SdePlaneDesc, SM6125_MDSS_BASE_PLACEHOLDER,
 };
 pub use simplefb::{
-    FbInfo, SimpleFb, CONT_SPLASH_BASE_SM6125, CONT_SPLASH_DEFAULT_SIZE, GINKGO_HEIGHT,
+    FbInfo, SimpleFb, GINKGO_HEIGHT,
     GINKGO_WIDTH,
 };
 

@@ -1,7 +1,7 @@
 //! AArch64 2 KiB-aligned exception vector table and Rust trap dispatch.
 //!
 //! Covers all 16 vector entries (SP0 / SPx / Lower64 / Lower32 × Sync / IRQ /
-//! FIQ / SError). Saves a full 288-byte [`TrapFrame`] onto the stack, calls
+//! FIQ / SError). Saves a full 816-byte [`TrapFrame`] onto the stack, calls
 //! into registered Rust handlers (with a dedicated hook for AArch64 `SVC`
 //! where `ESR.EC == 0x15`), restores the frame, and executes `eret`.
 
@@ -124,7 +124,7 @@ impl ExceptionSource {
 
 /// Full saved register context pushed on the stack by `exception_vectors`.
 ///
-/// Exact size: 288 bytes (36 × 8-byte slots, 16-byte aligned).
+/// The first 288 bytes hold integer and system registers, followed by FP/SIMD state.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct TrapFrame {
@@ -140,7 +140,18 @@ pub struct TrapFrame {
     pub esr: u64,
     /// Saved `FAR_EL1` (or `FAR_EL2` when taken at EL2).
     pub far: u64,
+    /// SIMD/FP registers q0..q31, preserved across syscalls and child switches.
+    pub q: [u128; 32],
+    /// Floating-point control register.
+    pub fpcr: u64,
+    /// Floating-point status register.
+    pub fpsr: u64,
 }
+
+const _: () = assert!(core::mem::size_of::<TrapFrame>() == 816);
+const _: () = assert!(core::mem::offset_of!(TrapFrame,q) == 288);
+const _: () = assert!(core::mem::offset_of!(TrapFrame,fpcr) == 800);
+
 
 impl TrapFrame {
     /// Exception Class (`ESR[31:26]`).
@@ -328,88 +339,88 @@ core::arch::global_asm!(
     // Each vector slot is aligned to 128 bytes (0x80).
     // Current EL with SP0
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #0",
     "    b .Ltrap_save_rest",
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #1",
     "    b .Ltrap_save_rest",
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #2",
     "    b .Ltrap_save_rest",
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #3",
     "    b .Ltrap_save_rest",
 
     // Current EL with SPx
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #4",
     "    b .Ltrap_save_rest",
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #5",
     "    b .Ltrap_save_rest",
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #6",
     "    b .Ltrap_save_rest",
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #7",
     "    b .Ltrap_save_rest",
 
     // Lower EL using AArch64
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #8",
     "    b .Ltrap_save_rest",
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #9",
     "    b .Ltrap_save_rest",
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #10",
     "    b .Ltrap_save_rest",
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #11",
     "    b .Ltrap_save_rest",
 
     // Lower EL using AArch32
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #12",
     "    b .Ltrap_save_rest",
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #13",
     "    b .Ltrap_save_rest",
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #14",
     "    b .Ltrap_save_rest",
     ".balign 128",
-    "    sub sp, sp, #288",
+    "    sub sp, sp, #816",
     "    stp x0, x1, [sp, #0]",
     "    mov x1, #15",
     "    b .Ltrap_save_rest",
@@ -452,8 +463,48 @@ core::arch::global_asm!(
     "    stp x2, x3, [sp, #256]",
     "    stp x4, x5, [sp, #272]",
 
+    "    stp q0, q1, [sp, #288]",
+    "    stp q2, q3, [sp, #320]",
+    "    stp q4, q5, [sp, #352]",
+    "    stp q6, q7, [sp, #384]",
+    "    stp q8, q9, [sp, #416]",
+    "    stp q10, q11, [sp, #448]",
+    "    stp q12, q13, [sp, #480]",
+    "    stp q14, q15, [sp, #512]",
+    "    stp q16, q17, [sp, #544]",
+    "    stp q18, q19, [sp, #576]",
+    "    stp q20, q21, [sp, #608]",
+    "    stp q22, q23, [sp, #640]",
+    "    stp q24, q25, [sp, #672]",
+    "    stp q26, q27, [sp, #704]",
+    "    stp q28, q29, [sp, #736]",
+    "    stp q30, q31, [sp, #768]",
+    "    mrs x2, fpcr",
+    "    mrs x3, fpsr",
+    "    str x2, [sp, #800]",
+    "    str x3, [sp, #808]",
     "    mov x0, sp",
     "    bl __rusnux_exception_dispatch",
+    "    ldr x2, [sp, #800]",
+    "    ldr x3, [sp, #808]",
+    "    msr fpcr, x2",
+    "    msr fpsr, x3",
+    "    ldp q0, q1, [sp, #288]",
+    "    ldp q2, q3, [sp, #320]",
+    "    ldp q4, q5, [sp, #352]",
+    "    ldp q6, q7, [sp, #384]",
+    "    ldp q8, q9, [sp, #416]",
+    "    ldp q10, q11, [sp, #448]",
+    "    ldp q12, q13, [sp, #480]",
+    "    ldp q14, q15, [sp, #512]",
+    "    ldp q16, q17, [sp, #544]",
+    "    ldp q18, q19, [sp, #576]",
+    "    ldp q20, q21, [sp, #608]",
+    "    ldp q22, q23, [sp, #640]",
+    "    ldp q24, q25, [sp, #672]",
+    "    ldp q26, q27, [sp, #704]",
+    "    ldp q28, q29, [sp, #736]",
+    "    ldp q30, q31, [sp, #768]",
 
     // Restore ELR/SPSR (may have been updated by handler).
     "    ldp x2, x3, [sp, #256]",
@@ -486,6 +537,6 @@ core::arch::global_asm!(
     "    ldp x4, x5, [sp, #32]",
     "    ldp x2, x3, [sp, #16]",
     "    ldp x0, x1, [sp, #0]",
-    "    add sp, sp, #288",
+    "    add sp, sp, #816",
     "    eret",
 );

@@ -12,12 +12,12 @@ services and drivers without linking the Linux kernel.
 
 | Target | Current scope |
 | --- | --- |
-| QEMU `virt` | Boots at EL1, enables the MMU, runs kernel self-tests, loads an ELF64 program at EL0 and handles its system calls. |
+| QEMU `virt` | Boots at EL1, enables the MMU, runs kernel self-tests and starts a static AArch64 BusyBox shell at EL0 from an initramfs. |
 | Redmi Note 8 | Experimental board support for the SM6125, including early display, USB serial diagnostics, secondary CPU bring-up and read-only eMMC probing. |
 | Android compatibility | Work in progress on Linux syscalls, Binder, ashmem, device nodes and filesystem access. Booting Android or MIUI and running arbitrary APKs remain future milestones. |
 
-Start with QEMU. The EL0 test runs a small, trusted program. It does not establish
-isolation for untrusted applications. The phone target is experimental.
+Start with QEMU and trusted programs. Application isolation is incomplete.
+The phone target is experimental.
 
 ## Boot in QEMU
 
@@ -30,34 +30,55 @@ LLVM directory. You can also set `QEMU_SYSTEM_AARCH64` to the emulator's full pa
 git clone https://github.com/ransowarebased/Rusnux.git
 cd Rusnux
 rustup target add aarch64-unknown-none
-.\scripts\build.ps1 -Board qemu-virt
+.\tools\testing\run-busybox.ps1
+```
+
+The launcher also needs Python 3.10+ and curl. It builds one ARM64 image,
+downloads [Alpine's static AArch64 BusyBox](https://pkgs.alpinelinux.org/package/v3.22/main/aarch64/busybox-static)
+on first use, verifies its SHA-256 and packs a read-only `newc` archive.
+QEMU passes the archive through the Device Tree. At the `rusnux#` prompt try
+
+```sh
+ls /
+cat /proc/1/status
+ps
+echo kernel | /bin/tr a-z A-Z | /bin/cat
+/bin/sh -c 'echo nested-child'
+exit 0
+```
+
+The shell runs as PID 1 on the serial port. Job control is unavailable.
+The current fork implementation runs children to completion before resuming
+the parent. Keep pipelines small enough to fit the 16 KiB pipe buffer.
+See the [boot sequence](Documentation/layout.md#boot-sequence) for limits.
+
+### Automated checks
+
+```powershell
+.\scripts\build.ps1 -Release
+.\tools\testing\run-busybox.ps1 -Test -NoBuild -Trace
+.\tools\testing\run-busybox.ps1 -Test -NoBuild -GicVersion 3
 .\tools\testing\run-qemu.ps1
 ```
 
-The build assembles [init-smoke](tools/testing/selftests/init-smoke/init.S)
-and embeds it in the QEMU kernel. Look for these lines on the serial console.
+The first two QEMU runs exercise the shell with GICv2 and GICv3. The last
+boots without an initramfs to run [init-smoke](tools/testing/selftests/init-smoke/init.S).
+Look for `BusyBox serial regression PASSED` and `[SELFTEST] ALL PASSED (10/10)`.
 
-```text
-[EL0] uname.sysname: Rusnux
-[EL0] ALL SYSCALL CHECKS PASSED!
-[SELFTEST] ALL PASSED (10/10)
-```
+### One ARM64 image
 
-## Build both targets
-
-```powershell
-.\scripts\build.ps1 -Board all -Release
-```
-
-ELF files and raw ARM64 images go to `out/`. Building the kernel requires no
-phone, Android firmware or device dumps. Packaging a phone boot image is a
-separate step that requires device-specific files outside this repository.
-See the [hardware bring-up notes](Documentation/ginkgo-ram-boot.md) for context.
+The build writes `out/rusnux.Image` and `out/rusnux.elf`. The kernel selects
+a supported platform from the bootloader DTB. The old `-Board` parameter
+and board-specific output names remain for compatibility. Both aliases use
+the same binary. Building the kernel requires no phone or Android firmware.
+Packaging a phone boot image still requires external device files.
+See the [hardware bring-up notes](Documentation/ginkgo-ram-boot.md).
 
 ## Explore the code
 
 - Follow the boot path from [ARM64 entry](arch/arm64/kernel/boot.rs) to
-  [kernel initialization](init/main.rs) and the [EL0 test](init/qemu.rs).
+  [kernel initialization](init/main.rs), then follow the [BusyBox runner](init/userspace.rs), [embedded EL0 test](init/init_smoke.rs)
+  or [root partition discovery](init/do_mounts.rs) and [first process](init/exec.rs).
 - Trace a syscall through [ABI dispatch](kernel/compat/dispatch.rs) and
   [the runtime handlers](kernel/syscall/handler.rs).
 - Browse the [source map](Documentation/layout.md), [hardware map](Documentation/ginkgo-dt-map.md)

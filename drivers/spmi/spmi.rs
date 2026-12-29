@@ -4,25 +4,8 @@ use core::ptr::{read_volatile, write_volatile};
 
 use crate::BusError;
 
-/// Verified SPMI PMIC Arbiter core base from SM6125 / `ginkgo` stock DTB index 8
-/// (`spmi@1c40000`, size `0x1100`, SPI 183; `pm6125` sid 0/1, `pmi632` sid 2/3).
-pub const SM6125_SPMI_CORE_BASE: usize = 0x01C4_0000;
-/// Verified alias kept for backwards compatibility with earlier board bring-up code.
-pub const SM6125_SPMI_CORE_PLACEHOLDER: usize = SM6125_SPMI_CORE_BASE;
 /// Verified size of the SM6125 SPMI PMIC Arbiter `core` MMIO window (DTB #8).
 pub const SM6125_SPMI_CORE_SIZE: usize = 0x1100;
-/// Verified SPMI PMIC Arbiter owner channels MMIO base from SM6125 / `ginkgo` DTB index 8.
-pub const SM6125_SPMI_CHNLS_BASE: usize = 0x01E0_0000;
-/// Verified SPMI PMIC Arbiter observer channels MMIO base from SM6125 / `ginkgo` DTB index 8.
-pub const SM6125_SPMI_OBSRVR_BASE: usize = 0x03E0_0000;
-/// Verified SPMI PMIC Arbiter interrupt controller MMIO base from SM6125 / `ginkgo` DTB index 8.
-pub const SM6125_SPMI_INTR_BASE: usize = 0x03F0_0000;
-/// Verified SPMI PMIC Arbiter configuration MMIO base from SM6125 / `ginkgo` DTB index 8.
-pub const SM6125_SPMI_CNFG_BASE: usize = 0x01C0_A000;
-/// Verified alias kept for backwards compatibility with earlier board bring-up code.
-pub const SM6125_SPMI_CNFG_PLACEHOLDER: usize = SM6125_SPMI_CNFG_BASE;
-/// Verified size of the SM6125 SPMI PMIC Arbiter `cnfg` MMIO window (DTB #8).
-pub const SM6125_SPMI_CNFG_SIZE: usize = 0x2_6000;
 /// Maximum number of APID slots in the SM6125 `core` window: `(0x1100 - 0x0900) / 4`.
 pub const SM6125_SPMI_MAX_APIDS: usize = 512;
 
@@ -278,38 +261,6 @@ impl QcomSpmiArb {
             ee,
             profile,
         }
-    }
-
-    /// Creates a driver using the verified SM6125 SPMI arbiter base addresses and v5 layout.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that [`SM6125_SPMI_CORE_BASE`], [`SM6125_SPMI_CHNLS_BASE`],
-    /// [`SM6125_SPMI_OBSRVR_BASE`], and [`SM6125_SPMI_CNFG_BASE`] are mapped as device MMIO
-    /// matching [`SpmiArbProfile::v5_qcom`], that any `apid` later accessed is valid and
-    /// mapped, and that channel accesses are exclusive or externally synchronized.
-    pub const unsafe fn sm6125_verified() -> Self {
-        // SAFETY: Propagated by the caller of `sm6125_verified`.
-        unsafe {
-            Self::with_core(
-                SM6125_SPMI_CORE_BASE,
-                SM6125_SPMI_CHNLS_BASE,
-                SM6125_SPMI_OBSRVR_BASE,
-                SM6125_SPMI_CNFG_BASE,
-                0,
-                SpmiArbProfile::v5_qcom(),
-            )
-        }
-    }
-
-    /// Backwards-compatible alias for [`Self::sm6125_verified`].
-    ///
-    /// # Safety
-    ///
-    /// Same safety requirements as [`Self::sm6125_verified`].
-    pub const unsafe fn sm6125_placeholder() -> Self {
-        // SAFETY: Propagated by the caller of `sm6125_placeholder`.
-        unsafe { Self::sm6125_verified() }
     }
 
     /// Returns the arbiter `core` window base address (`0` if unconfigured).

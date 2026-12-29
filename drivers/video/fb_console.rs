@@ -8,6 +8,49 @@ use core::fmt;
 use crate::font8x8::{glyph_8x8, FONT_HEIGHT, FONT_WIDTH};
 use crate::{Color, Framebuffer};
 
+/// Vertical pixel row span modified by a [`FbConsole::write_bytes_dirty`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyBand {
+    /// First modified scanline (inclusive).
+    pub y_start: usize,
+    /// Number of modified scanlines.
+    pub height: usize,
+    /// `true` if a scroll occurred and the full visible band was updated.
+    pub scrolled: bool,
+}
+
+impl DirtyBand {
+    /// Empty dirty region with no modified scanlines.
+    pub const EMPTY: Self = Self {
+        y_start: 0,
+        height: 0,
+        scrolled: false,
+    };
+
+    /// Returns `true` when no scanlines were modified.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.height == 0
+    }
+
+    fn merge(&mut self, other: Self) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = other;
+            return;
+        }
+        let end_self = self.y_start.saturating_add(self.height);
+        let end_other = other.y_start.saturating_add(other.height);
+        let new_start = self.y_start.min(other.y_start);
+        let new_end = end_self.max(end_other);
+        self.y_start = new_start;
+        self.height = new_end.saturating_sub(new_start);
+        self.scrolled |= other.scrolled;
+    }
+}
+
 /// Text console rendering ASCII bytes onto any [`Framebuffer`] using the 8x8 bitmap font.
 pub struct FbConsole<F: Framebuffer> {
     fb: F,
@@ -108,71 +151,118 @@ impl<F: Framebuffer> FbConsole<F> {
         (usable / self.cell_height()).max(1)
     }
 
-    fn newline(&mut self) {
+    fn newline_dirty(&mut self) -> DirtyBand {
         self.col = 0;
         self.row += 1;
         if self.row >= self.max_rows() {
             let line_px = self.cell_height();
             self.fb.scroll_up(line_px, self.bg);
             self.row = self.max_rows() - 1;
+            return DirtyBand {
+                y_start: self.margin_y,
+                height: self.fb.height().saturating_sub(self.margin_y),
+                scrolled: true,
+            };
         }
+        DirtyBand::EMPTY
     }
 
-    /// Renders a single byte, handling `\n`, `\r`, `\t`, and backspace (`0x08`).
-    pub fn put_byte(&mut self, b: u8) {
+    fn put_byte_dirty(&mut self, b: u8) -> DirtyBand {
         match b {
-            b'\n' => self.newline(),
-            b'\r' => self.col = 0,
+            b'\n' => self.newline_dirty(),
+            b'\r' => {
+                self.col = 0;
+                DirtyBand::EMPTY
+            }
             b'\t' => {
+                let mut dirty = DirtyBand::EMPTY;
                 let next = (self.col + 4) & !3;
                 while self.col < next {
-                    self.put_byte(b' ');
+                    dirty.merge(self.put_byte_dirty(b' '));
                 }
+                dirty
             }
             0x08 => {
                 if self.col > 0 {
                     self.col -= 1;
                     let px = self.margin_x + self.col * self.cell_width();
                     let py = self.margin_y + self.row * self.cell_height();
-                    self.fb
-                        .fill_rect(px, py, self.cell_width(), self.cell_height(), self.bg);
+                    let ch = self.cell_height();
+                    self.fb.fill_rect(px, py, self.cell_width(), ch, self.bg);
+                    return DirtyBand {
+                        y_start: py,
+                        height: self.fb.height().saturating_sub(py).min(ch),
+                        scrolled: false,
+                    };
                 }
+                DirtyBand::EMPTY
             }
             ch => {
+                let mut dirty = DirtyBand::EMPTY;
                 if self.col >= self.max_cols() {
-                    self.newline();
+                    dirty.merge(self.newline_dirty());
                 }
                 let px = self.margin_x + self.col * self.cell_width();
                 let py = self.margin_y + self.row * self.cell_height();
                 let glyph = glyph_8x8(ch);
                 let s = self.scale;
                 for (r, &bits) in glyph.iter().enumerate() {
-                    for c in 0..FONT_WIDTH {
-                        let color = if (bits & (0x80 >> c)) != 0 {
-                            self.fg
-                        } else {
-                            self.bg
-                        };
-                        self.fb.fill_rect(px + c * s, py + r * s, s, s, color);
+                    let row_y = py + r * s;
+                    let mut c = 0usize;
+                    while c < FONT_WIDTH {
+                        let is_fg = (bits & (0x80 >> c)) != 0;
+                        let run_start = c;
+                        c += 1;
+                        while c < FONT_WIDTH && ((bits & (0x80 >> c)) != 0) == is_fg {
+                            c += 1;
+                        }
+                        let color = if is_fg { self.fg } else { self.bg };
+                        self.fb
+                            .fill_rect(px + run_start * s, row_y, (c - run_start) * s, s, color);
                     }
                 }
+                let cell_h = self.cell_height();
                 // Extra line spacing rows in background color.
                 self.fb.fill_rect(
                     px,
                     py + FONT_HEIGHT * s,
                     FONT_WIDTH * s,
-                    self.cell_height() - FONT_HEIGHT * s,
+                    cell_h - FONT_HEIGHT * s,
                     self.bg,
                 );
                 self.col += 1;
+                dirty.merge(DirtyBand {
+                    y_start: py,
+                    height: self.fb.height().saturating_sub(py).min(cell_h),
+                    scrolled: false,
+                });
+                dirty
             }
         }
+    }
+
+    /// Renders a single byte, handling `\n`, `\r`, `\t`, and backspace (`0x08`).
+    pub fn put_byte(&mut self, b: u8) {
+        let _ = self.put_byte_dirty(b);
+    }
+
+    /// Renders every byte in `bytes`, flushes the framebuffer if modified, and
+    /// returns the merged [`DirtyBand`] of affected scanlines.
+    pub fn write_bytes_dirty(&mut self, bytes: &[u8]) -> DirtyBand {
+        let mut dirty = DirtyBand::EMPTY;
+        for &b in bytes {
+            dirty.merge(self.put_byte_dirty(b));
+        }
+        if !dirty.is_empty() {
+            self.fb.flush();
+        }
+        dirty
     }
 
     /// Renders every byte in `bytes` and flushes the framebuffer once at the end.
     pub fn write_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            self.put_byte(b);
+            let _ = self.put_byte_dirty(b);
         }
         self.fb.flush();
     }

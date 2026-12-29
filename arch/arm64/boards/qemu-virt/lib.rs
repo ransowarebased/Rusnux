@@ -8,6 +8,8 @@
 //! - GICv2: `GICD = 0x0800_0000`, `GICC = 0x0801_0000`
 //! - PSCI conduit: `hvc`
 
+pub mod boot;
+
 use rusnux_arch_aarch64::gic::{GicV2, InterruptController};
 use rusnux_arch_aarch64::psci::{Conduit, PsciClient};
 use rusnux_arch_aarch64::IrqSafeSpinLock;
@@ -60,6 +62,17 @@ pub fn init_console() {
         let _ = uart.init();
     }
     console::register_write_fn(uart_write_str);
+    console::register_read_fn(|| UART0.lock().read_byte());
+}
+
+/// Bind the console to the enabled PL011 described by the live tree.
+///
+/// # Safety
+/// The supplied base must be the boot CPU's mapped PL011 aperture.
+pub unsafe fn bind_console(base: usize) {
+    // SAFETY: The caller validated this PL011 window before the first UART access.
+    *UART0.lock() = unsafe { Pl011Uart::new(base) };
+    init_console();
 }
 
 /// Returns the QEMU `virt` GICv2 interrupt controller handle.

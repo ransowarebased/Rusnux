@@ -235,6 +235,8 @@ mod gicv3_reg {
     pub(super) const GICR_IGROUPR0: usize = GICR_SGI_OFFSET + 0x0080;
     pub(super) const GICR_ISENABLER0: usize = GICR_SGI_OFFSET + 0x0100;
     pub(super) const GICR_ICENABLER0: usize = GICR_SGI_OFFSET + 0x0180;
+    pub(super) const GICR_ISPENDR0: usize = GICR_SGI_OFFSET + 0x0200;
+    pub(super) const GICR_ICPENDR0: usize = GICR_SGI_OFFSET + 0x0280;
     pub(super) const GICR_IPRIORITYR: usize = GICR_SGI_OFFSET + 0x0400;
     pub(super) const GICR_ICFGR1: usize = GICR_SGI_OFFSET + 0x0C04;
 }
@@ -363,6 +365,24 @@ impl GicV3 {
         // SAFETY: Assumes `gicd_base` points to a valid, device-mapped, 4-byte-aligned GICv3 Distributor.
         let typer = unsafe { mmio_read32(self.gicd_base + gicv3_reg::GICD_TYPER) };
         ((typer & 0x1f) + 1) * 32
+    }
+
+    /// Reads the calling PE's SGI/PPI pending bitmask (`GICR_ISPENDR0`).
+    pub fn read_ppi_pending(&self) -> u32 {
+        let rbase = self.current_redist_base();
+        // SAFETY: Assumes `rbase` is a valid, device-mapped `GICR` frame for the calling PE.
+        unsafe { mmio_read32(rbase + gicv3_reg::GICR_ISPENDR0) }
+    }
+
+    /// Clears a pending SGI/PPI (`0..32`) via `GICR_ICPENDR0` (no-op for `intid >= 32`).
+    pub fn clear_ppi_pending(&self, intid: u32) {
+        if intid >= 32 {
+            return;
+        }
+        let rbase = self.current_redist_base();
+        // SAFETY: Assumes `rbase` is a valid, device-mapped `GICR` frame for the calling PE.
+        unsafe { mmio_write32(rbase + gicv3_reg::GICR_ICPENDR0, 1u32 << intid) };
+        sysregs::dsb_sy();
     }
 
     fn wait_rwp(&self) {
@@ -494,6 +514,8 @@ impl InterruptController for GicV3 {
         icc::write_bpr1_el1(0);
         icc::write_ctlr_el1(0);
         icc::write_igrpen1_el1(1);
+        sysregs::dsb_sy();
+        sysregs::isb();
     }
 
     fn enable_irq(&self, intid: u32) {
@@ -571,6 +593,7 @@ impl InterruptController for GicV3 {
 
     fn end_of_irq(&self, intid: u32) {
         icc::write_eoir1_el1(u64::from(intid));
+        sysregs::isb();
     }
 
     fn send_sgi(&self, intid: u8, target_list: u16, aff1: u8) {

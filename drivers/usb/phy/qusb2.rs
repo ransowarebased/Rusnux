@@ -73,11 +73,11 @@ pub struct Qusb2PhyProfile {
 
 impl Qusb2PhyProfile {
     /// Verified DTB #8 + `qusb_phy_init` profile for Qualcomm SM6125 (`trinket`/`ginkgo`).
-    pub const fn sm6125() -> Self {
+    pub const fn sm6125(base: usize, tcsr_clamp_addr: usize, bcr_reset_addr: usize) -> Self {
         Self {
-            base: 0x0161_3000,
-            tcsr_clamp_addr: 0x003C_B250,
-            bcr_reset_addr: 0x0141_C000, // GCC_BASE + 0x1C000 (gcc_qusb2phy_prim_bcr)
+            base,
+            tcsr_clamp_addr,
+            bcr_reset_addr,
             powerdown_off: 0xB4,
             powerdown_enable: 0x23,
             powerdown_release: 0x22,

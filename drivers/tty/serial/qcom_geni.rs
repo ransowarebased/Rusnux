@@ -8,13 +8,6 @@ use core::ptr::{read_volatile, write_volatile};
 
 use crate::{ConsoleDriver, ConsoleError};
 
-/// Verified debug UART (`ttyMSM0` / `qcom,qup_uart@0x4a90000`, size `0x4000`, SPI 331)
-/// from SM6125 / `ginkgo` stock DTB index 8.
-pub const SM6125_UART_BASE_PLACEHOLDER: usize = 0x04A9_0000;
-/// Size of the SM6125 `qcom,qup_uart@0x4a90000` MMIO window in bytes (`16 KiB`).
-pub const SM6125_UART_SIZE: usize = 0x4000;
-/// GIC Shared Peripheral Interrupt (SPI) number for the SM6125 debug UART.
-pub const SM6125_UART_SPI_IRQ: u32 = 331;
 
 // Common GENI SE registers (TODO(re): verify on SM6125).
 const GENI_FORCE_DEFAULT_REG: usize = 0x020;
@@ -97,9 +90,9 @@ pub struct GeniUartConfig {
 
 impl GeniUartConfig {
     /// Returns the default configuration targeting SM6125 `ginkgo` (`ttyMSM0`).
-    pub const fn sm6125_default() -> Self {
+    pub const fn sm6125_default(base: usize) -> Self {
         Self {
-            base: SM6125_UART_BASE_PLACEHOLDER,
+            base,
             // TODO(re): verify on SM6125 — confirm GCC_QUPV3_WRAP_x_S_y root clock rate.
             se_clk_hz: 7_372_800,
             baud_rate: 115_200,
@@ -139,8 +132,7 @@ impl QcomGeniUart {
     /// GENI Serial Engine window (covering through `SE_GENI_RX_WATERMARK_REG`), with no
     /// conflicting unsynchronized accesses while this handle is used.
     pub const unsafe fn from_base(base: usize) -> Self {
-        let mut cfg = GeniUartConfig::sm6125_default();
-        cfg.base = base;
+        let cfg = GeniUartConfig::sm6125_default(base);
         // SAFETY: Forwarded directly from the caller's contract on `from_base`.
         unsafe { Self::new(cfg) }
     }

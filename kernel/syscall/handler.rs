@@ -205,7 +205,7 @@ impl SyscallHandler for KernelSyscallRuntime {
             match res {
                 Ok(n) => {
                     total += n;
-                    if n < chunk.len() {
+                    if n < chunk.len() || (self.serial_shell && matches!(kind, FdKind::Stdin)) {
                         break;
                     }
                 }
@@ -286,8 +286,30 @@ impl SyscallHandler for KernelSyscallRuntime {
                     let mut n = 0usize;
                     while n < chunk.len() {
                         if let Some(b) = console::read_byte() {
-                            chunk[n] = b;
+                            if self.serial_shell {
+                                match b {
+                                    4 => break,
+                                    8 | 127 => {
+                                        if n > 0 {
+                                            n -= 1;
+                                            console::write_str("\x08 \x08");
+                                        }
+                                        continue;
+                                    }
+                                    13 | 10 => console::write_str("\n"),
+                                    32..=126 => {
+                                        console::write_str(core::str::from_utf8(&[b]).unwrap_or(""))
+                                    }
+                                    _ => (),
+                                }
+                            }
+                            chunk[n] = if self.serial_shell && b == 13 { 10 } else { b };
                             n += 1;
+                            if self.serial_shell && (b == 10 || b == 13) {
+                                break;
+                            }
+                        } else if usermode::is_user_mode_active() && self.serial_shell {
+                            core::hint::spin_loop();
                         } else {
                             break;
                         }
@@ -391,7 +413,7 @@ impl SyscallHandler for KernelSyscallRuntime {
                         uaccess::copy_to_user(buf + total, &chunk[..n])?;
                     }
                     total += n;
-                    if n < chunk.len() {
+                    if n < chunk.len() || (self.serial_shell && matches!(kind, FdKind::Stdin)) {
                         break;
                     }
                 }
@@ -1013,6 +1035,79 @@ impl SyscallHandler for KernelSyscallRuntime {
         }
     }
 
+    fn sys_getcwd(&mut self, buf: usize, size: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let n = self.cwd.len();
+        if size <= n {
+            return Err(Errno::ERANGE);
+        }
+        uaccess::copy_to_user(buf, self.cwd.as_bytes())?;
+        uaccess::copy_to_user(buf + n, &[0])?;
+        Ok(n + 1)
+    }
+
+    fn sys_chdir(&mut self, ptr: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let path = self.absolute(&self.read_cstr(ptr, 256)?);
+        let st = self
+            .vfs
+            .as_ref()
+            .ok_or(Errno::ENOENT)?
+            .stat(&path)
+            .map_err(vfs_to_errno)?;
+        if st.kind != NodeKind::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        self.cwd = path;
+        Ok(0)
+    }
+
+    fn sys_getdents64(&mut self, fd: i32, dirp: usize, count: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let entry = self
+            .fds
+            .get_mut(fd as usize)
+            .and_then(Option::as_mut)
+            .ok_or(Errno::EBADF)?;
+        let FdKind::VfsFile { path, offset } = &mut entry.kind else {
+            return Err(Errno::ENOTDIR);
+        };
+        let dir = self
+            .vfs
+            .as_ref()
+            .ok_or(Errno::ENOENT)?
+            .readdir(path)
+            .map_err(vfs_to_errno)?;
+        let mut total = 0;
+        for (idx, e) in dir.iter().enumerate().skip(*offset as usize) {
+            let size = (20 + e.name.len()).next_multiple_of(8);
+            if size > count - total {
+                if total == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                break;
+            }
+            let mut record = alloc::vec![0u8;size];
+            record[..8].copy_from_slice(&e.ino.to_le_bytes());
+            record[8..16].copy_from_slice(&((idx + 1) as u64).to_le_bytes());
+            record[16..18].copy_from_slice(&(size as u16).to_le_bytes());
+            record[18] = match e.kind {
+                NodeKind::Directory => 4,
+                NodeKind::Regular => 8,
+                NodeKind::Symlink => 10,
+                NodeKind::CharDevice => 2,
+                NodeKind::BlockDevice => 6,
+                NodeKind::Fifo => 1,
+                NodeKind::Socket => 12,
+            };
+            record[19..19 + e.name.len()].copy_from_slice(e.name.as_bytes());
+            uaccess::copy_to_user(dirp.checked_add(total).ok_or(Errno::EFAULT)?, &record)?;
+            total += size;
+            *offset = (idx + 1) as u64;
+        }
+        Ok(total)
+    }
+
     fn sys_openat(
         &mut self,
         dirfd: i32,
@@ -1021,10 +1116,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         _mode: u32,
     ) -> Result<usize, Errno> {
         self.seccomp_guard()?;
-        let path = self.read_cstr(pathname, 256)?;
-        if dirfd != AT_FDCWD && !path.starts_with('/') {
-            return Err(Errno::EBADF);
-        }
+        let path = self.resolve_at(dirfd, pathname)?;
         let fd_flags = if (flags & O_CLOEXEC) != 0 { FD_CLOEXEC } else { 0 };
         let status_flags = flags & O_NONBLOCK;
 
@@ -1237,10 +1329,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         _flags: i32,
     ) -> Result<usize, Errno> {
         self.seccomp_guard()?;
-        let path = self.read_cstr(pathname, 256)?;
-        if dirfd != AT_FDCWD && !path.starts_with('/') {
-            return Err(Errno::EBADF);
-        }
+        let path = self.resolve_at(dirfd, pathname)?;
         if Self::parse_binder_domain(&path).is_some() || path == "/dev/ashmem" {
             return Ok(0);
         }
@@ -1272,10 +1361,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         bufsiz: usize,
     ) -> Result<usize, Errno> {
         self.seccomp_guard()?;
-        let path = self.read_cstr(pathname, 256)?;
-        if dirfd != AT_FDCWD && !path.starts_with('/') {
-            return Err(Errno::EBADF);
-        }
+        let path = self.resolve_at(dirfd, pathname)?;
         if path == "/proc/self/exe" {
             let target = self.exec_path.as_bytes();
             let n = target.len().min(bufsiz);
@@ -1327,10 +1413,7 @@ impl SyscallHandler for KernelSyscallRuntime {
                 return self.sys_fstat(dirfd, statbuf);
             }
         }
-        let path = self.read_cstr(pathname, 256)?;
-        if dirfd != AT_FDCWD && !path.starts_with('/') {
-            return Err(Errno::EBADF);
-        }
+        let path = self.resolve_at(dirfd, pathname)?;
         let mut st = AbiStat {
             st_nlink: 1,
             st_blksize: 4096,
@@ -2184,13 +2267,23 @@ impl SyscallHandler for KernelSyscallRuntime {
 
     fn sys_wait4(
         &mut self,
-        _pid: i32,
-        _wstatus: usize,
+        pid: i32,
+        wstatus: usize,
         _options: i32,
         _rusage: usize,
     ) -> Result<usize, Errno> {
         self.seccomp_guard()?;
-        Err(Errno::ECHILD)
+        let i = self
+            .zombies
+            .iter()
+            .position(|(p, _)| pid == -1 || pid == 0 || *p == pid as u64)
+            .ok_or(Errno::ECHILD)?;
+        let (child, status) = self.zombies[i];
+        if wstatus != 0 {
+            uaccess::write_user_val(wstatus, status)?;
+        }
+        self.zombies.remove(i);
+        Ok(child as usize)
     }
 
     fn sys_ioctl(&mut self, fd: i32, cmd: u32, arg: usize) -> Result<usize, Errno> {

@@ -4,6 +4,9 @@
 //! iteratively (zero recursion) to extract nodes, properties, `reg`, `ranges`,
 //! `interrupts`, `memory`, `reserved-memory`, `chosen/bootargs`, and `psci/method`.
 
+#[path = "address.rs"]
+pub mod address;
+
 /// Big-endian magic value (`0xd00dfeed`) identifying a Flattened Device Tree header.
 pub const FDT_MAGIC: u32 = 0xd00d_feed;
 
@@ -211,9 +214,9 @@ impl<'a> FdtNode<'a> {
         self.u32_prop("#address-cells").unwrap_or(2)
     }
 
-    /// Returns `#size-cells` for this node, defaulting to `2` per the Devicetree spec.
+    /// Returns `#size-cells` for this node, defaulting to `1` per the Devicetree spec.
     pub fn size_cells(&self) -> u32 {
-        self.u32_prop("#size-cells").unwrap_or(2)
+        self.u32_prop("#size-cells").unwrap_or(1)
     }
 
     /// Returns `#interrupt-cells` if declared on this node.
@@ -221,11 +224,19 @@ impl<'a> FdtNode<'a> {
         self.u32_prop("#interrupt-cells")
     }
 
+    /// A missing status denotes an available node.
+    pub fn available(&self) -> bool {
+        !self.has_property("status") || matches!(self.str_prop("status"), Some("okay" | "ok"))
+    }
+
     /// Reads `(base, size)` pairs from the `reg` property into `out`.
     pub fn read_reg(&self, addr_cells: u32, size_cells: u32, out: &mut [MemRange]) -> usize {
         let Some(prop) = self.property("reg") else {
             return 0;
         };
+        if addr_cells > 2 || size_cells > 2 {
+            return 0;
+        }
         let entry_bytes = ((addr_cells + size_cells) as usize) * 4;
         if entry_bytes == 0 {
             return 0;
@@ -234,8 +245,8 @@ impl<'a> FdtNode<'a> {
         let mut off = 0usize;
         while off + entry_bytes <= prop.value.len() && count < out.len() {
             let base = read_cells(prop.value, off, addr_cells).unwrap_or(0);
-            let size = read_cells(prop.value, off + (addr_cells as usize) * 4, size_cells)
-                .unwrap_or(0);
+            let size =
+                read_cells(prop.value, off + (addr_cells as usize) * 4, size_cells).unwrap_or(0);
             out[count] = MemRange { base, size };
             count += 1;
             off += entry_bytes;
@@ -315,10 +326,18 @@ impl<'a> Fdt<'a> {
         if totalsize < 40 || totalsize > data.len() {
             return Err(FdtError::OutOfBounds);
         }
-        if off_dt_struct.checked_add(size_dt_struct).filter(|&e| e <= totalsize).is_none() {
+        if off_dt_struct
+            .checked_add(size_dt_struct)
+            .filter(|&e| e <= totalsize)
+            .is_none()
+        {
             return Err(FdtError::OutOfBounds);
         }
-        if off_dt_strings.checked_add(size_dt_strings).filter(|&e| e <= totalsize).is_none() {
+        if off_dt_strings
+            .checked_add(size_dt_strings)
+            .filter(|&e| e <= totalsize)
+            .is_none()
+        {
             return Err(FdtError::OutOfBounds);
         }
         if off_mem_rsvmap > totalsize {
@@ -496,9 +515,9 @@ impl<'a> Fdt<'a> {
         self.find_node("/").map(|n| n.address_cells()).unwrap_or(2)
     }
 
-    /// Returns `#size-cells` from the root node (defaulting to `2`).
+    /// Returns `#size-cells` from the root node (defaulting to `1`).
     pub fn root_size_cells(&'a self) -> u32 {
-        self.find_node("/").map(|n| n.size_cells()).unwrap_or(2)
+        self.find_node("/").map(|n| n.size_cells()).unwrap_or(1)
     }
 
     /// Returns the root `model` property string, if present.
@@ -527,7 +546,7 @@ impl<'a> Fdt<'a> {
             }
             let is_mem = segment_matches(node.name, "memory")
                 || node.str_prop("device_type") == Some("memory");
-            if is_mem {
+            if is_mem && node.available() {
                 count += node.read_reg(ac, sc, &mut out[count..]);
             }
         });
@@ -563,20 +582,38 @@ impl<'a> Fdt<'a> {
             .map(|n| (n.address_cells(), n.size_cells()))
             .unwrap_or_else(|| (self.root_address_cells(), self.root_size_cells()));
 
-        let mut tmp = [MemRange::default(); 4];
+        if self
+            .find_node("/reserved-memory")
+            .is_some_and(|node| !node.available())
+            || !(1..=2).contains(&ac)
+            || !(1..=2).contains(&sc)
+        {
+            return count;
+        }
         self.for_each_child("/reserved-memory", |node| {
-            let no_map = node.has_property("no-map");
-            let n = node.read_reg(ac, sc, &mut tmp);
-            for item in &tmp[..n] {
+            if !node.available() {
+                return;
+            }
+            let Some(reg) = node.property("reg") else {
+                return;
+            };
+            let stride = ((ac + sc) * 4) as usize;
+            for bytes in reg.value.chunks_exact(stride) {
                 if count >= out.len() {
-                    return;
+                    break;
                 }
-                if item.size > 0 {
+                let Some(base) = read_cells(bytes, 0, ac) else {
+                    break;
+                };
+                let Some(size) = read_cells(bytes, ac as usize * 4, sc) else {
+                    break;
+                };
+                if size > 0 {
                     out[count] = ReservedMemRange {
                         name: node.name,
-                        base: item.base,
-                        size: item.size,
-                        no_map,
+                        base,
+                        size,
+                        no_map: node.has_property("no-map"),
                     };
                     count += 1;
                 }

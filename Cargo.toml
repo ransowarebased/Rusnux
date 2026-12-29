@@ -10,7 +10,7 @@ members = [
     "drivers/firmware/qcom",
     "drivers/gpu",
     "drivers/input",
-    "drivers/mmc/host",
+    "drivers/mmc",
     "drivers/net",
     "drivers/remoteproc",
     "drivers/tty/serial",

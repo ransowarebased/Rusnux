@@ -2,10 +2,16 @@
 
 //! Redmi Note 8 (`ginkgo` / Qualcomm `SM6125` / Snapdragon 665 / `trinket`) BSP.
 //!
-//! All fixed MMIO bases, IRQs, and reserved-memory regions come strictly from
-//! `work/stock_boot/dtb` (DTB index 8) extracted into [`dt_map`].
+//! The boot CPU publishes validated resources before the first device access.
 
-pub mod dt_map;
+extern crate alloc;
+pub mod boot;
+pub mod resources;
+
+use alloc::boxed::Box;
+use core::sync::atomic::AtomicPtr;
+use resources::Resources;
+use rusnux_kernel_core::fdt;
 
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -15,27 +21,82 @@ use rusnux_arch_aarch64::psci::{Conduit, PsciClient};
 use rusnux_arch_aarch64::sysregs;
 use rusnux_arch_aarch64::timer;
 use rusnux_arch_aarch64::IrqSafeSpinLock;
-use rusnux_drv_console::{
-    ConsoleDriver, GeniUartConfig, QcomGeniUart, RamoopsConsole, RamoopsHeader,
+use rusnux_drv_console::{ConsoleDriver, QcomGeniUart, RamoopsConsole, RamoopsHeader};
+use rusnux_drv_display::{
+    glyph_8x8, Color, DirtyBand, FbConsole, FbInfo, Framebuffer, SimpleFb, FONT_WIDTH,
 };
-use rusnux_drv_display::{glyph_8x8, Color, FbConsole, Framebuffer, SimpleFb, FONT_WIDTH};
 use rusnux_drv_usb::{
-    init_qusb2_phy, DmaCacheOps, Dwc3Controller, Dwc3Diag, Dwc3Profile, Qusb2PhyProfile,
-    UsbDeviceController,
+    init_qusb2_phy, DmaCacheOps, Dwc3Controller, Dwc3Diag, Dwc3Profile, QscratchProfile,
+    Qusb2PhyProfile, UsbDeviceController,
 };
 use rusnux_kernel_core::console;
 
+static HARDWARE: AtomicPtr<Resources> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Publish the immutable boot snapshot for the lifetime of the kernel.
+///
+/// # Safety
+/// The trusted firmware must describe real, accessible device windows.
+/// Only the boot CPU may install this snapshot, before the first MMIO operation.
+pub unsafe fn bind(resources: Box<Resources>) {
+    let ptr = Box::into_raw(resources);
+    assert!(HARDWARE
+        .compare_exchange(
+            core::ptr::null_mut(),
+            ptr,
+            Ordering::Release,
+            Ordering::Relaxed
+        )
+        .is_ok());
+}
+
+fn hardware() -> &'static Resources {
+    let ptr = HARDWARE.load(Ordering::Acquire);
+    assert!(!ptr.is_null());
+    // SAFETY: bind publishes one immutable allocation which is never reclaimed.
+    unsafe { &*ptr }
+}
+
+// Register offsets, masks and PMIC peripheral IDs relative to the discovered devices.
+const WDT_CLK_HZ: u32 = 32_765;
+const WDT_RST_OFF: usize = 0x04;
+const WDT_CTL_OFF: usize = 0x08;
+const WDT_STS_OFF: usize = 0x0C;
+const WDT_BARK_TIME_OFF: usize = 0x10;
+const WDT_BITE_TIME_OFF: usize = 0x14;
+const WDT_CTL_ENABLE: u32 = 1 << 0;
+const WDT_CTL_WAKEUP_ENABLE: u32 = 1 << 1;
+const GCC_SDCC1_CBCR_OFFSETS: &[usize] = &[
+    0x38004, // gcc_sdcc1_apps_clk
+    0x38008, // gcc_sdcc1_ahb_clk
+    0x3800C, // gcc_sdcc1_ice_core_clk
+];
+const PM6125_PON_PPID: u16 = 0x0008;
+const PM6125_PON_INT_RT_STS_OFF: u8 = 0x10;
+const PM6125_PON_KPDPWR_MASK: u8 = 0x01;
+const PM6125_PON_RESIN_MASK: u8 = 0x02;
+const PM6125_VOL_UP_GPIO_PPID: u16 = 0x00C4;
+const PM6125_GPIO_STATUS_OFF: u8 = 0x10;
+const PM6125_GPIO_STATUS_VAL_MASK: u8 = 0x01;
+const SPMI_CORE_APID_MAP_OFF: usize = 0x0900;
+const SPMI_MAX_APIDS: usize = 512;
+const GCC_CBCR_CLK_ENABLE: u32 = 1 << 0;
+const GCC_USB30_PRIM_GDSC_OFFSET: usize = 0x1A004;
+const GCC_QUSB2PHY_PRIM_BCR_OFFSET: usize = 0x1C000;
+const GDSC_SW_COLLAPSE: u32 = 1 << 0;
+const GDSC_PWR_ON: u32 = 1 << 31;
+const GCC_USB30_CBCR_OFFSETS: &[usize] = &[
+    0x1A010, // gcc_usb30_prim_master_clk
+    0x1A014, // gcc_usb30_prim_sleep_clk
+    0x1A018, // gcc_usb30_prim_mock_utmi_clk
+    0x1A054, // gcc_usb3_prim_phy_com_aux_clk
+    0x1A080, // gcc_sys_noc_usb3_prim_axi_clk
+    0x1A084, // gcc_cfg_noc_usb3_prim_axi_clk
+    0x1D008, // gcc_ahb2phy_usb_clk
+];
+
 /// Short identifier for this board support package.
 pub const BOARD_NAME: &str = "sm6125-ginkgo";
-/// Approximate usable DDR size reported by stock Redmi Note 8 (`/proc/meminfo`: 3,720,708 kB).
-/// Real regions are populated dynamically by ABL into `/memory`.
-pub const FALLBACK_RAM_BASE: usize = 0x4000_0000;
-/// Fallback DDR size (3 GiB) paired with [`FALLBACK_RAM_BASE`] when DTB `/memory` is unavailable.
-pub const FALLBACK_RAM_SIZE: usize = 0xC000_0000;
-
-/// Virtual timer PPI on SM6125 (DTB #8: PPI 3 = hwirq 27).
-pub const TIMER_PPI_VIRTUAL: u32 = 27;
-
 /// Never auto-poweroff on real hardware; instead auto-reboot back to stock MIUI
 /// after 20 seconds so Windows `usbser.sys` has time to enumerate `COMx`, drain
 /// the 16 KiB `tx_log` ring, and stream the countdown live.
@@ -43,30 +104,69 @@ pub const AUTO_POWEROFF_AFTER_SELFTEST: bool = false;
 /// Countdown duration in seconds before automatically triggering a warm reset to MIUI.
 pub const AUTO_RESET_AFTER_SECONDS: Option<u64> = Some(20);
 
-/// Persistent ASCII marker written into `ramoops@61600000` on early EL1 entry.
+/// Persistent ASCII marker written into `ramoops` on early EL1 entry.
 pub const BOOT_MARKER: &str = "\n=== RUSNUX_BOOT_MARKER SM6125/GINKGO EL1 ===\n";
 
 /// Top pixel band reserved for the large visual boot proof banner on 1080x2340 LCD.
-const BANNER_HEIGHT: usize = 304;
 const BAR_HEIGHT: usize = 28;
 const FBCON_MARGIN_X: usize = 16;
 const FBCON_MARGIN_Y: usize = 320;
 const FBCON_SCALE: usize = 2;
 
-static GENI_UART: IrqSafeSpinLock<QcomGeniUart> = IrqSafeSpinLock::new(
-    // SAFETY: `GeniUartConfig::sm6125_default()` targets SM6125's DTB-verified
-    // `ttyMSM0` GENI SE UART (`0x04A9_0000`), serialized by `IrqSafeSpinLock`.
-    unsafe { QcomGeniUart::new(GeniUartConfig::sm6125_default()) },
-);
+/// Line-buffer capacity accumulated under the `FBCON` lock before rendering a row.
+const FBCON_LINE_BUF_CAP: usize = 256;
+
+/// Pairs `FbConsole<SimpleFb>` with a small line buffer under one `IrqSafeSpinLock`
+/// so `fmt::Write` fragments render once per newline (or buffer full) instead of
+/// cleaning D-cache on every single fragment.
+struct BufferedFbCon {
+    con: FbConsole<SimpleFb>,
+    line: [u8; FBCON_LINE_BUF_CAP],
+    len: usize,
+}
+
+impl BufferedFbCon {
+    fn new(con: FbConsole<SimpleFb>) -> Self {
+        Self {
+            con,
+            line: [0u8; FBCON_LINE_BUF_CAP],
+            len: 0,
+        }
+    }
+
+    fn flush_line(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        let dirty = self.con.write_bytes_dirty(&self.line[..self.len]);
+        self.len = 0;
+        flush_dirty_fb_band(self.con.inner(), dirty);
+    }
+
+    fn push_str(&mut self, s: &str) {
+        for &b in s.as_bytes() {
+            if self.len >= FBCON_LINE_BUF_CAP {
+                self.flush_line();
+            }
+            self.line[self.len] = b;
+            self.len += 1;
+            if b == b'\n' {
+                self.flush_line();
+            }
+        }
+    }
+}
+
+static GENI_UART: IrqSafeSpinLock<Option<QcomGeniUart>> = IrqSafeSpinLock::new(None);
 static GENI_UART_READY: AtomicBool = AtomicBool::new(false);
 static RAMOOPS: IrqSafeSpinLock<Option<RamoopsConsole>> = IrqSafeSpinLock::new(None);
-static FBCON: IrqSafeSpinLock<Option<FbConsole<SimpleFb>>> = IrqSafeSpinLock::new(None);
+static FBCON: IrqSafeSpinLock<Option<BufferedFbCon>> = IrqSafeSpinLock::new(None);
+/// Set by the board boot hook once `cont_splash_region` is mapped `NormalNc` under MMU.
+static FB_MAPPED_NC: AtomicBool = AtomicBool::new(false);
 static USB_DBG: IrqSafeSpinLock<Dwc3Controller> = IrqSafeSpinLock::new(
-    // SAFETY: `Dwc3Profile::sm6125()` targets SM6125's DTB-verified DWC3/QSCRATCH
-    // MMIO bases, and storing the controller in a `static IrqSafeSpinLock` keeps
-    // its internal DMA rings/buffers at a fixed, identity-mapped address and
-    // serializes all register access.
-    unsafe { Dwc3Controller::new(Dwc3Profile::sm6125()) },
+    // SAFETY: The disabled profile cannot access MMIO. The controller remains
+    // in static storage when the boot CPU binds its resources before DMA.
+    unsafe { Dwc3Controller::new(Dwc3Profile::UNBOUND) },
 );
 static USB_DBG_READY: AtomicBool = AtomicBool::new(false);
 
@@ -104,26 +204,25 @@ impl ButtonSnapshot {
 /// Returns `(pon_apid, vol_up_apid)`.
 pub fn init_button_poll() -> (Option<u16>, Option<u16>) {
     // First check core version >= 5 so we never scan v5 offsets on incompatible hardware.
-    // SAFETY: `SPMI_CORE_BASE` (`0x01C4_0000`, size `0x1100`) is verified in stock DTB #8
-    // and identity-mapped as Device-nGnRnE at EL1.
-    let ver = unsafe { sysregs::mmio_read32(dt_map::SPMI_CORE_BASE) };
+    // SAFETY: Discovery checked the v5 core window through the final APID slot.
+    let ver = unsafe { sysregs::mmio_read32(hardware().spmi.core.base as usize) };
     if (ver >> 28) < 5 {
         return (None, None);
     }
 
     let mut pon = None;
     let mut vol_up = None;
-    for apid in 0..dt_map::SPMI_MAX_APIDS {
-        let addr = dt_map::SPMI_CORE_BASE + dt_map::SPMI_CORE_APID_MAP_OFF + apid * 4;
-        // SAFETY: `apid < 512` stays strictly inside `[0x01C4_0900, 0x01C4_1100)`.
+    for apid in 0..SPMI_MAX_APIDS {
+        let addr = hardware().spmi.core.base as usize + SPMI_CORE_APID_MAP_OFF + apid * 4;
+        // SAFETY: The loop stays within the APID table in the validated core window.
         let entry = unsafe { sysregs::mmio_read32(addr) };
         if entry == 0 {
             continue;
         }
         let ppid = ((entry >> 8) & 0x0FFF) as u16;
-        if ppid == dt_map::PM6125_PON_PPID && pon.is_none() {
+        if ppid == PM6125_PON_PPID && pon.is_none() {
             pon = Some(apid as u16);
-        } else if ppid == dt_map::PM6125_VOL_UP_GPIO_PPID && vol_up.is_none() {
+        } else if ppid == PM6125_VOL_UP_GPIO_PPID && vol_up.is_none() {
             vol_up = Some(apid as u16);
         }
         if pon.is_some() && vol_up.is_some() {
@@ -143,16 +242,14 @@ pub fn init_button_poll() -> (Option<u16>, Option<u16>) {
 /// Strictly read-only, lock-free single-byte SPMI observer `EXT_READL` (EE 0).
 #[inline]
 fn spmi_observer_read_byte_lockfree(apid: u16, reg_off: u8) -> Option<u8> {
-    if usize::from(apid) >= dt_map::SPMI_MAX_APIDS {
+    if usize::from(apid) >= SPMI_MAX_APIDS {
         return None;
     }
     // Verified v5 observer offset for EE 0: `obsrvr_base + apid * 0x80`.
-    let base = dt_map::SPMI_OBSRVR_BASE + (apid as usize) * 0x80;
+    let base = hardware().spmi.observer.base as usize + (apid as usize) * 0x80;
     // Verified `pmic_arb_fmt_cmd_v2`: EXT_READL (1 << 27) | (reg_off << 4) | (len - 1).
     let cmd = (1u32 << 27) | (u32::from(reg_off) << 4);
-    // SAFETY: `base` lies within the verified SM6125 SPMI observer window
-    // (`0x03E0_0000`, size `0x10_0000`) mapped as Device-nGnRnE; writing `EXT_READL`
-    // triggers a read-only SPMI transaction on the peripheral register.
+    // SAFETY: Each APID fits in the enabled observer window for EE 0.
     unsafe { sysregs::mmio_write32(base, cmd) };
     for _ in 0..SPMI_BTN_POLL_ITERS {
         // SAFETY: `base + 0x08` is the verified `PMIC_ARB_STATUS` register.
@@ -178,20 +275,16 @@ pub fn read_buttons() -> ButtonSnapshot {
     let mut snap = ButtonSnapshot::default();
     let pon = PON_APID.load(Ordering::Acquire);
     if pon != APID_UNSET {
-        if let Some(rt_sts) =
-            spmi_observer_read_byte_lockfree(pon, dt_map::PM6125_PON_INT_RT_STS_OFF)
-        {
-            snap.power = (rt_sts & dt_map::PM6125_PON_KPDPWR_MASK) != 0;
-            snap.volume_down = (rt_sts & dt_map::PM6125_PON_RESIN_MASK) != 0;
+        if let Some(rt_sts) = spmi_observer_read_byte_lockfree(pon, PM6125_PON_INT_RT_STS_OFF) {
+            snap.power = (rt_sts & PM6125_PON_KPDPWR_MASK) != 0;
+            snap.volume_down = (rt_sts & PM6125_PON_RESIN_MASK) != 0;
         }
     }
     let vol_up = VOL_UP_APID.load(Ordering::Acquire);
     if vol_up != APID_UNSET {
-        if let Some(sts) =
-            spmi_observer_read_byte_lockfree(vol_up, dt_map::PM6125_GPIO_STATUS_OFF)
-        {
+        if let Some(sts) = spmi_observer_read_byte_lockfree(vol_up, PM6125_GPIO_STATUS_OFF) {
             // DTBO #14 `vol_up` is active-low (`GPIO_ACTIVE_LOW = 1`).
-            snap.volume_up = (sts & dt_map::PM6125_GPIO_STATUS_VAL_MASK) == 0;
+            snap.volume_up = (sts & PM6125_GPIO_STATUS_VAL_MASK) == 0;
         }
     }
     snap
@@ -203,6 +296,16 @@ pub fn auto_reset_seconds() -> Option<u64> {
     AUTO_RESET_AFTER_SECONDS
 }
 
+/// Informs the framebuffer console whether `cont_splash_region` is currently
+/// mapped as `NormalNc` under the active EL1 MMU.
+///
+/// When `true`, `flush_dirty_fb_band()` emits a barrier (`dsb_sy`) instead of redundant
+/// `dc cvac` instructions over non-cacheable memory.
+#[inline]
+pub fn set_fb_mapped_nc(mapped_nc: bool) {
+    FB_MAPPED_NC.store(mapped_nc, Ordering::Release);
+}
+
 /// Clean D-cache lines covering rows `[y, y + h)` of `fb` so the MDP/DSI DMA
 /// scanout engine immediately observes pixel writes in DRAM.
 #[inline]
@@ -211,14 +314,33 @@ fn clean_fb_band(fb: &SimpleFb, y: usize, h: usize) {
     if info.base == 0 || y >= info.height || h == 0 {
         return;
     }
+    if FB_MAPPED_NC.load(Ordering::Acquire) {
+        // Non-cacheable writes bypass D-cache; drain write buffers for MDP/DSI scanout.
+        sysregs::dsb_sy();
+        return;
+    }
     let rows = h.min(info.height - y);
     let offset = y.saturating_mul(info.stride_bytes);
     let len = rows.saturating_mul(info.stride_bytes);
-    let max_len = dt_map::CONT_SPLASH_SIZE.saturating_sub(offset);
+    let max_len = info.size_bytes().saturating_sub(offset);
     if max_len == 0 {
         return;
     }
     sysregs::clean_dcache_range(info.base + offset, len.min(max_len));
+}
+
+/// Flush only the modified row band reported by `FbConsole::write_bytes_dirty`.
+#[inline]
+fn flush_dirty_fb_band(fb: &SimpleFb, dirty: DirtyBand) {
+    if dirty.is_empty() {
+        return;
+    }
+    if dirty.scrolled {
+        let h = fb.height().saturating_sub(dirty.y_start);
+        clean_fb_band(fb, dirty.y_start, h);
+    } else {
+        clean_fb_band(fb, dirty.y_start, dirty.height);
+    }
 }
 
 /// Clean D-cache lines covering the `ramoops` header and the newly written ring slice.
@@ -280,7 +402,7 @@ fn draw_banner_text_centered(
     draw_banner_text(fb, x, y, text, fg, bg, s);
 }
 
-/// Paint the unmistakable stage-1 visual proof banner on `cont_splash_region@5c000000`.
+/// Paint the unmistakable stage-1 visual proof banner on `cont_splash_region`.
 /// This runs *before* touching `ramoops` or `GENI_UART` so even an early fault on
 /// unclocked UART hardware leaves clear visual proof on the 1080x2340 LCD.
 fn paint_boot_banner(fb: &mut SimpleFb) {
@@ -308,14 +430,12 @@ fn paint_boot_banner(fb: &mut SimpleFb) {
         Color::SLATE_BG,
         3,
     );
-    draw_banner_text_centered(
-        fb,
-        224,
-        "FB 0x5C000000  RAMOOPS 0x61600000",
-        Color::AMBER,
-        Color::SLATE_BG,
-        2,
-    );
+    let mut buffers = StackBuf::<64>::new();
+    let _ = write!(buffers, "FB {:#X}", fb.info().base);
+    if let Some(r) = hardware().ramoops {
+        let _ = write!(buffers, "  RAMOOPS {:#X}", r.base);
+    }
+    draw_banner_text_centered(fb, 224, buffers.as_str(), Color::AMBER, Color::SLATE_BG, 2);
 
     // Divider line between banner and scrolling FbConsole area.
     fb.fill_rect(24, 284, fb.width().saturating_sub(48), 8, Color::CYAN);
@@ -336,7 +456,8 @@ fn write_geni_uart_checked(s: &str) {
     if !GENI_UART_READY.load(Ordering::Acquire) {
         return;
     }
-    let mut uart = GENI_UART.lock();
+    let mut guard = GENI_UART.lock();
+    let Some(uart) = guard.as_mut() else { return };
     let mut buf = [0u8; 64];
     let mut pos = 0usize;
     for b in s.bytes() {
@@ -379,10 +500,14 @@ fn write_ramoops_and_clean(s: &str) {
 
 fn write_fbcon_and_clean(s: &str) {
     if let Some(ref mut fbcon) = *FBCON.lock() {
-        let _ = fbcon.write_str(s);
-        // Clean the scrolling text band below the fixed banner so scanout updates live.
-        let h = fbcon.inner().height().saturating_sub(BANNER_HEIGHT);
-        clean_fb_band(fbcon.inner(), BANNER_HEIGHT, h);
+        fbcon.push_str(s);
+    }
+}
+
+/// Renders and flushes any buffered partial line in the framebuffer console.
+pub fn flush_fbcon() {
+    if let Some(ref mut fbcon) = *FBCON.lock() {
+        fbcon.flush_line();
     }
 }
 
@@ -428,23 +553,23 @@ impl<const N: usize> Write for StackBuf<N> {
     }
 }
 
-fn enable_usb30_gdsc() -> bool {
-    let addr = dt_map::GCC_BASE + dt_map::GCC_USB30_PRIM_GDSC_OFFSET;
+fn enable_usb30_gdsc(gcc: usize) -> bool {
+    let addr = gcc + GCC_USB30_PRIM_GDSC_OFFSET;
     // SAFETY: `GCC_BASE + GCC_USB30_PRIM_GDSC_OFFSET` is a verified 32-bit
     // aligned SM6125 GCC MMIO register mapped for EL1 device access.
     let val = unsafe { sysregs::mmio_read32(addr) };
     if val == 0xFFFF_FFFF {
         return false;
     }
-    if (val & dt_map::GDSC_SW_COLLAPSE) != 0 {
+    if (val & GDSC_SW_COLLAPSE) != 0 {
         // SAFETY: Clearing `GDSC_SW_COLLAPSE` requests power-on of `usb30_prim_gdsc`.
-        unsafe { sysregs::mmio_write32(addr, val & !dt_map::GDSC_SW_COLLAPSE) };
+        unsafe { sysregs::mmio_write32(addr, val & !GDSC_SW_COLLAPSE) };
         sysregs::dsb_sy();
     }
     for _ in 0..500 {
         // SAFETY: Polling `GDSC_PWR_ON` on the same valid GCC MMIO register.
         let cur = unsafe { sysregs::mmio_read32(addr) };
-        if (cur & dt_map::GDSC_PWR_ON) != 0 {
+        if (cur & GDSC_PWR_ON) != 0 {
             return true;
         }
         timer::delay_us(10);
@@ -452,15 +577,15 @@ fn enable_usb30_gdsc() -> bool {
     false
 }
 
-fn enable_usb30_gcc_clocks() {
-    for &off in dt_map::GCC_USB30_CBCR_OFFSETS {
-        let addr = dt_map::GCC_BASE + off;
+fn enable_usb30_gcc_clocks(gcc: usize) {
+    for &off in GCC_USB30_CBCR_OFFSETS {
+        let addr = gcc + off;
         // SAFETY: Each offset in `GCC_USB30_CBCR_OFFSETS` is a verified 32-bit
         // aligned SM6125 GCC CBCR register relative to `GCC_BASE`.
         let val = unsafe { sysregs::mmio_read32(addr) };
-        if (val & dt_map::GCC_CBCR_CLK_ENABLE) == 0 {
+        if (val & GCC_CBCR_CLK_ENABLE) == 0 {
             // SAFETY: Setting bit 0 enables the corresponding USB30 branch clock.
-            unsafe { sysregs::mmio_write32(addr, val | dt_map::GCC_CBCR_CLK_ENABLE) };
+            unsafe { sysregs::mmio_write32(addr, val | GCC_CBCR_CLK_ENABLE) };
         }
     }
     sysregs::dsb_sy();
@@ -510,23 +635,23 @@ fn ginkgo_write_str(s: &str) {
     write_geni_uart_checked(s);
 }
 
-/// Initializes the `cont_splash_region@5c000000` visual boot banner, persistent
-/// `ramoops@61600000` console (with `BOOT_MARKER`), and safely probes GENI UART
-/// (`ttyMSM0` at `0x04A9_0000`).
+/// Register available console transports. Missing nodes leave a transport idle.
 pub fn init_console() {
-    // Stage 1: Framebuffer banner first (zero dependency on UART clocks).
-    // SAFETY: Targets `cont_splash_region@5c000000` (1080x2340 RGB splash buffer
-    // verified in stock DTB #8), exclusively owned by `init_console` and then
-    // moved into `FBCON` under `IrqSafeSpinLock`.
-    let mut fb = unsafe { SimpleFb::ginkgo_cont_splash() };
-    paint_boot_banner(&mut fb);
-
-    // Stage 2: Persistent ramoops@61600000 + RUSNUX_BOOT_MARKER + D-cache clean.
-    {
-        // SAFETY: `RAMOOPS_BASE`/`RAMOOPS_SIZE` (`0x6160_0000`, 4 MiB) come from
-        // stock DTB #8 `/reserved-memory/ramoops`; exclusively owned by `RAMOOPS`
-        // under `IrqSafeSpinLock` once stored.
-        let mut r = unsafe { RamoopsConsole::new(dt_map::RAMOOPS_BASE, dt_map::RAMOOPS_SIZE, true) };
+    let hw = hardware();
+    let display = hw.splash.and_then(|r| {
+        let info = FbInfo::ginkgo_splash(r.base as usize);
+        if info.size_bytes() as u64 > r.size {
+            return None;
+        }
+        // SAFETY: This reserved range covers the entire framebuffer, owned by FBCON.
+        let mut fb = unsafe { SimpleFb::new(info) };
+        paint_boot_banner(&mut fb);
+        Some(fb)
+    });
+    if let Some(region) = hw.ramoops {
+        // SAFETY: The firmware reservation is exclusively held under RAMOOPS after init.
+        let mut r =
+            unsafe { RamoopsConsole::new(region.base as usize, region.size as usize, true) };
         if r.init().is_ok() {
             let prev_start = r.read_header().start as usize;
             r.write_str(BOOT_MARKER);
@@ -534,44 +659,41 @@ pub fn init_console() {
             clean_ramoops_written(r.base(), r.total_size(), prev_start, BOOT_MARKER.len());
             *RAMOOPS.lock() = Some(r);
         }
-        paint_status_bar(&mut fb, BAR_HEIGHT, Color::CYAN);
     }
+    if let Some(mut fb) = display {
+        paint_status_bar(&mut fb, BAR_HEIGHT, Color::CYAN);
 
-    // Stage 3: Amber bar *before* touching GENI_UART MMIO. If clocks are gated off
-    // and MMIO triggers an SError on hardware, the Amber bar confirms stages 1+2 ran.
-    paint_status_bar(&mut fb, BAR_HEIGHT * 2, Color::AMBER);
+        // Stage 3: Amber bar *before* touching GENI_UART MMIO. If clocks are gated off
+        // and MMIO triggers an SError on hardware, the Amber bar confirms stages 1+2 ran.
+        paint_status_bar(&mut fb, BAR_HEIGHT * 2, Color::AMBER);
 
-    let mut fbcon = FbConsole::with_style(
-        fb,
-        FBCON_SCALE,
-        FBCON_MARGIN_X,
-        FBCON_MARGIN_Y,
-        Color::WHITE,
-        Color::SLATE_BG,
-    );
-    let _ = fbcon.write_str("[ginkgo] cont_splash banner + ramoops marker flushed\n");
-    clean_fb_band(
-        fbcon.inner(),
-        BANNER_HEIGHT,
-        fbcon.inner().height().saturating_sub(BANNER_HEIGHT),
-    );
-    *FBCON.lock() = Some(fbcon);
-
-    // Probe GENI UART cautiously: bail out if bus reads all-ones (floating/gated).
-    let uart_ok = {
-        let mut uart = GENI_UART.lock();
-        let rev = uart.fw_revision();
-        if rev == 0xFFFF_FFFF {
-            false
-        } else {
-            uart.init().is_ok()
+        let mut fbcon = FbConsole::with_style(
+            fb,
+            FBCON_SCALE,
+            FBCON_MARGIN_X,
+            FBCON_MARGIN_Y,
+            Color::WHITE,
+            Color::SLATE_BG,
+        );
+        let dirty = fbcon.write_bytes_dirty(b"[ginkgo] framebuffer console ready\n");
+        flush_dirty_fb_band(fbcon.inner(), dirty);
+        *FBCON.lock() = Some(BufferedFbCon::new(fbcon));
+    }
+    let uart_ok = hw.uart.is_some_and(|r| {
+        // SAFETY: The console node supplied a checked GENI window. The handle is
+        // transferred to the UART lock before any console writer can use it.
+        let mut uart = unsafe { QcomGeniUart::from_base(r.base as usize) };
+        if uart.fw_revision() == u32::MAX || uart.init().is_err() {
+            return false;
         }
-    };
+        *GENI_UART.lock() = Some(uart);
+        true
+    });
     GENI_UART_READY.store(uart_ok, Ordering::Release);
 
     // Update right-side indicator inside the Amber bar: GREEN = UART probed, RED = skipped.
     if let Some(ref mut fbcon) = *FBCON.lock() {
-        let inner = fbcon.inner_mut();
+        let inner = fbcon.con.inner_mut();
         let ind_w = 96;
         let ind_x = inner.width().saturating_sub(ind_w + 16);
         let ind_color = if uart_ok { Color::GREEN } else { Color::RED };
@@ -584,34 +706,47 @@ pub fn init_console() {
         write_ramoops_and_clean("[ginkgo] GENI UART probed (timeout-guarded)\n");
         write_fbcon_and_clean("[ginkgo] GENI UART probed (timeout-guarded)\n");
     } else {
-        write_ramoops_and_clean("[ginkgo] GENI UART skipped (bus returned 0xFFFFFFFF)\n");
-        write_fbcon_and_clean("[ginkgo] GENI UART skipped (bus returned 0xFFFFFFFF)\n");
+        write_ramoops_and_clean("[ginkgo] GENI UART unavailable\n");
+        write_fbcon_and_clean("[ginkgo] GENI UART unavailable\n");
     }
 
-    // Stage 4: Ensure SM6125 USB30 GDSC + GCC branch clocks are enabled,
-    // initialize QUSB2 PHY with verified v1 sequence, then perform safe DWC3
-    // USB 2.0 CDC-ACM device-mode init (real AArch64 D-cache maintenance,
-    // 50ms soft-disconnect for clean host COMx enum).
-    let gdsc_ok = enable_usb30_gdsc();
-    enable_usb30_gcc_clocks();
-    // SAFETY: USB30 GDSC and GCC branch clocks were enabled immediately above;
-    // `Qusb2PhyProfile::sm6125()` uses verified SM6125 QUSB2 PHY v1 MMIO bases
-    // and init sequence offsets for single-threaded early console init.
-    let phy_ok = unsafe { init_qusb2_phy(&Qusb2PhyProfile::sm6125(), usb_delay_us) };
-    let (usb_ok, usb_diag) = {
-        let mut usb = USB_DBG.lock();
-        usb.set_cache_ops(DmaCacheOps {
-            clean: sysregs::clean_dcache_range,
-            inv: usb_inv_dcache,
-            clean_inv: sysregs::clean_inv_dcache_range,
-        });
-        usb.set_soft_disconnect_delay(Some(usb_soft_disconnect_delay));
-        let ok = usb.init_device_mode().is_ok();
-        let diag = usb.diag();
-        (ok, diag)
-    };
-    USB_DBG_READY.store(usb_ok, Ordering::Release);
-    log_usb_diag(usb_ok, gdsc_ok, phy_ok, usb_diag);
+    if let (Some(u), Some(gcc)) = (hw.usb, hw.gcc) {
+        let gcc = gcc.base as usize;
+        let gdsc_ok = enable_usb30_gdsc(gcc);
+        enable_usb30_gcc_clocks(gcc);
+        let phy = Qusb2PhyProfile::sm6125(
+            u.phy.base as usize,
+            u.clamp.base as usize,
+            gcc + GCC_QUSB2PHY_PRIM_BCR_OFFSET,
+        );
+        let profile = Dwc3Profile {
+            base: u.core.base as usize,
+            size: u.core.size as usize,
+            spi_irq: u.irq,
+            reuse_bootloader_phy: false,
+            qscratch: Some(QscratchProfile::sm6125(u.wrapper.base as usize + 0xf8800)),
+            qusb2_phy: Some(phy),
+        };
+        // SAFETY: QUSB2 PHY and clamp ranges are checked and clocks were prepared above.
+        let phy_ok = unsafe { init_qusb2_phy(&phy, usb_delay_us) };
+        let (usb_ok, usb_diag) = {
+            let mut usb = USB_DBG.lock();
+            // SAFETY: First and only binding of this pinned controller with exclusive
+            // ownership of the verified core and QSCRATCH register windows.
+            unsafe { usb.bind_profile(profile) };
+            usb.set_cache_ops(DmaCacheOps {
+                clean: sysregs::clean_dcache_range,
+                inv: usb_inv_dcache,
+                clean_inv: sysregs::clean_inv_dcache_range,
+            });
+            usb.set_soft_disconnect_delay(Some(usb_soft_disconnect_delay));
+            let ok = usb.init_device_mode().is_ok();
+            let diag = usb.diag();
+            (ok, diag)
+        };
+        USB_DBG_READY.store(usb_ok, Ordering::Release);
+        log_usb_diag(usb_ok, gdsc_ok, phy_ok, usb_diag);
+    }
 
     console::register_write_fn(ginkgo_write_str);
 }
@@ -626,8 +761,9 @@ pub fn poll_usb_console() {
     let _ = usb.flush_tx_dma();
 }
 
-/// Flushes `ramoops` header + full written range to DRAM prior to warm reset.
+/// Flushes any partial framebuffer line and `ramoops` header prior to warm reset.
 pub fn flush_persistent_logs() {
+    flush_fbcon();
     if let Some(ref mut ramoops) = *RAMOOPS.lock() {
         ramoops.flush();
         sysregs::clean_dcache_range(ramoops.base(), RamoopsHeader::SIZE.max(64));
@@ -635,24 +771,94 @@ pub fn flush_persistent_logs() {
     poll_usb_console();
 }
 
+/// Arms the verified SM6125 `APSS WDT` (`qcom,msm-watchdog`) hardware watchdog.
+///
+/// Even if every CPU deadlocks with `DAIF=0xf` and GICv3 is unresponsive, the
+/// `BITE` counter forces a hardware SoC reset back to stock MIUI after `bite_secs`.
+pub fn arm_hw_watchdog(bark_secs: u32, bite_secs: u32) {
+    let Some(wdt) = hardware().watchdog else {
+        return;
+    };
+    let base = wdt.base as usize;
+    let bark_ticks = bark_secs.saturating_mul(WDT_CLK_HZ).max(1);
+    let bite_ticks = bite_secs
+        .max(bark_secs.saturating_add(1))
+        .saturating_mul(WDT_CLK_HZ)
+        .max(bark_ticks.saturating_add(WDT_CLK_HZ));
+    // SAFETY: `WDT_BASE` and register offsets (`0x04..=0x14`) are verified directly
+    // from `stock_boot/dtb` #8 (`qcom,msm-watchdog`) and `stock_boot/Image`
+    // (`msm_watchdog_probe @ 0x53b114..0x53b230`, `wdog_disable @ 0x53b800`).
+    unsafe {
+        sysregs::mmio_write32(base + WDT_CTL_OFF, 0);
+        sysregs::dsb_sy();
+        sysregs::mmio_write32(base + WDT_BARK_TIME_OFF, bark_ticks);
+        sysregs::mmio_write32(base + WDT_BITE_TIME_OFF, bite_ticks);
+        sysregs::mmio_write32(base + WDT_CTL_OFF, WDT_CTL_ENABLE | WDT_CTL_WAKEUP_ENABLE);
+        sysregs::mmio_write32(base + WDT_RST_OFF, 1);
+        sysregs::dsb_sy();
+    }
+}
+
+/// Pets (reloads) the SM6125 `APSS WDT` hardware watchdog counter.
+pub fn pet_hw_watchdog() {
+    let Some(wdt) = hardware().watchdog else {
+        return;
+    };
+    // SAFETY: `WDT_BASE + WDT_RST_OFF` is the verified watchdog reset/pet register.
+    unsafe {
+        sysregs::mmio_write32(wdt.base as usize + WDT_RST_OFF, 1);
+        sysregs::dsb_sy();
+    }
+}
+
+/// Reads `(ctl, sts, bark_ticks, bite_ticks)` from `APSS WDT`.
+pub fn read_hw_watchdog() -> (u32, u32, u32, u32) {
+    let Some(wdt) = hardware().watchdog else {
+        return (0, 0, 0, 0);
+    };
+    let base = wdt.base as usize;
+    // SAFETY: Verified read-only accesses to `qcom,msm-watchdog` MMIO registers.
+    unsafe {
+        (
+            sysregs::mmio_read32(base + WDT_CTL_OFF),
+            sysregs::mmio_read32(base + WDT_STS_OFF),
+            sysregs::mmio_read32(base + WDT_BARK_TIME_OFF),
+            sysregs::mmio_read32(base + WDT_BITE_TIME_OFF),
+        )
+    }
+}
+
 /// Reboots cleanly back into stock MIUI via PSCI SYSTEM_RESET, with SM6125
-/// `PS_HOLD @ 0x0440_B000 = 0` hardware fallback if firmware returns.
+/// `PS_HOLD = 0` and `APSS WDT` immediate bite fallbacks.
 pub fn emergency_reset() -> ! {
     flush_persistent_logs();
     let psci = PsciClient::new(Conduit::Smc);
-    let _ = rusnux_arch_aarch64::psci::smc_call(rusnux_arch_aarch64::psci::fid::PSCI_SYSTEM_RESET, [0; 6]);
-    // Hardware fallback: deassert PS_HOLD to trigger PMIC warm reset.
-    // SAFETY: `PSHOLD_BASE` is the verified 32-bit aligned SM6125 `PS_HOLD`
-    // MMIO register; writing 0 triggers an immediate hardware warm reset.
-    unsafe { sysregs::mmio_write32(dt_map::PSHOLD_BASE, 0) };
+    let _ = rusnux_arch_aarch64::psci::smc_call(
+        rusnux_arch_aarch64::psci::fid::PSCI_SYSTEM_RESET,
+        [0; 6],
+    );
+    if let Some(hold) = hardware().pshold {
+        // SAFETY: The enabled PS_HOLD window contains the reset register.
+        unsafe { sysregs::mmio_write32(hold.base as usize, 0) };
+    }
+    if let Some(wdt) = hardware().watchdog {
+        // SAFETY: `WDT_BASE + WDT_BITE_TIME_OFF` / `WDT_RST_OFF` trigger hardware SoC reset.
+        unsafe {
+            sysregs::mmio_write32(wdt.base as usize + WDT_BITE_TIME_OFF, 1);
+            sysregs::dsb_sy();
+            sysregs::mmio_write32(wdt.base as usize + WDT_CTL_OFF, WDT_CTL_ENABLE);
+            sysregs::mmio_write32(wdt.base as usize + WDT_RST_OFF, 1);
+            sysregs::dsb_sy();
+        }
+    }
     psci.system_reset()
 }
 
 /// Returns the SM6125 GICv3 interrupt controller handle.
 pub fn interrupt_controller() -> GicV3 {
-    // SAFETY: `GICD_BASE`, `GICR_BASE`, and `GICR_STRIDE` are verified SM6125
-    // GICv3 MMIO addresses/spacing from stock DTB #8, mapped as device memory at EL1.
-    unsafe { GicV3::with_stride(dt_map::GICD_BASE, dt_map::GICR_BASE, dt_map::GICR_STRIDE) }
+    let r = hardware();
+    // SAFETY: Discovery validated both GICv3 regions and all redistributor frames.
+    unsafe { GicV3::with_stride(r.dist.base as usize, r.redist.base as usize, r.stride) }
 }
 
 /// Initializes GICv3 distributor and boot CPU redistributor/ICC interface.
@@ -670,36 +876,26 @@ pub fn psci_client(dtb_method: Option<&str>) -> PsciClient {
         .unwrap_or_else(|| PsciClient::new(Conduit::Smc))
 }
 
-/// Fallback RAM range used only when ABL DTB `/memory` isn't parsed yet.
-pub fn ram_regions() -> &'static [(usize, usize)] {
-    &[(FALLBACK_RAM_BASE, FALLBACK_RAM_SIZE)]
-}
-
 /// Enables verified SM6125 `sdcc1` eMMC GCC branch clocks (`apps`, `ahb`, `ice_core`).
-pub fn enable_sdcc1_clocks() {
-    for &off in dt_map::GCC_SDCC1_CBCR_OFFSETS {
-        let addr = dt_map::GCC_BASE + off;
+fn enable_sdcc1_clocks(gcc: usize) {
+    for &off in GCC_SDCC1_CBCR_OFFSETS {
+        let addr = gcc + off;
         // SAFETY: Each offset in `GCC_SDCC1_CBCR_OFFSETS` is a verified 32-bit
         // aligned SM6125 GCC CBCR register relative to `GCC_BASE`.
         let val = unsafe { sysregs::mmio_read32(addr) };
         if val == 0xFFFF_FFFF {
             continue;
         }
-        if (val & dt_map::GCC_CBCR_CLK_ENABLE) == 0 {
+        if (val & GCC_CBCR_CLK_ENABLE) == 0 {
             // SAFETY: Setting bit 0 enables the corresponding `sdcc1` branch clock.
-            unsafe { sysregs::mmio_write32(addr, val | dt_map::GCC_CBCR_CLK_ENABLE) };
+            unsafe { sysregs::mmio_write32(addr, val | GCC_CBCR_CLK_ENABLE) };
         }
     }
     sysregs::dsb_sy();
     timer::delay_us(100);
 }
 
-/// Returns verified SM6125 `/cpus` MPIDR affinities from DTB #8.
+/// Enabled PSCI CPU affinities in firmware order.
 pub fn cpu_mpidrs() -> &'static [u64] {
-    dt_map::CPU_MPIDRS
-}
-
-/// Returns verified SM6125 reserved-memory entries from DTB #8.
-pub fn reserved_regions() -> &'static [dt_map::ReservedRegion] {
-    dt_map::RESERVED_MEMORY
+    &hardware().cpus
 }

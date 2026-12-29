@@ -14,11 +14,11 @@ $Qemu = if ($env:QEMU_SYSTEM_AARCH64) {
 } else {
     "D:\Programacao\qemu\qemu-system-aarch64.exe"
 }
-$Image = Join-Path $RepoRoot "out\rusnux-qemu-virt.Image"
+$Image = Join-Path $RepoRoot "out\rusnux.Image"
 $LogOut = Join-Path $RepoRoot "out\qemu-boot.log"
 
 if (-not (Test-Path $Image)) {
-    throw "Image not found: $Image. Run .\tools\build.ps1 -Board qemu-virt first."
+    throw "Image not found: $Image. Run .\scripts\build.ps1 first."
 }
 
 Write-Host "=== Booting rusnux in QEMU virt ($Cpu, $Memory) ===" -ForegroundColor Cyan

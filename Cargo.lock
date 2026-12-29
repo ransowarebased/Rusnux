@@ -17,7 +17,6 @@ dependencies = [
  "rusnux-drv-input",
  "rusnux-drv-ipc",
  "rusnux-drv-modem",
- "rusnux-drv-net",
  "rusnux-drv-storage",
  "rusnux-drv-trustzone",
  "rusnux-drv-usb",
@@ -50,8 +49,11 @@ name = "rusnux-board-sm6125-ginkgo"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
+ "rusnux-drv-bus",
  "rusnux-drv-console",
  "rusnux-drv-display",
+ "rusnux-drv-storage",
+ "rusnux-drv-trustzone",
  "rusnux-drv-usb",
  "rusnux-kernel-core",
 ]

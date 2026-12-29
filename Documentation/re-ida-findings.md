@@ -150,3 +150,9 @@ Sanity check: `linux_banner` resolves to file offset `0x118000f` → `"Linux ver
 - **`kgsl`**: exact `CP_RB_BASE`/`RPTR`/`WPTR` byte offsets (beyond `0x830`/`0x831`/`0x808`) and `kgsl-smmu` `IDR1` CB count.
 - **`qcom_geni`**: internal TX/RX FIFO register offsets & default `se_clk_hz`/oversampling (console write helper inlined inside `msm_geni_serial`).
 - **`simplefb`**: exact ABL splash framebuffer pixel format & stride (`abl.elf` has no plain ASCII `ARGB`/`RGB888` strings; confirm via MDP `SSPP_SRC_FORMAT` or live `fastboot boot` test).
+
+### 2.9 `APSS WDT` (`qcom,wdt@f017000`, `qcom,msm-watchdog`, DTB #8)
+- **Source**: `msm_trigger_wdog_bite` (`foff=0x53a738`), `msm_watchdog_probe` (`foff=0x53b114..0x53b230`), `wdog_disable` (`foff=0x53b800`), `msm_watchdog_resume` (`foff=0x53ba38`).
+- **Base / Size**: `0x0F01_7000` / `0x1000`.
+- **Clock (`wdt_hz @ 0x202e360`)**: **`32,765 Hz`** (`0x7ffd`).
+- **Registers**: `WDT_RST = +0x04`, `WDT_CTL = +0x08` (`bit 0 = enable`, `bit 1 = wakeup_enable`), `WDT_STS = +0x0C`, `WDT_BARK_TIME = +0x10`, `WDT_BITE_TIME = +0x14`.

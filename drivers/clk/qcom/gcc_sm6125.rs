@@ -4,9 +4,6 @@ use core::ptr::{read_volatile, write_volatile};
 
 use crate::BusError;
 
-/// Verified GCC MMIO base from SM6125 / `ginkgo` stock DTB index 8 (`gcc@0x01400000`).
-pub const SM6125_GCC_BASE_PLACEHOLDER: usize = 0x0140_0000;
-
 /// Descriptor for a single GCC branch clock and optional root clock generator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockDesc {
@@ -271,19 +268,6 @@ impl GccSm6125 {
     ///   externally synchronized (no aliasing concurrent writes).
     pub const unsafe fn new(base: usize, clocks: &'static [ClockDesc]) -> Self {
         Self { base, clocks }
-    }
-
-    /// Creates a driver using the verified SM6125 GCC base address and clock table.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that [`SM6125_GCC_BASE_PLACEHOLDER`] is mapped as writable
-    /// device MMIO covering every offset in [`SM6125_CLOCKS`] (and any reset descriptor
-    /// later used with this instance), and that access is exclusive or externally
-    /// synchronized.
-    pub const unsafe fn sm6125_placeholder() -> Self {
-        // SAFETY: Propagated by the caller of `sm6125_placeholder`.
-        unsafe { Self::from_profile(SM6125_GCC_BASE_PLACEHOLDER, trinket_gcc_profile()) }
     }
 
     /// Creates a GCC driver bound to `base` using the descriptors from `profile`.

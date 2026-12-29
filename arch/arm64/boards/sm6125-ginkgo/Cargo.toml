@@ -5,6 +5,9 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
+rusnux-drv-storage = { path = "../../../../drivers/mmc" }
+rusnux-drv-bus = { path = "../../../../drivers/bus" }
+rusnux-drv-trustzone = { path = "../../../../drivers/firmware/qcom" }
 rusnux-arch-aarch64 = { path = "../.." }
 rusnux-kernel-core = { path = "../../../../kernel" }
 rusnux-drv-console = { path = "../../../../drivers/tty/serial" }

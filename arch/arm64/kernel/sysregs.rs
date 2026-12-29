@@ -538,6 +538,47 @@ pub fn write_cntv_cval_el0(val: u64) {
     unsafe { asm!("msr cntv_cval_el0, {}", in(reg) val, options(nostack, preserves_flags)) };
 }
 
+/// Reads `CNTP_CTL_EL0` (EL1 physical timer control register).
+#[inline(always)]
+pub fn read_cntp_ctl_el0() -> u64 {
+    let val: u64;
+    // SAFETY: Reading `CNTP_CTL_EL0` has no side effects (assumes EL1+ or EL0 access enabled).
+    unsafe { asm!("mrs {}, cntp_ctl_el0", out(reg) val, options(nomem, nostack, preserves_flags)) };
+    val
+}
+
+/// Writes `CNTP_CTL_EL0` (EL1 physical timer control register).
+#[inline(always)]
+pub fn write_cntp_ctl_el0(val: u64) {
+    // SAFETY: Assumes caller runs at EL1+ (or EL0 with physical timer access enabled).
+    unsafe { asm!("msr cntp_ctl_el0, {}", in(reg) val, options(nostack, preserves_flags)) };
+}
+
+/// Reads `CNTP_TVAL_EL0` (EL1 physical timer countdown value).
+#[inline(always)]
+pub fn read_cntp_tval_el0() -> u64 {
+    let val: u64;
+    // SAFETY: Reading `CNTP_TVAL_EL0` has no side effects (assumes EL1+ or EL0 access enabled).
+    unsafe { asm!("mrs {}, cntp_tval_el0", out(reg) val, options(nomem, nostack, preserves_flags)) };
+    val
+}
+
+/// Reads `CNTP_CVAL_EL0` (EL1 physical timer compare value).
+#[inline(always)]
+pub fn read_cntp_cval_el0() -> u64 {
+    let val: u64;
+    // SAFETY: Reading `CNTP_CVAL_EL0` has no side effects (assumes EL1+ or EL0 access enabled).
+    unsafe { asm!("mrs {}, cntp_cval_el0", out(reg) val, options(nomem, nostack, preserves_flags)) };
+    val
+}
+
+/// Writes `CNTP_CVAL_EL0` (EL1 physical timer compare value).
+#[inline(always)]
+pub fn write_cntp_cval_el0(val: u64) {
+    // SAFETY: Assumes caller runs at EL1+ (or EL0 with physical timer access enabled).
+    unsafe { asm!("msr cntp_cval_el0, {}", in(reg) val, options(nostack, preserves_flags)) };
+}
+
 // ---------------------------------------------------------------------------
 // DAIF & IRQ guards
 // ---------------------------------------------------------------------------

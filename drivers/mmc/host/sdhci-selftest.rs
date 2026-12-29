@@ -3,9 +3,11 @@ use super::*;
 /// Hardware-free self-test (< 1 KiB stack) verifying `SdhciProfile`, command
 /// encoding, read-only write/erase rejection, `SdhciDiag`, and ADMA2 descriptors.
 pub fn selftest_sdhci() -> bool {
-    let profile = SdhciProfile::sm6125_emmc();
-    if profile.base != SM6125_SDHCI_BASE
-        || profile.spi_irq != SM6125_SDHCI_SPI_IRQ
+    // Synthetic addresses verify that the driver preserves caller-supplied resources.
+    let profile = SdhciProfile::msm_v5_emmc(0x1000, 0x3000, 37);
+    if profile.base != 0x1000
+        || profile.cmdq_base != Some(0x3000)
+        || profile.spi_irq != 37
         || !profile.reuse_bootloader_init
         || profile.vendor_regs.is_none()
     {
@@ -100,4 +102,29 @@ pub fn selftest_sdhci() -> bool {
         && d64.addr_hi == 0x0001_0000
         && d64.addr_lo == 0x4000_0000
         && core::mem::size_of::<SdhciHost>() <= 512
+}
+
+#[cfg(test)]
+#[test]
+fn read_only_host_without_mmio() {
+    assert!(selftest_sdhci());
+    // SAFETY: Zero base and no CQE or vendor mappings. Only guarded paths run.
+    let mut host = unsafe { SdhciHost::new(0) };
+    host.set_card_geometry(16, SECTOR_SIZE, true);
+    assert_eq!(host.snapshot_diag().total_blocks, 16);
+    assert_eq!(
+        host.read_ext_csd_sec_count(),
+        Err(StorageError::NotInitialized)
+    );
+    let mut data = [0; SECTOR_SIZE];
+    assert_eq!(
+        host.read_blocks(0, &mut data),
+        Err(StorageError::NotInitialized)
+    );
+    assert_eq!(
+        host.read_blocks(16, &mut data),
+        Err(StorageError::OutOfBounds)
+    );
+    assert_eq!(host.write_blocks(0, &data), Err(StorageError::ReadOnly));
+    assert_eq!(host.diag().blocks_read, 0);
 }

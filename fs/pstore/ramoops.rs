@@ -1,19 +1,12 @@
 //! Persistent circular console buffer compatible with `pstore`/`ramoops`.
 //!
-//! Targets SM6125 `ramoops@61600000`. Header uses signature `0x4347_4244` (`"DBGC"`)
+//! The header uses signature `0x4347_4244` (`"DBGC"`)
 //! matching the `persistent_ram_buffer` wire layout so warm-reboot dumps from stock
 //! Android/recovery or `fastboot` memory reads can inspect early boot logs directly.
 
 use core::ptr::{read_volatile, write_volatile};
 
 use crate::{ConsoleDriver, ConsoleError};
-
-/// Verified reserved-memory node base from Redmi Note 8 (`ginkgo`) DT listing.
-pub const SM6125_RAMOOPS_BASE: usize = 0x6160_0000;
-
-/// Verified region size (`0x400000` = 4 MiB) from SM6125 / `ginkgo` stock DTB index 8.
-// TODO(re): verify on SM6125 — confirm console-size vs pmsg-size split inside ramoops@61600000.
-pub const SM6125_RAMOOPS_DEFAULT_SIZE: usize = 0x0040_0000; // 4 MiB
 
 /// Little-endian `"DBGC"` persistent RAM buffer signature.
 pub const RAMOOPS_CONSOLE_SIG: u32 = 0x4347_4244;
@@ -62,17 +55,6 @@ impl RamoopsConsole {
             preserve_existing,
             initialized: false,
         }
-    }
-
-    /// Creates a console bound to the SM6125 `ramoops@61600000` region, preserving prior logs.
-    ///
-    /// # Safety
-    /// `[SM6125_RAMOOPS_BASE, SM6125_RAMOOPS_BASE + SM6125_RAMOOPS_DEFAULT_SIZE)` must be valid,
-    /// mapped, writable RAM aligned to `align_of::<RamoopsHeader>()`, with no conflicting
-    /// unsynchronized writer while this console is used.
-    pub const unsafe fn sm6125_default() -> Self {
-        // SAFETY: Forwarded directly from the caller's contract on `sm6125_default`.
-        unsafe { Self::new(SM6125_RAMOOPS_BASE, SM6125_RAMOOPS_DEFAULT_SIZE, true) }
     }
 
     /// Returns the base address of the ramoops buffer, including the header.

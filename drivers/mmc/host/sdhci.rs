@@ -13,25 +13,29 @@ use core::ptr::{read_volatile, write_volatile};
 
 use crate::{BlockDevice, StorageError};
 
+use crate::core::{
+    block,
+    card::{MmcCard, SECTOR_SIZE},
+    host::{MmcHostOps, Timing},
+    mmc::{self, Identification},
+    mmc_ops::MmcCommand,
+};
+
+#[path = "cqhci.rs"]
+mod cqhci;
 #[path = "sdhci-msm.rs"]
 mod msm;
+#[path = "sdhci-pltfm.rs"]
+mod pltfm;
 #[path = "sdhci-selftest.rs"]
 mod selftest;
 
+// Keep the original public paths for board code and diagnostic consumers.
+pub use crate::core::{block::MAX_MULTI_BLOCKS, card::CardState, mmc::*, mmc_ops::*};
+pub use cqhci::*;
 pub use msm::*;
+pub use pltfm::SdhciProfile;
 pub use selftest::selftest_sdhci;
-
-/// CQE Configuration register offset relative to `cmdq_base` (`#125`).
-pub const CQE_CFG_OFFSET: usize = 0x08;
-/// `CQE_CFG_OFFSET` bit 0: Command Queueing Engine enable (`#125`).
-pub const CQE_CFG_ENABLE: u32 = 1 << 0;
-
-// Qualcomm `CORE_PWRCTL_STATUS` / `CTL` bits (`#125`).
-const PWRCTL_BUS_OFF: u32 = 1 << 0;
-const PWRCTL_BUS_ON: u32 = 1 << 1;
-const PWRCTL_IO_LOW: u32 = 1 << 2;
-const PWRCTL_IO_HIGH: u32 = 1 << 3;
-const VENDOR_SPEC_IO_SIG_LOW: u32 = 1 << 16;
 
 // Standard SDHCI register offsets (SD Host Controller Spec v4.20).
 /// Standard SDHCI register: SDMA System Address / Argument 2 (`0x00`).
@@ -186,6 +190,10 @@ pub const CLOCK_DIV_MASK: u16 = 0xFFC0;
 pub const CLOCK_DIV_400KHZ_200MHZ: u16 = 250;
 /// `SDCLK_FREQ_SEL = 4` (`0x04`): ~25 MHz on a 200 MHz `base_clk` (`#131`).
 pub const CLOCK_DIV_25MHZ_200MHZ: u16 = 4;
+/// `SDCLK_FREQ_SEL = 2` (`0x02`): ~50 MHz on a 200 MHz `base_clk` (eMMC High-Speed SDR).
+pub const CLOCK_DIV_50MHZ_200MHZ: u16 = 2;
+/// `HOST_CONTROL1`: High Speed Enable bit (bit 2).
+pub const HOST_CTRL1_HIGH_SPEED: u8 = 1 << 2;
 
 // Host Control 2 bits.
 /// `HOST_CONTROL2`: Host Version 4 Enable (bit 12).
@@ -193,53 +201,12 @@ pub const CTRL2_HOST_V4_ENABLE: u16 = 1 << 12;
 /// `HOST_CONTROL2`: 64-bit Addressing Enable (bit 13).
 pub const CTRL2_64BIT_ADDR: u16 = 1 << 13;
 
-// Common MMC/eMMC commands.
-/// MMC command `CMD0`: `GO_IDLE_STATE`.
-pub const CMD0_GO_IDLE_STATE: u8 = 0;
-/// MMC command `CMD1`: `SEND_OP_COND`.
-pub const CMD1_SEND_OP_COND: u8 = 1;
-/// MMC command `CMD2`: `ALL_SEND_CID`.
-pub const CMD2_ALL_SEND_CID: u8 = 2;
-/// MMC command `CMD3`: `SET_RELATIVE_ADDR`.
-pub const CMD3_SET_RELATIVE_ADDR: u8 = 3;
-/// MMC command `CMD7`: `SELECT_CARD` / `DESELECT_CARD`.
-pub const CMD7_SELECT_CARD: u8 = 7;
-/// MMC command `CMD8`: `SEND_EXT_CSD`.
-pub const CMD8_SEND_EXT_CSD: u8 = 8;
-/// MMC command `CMD13`: `SEND_STATUS`.
-pub const CMD13_SEND_STATUS: u8 = 13;
-/// MMC command `CMD16`: `SET_BLOCKLEN`.
-pub const CMD16_SET_BLOCKLEN: u8 = 16;
-/// MMC command `CMD17`: `READ_SINGLE_BLOCK`.
-pub const CMD17_READ_SINGLE_BLOCK: u8 = 17;
-/// MMC command `CMD18`: `READ_MULTIPLE_BLOCK`.
-pub const CMD18_READ_MULTIPLE_BLOCK: u8 = 18;
+/// Polling interrupt enable mask for read-only non-CMDQ PIO commands/transfers (`#125`).
+/// Matches `sdhci_cmdq_clear_set_irqs(0)` (`0x01FF_0003`) + `BUFFER_READ_READY` (`BIT(5)`)
+/// = `0x01FF_0023` (keeps `SIGNAL_ENABLE = 0` for polled mode).
+pub const POLL_INT_ENABLE_MASK: u32 = 0x01FF_0023;
 
-// Forbidden write/erase/program/lock commands (always rejected in this read-only driver).
-/// Forbidden MMC command `CMD24`: `WRITE_SINGLE_BLOCK`.
-pub const CMD24_WRITE_SINGLE_BLOCK: u8 = 24;
-/// Forbidden MMC command `CMD25`: `WRITE_MULTIPLE_BLOCK`.
-pub const CMD25_WRITE_MULTIPLE_BLOCK: u8 = 25;
-/// Forbidden MMC command `CMD26`: `PROGRAM_CID`.
-pub const CMD26_PROGRAM_CID: u8 = 26;
-/// Forbidden MMC command `CMD27`: `PROGRAM_CSD`.
-pub const CMD27_PROGRAM_CSD: u8 = 27;
-/// Forbidden MMC command `CMD35`: `ERASE_GROUP_START`.
-pub const CMD35_ERASE_GROUP_START: u8 = 35;
-/// Forbidden MMC command `CMD36`: `ERASE_GROUP_END`.
-pub const CMD36_ERASE_GROUP_END: u8 = 36;
-/// Forbidden MMC command `CMD38`: `ERASE`.
-pub const CMD38_ERASE: u8 = 38;
-/// Forbidden MMC command `CMD42`: `LOCK_UNLOCK`.
-pub const CMD42_LOCK_UNLOCK: u8 = 42;
-/// Forbidden MMC command `CMD43`: `Q_MANAGEMENT`.
-pub const CMD43_Q_MANAGEMENT: u8 = 43;
-
-// R1 card status `CURRENT_STATE` field (bits 12:9).
-const R1_STATE_SHIFT: u32 = 9;
-const R1_STATE_MASK: u32 = 0x0F;
-const R1_STATE_STANDBY: u32 = 3;
-const R1_STATE_TRANSFER: u32 = 4;
+const POLL_ITERS: u32 = 500_000;
 
 // ADMA2 descriptor attribute bits.
 /// ADMA2 descriptor attribute: Valid entry (bit 0).
@@ -252,146 +219,6 @@ pub const ADMA2_ATTR_INT: u16 = 1 << 2;
 pub const ADMA2_ATTR_ACT_TRAN: u16 = 0b10 << 4;
 /// ADMA2 descriptor action: Link to next descriptor table (`0b11 << 4`).
 pub const ADMA2_ATTR_ACT_LINK: u16 = 0b11 << 4;
-
-const POLL_ITERS: u32 = 500_000;
-const SECTOR_SIZE: usize = 512;
-
-/// Returns `true` for any MMC/eMMC write, erase, program, or lock command
-/// rejected by this read-only driver.
-#[inline]
-pub const fn is_forbidden_write_cmd(cmd: u8) -> bool {
-    matches!(
-        cmd,
-        CMD24_WRITE_SINGLE_BLOCK
-            | CMD25_WRITE_MULTIPLE_BLOCK
-            | CMD26_PROGRAM_CID
-            | CMD27_PROGRAM_CSD
-            | CMD35_ERASE_GROUP_START
-            | CMD36_ERASE_GROUP_END
-            | CMD38_ERASE
-            | CMD42_LOCK_UNLOCK
-            | CMD43_Q_MANAGEMENT
-    )
-}
-
-/// Response type descriptor for [`SdhciHost::issue_cmd`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RespType {
-    /// No response expected.
-    None,
-    /// R1 / R3 / R6 / R7 (48-bit response, CRC + index checked).
-    R1,
-    /// R1 without CRC/index check (e.g. CMD1 OCR).
-    R3,
-    /// R1b (48-bit response with busy signaling).
-    R1b,
-    /// R2 (136-bit CID/CSD response).
-    R2,
-}
-
-impl RespType {
-    /// Encodes the response type into the low bits of `SDHCI_COMMAND`.
-    #[inline]
-    pub const fn flags(self) -> u16 {
-        match self {
-            Self::None => CMD_RESP_NONE,
-            Self::R1 => CMD_RESP_SHORT | CMD_CRC | CMD_INDEX,
-            Self::R3 => CMD_RESP_SHORT,
-            Self::R1b => CMD_RESP_SHORT_BUSY | CMD_CRC | CMD_INDEX,
-            Self::R2 => CMD_RESP_LONG | CMD_CRC,
-        }
-    }
-}
-
-/// Polling interrupt enable mask for read-only non-CMDQ PIO commands/transfers (`#125`).
-/// Matches `sdhci_cmdq_clear_set_irqs(0)` (`0x01FF_0003`) + `BUFFER_READ_READY` (`BIT(5)`)
-/// = `0x01FF_0023` (keeps `SIGNAL_ENABLE = 0` for polled mode).
-pub const POLL_INT_ENABLE_MASK: u32 = 0x01FF_0023;
-
-/// Step tag recorded in [`SdhciDiag::last_step`]: no step executed yet.
-pub const STEP_NONE: u8 = 0;
-/// Step tag: MMIO probe executed.
-pub const STEP_PROBE: u8 = 1;
-/// Step tag: clock preparation or divider update.
-pub const STEP_CLK_PREP: u8 = 2;
-/// Step tag: `CMD13` (`SEND_STATUS`) issued.
-pub const STEP_CMD13: u8 = 3;
-/// Step tag: `CMD7` (`SELECT_CARD`) issued.
-pub const STEP_CMD7: u8 = 4;
-/// Step tag: `CMD16` (`SET_BLOCKLEN`) issued.
-pub const STEP_CMD16: u8 = 5;
-/// Step tag: `CMD17` (`READ_SINGLE_BLOCK`) sent.
-pub const STEP_CMD17_SEND: u8 = 6;
-/// Step tag: waiting for `BUFFER_READ_READY`.
-pub const STEP_CMD17_BRR: u8 = 7;
-/// Step tag: reading sector words from `SDHCI_BUFFER_DATA_PORT`.
-pub const STEP_CMD17_DATA: u8 = 8;
-/// Step tag: waiting for `INT_DATA_END`.
-pub const STEP_CMD17_XFER_END: u8 = 9;
-/// Step tag: single-block read completed.
-pub const STEP_DONE: u8 = 10;
-
-/// Initialization stage tag recorded in [`SdhciDiag::init_stage`]: reusing bootloader init directly.
-pub const INIT_STAGE_ABL_DIRECT: u8 = 0;
-/// Initialization stage tag: `CMD0` (`GO_IDLE_STATE`).
-pub const INIT_STAGE_CMD0: u8 = 1;
-/// Initialization stage tag: `CMD1` (`SEND_OP_COND`).
-pub const INIT_STAGE_CMD1: u8 = 2;
-/// Initialization stage tag: `CMD2` (`ALL_SEND_CID`).
-pub const INIT_STAGE_CMD2: u8 = 3;
-/// Initialization stage tag: `CMD3` (`SET_RELATIVE_ADDR`).
-pub const INIT_STAGE_CMD3: u8 = 4;
-/// Initialization stage tag: `CMD7` (`SELECT_CARD`).
-pub const INIT_STAGE_CMD7: u8 = 5;
-/// Initialization stage tag: read-only card initialization complete.
-pub const INIT_STAGE_READY: u8 = 6;
-
-/// Snapshot of SDHCI controller diagnostics for serial/USB-CDC logging.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct SdhciDiag {
-    /// Raw `SDHCI_HOST_VERSION` register value.
-    pub host_ver: u16,
-    /// Raw `SDHCI_CAPABILITIES` (low 32-bit) register value.
-    pub caps0: u32,
-    /// Last sampled `SDHCI_PRESENT_STATE` value.
-    pub present_state: u32,
-    /// Last sampled `SDHCI_INT_STATUS` value.
-    pub int_status: u32,
-    /// Last `SDHCI_INT_STATUS` value observed when an error occurred.
-    pub last_err: u32,
-    /// High 16 bits (`SDHCI_ERROR_INT_STATUS`) from the last error interrupt.
-    pub err_int: u16,
-    /// Most recent `STEP_*` diagnostic tag.
-    pub last_step: u8,
-    /// Most recent `INIT_STAGE_*` diagnostic tag.
-    pub init_stage: u8,
-    /// Raw `SDHCI_POWER_CONTROL` register value.
-    pub pwr_reg: u8,
-    /// Raw `SDHCI_CLOCK_CONTROL` register value.
-    pub clk_ctl: u16,
-    /// Raw `SDHCI_HOST_CONTROL1` register value.
-    pub host_ctl1: u8,
-    /// Raw `SDHCI_HOST_CONTROL2` register value.
-    pub host_ctl2: u16,
-    /// Raw `SDHCI_INT_ENABLE` register value.
-    pub int_enable: u32,
-    /// Vendor `CORE_VENDOR_SPEC` register value (`0` if unavailable).
-    pub vendor_spec: u32,
-    /// Vendor `CORE_PWRCTL_STATUS` register value (`0` if unavailable).
-    pub pwrctl_status: u32,
-    /// Vendor `CORE_HC_MODE` register value (`0` if unavailable).
-    pub hc_mode: u32,
-    /// Command Queueing Engine configuration register value (`0` if unavailable).
-    pub cqe_cfg: u32,
-    /// Last `CMD1` OCR response (`resp[0]`).
-    pub ocr: u32,
-    /// Last command `SDHCI_RESPONSE_0` value.
-    pub resp0: u32,
-    /// Total 512-byte sectors read by [`SdhciHost::read_block_pio`].
-    pub blocks_read: u64,
-    /// Reported card capacity in 512-byte sectors (`0` if unknown).
-    pub total_blocks: u64,
-}
 
 /// 32-bit address ADMA2 descriptor (8 bytes).
 #[repr(C)]
@@ -449,21 +276,19 @@ impl Adma2Desc64 {
     }
 }
 
-/// Tracked MMC/eMMC card state-machine state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CardState {
-    /// Card not yet identified or probed.
-    Absent,
-    /// Idle state (after `CMD0`).
-    Idle,
-    /// Ready state (after `CMD1` completed with busy bit set).
-    Ready,
-    /// Identification state (after `CMD2`).
-    Ident,
-    /// Standby state (after `CMD3`).
-    Standby,
-    /// Transfer state (after `CMD7` selection).
-    Transfer,
+// Command encoding.
+impl RespType {
+    /// Encodes the response type into the low bits of `SDHCI_COMMAND`.
+    #[inline]
+    pub const fn flags(self) -> u16 {
+        match self {
+            Self::None => CMD_RESP_NONE,
+            Self::R1 => CMD_RESP_SHORT | CMD_CRC | CMD_INDEX,
+            Self::R3 => CMD_RESP_SHORT,
+            Self::R1b => CMD_RESP_SHORT_BUSY | CMD_CRC | CMD_INDEX,
+            Self::R2 => CMD_RESP_LONG | CMD_CRC,
+        }
+    }
 }
 
 /// Encoded SDHCI command descriptor submitted to [`SdhciHost::send_command`].
@@ -493,79 +318,65 @@ impl SdhciCmd {
         }
     }
 
+    const fn encode(cmd: MmcCommand, blocks: u16) -> Self {
+        let mut encoded = Self::no_data(cmd.index, cmd.arg, cmd.response.flags());
+        if blocks != 0 {
+            encoded.has_data = true;
+            encoded.flags |= CMD_DATA;
+            encoded.transfer_mode = TRNS_READ;
+            if blocks > 1 {
+                encoded.transfer_mode |= TRNS_MULTI | TRNS_BLK_CNT_EN | TRNS_AUTO_CMD12;
+            }
+        }
+        encoded
+    }
+
     /// Builds `CMD0` (`GO_IDLE_STATE`).
     pub const fn go_idle() -> Self {
-        Self::no_data(CMD0_GO_IDLE_STATE, 0, CMD_RESP_NONE)
+        Self::encode(MmcCommand::go_idle(), 0)
     }
 
     /// Builds `CMD1` (`SEND_OP_COND`) with the given OCR argument.
     pub const fn send_op_cond(ocr: u32) -> Self {
-        Self::no_data(CMD1_SEND_OP_COND, ocr, RespType::R3.flags())
+        Self::encode(MmcCommand::send_op_cond(ocr), 0)
     }
 
     /// Builds `CMD2` (`ALL_SEND_CID`).
     pub const fn all_send_cid() -> Self {
-        Self::no_data(CMD2_ALL_SEND_CID, 0, RespType::R2.flags())
+        Self::encode(MmcCommand::all_send_cid(), 0)
     }
 
     /// Builds `CMD3` (`SET_RELATIVE_ADDR`) assigning `rca`.
     pub const fn set_relative_addr(rca: u16) -> Self {
-        Self::no_data(
-            CMD3_SET_RELATIVE_ADDR,
-            (rca as u32) << 16,
-            RespType::R1.flags(),
-        )
+        Self::encode(MmcCommand::set_relative_addr(rca), 0)
     }
 
     /// Builds `CMD7` (`SELECT_CARD`) for `rca`.
     pub const fn select_card(rca: u16) -> Self {
-        Self::no_data(
-            CMD7_SELECT_CARD,
-            (rca as u32) << 16,
-            RespType::R1b.flags(),
-        )
+        Self::encode(MmcCommand::select_card(rca), 0)
     }
 
     /// Builds `CMD13` (`SEND_STATUS`) for `rca`.
     pub const fn send_status(rca: u16) -> Self {
-        Self::no_data(CMD13_SEND_STATUS, (rca as u32) << 16, RespType::R1.flags())
+        Self::encode(MmcCommand::send_status(rca), 0)
     }
 
     /// Builds `CMD16` (`SET_BLOCKLEN`) with block length `len`.
     pub const fn set_blocklen(len: u32) -> Self {
-        Self::no_data(CMD16_SET_BLOCKLEN, len, RespType::R1.flags())
+        Self::encode(MmcCommand::set_blocklen(len), 0)
     }
 
     /// Builds `CMD8` (`SEND_EXT_CSD`) to read the 512-byte eMMC `EXT_CSD` register.
     pub const fn send_ext_csd() -> Self {
-        Self {
-            index: CMD8_SEND_EXT_CSD,
-            arg: 0,
-            flags: RespType::R1.flags() | CMD_DATA,
-            transfer_mode: TRNS_READ,
-            has_data: true,
-        }
+        Self::encode(MmcCommand::send_ext_csd(), 1)
     }
 
     /// Builds `CMD17` (`count <= 1`) or `CMD18` (`count > 1`) read command starting at `lba`.
     pub const fn read_blocks(lba: u32, count: u16) -> Self {
-        let multi = count > 1;
-        Self {
-            index: if multi {
-                CMD18_READ_MULTIPLE_BLOCK
-            } else {
-                CMD17_READ_SINGLE_BLOCK
-            },
-            arg: lba,
-            flags: RespType::R1.flags() | CMD_DATA,
-            transfer_mode: TRNS_READ
-                | if multi {
-                    TRNS_MULTI | TRNS_BLK_CNT_EN | TRNS_AUTO_CMD12
-                } else {
-                    0
-                },
-            has_data: true,
-        }
+        Self::encode(
+            MmcCommand::read_blocks(lba, count),
+            if count == 0 { 1 } else { count },
+        )
     }
 
     /// Encode the 16-bit `SDHCI_COMMAND` register value.
@@ -575,14 +386,101 @@ impl SdhciCmd {
     }
 }
 
+// Controller diagnostics.
+/// Step tag recorded in [`SdhciDiag::last_step`]: no step executed yet.
+pub const STEP_NONE: u8 = 0;
+/// Step tag: MMIO probe executed.
+pub const STEP_PROBE: u8 = 1;
+/// Step tag: clock preparation or divider update.
+pub const STEP_CLK_PREP: u8 = 2;
+/// Step tag: `CMD17` (`READ_SINGLE_BLOCK`) sent.
+pub const STEP_CMD17_SEND: u8 = 6;
+/// Step tag: waiting for `BUFFER_READ_READY`.
+pub const STEP_CMD17_BRR: u8 = 7;
+/// Step tag: reading sector words from `SDHCI_BUFFER_DATA_PORT`.
+pub const STEP_CMD17_DATA: u8 = 8;
+/// Step tag: waiting for `INT_DATA_END`.
+pub const STEP_CMD17_XFER_END: u8 = 9;
+/// Step tag: single-block read completed.
+pub const STEP_DONE: u8 = 10;
+
+/// Snapshot of SDHCI controller diagnostics for serial/USB-CDC logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SdhciDiag {
+    /// Raw `SDHCI_HOST_VERSION` register value.
+    pub host_ver: u16,
+    /// Raw `SDHCI_CAPABILITIES` (low 32-bit) register value.
+    pub caps0: u32,
+    /// Last sampled `SDHCI_PRESENT_STATE` value.
+    pub present_state: u32,
+    /// Last sampled `SDHCI_INT_STATUS` value.
+    pub int_status: u32,
+    /// Last `SDHCI_INT_STATUS` value observed when an error occurred.
+    pub last_err: u32,
+    /// High 16 bits (`SDHCI_ERROR_INT_STATUS`) from the last error interrupt.
+    pub err_int: u16,
+    /// Most recent `STEP_*` diagnostic tag.
+    pub last_step: u8,
+    /// Most recent `INIT_STAGE_*` diagnostic tag.
+    pub init_stage: u8,
+    /// Raw `SDHCI_POWER_CONTROL` register value.
+    pub pwr_reg: u8,
+    /// Raw `SDHCI_CLOCK_CONTROL` register value.
+    pub clk_ctl: u16,
+    /// Raw `SDHCI_HOST_CONTROL1` register value.
+    pub host_ctl1: u8,
+    /// Raw `SDHCI_HOST_CONTROL2` register value.
+    pub host_ctl2: u16,
+    /// Raw `SDHCI_INT_ENABLE` register value.
+    pub int_enable: u32,
+    /// Vendor `CORE_VENDOR_SPEC` register value (`0` if unavailable).
+    pub vendor_spec: u32,
+    /// Vendor `CORE_PWRCTL_STATUS` register value (`0` if unavailable).
+    pub pwrctl_status: u32,
+    /// Vendor `CORE_HC_MODE` register value (`0` if unavailable).
+    pub hc_mode: u32,
+    /// Command Queueing Engine configuration register value (`0` if unavailable).
+    pub cqe_cfg: u32,
+    /// Last `CMD1` OCR response (`resp[0]`).
+    pub ocr: u32,
+    /// Last command `SDHCI_RESPONSE_0` value.
+    pub resp0: u32,
+    /// Total 512-byte data sectors read by CMD17 and CMD18.
+    pub blocks_read: u64,
+    /// Reported card capacity in 512-byte sectors (`0` if unknown).
+    pub total_blocks: u64,
+}
+
+impl SdhciDiag {
+    const EMPTY: Self = Self {
+        host_ver: 0,
+        caps0: 0,
+        present_state: 0,
+        int_status: 0,
+        last_err: 0,
+        err_int: 0,
+        last_step: STEP_NONE,
+        init_stage: INIT_STAGE_ABL_DIRECT,
+        pwr_reg: 0,
+        clk_ctl: 0,
+        host_ctl1: 0,
+        host_ctl2: 0,
+        int_enable: 0,
+        vendor_spec: 0,
+        pwrctl_status: 0,
+        hc_mode: 0,
+        cqe_cfg: 0,
+        ocr: 0,
+        resp0: 0,
+        blocks_read: 0,
+        total_blocks: 0,
+    };
+}
+
 /// Strictly read-only SDHCI v4/v5 host controller driver using polled PIO transfers.
 pub struct SdhciHost {
     profile: SdhciProfile,
-    block_size: usize,
-    block_count: u64,
-    rca: u16,
-    state: CardState,
-    high_capacity: bool,
+    card: MmcCard,
     diag: SdhciDiag,
     poll_limit: u32,
     delay_fn: Option<fn(u64)>,
@@ -599,34 +497,8 @@ impl SdhciHost {
     pub const unsafe fn from_profile(profile: SdhciProfile) -> Self {
         Self {
             profile,
-            block_size: SECTOR_SIZE,
-            block_count: 0,
-            rca: profile.default_rca,
-            state: CardState::Absent,
-            high_capacity: profile.high_capacity,
-            diag: SdhciDiag {
-                host_ver: 0,
-                caps0: 0,
-                present_state: 0,
-                int_status: 0,
-                last_err: 0,
-                err_int: 0,
-                last_step: STEP_NONE,
-                init_stage: INIT_STAGE_ABL_DIRECT,
-                pwr_reg: 0,
-                clk_ctl: 0,
-                host_ctl1: 0,
-                host_ctl2: 0,
-                int_enable: 0,
-                vendor_spec: 0,
-                pwrctl_status: 0,
-                hc_mode: 0,
-                cqe_cfg: 0,
-                ocr: 0,
-                resp0: 0,
-                blocks_read: 0,
-                total_blocks: 0,
-            },
+            card: MmcCard::new(profile.default_rca, profile.high_capacity),
+            diag: SdhciDiag::EMPTY,
             poll_limit: POLL_ITERS,
             delay_fn: None,
         }
@@ -642,55 +514,9 @@ impl SdhciHost {
         unsafe { Self::from_profile(SdhciProfile::generic_mmio(base, 0)) }
     }
 
-    /// Creates a host at MMIO `base` with an attached Qualcomm vendor register table.
-    ///
-    /// # Safety
-    /// If `base != 0`, `base` (covering both the standard SDHCI frame and every
-    /// offset in `vendor_profile`) must map valid, aligned, read/write device MMIO
-    /// for the lifetime of this host, with exclusive access.
-    pub const unsafe fn with_vendor_profile(
-        base: usize,
-        vendor_profile: SdhciMsmVendorRegs,
-    ) -> Self {
-        // SAFETY: Forwarded from this function's `# Safety` contract.
-        unsafe {
-            Self::from_profile(SdhciProfile {
-                base,
-                sdhci_off: 0x000,
-                cmdq_base: None,
-                spi_irq: 0,
-                default_rca: 1,
-                high_capacity: true,
-                reuse_bootloader_init: true,
-                vendor_regs: Some(vendor_profile),
-            })
-        }
-    }
-
-    /// Creates a host preconfigured with [`SdhciProfile::sm6125_emmc`].
-    ///
-    /// # Safety
-    /// The SM6125 eMMC MMIO apertures (`SM6125_SDHCI_BASE` and `SM6125_SDHCI_CMDQ_BASE`,
-    /// including the `v5_mci_removed` vendor offsets) must be validly mapped, aligned,
-    /// read/write, and exclusively accessed for the lifetime of this host.
-    pub const unsafe fn sm6125_emmc() -> Self {
-        // SAFETY: Forwarded from this function's `# Safety` contract.
-        unsafe { Self::from_profile(SdhciProfile::sm6125_emmc()) }
-    }
-
     /// Returns a reference to the board/SoC [`SdhciProfile`].
     pub const fn profile(&self) -> &SdhciProfile {
         &self.profile
-    }
-
-    /// Installs or clears the Qualcomm vendor register offset table.
-    pub fn set_vendor_profile(&mut self, profile: Option<SdhciMsmVendorRegs>) {
-        self.profile.vendor_regs = profile;
-    }
-
-    /// Returns the attached vendor register offset table, if any.
-    pub const fn vendor_profile(&self) -> Option<&SdhciMsmVendorRegs> {
-        self.profile.vendor_regs.as_ref()
     }
 
     /// Returns the configured controller aperture base address.
@@ -705,17 +531,12 @@ impl SdhciHost {
 
     /// Returns the last tracked [`CardState`].
     pub const fn state(&self) -> CardState {
-        self.state
-    }
-
-    /// Returns a copy of the cached [`SdhciDiag`] snapshot.
-    pub const fn diag(&self) -> SdhciDiag {
-        self.diag
+        self.card.state
     }
 
     /// Sets the relative card address (`RCA`) used for `CMD3`, `CMD7`, and `CMD13`.
     pub fn set_rca(&mut self, rca: u16) {
-        self.rca = rca;
+        self.card.rca = rca;
     }
 
     /// Sets the bounded iteration limit for register polling loops (clamped to `>= 1`).
@@ -728,67 +549,28 @@ impl SdhciHost {
         self.delay_fn = Some(delay_us);
     }
 
-    fn delay_us(&self, us: u64) {
-        if let Some(f) = self.delay_fn {
-            f(us);
-        } else {
-            let spins = us.saturating_mul(200);
-            for _ in 0..spins {
-                core::hint::spin_loop();
-            }
-        }
-    }
-
     /// Updates the known card sector count, block size, and addressing mode.
     pub fn set_card_geometry(&mut self, block_count: u64, block_size: usize, high_capacity: bool) {
-        self.block_count = block_count;
-        self.block_size = block_size;
-        self.high_capacity = high_capacity;
-        self.diag.total_blocks = block_count;
+        self.card.block_count = block_count;
+        self.card.block_size = block_size;
+        self.card.high_capacity = high_capacity;
     }
 
     /// Returns the known total sector count (`0` if not yet populated).
     pub const fn total_blocks(&self) -> u64 {
-        self.block_count
+        self.card.block_count
     }
 
     /// Parse `SEC_COUNT` (`EXT_CSD[215:212]`, little-endian u32) from a 512-byte
     /// eMMC EXT_CSD response.
     #[inline]
     pub const fn parse_ext_csd_sec_count(ext_csd: &[u8; SECTOR_SIZE]) -> u64 {
-        u32::from_le_bytes([ext_csd[212], ext_csd[213], ext_csd[214], ext_csd[215]]) as u64
+        MmcCard::sector_count(ext_csd)
     }
 
-    /// Read eMMC `EXT_CSD` via strictly read-only `CMD8` (`SEND_EXT_CSD`) and
-    /// return `SEC_COUNT` (`EXT_CSD[215:212]`). Does not alter `blocks_read`
-    /// data-sector counter unless successful.
+    /// Read SEC_COUNT via CMD8 without counting it as a data sector.
     pub fn read_ext_csd_sec_count(&mut self) -> Result<u64, StorageError> {
-        self.ensure_poll_int_enabled();
-        self.write16(SDHCI_BLOCK_SIZE, SECTOR_SIZE as u16);
-        self.write16(SDHCI_BLOCK_COUNT, 1);
-
-        let _ = self.send_command(SdhciCmd::send_ext_csd())?;
-        self.wait_int(INT_BUFFER_READ_READY)?;
-
-        let mut ext_csd = [0u8; SECTOR_SIZE];
-        for w in 0..(SECTOR_SIZE / 4) {
-            let word = self.read32(SDHCI_BUFFER_DATA_PORT).to_le_bytes();
-            ext_csd[w * 4..w * 4 + 4].copy_from_slice(&word);
-        }
-        self.wait_int(INT_DATA_END)?;
-
-        let sec_count = Self::parse_ext_csd_sec_count(&ext_csd);
-        if sec_count > 0 {
-            self.block_count = sec_count;
-            self.diag.total_blocks = sec_count;
-        }
-        Ok(sec_count)
-    }
-
-    #[inline]
-    fn read32_abs(&self, off: usize) -> u32 {
-        // SAFETY: Caller contract requires `self.profile.base + off` to map readable, aligned controller MMIO.
-        unsafe { read_volatile((self.profile.base + off) as *const u32) }
+        mmc::read_ext_csd(self)
     }
 
     #[inline]
@@ -827,23 +609,6 @@ impl SdhciHost {
         unsafe { write_volatile((self.sdhci_base() + off) as *mut u8, val) }
     }
 
-    /// Read the vendor `DLL_STATUS` register if a vendor profile is attached.
-    pub fn read_vendor_dll_status(&self) -> Option<u32> {
-        self.profile.vendor_regs.map(|p| self.read32_abs(p.dll_status))
-    }
-
-    /// Read the vendor `VENDOR_SPEC` register if a vendor profile is attached.
-    pub fn read_vendor_spec(&self) -> Option<u32> {
-        self.profile.vendor_regs.map(|p| self.read32_abs(p.vendor_spec))
-    }
-
-    /// Read the vendor `PWRCTL_STATUS` register if a vendor profile is attached.
-    pub fn read_vendor_pwrctl_status(&self) -> Option<u32> {
-        self.profile
-            .vendor_regs
-            .map(|p| self.read32_abs(p.pwrctl_status))
-    }
-
     /// Reads the raw `SDHCI_HOST_VERSION` register.
     pub fn host_version(&self) -> u16 {
         self.read16(SDHCI_HOST_VERSION)
@@ -855,6 +620,16 @@ impl SdhciHost {
             self.read32(SDHCI_CAPABILITIES),
             self.read32(SDHCI_CAPABILITIES_1),
         )
+    }
+
+    /// Returns a copy of the cached [`SdhciDiag`] snapshot.
+    pub const fn diag(&self) -> SdhciDiag {
+        SdhciDiag {
+            ocr: self.card.ocr,
+            init_stage: self.card.init_stage,
+            total_blocks: self.card.block_count,
+            ..self.diag
+        }
     }
 
     /// Samples live standard, vendor, and CQE registers into [`Self::diag`] and returns it.
@@ -870,74 +645,11 @@ impl SdhciHost {
             self.diag.host_ctl1 = self.read8(SDHCI_HOST_CONTROL1);
             self.diag.host_ctl2 = self.read16(SDHCI_HOST_CONTROL2);
             self.diag.int_enable = self.read32(SDHCI_INT_ENABLE);
-            if let Some(p) = self.profile.vendor_regs {
-                self.diag.vendor_spec = self.read32_abs(p.vendor_spec);
-                self.diag.pwrctl_status = self.read32_abs(p.pwrctl_status);
-                self.diag.hc_mode = self.read32_abs(p.hc_mode);
-            }
-            if let Some(cqe) = self.profile.cmdq_base {
-                // SAFETY: Caller contract requires `cmdq_base + CQE_CFG_OFFSET` to map readable, aligned CQE MMIO.
-                self.diag.cqe_cfg = unsafe { read_volatile((cqe + CQE_CFG_OFFSET) as *const u32) };
-            }
-        }
-        self.diag
-    }
 
-    /// Disable Command Queueing Engine (`CQE`) if the bootloader left it enabled
-    /// (`#125`: clearing `0x0474_5008` bit 0 restores standard `CMD17` PIO mode).
-    fn disable_cqe_if_enabled(&mut self) {
-        if let Some(cqe) = self.profile.cmdq_base {
-            let addr = (cqe + CQE_CFG_OFFSET) as *mut u32;
-            // SAFETY: Caller contract requires `cmdq_base + CQE_CFG_OFFSET` to map readable, aligned CQE MMIO.
-            let val = unsafe { read_volatile(addr) };
-            self.diag.cqe_cfg = val;
-            if (val & CQE_CFG_ENABLE) != 0 {
-                // SAFETY: Caller contract requires `cmdq_base + CQE_CFG_OFFSET` to map writable, aligned CQE MMIO.
-                unsafe { write_volatile(addr, val & !CQE_CFG_ENABLE) };
-                // SAFETY: Caller contract requires `cmdq_base + CQE_CFG_OFFSET` to map readable, aligned CQE MMIO.
-                self.diag.cqe_cfg = unsafe { read_volatile(addr) };
-            }
+            self.snapshot_vendor();
+            self.snapshot_cqe();
         }
-    }
-
-    /// Clear any pending `CORE_PWRCTL_STATUS` transition bits before issuing
-    /// commands (`#125`). Leaves untouched when `0x240 == 0`.
-    fn clear_pending_pwrctl(&mut self) {
-        if let Some(p) = self.profile.vendor_regs {
-            let st = self.read32_abs(p.pwrctl_status);
-            self.diag.pwrctl_status = st;
-            if st == 0 {
-                return;
-            }
-            // SAFETY: Caller contract requires `self.profile.base + p.pwrctl_clear` to map writable, aligned vendor MMIO.
-            unsafe { write_volatile((self.profile.base + p.pwrctl_clear) as *mut u32, st) };
-            let mut ctl = 0u32;
-            if (st & PWRCTL_BUS_OFF) != 0 {
-                ctl |= PWRCTL_BUS_OFF;
-            }
-            if (st & PWRCTL_BUS_ON) != 0 {
-                ctl |= PWRCTL_BUS_ON;
-            }
-            if (st & PWRCTL_IO_LOW) != 0 {
-                let vs = self.read32_abs(p.vendor_spec);
-                // SAFETY: Caller contract requires `self.profile.base + p.vendor_spec` to map writable, aligned vendor MMIO.
-                unsafe {
-                    write_volatile(
-                        (self.profile.base + p.vendor_spec) as *mut u32,
-                        vs | VENDOR_SPEC_IO_SIG_LOW,
-                    )
-                };
-            }
-            if (st & PWRCTL_IO_HIGH) != 0 {
-                ctl |= PWRCTL_IO_HIGH;
-            }
-            if ctl != 0 {
-                // SAFETY: Caller contract requires `self.profile.base + p.pwrctl_ctl` to map writable, aligned vendor MMIO.
-                unsafe { write_volatile((self.profile.base + p.pwrctl_ctl) as *mut u32, ctl) };
-            }
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            self.diag.pwrctl_status = self.read32_abs(p.pwrctl_status);
-        }
+        self.diag()
     }
 
     /// Ensure normal & error interrupt status bits are latched for polled non-CMDQ
@@ -1040,73 +752,16 @@ impl SdhciHost {
     /// ~400 kHz clock (`div = 250` on 200 MHz `base_clk`), and polling `INT_ENABLE = 0x01FF_0023`.
     /// Never issues `RESET_ALL` or any write/erase command.
     pub fn init_emmc_card_readonly(&mut self) -> Result<(), StorageError> {
-        if self.profile.base == 0 {
-            return Err(StorageError::NotInitialized);
-        }
-        self.disable_cqe_if_enabled();
-        self.clear_pending_pwrctl();
-        self.ensure_poll_int_enabled();
-        self.write8(SDHCI_TIMEOUT_CONTROL, 0x0E);
+        self.prepare_pio()?;
         self.ensure_bus_powered();
-        self.set_clock_divider(CLOCK_DIV_400KHZ_200MHZ)?;
+        self.set_timing(Timing::Identification)?;
         self.clear_int_status(INT_ALL_MASK);
 
-        // CMD0: GO_IDLE_STATE
-        self.diag.init_stage = INIT_STAGE_CMD0;
-        let _ = self.send_command(SdhciCmd::go_idle())?;
-        self.state = CardState::Idle;
-        self.delay_us(5_000);
-
-        // CMD1: SEND_OP_COND (up to 100 attempts x 10 ms until OCR bit 31 busy=1)
-        self.diag.init_stage = INIT_STAGE_CMD1;
-        let mut ready = false;
-        for _ in 0..100u32 {
-            let resp = self.send_command(SdhciCmd::send_op_cond(0x40FF_8080))?;
-            self.diag.ocr = resp[0];
-            if (resp[0] & (1 << 31)) != 0 {
-                self.high_capacity = (resp[0] & (1 << 30)) != 0;
-                ready = true;
-                break;
-            }
-            self.delay_us(10_000);
+        let result = mmc::init_card(self);
+        if result.is_ok() || result == Err(StorageError::Timeout) {
+            self.snapshot_diag();
         }
-        if !ready {
-            let _ = self.snapshot_diag();
-            return Err(StorageError::Timeout);
-        }
-        self.state = CardState::Ready;
-
-        // CMD2: ALL_SEND_CID
-        self.diag.init_stage = INIT_STAGE_CMD2;
-        let _ = self.send_command(SdhciCmd::all_send_cid())?;
-        self.state = CardState::Ident;
-
-        // CMD3: SET_RELATIVE_ADDR (RCA = self.rca)
-        self.diag.init_stage = INIT_STAGE_CMD3;
-        let _ = self.send_command(SdhciCmd::set_relative_addr(self.rca))?;
-        self.state = CardState::Standby;
-
-        // CMD7: SELECT_CARD into TRANSFER state
-        self.diag.init_stage = INIT_STAGE_CMD7;
-        let _ = self.send_command(SdhciCmd::select_card(self.rca))?;
-        self.state = CardState::Transfer;
-
-        if !self.high_capacity {
-            let _ = self.issue_cmd(CMD16_SET_BLOCKLEN, SECTOR_SIZE as u32, RespType::R1);
-        }
-        // Populate real card capacity from EXT_CSD[215:212] via read-only CMD8.
-        // Non-fatal if CMD8 fails so GPT reads still proceed.
-        let _ = self.read_ext_csd_sec_count();
-
-        // Bump clock from ~400 kHz to ~25 MHz (in-spec MMC legacy <= 26 MHz);
-        // fall back to 400 kHz if divider lock fails.
-        if self.set_clock_divider(CLOCK_DIV_25MHZ_200MHZ).is_err() {
-            let _ = self.set_clock_divider(CLOCK_DIV_400KHZ_200MHZ);
-        }
-
-        self.diag.init_stage = INIT_STAGE_READY;
-        let _ = self.snapshot_diag();
-        Ok(())
+        result
     }
 
     /// Safe non-destructive bus probe: verifies the MMIO aperture responds with
@@ -1190,7 +845,7 @@ impl SdhciHost {
         self.wait_clock_stable()?;
         let clk = self.read16(SDHCI_CLOCK_CONTROL);
         self.write16(SDHCI_CLOCK_CONTROL, clk | CLOCK_CARD_EN);
-        self.state = CardState::Idle;
+        self.card.state = CardState::Idle;
         Ok(())
     }
 
@@ -1202,9 +857,6 @@ impl SdhciHost {
         arg: u32,
         resp_type: RespType,
     ) -> Result<[u32; 4], StorageError> {
-        if is_forbidden_write_cmd(cmd) {
-            return Err(StorageError::ReadOnly);
-        }
         self.send_command(SdhciCmd::no_data(cmd, arg, resp_type.flags()))
     }
 
@@ -1232,6 +884,18 @@ impl SdhciHost {
 
         // Commands with no response complete on `INT_RESPONSE` (command complete)
         // in SDHCI polled mode.
+        self.wait_int(INT_RESPONSE, StorageError::CommandError)?;
+        let resp0 = self.read32(SDHCI_RESPONSE_0);
+        self.diag.resp0 = resp0;
+        Ok([
+            resp0,
+            self.read32(SDHCI_RESPONSE_1),
+            self.read32(SDHCI_RESPONSE_2),
+            self.read32(SDHCI_RESPONSE_3),
+        ])
+    }
+
+    fn wait_int(&mut self, mask: u32, error: StorageError) -> Result<(), StorageError> {
         for _ in 0..self.poll_limit {
             let irq = self.read32(SDHCI_INT_STATUS);
             self.diag.int_status = irq;
@@ -1240,103 +904,7 @@ impl SdhciHost {
                 self.diag.err_int = (irq >> 16) as u16;
                 self.clear_int_status(INT_ERROR | INT_ERROR_MASK);
                 let _ = self.reset(RESET_CMD | RESET_DATA);
-                return Err(StorageError::CommandError);
-            }
-            if (irq & INT_RESPONSE) != 0 {
-                self.clear_int_status(INT_RESPONSE);
-                let resp0 = self.read32(SDHCI_RESPONSE_0);
-                self.diag.resp0 = resp0;
-                return Ok([
-                    resp0,
-                    self.read32(SDHCI_RESPONSE_1),
-                    self.read32(SDHCI_RESPONSE_2),
-                    self.read32(SDHCI_RESPONSE_3),
-                ]);
-            }
-            core::hint::spin_loop();
-        }
-        let _ = self.snapshot_diag();
-        Err(StorageError::Timeout)
-    }
-
-    /// Run minimal eMMC identification sequence (`CMD0 -> CMD1 -> CMD2 -> CMD3 -> CMD7`).
-    pub fn identify_emmc(&mut self) -> Result<(), StorageError> {
-        let _ = self.send_command(SdhciCmd::go_idle())?;
-        self.state = CardState::Idle;
-
-        let mut ready = false;
-        for _ in 0..self.poll_limit {
-            let resp = self.send_command(SdhciCmd::send_op_cond(0x40FF_8080))?;
-            if (resp[0] & (1 << 31)) != 0 {
-                self.high_capacity = (resp[0] & (1 << 30)) != 0;
-                ready = true;
-                break;
-            }
-        }
-        if !ready {
-            return Err(StorageError::Timeout);
-        }
-        self.state = CardState::Ready;
-        let _ = self.send_command(SdhciCmd::all_send_cid())?;
-        self.state = CardState::Ident;
-        let _ = self.send_command(SdhciCmd::set_relative_addr(self.rca))?;
-        self.state = CardState::Standby;
-        let _ = self.send_command(SdhciCmd::select_card(self.rca))?;
-        self.state = CardState::Transfer;
-        Ok(())
-    }
-
-    /// Ensure an ABL-initialized eMMC card is ready for read-only PIO access.
-    /// Does not issue `RESET_ALL`, preserving bootloader clocks and HS tuning.
-    /// Never aborts if `CMD13` fails (ABL may have left a different RCA selected).
-    fn prepare_bootloader_card(&mut self) {
-        if !self.profile.reuse_bootloader_init || self.state == CardState::Transfer {
-            return;
-        }
-        self.ensure_poll_int_enabled();
-        let _ = self.ensure_clock_running();
-
-        // Probe card state with CMD13 (SEND_STATUS) using the configured RCA.
-        self.diag.last_step = STEP_CMD13;
-        if let Ok(resp) = self.issue_cmd(
-            CMD13_SEND_STATUS,
-            u32::from(self.rca) << 16,
-            RespType::R1,
-        ) {
-            let card_state = (resp[0] >> R1_STATE_SHIFT) & R1_STATE_MASK;
-            match card_state {
-                R1_STATE_TRANSFER => {
-                    self.state = CardState::Transfer;
-                }
-                R1_STATE_STANDBY => {
-                    self.diag.last_step = STEP_CMD7;
-                    if self
-                        .issue_cmd(CMD7_SELECT_CARD, u32::from(self.rca) << 16, RespType::R1b)
-                        .is_ok()
-                    {
-                        self.state = CardState::Transfer;
-                    }
-                }
-                _ => {}
-            }
-        }
-        // If card is byte-addressed, ensure 512-byte block length via CMD16.
-        if !self.high_capacity {
-            self.diag.last_step = STEP_CMD16;
-            let _ = self.issue_cmd(CMD16_SET_BLOCKLEN, SECTOR_SIZE as u32, RespType::R1);
-        }
-    }
-
-    fn wait_int(&mut self, mask: u32) -> Result<(), StorageError> {
-        for _ in 0..self.poll_limit {
-            let irq = self.read32(SDHCI_INT_STATUS);
-            self.diag.int_status = irq;
-            if (irq & (INT_ERROR | INT_ERROR_MASK)) != 0 {
-                self.diag.last_err = irq;
-                self.diag.err_int = (irq >> 16) as u16;
-                self.clear_int_status(INT_ERROR | INT_ERROR_MASK);
-                let _ = self.reset(RESET_CMD | RESET_DATA);
-                return Err(StorageError::DataError);
+                return Err(error);
             }
             if (irq & mask) != 0 {
                 self.clear_int_status(mask);
@@ -1348,13 +916,8 @@ impl SdhciHost {
         Err(StorageError::Timeout)
     }
 
-    /// Read a single 512-byte sector using polled 32-bit PIO reads from
-    /// `SDHCI_BUFFER_DATA_PORT (0x20)`.
-    ///
-    /// If the bootloader left `POWER_CONTROL == 0` or `CLK_CTL` divider `== 0`,
-    /// performs full strictly read-only eMMC initialization (`CMD0..CMD7` at
-    /// ~400 kHz, 1.8V bus power) before issuing `CMD17`.
-    pub fn read_block_pio(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), StorageError> {
+    // Polled transfers for EXT_CSD and sector reads.
+    fn prepare_pio(&mut self) -> Result<(), StorageError> {
         if self.profile.base == 0 {
             return Err(StorageError::NotInitialized);
         }
@@ -1363,7 +926,158 @@ impl SdhciHost {
         self.ensure_poll_int_enabled();
         self.write8(SDHCI_TIMEOUT_CONTROL, 0x0E);
 
-        if self.state != CardState::Transfer {
+        Ok(())
+    }
+
+    fn read_data(&mut self, cmd: MmcCommand, buf: &mut [u8]) -> Result<[u32; 4], StorageError> {
+        if self.base() == 0 {
+            return Err(StorageError::NotInitialized);
+        }
+        let count = buf.len() / SECTOR_SIZE;
+        if count == 0 || count > MAX_MULTI_BLOCKS || buf.len() != count * SECTOR_SIZE {
+            return Err(StorageError::UnalignedBuffer);
+        }
+        let sectors = matches!(
+            cmd.index,
+            CMD17_READ_SINGLE_BLOCK | CMD18_READ_MULTIPLE_BLOCK
+        );
+        // Sector requests already prepared the bus. CMD8 may run independently.
+        if !sectors {
+            self.ensure_poll_int_enabled();
+        }
+        self.write16(SDHCI_BLOCK_SIZE, SECTOR_SIZE as u16);
+        self.write16(SDHCI_BLOCK_COUNT, count as u16);
+        if sectors {
+            self.diag.last_step = STEP_CMD17_SEND;
+        }
+        let resp = self.send_command(SdhciCmd::encode(cmd, count as u16))?;
+        for block in buf.chunks_exact_mut(SECTOR_SIZE) {
+            if sectors {
+                self.diag.last_step = STEP_CMD17_BRR;
+            }
+            self.wait_int(INT_BUFFER_READ_READY, StorageError::DataError)?;
+            if sectors {
+                self.diag.last_step = STEP_CMD17_DATA;
+            }
+            for dst in block.chunks_exact_mut(4) {
+                dst.copy_from_slice(&self.read32(SDHCI_BUFFER_DATA_PORT).to_le_bytes());
+            }
+        }
+        if sectors {
+            self.diag.last_step = STEP_CMD17_XFER_END;
+        }
+        self.wait_int(INT_DATA_END, StorageError::DataError)?;
+        if sectors {
+            self.diag.last_step = STEP_DONE;
+            self.diag.blocks_read = self.diag.blocks_read.saturating_add(count as u64);
+        }
+        Ok(resp)
+    }
+
+    /// Read a single 512-byte sector using polled 32-bit PIO reads from
+    /// `SDHCI_BUFFER_DATA_PORT (0x20)`.
+    ///
+    /// If the bootloader left `POWER_CONTROL == 0` or `CLK_CTL` divider `== 0`,
+    /// performs full strictly read-only eMMC initialization (`CMD0..CMD7` at
+    /// ~400 kHz, 1.8V bus power) before issuing `CMD17`.
+    pub fn read_block_pio(
+        &mut self,
+        lba: u64,
+        buf: &mut [u8; SECTOR_SIZE],
+    ) -> Result<(), StorageError> {
+        block::read_chunk(self, lba, buf)
+    }
+
+    /// Read `count` (`1..=MAX_MULTI_BLOCKS`) contiguous 512-byte sectors using
+    /// `CMD18` (`READ_MULTIPLE_BLOCK`) with controller `AUTO_CMD12` and polled PIO.
+    pub fn read_blocks_multi_pio(
+        &mut self,
+        lba: u64,
+        count: u16,
+        buf: &mut [u8],
+    ) -> Result<(), StorageError> {
+        if self.profile.base == 0 {
+            return Err(StorageError::NotInitialized);
+        }
+        let n = usize::from(count);
+        if n == 0 || n > MAX_MULTI_BLOCKS {
+            return Err(StorageError::OutOfBounds);
+        }
+        if buf.len() != n * SECTOR_SIZE {
+            return Err(StorageError::UnalignedBuffer);
+        }
+        if n == 1 {
+            let mut sector = [0u8; SECTOR_SIZE];
+            self.read_block_pio(lba, &mut sector)?;
+            buf.copy_from_slice(&sector);
+            return Ok(());
+        }
+
+        block::read_chunk(self, lba, buf)
+    }
+
+    /// Run minimal eMMC identification sequence (`CMD0 -> CMD1 -> CMD2 -> CMD3 -> CMD7`).
+    pub fn identify_emmc(&mut self) -> Result<(), StorageError> {
+        mmc::identify(
+            self,
+            Identification::Minimal {
+                attempts: self.poll_limit,
+            },
+        )
+    }
+}
+
+impl MmcHostOps for SdhciHost {
+    fn card(&mut self) -> &mut MmcCard {
+        &mut self.card
+    }
+
+    fn request(
+        &mut self,
+        cmd: MmcCommand,
+        data: Option<&mut [u8]>,
+    ) -> Result<[u32; 4], StorageError> {
+        match data {
+            Some(buf) => self.read_data(cmd, buf),
+            None => self.send_command(SdhciCmd::encode(cmd, 0)),
+        }
+    }
+
+    fn trace_step(&mut self, step: u8) {
+        self.diag.last_step = step;
+    }
+
+    fn delay_us(&self, us: u64) {
+        if let Some(f) = self.delay_fn {
+            f(us);
+        } else {
+            let spins = us.saturating_mul(200);
+            for _ in 0..spins {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    fn set_timing(&mut self, timing: Timing) -> Result<(), StorageError> {
+        match timing {
+            Timing::Identification => self.set_clock_divider(CLOCK_DIV_400KHZ_200MHZ),
+            Timing::Legacy => self.set_clock_divider(CLOCK_DIV_25MHZ_200MHZ),
+            Timing::HighSpeed => {
+                self.wait_inhibit_clear(true)?;
+                let hc1 = self.read8(SDHCI_HOST_CONTROL1);
+                self.write8(SDHCI_HOST_CONTROL1, hc1 | HOST_CTRL1_HIGH_SPEED);
+                let result = self.set_clock_divider(CLOCK_DIV_50MHZ_200MHZ);
+                if result.is_err() {
+                    self.write8(SDHCI_HOST_CONTROL1, hc1 & !HOST_CTRL1_HIGH_SPEED);
+                }
+                result
+            }
+        }
+    }
+
+    fn prepare_read(&mut self) -> Result<(), StorageError> {
+        self.prepare_pio()?;
+        if self.card.state != CardState::Transfer {
             let pwr = self.read8(SDHCI_POWER_CONTROL);
             let clk = self.read16(SDHCI_CLOCK_CONTROL);
             self.diag.pwr_reg = pwr;
@@ -1372,81 +1086,27 @@ impl SdhciHost {
                 self.init_emmc_card_readonly()?;
             } else {
                 self.ensure_clock_running()?;
-                self.prepare_bootloader_card();
+
+                if self.profile.reuse_bootloader_init {
+                    mmc::resume_card(self);
+                }
             }
         }
-
-        let addr_arg = if self.high_capacity {
-            u32::try_from(lba).map_err(|_| StorageError::OutOfBounds)?
-        } else {
-            let byte_off = lba
-                .checked_mul(SECTOR_SIZE as u64)
-                .ok_or(StorageError::OutOfBounds)?;
-            u32::try_from(byte_off).map_err(|_| StorageError::OutOfBounds)?
-        };
-
-        // Ensure block size = 512 (bits [11:0]), count = 1, and single-block PIO read
-        // (DMA_EN = 0, DIR_READ = 1, BLK_CNT_EN = 0, MULTI_BLK = 0).
-        self.write16(SDHCI_BLOCK_SIZE, SECTOR_SIZE as u16);
-        self.write16(SDHCI_BLOCK_COUNT, 1);
-
-        self.diag.last_step = STEP_CMD17_SEND;
-        let _ = self.send_command(SdhciCmd::read_blocks(addr_arg, 1))?;
-
-        self.diag.last_step = STEP_CMD17_BRR;
-        self.wait_int(INT_BUFFER_READ_READY)?;
-
-        self.diag.last_step = STEP_CMD17_DATA;
-        for w in 0..(SECTOR_SIZE / 4) {
-            let word = self.read32(SDHCI_BUFFER_DATA_PORT).to_le_bytes();
-            let dst = &mut buf[w * 4..w * 4 + 4];
-            dst.copy_from_slice(&word);
-        }
-
-        self.diag.last_step = STEP_CMD17_XFER_END;
-        self.wait_int(INT_DATA_END)?;
-        self.diag.last_step = STEP_DONE;
-        self.diag.blocks_read = self.diag.blocks_read.saturating_add(1);
-        self.state = CardState::Transfer;
         Ok(())
     }
 }
 
 impl BlockDevice for SdhciHost {
     fn block_size(&self) -> usize {
-        self.block_size
+        self.card.block_size
     }
 
     fn block_count(&self) -> u64 {
-        self.block_count
+        self.card.block_count
     }
 
     fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), StorageError> {
-        if self.block_size != SECTOR_SIZE || (buf.len() % SECTOR_SIZE) != 0 {
-            return Err(StorageError::UnalignedBuffer);
-        }
-        let blocks = buf.len() / SECTOR_SIZE;
-        if blocks == 0 {
-            return Ok(());
-        }
-        if self.block_count != 0 {
-            let end = lba
-                .checked_add(blocks as u64)
-                .ok_or(StorageError::OutOfBounds)?;
-            if end > self.block_count {
-                return Err(StorageError::OutOfBounds);
-            }
-        }
-        let mut sector = [0u8; SECTOR_SIZE];
-        for i in 0..blocks {
-            let cur_lba = lba
-                .checked_add(i as u64)
-                .ok_or(StorageError::OutOfBounds)?;
-            self.read_block_pio(cur_lba, &mut sector)?;
-            let off = i * SECTOR_SIZE;
-            buf[off..off + SECTOR_SIZE].copy_from_slice(&sector);
-        }
-        Ok(())
+        block::read_blocks(self, lba, buf)
     }
 
     fn write_blocks(&mut self, _lba: u64, _buf: &[u8]) -> Result<(), StorageError> {

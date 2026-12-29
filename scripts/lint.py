@@ -1,4 +1,4 @@
-"""Run the Linux-style Rust lint profile on both mutually exclusive board builds."""
+"""Run the Linux-style Rust lint profile on the unified ARM64 kernel."""
 
 import json
 import subprocess
@@ -15,7 +15,6 @@ def check(board: str) -> bool:
     report = REPORTS / f"{board}.log"
     command = [
         "cargo", "clippy", "--workspace", "--locked", "--target", TARGET,
-        "--no-default-features", "--features", f"rusnux/board-{board}",
         "--message-format=json", "--", "-Wmissing-docs",
     ]
     counts = Counter()
@@ -42,8 +41,7 @@ def check(board: str) -> bool:
 
 def main() -> int:
     REPORTS.mkdir(parents=True, exist_ok=True)
-    results = [check(board) for board in ("qemu-virt", "sm6125-ginkgo")]
-    return 0 if all(results) else 1
+    return 0 if check("arm64") else 1
 
 
 if __name__ == "__main__":

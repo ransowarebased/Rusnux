@@ -32,17 +32,9 @@ function Compress-GzipFile {
     }
 }
 
-function Build-Board {
-    param([string]$BoardName)
-    Write-Host "=== Building rusnux ($BoardName) ===" -ForegroundColor Cyan
-
-    $CargoArgs = @(
-        "build",
-        "-p", "rusnux",
-        "--target", "aarch64-unknown-none",
-        "--no-default-features",
-        "--features", "board-$BoardName"
-    )
+function Build-Kernel {
+    Write-Host "=== Building unified Rusnux ARM64 Image ===" -ForegroundColor Cyan
+    $CargoArgs = @("build", "-p", "rusnux", "--locked", "--target", "aarch64-unknown-none")
     if ($Release) {
         $CargoArgs += "--release"
         $ProfileDir = "release"
@@ -54,20 +46,20 @@ function Build-Board {
     try {
         & cargo @CargoArgs
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build failed for $BoardName ($LASTEXITCODE)"
+            throw "cargo build failed ($LASTEXITCODE)"
         }
     } finally {
         Pop-Location
     }
 
     $ElfSrc = Join-Path $RepoRoot "target\aarch64-unknown-none\$ProfileDir\rusnux"
-    $ElfOut = Join-Path $OutDir "rusnux-$BoardName.elf"
-    $ImgOut = Join-Path $OutDir "rusnux-$BoardName.Image"
+    $ElfOut = Join-Path $OutDir "rusnux.elf"
+    $ImgOut = Join-Path $OutDir "rusnux.Image"
 
     Copy-Item -Force $ElfSrc $ElfOut
     & $ObjCopy -O binary $ElfOut $ImgOut
     if ($LASTEXITCODE -ne 0) {
-        throw "llvm-objcopy failed for $BoardName"
+        throw "llvm-objcopy failed for ARM64"
     }
 
     # Verify ARM64 Image header ("ARM\x64" magic at offset 0x38).
@@ -88,7 +80,12 @@ function Build-Board {
     Write-Host ("  Image: {0} ({1} bytes, text_offset=0x{2:x}, image_size=0x{3:x}, flags=0x{4:x})" -f $ImgOut, $Bytes.Length, $TextOffset, $ImageSize, $Flags)
     & $ReadElf -S $ElfOut | Select-Object -First 18
 
-    if ($PackBootImg -and $BoardName -eq "sm6125-ginkgo") {
+    # Older launchers expect these paths. Both are copies of the same Image.
+    foreach ($aliasName in @("qemu-virt", "sm6125-ginkgo")) {
+        Copy-Item -Force $ImgOut (Join-Path $OutDir "rusnux-$aliasName.Image")
+        Copy-Item -Force $ElfOut (Join-Path $OutDir "rusnux-$aliasName.elf")
+    }
+    if ($PackBootImg) {
         if ((Test-Path $MkBootImg) -and (Test-Path $StockDtb)) {
             $GzOut = Join-Path $OutDir "rusnux-sm6125-ginkgo.Image.gz"
             $BootOut = Join-Path $OutDir "rusnux-ginkgo-boot.img"
@@ -120,10 +117,5 @@ function Build-Board {
     }
 }
 
-if ($Board -eq "all") {
-    Build-Board "qemu-virt"
-    Build-Board "sm6125-ginkgo"
-} else {
-    Build-Board $Board
-}
+Build-Kernel
 Write-Host "=== Build complete ===" -ForegroundColor Green

@@ -51,6 +51,8 @@ use crate::vfs::{DevFs, NodeKind, ProcFs, SysFs, Vfs, VfsError};
 mod af_unix;
 mod exec;
 mod handler;
+mod fork;
+pub use fork::{ParentState,ExecArgs};
 mod memfd;
 #[path = "../../fs/pipe.rs"]
 mod pipe;
@@ -370,7 +372,7 @@ const _: () = assert!(size_of::<SchedParam>() == 4);
 /// Maximum number of concurrent pipes in [`PipeTable`].
 pub const MAX_PIPES: usize = 8;
 /// Ring buffer capacity in bytes for each pipe.
-pub const PIPE_BUF_CAP: usize = 256;
+pub const PIPE_BUF_CAP: usize = 16384;
 /// Maximum number of concurrent anonymous `memfd` objects.
 pub const MAX_MEMFDS: usize = 8;
 /// Maximum size in bytes permitted for a single `memfd` object.
@@ -748,7 +750,7 @@ pub struct KernelSyscallRuntime {
     pub seccomp_denials: u64,
     /// Number of online CPUs reported by `sched_getaffinity` (default `8`).
     pub cpu_count: usize,
-    /// When `true`, callers (such as `init/traps.rs::on_svc`) should record
+    /// When `true`, callers (such as `arch/arm64/kernel/traps.rs::on_svc`) should record
     /// dispatched syscalls via [`Self::record_syscall_trace`]. Default `false`.
     pub trace_enabled: bool,
     /// Path reported by `readlinkat("/proc/self/exe", ...)`.
@@ -776,6 +778,9 @@ pub struct KernelSyscallRuntime {
     futex_waiters: [FutexWaiter; MAX_FUTEX_WAITERS],
     map_page_cb: Option<MapPageFn>,
     fallback_pool: UserPagePool,
+    serial_shell:bool,
+    cwd: String,
+    zombies: Vec<(u64,i32)>,
     next_child_pid: u64,
     execve_hook: Option<ExecveHookFn>,
 }
@@ -837,6 +842,9 @@ impl KernelSyscallRuntime {
             futex_waiters: [FutexWaiter::empty(); MAX_FUTEX_WAITERS],
             map_page_cb: None,
             fallback_pool: UserPagePool::empty(),
+            serial_shell:false,
+            cwd: String::from("/"),
+            zombies: Vec::new(),
             next_child_pid: 2,
             execve_hook: None,
         }
@@ -1167,6 +1175,7 @@ impl KernelSyscallRuntime {
         if let Some(pa) = self.fallback_pool.alloc_zeroed_page() {
             return Some(pa);
         }
+        if self.serial_shell {return None;}
         let pa = PMM.lock().alloc_frame()? as usize;
         // SAFETY: `PMM::alloc_frame` returns a freshly allocated, unaliased
         // 4 KiB-aligned physical frame assumed writable via identity mapping.

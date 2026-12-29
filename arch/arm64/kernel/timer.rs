@@ -11,6 +11,19 @@ const CNTV_CTL_ENABLE: u64 = 1 << 0;
 const CNTV_CTL_IMASK: u64 = 1 << 1;
 const CNTV_CTL_ISTATUS: u64 = 1 << 2;
 
+/// Snapshot of Generic Timer control/compare/counter registers for diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimerDiag {
+    /// `CNTV_CTL_EL0` / `CNTP_CTL_EL0`.
+    pub ctl: u64,
+    /// `CNTV_TVAL_EL0` / `CNTP_TVAL_EL0`.
+    pub tval: u64,
+    /// `CNTV_CVAL_EL0` / `CNTP_CVAL_EL0`.
+    pub cval: u64,
+    /// `CNTVCT_EL0` / `CNTPCT_EL0`.
+    pub count: u64,
+}
+
 /// Returns the timer counter frequency in Hz (`CNTFRQ_EL0`).
 #[inline(always)]
 pub fn frequency_hz() -> u64 {
@@ -105,6 +118,106 @@ pub fn ack_virtual_timer() {
 pub fn disable_virtual_timer() {
     sysregs::write_cntv_ctl_el0(0);
     sysregs::isb();
+}
+
+/// Captures a snapshot of the EL1 virtual timer registers (`CNTV_*_EL0` + `CNTVCT_EL0`).
+#[inline]
+pub fn virtual_timer_diag() -> TimerDiag {
+    sysregs::isb();
+    TimerDiag {
+        ctl: sysregs::read_cntv_ctl_el0(),
+        tval: sysregs::read_cntv_tval_el0(),
+        cval: sysregs::read_cntv_cval_el0(),
+        count: sysregs::read_cntvct_el0(),
+    }
+}
+
+/// Arms the EL1 virtual timer using absolute `CNTV_CVAL_EL0` for `ms` milliseconds
+/// from now, polling briefly until `ISTATUS` clears.
+///
+/// Returns `true` if `virtual_timer_pending()` cleared within the bounded spin.
+#[inline]
+pub fn arm_virtual_timer_cval_ms(ms: u64) -> bool {
+    let freq = frequency_hz();
+    if freq == 0 {
+        return false;
+    }
+    sysregs::write_cntv_ctl_el0(CNTV_CTL_ENABLE | CNTV_CTL_IMASK);
+    sysregs::isb();
+    let delta = us_to_ticks(ms.saturating_mul(1_000)).max(1);
+    let target = ticks().saturating_add(delta);
+    sysregs::write_cntv_cval_el0(target);
+    sysregs::isb();
+    sysregs::write_cntv_ctl_el0(CNTV_CTL_ENABLE);
+    sysregs::dsb_sy();
+    sysregs::isb();
+    for _ in 0..200 {
+        if !virtual_timer_pending() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    !virtual_timer_pending()
+}
+
+/// True if the Non-secure EL1 physical timer interrupt condition is asserted.
+#[inline]
+pub fn physical_timer_pending() -> bool {
+    (sysregs::read_cntp_ctl_el0() & CNTV_CTL_ISTATUS) != 0
+}
+
+/// Masks/acknowledges the Non-secure EL1 physical timer until re-armed.
+#[inline]
+pub fn ack_physical_timer() {
+    sysregs::write_cntp_ctl_el0(CNTV_CTL_ENABLE | CNTV_CTL_IMASK);
+    sysregs::isb();
+}
+
+/// Disables the Non-secure EL1 physical timer completely.
+#[inline]
+pub fn disable_physical_timer() {
+    sysregs::write_cntp_ctl_el0(0);
+    sysregs::isb();
+}
+
+/// Captures a snapshot of the EL1 physical timer registers (`CNTP_*_EL0` + `CNTPCT_EL0`).
+#[inline]
+pub fn physical_timer_diag() -> TimerDiag {
+    sysregs::isb();
+    TimerDiag {
+        ctl: sysregs::read_cntp_ctl_el0(),
+        tval: sysregs::read_cntp_tval_el0(),
+        cval: sysregs::read_cntp_cval_el0(),
+        count: sysregs::read_cntpct_el0(),
+    }
+}
+
+/// Arms the Non-secure EL1 physical timer using absolute `CNTP_CVAL_EL0` for `ms`
+/// milliseconds from now, polling briefly until `ISTATUS` clears.
+///
+/// Returns `true` if `physical_timer_pending()` cleared within the bounded spin.
+#[inline]
+pub fn arm_physical_timer_cval_ms(ms: u64) -> bool {
+    let freq = frequency_hz();
+    if freq == 0 {
+        return false;
+    }
+    sysregs::write_cntp_ctl_el0(CNTV_CTL_ENABLE | CNTV_CTL_IMASK);
+    sysregs::isb();
+    let delta = us_to_ticks(ms.saturating_mul(1_000)).max(1);
+    let target = physical_ticks().saturating_add(delta);
+    sysregs::write_cntp_cval_el0(target);
+    sysregs::isb();
+    sysregs::write_cntp_ctl_el0(CNTV_CTL_ENABLE);
+    sysregs::dsb_sy();
+    sysregs::isb();
+    for _ in 0..200 {
+        if !physical_timer_pending() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    !physical_timer_pending()
 }
 
 /// Busy-waits for approximately `us` microseconds.

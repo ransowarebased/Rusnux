@@ -44,9 +44,9 @@ impl QscratchProfile {
     /// - `RAM1 (+0x28)`: `|= 0x18` (`0x8e9d48`)
     /// - `HS_PHY_CTRL (+0x10)`: `UTMI_OTG_VBUS_VALID = 0x0010_0000` (`0x8ec164`/`0x8ec4ac`),
     ///   `sw_sessvld_sel_bit = 0` (zero writes to bit 28 anywhere in stock `dwc3_msm`!)
-    pub const fn sm6125() -> Self {
+    pub const fn sm6125(base: usize) -> Self {
         Self {
-            base: 0x04EF_8800,
+            base,
             general_cfg_off: 0x08,
             hs_phy_ctrl_off: 0x10,
             ram1_off: 0x28,

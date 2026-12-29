@@ -52,30 +52,6 @@ pub struct QceProfile {
     pub bam_spi_irq: u32,
 }
 
-impl QceProfile {
-    /// Verified DTB #8 profile for Qualcomm SM6125 (`trinket`/`ginkgo`).
-    pub const fn sm6125() -> Self {
-        Self {
-            crypto_base: QCE_MMIO_BASE,
-            crypto_size: QCE_MMIO_SIZE,
-            bam_base: QCE_BAM_BASE,
-            bam_size: QCE_BAM_SIZE,
-            bam_spi_irq: QCE_BAM_SPI_IRQ,
-        }
-    }
-}
-
-/// Base physical MMIO address of the SM6125 QCE crypto engine (`qcedev`/`qcrypto`).
-pub const QCE_MMIO_BASE: u64 = 0x01b2_0000;
-/// Size in bytes of the SM6125 QCE crypto engine MMIO window.
-pub const QCE_MMIO_SIZE: u64 = 0x0002_0000;
-/// Base physical MMIO address of the SM6125 QCE BAM DMA controller.
-pub const QCE_BAM_BASE: u64 = 0x01b0_4000;
-/// Size in bytes of the SM6125 QCE BAM MMIO window.
-pub const QCE_BAM_SIZE: u64 = 0x0002_4000;
-/// GIC SPI interrupt number of the SM6125 QCE BAM controller.
-pub const QCE_BAM_SPI_IRQ: u32 = 247;
-
 /// Maximum supported key length in bytes in [`QceKeyConfig`].
 pub const QCE_MAX_KEY_SIZE: usize = 64;
 /// Maximum supported initialization vector length in bytes in [`QceKeyConfig`].

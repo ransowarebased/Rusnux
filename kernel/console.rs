@@ -31,6 +31,7 @@ pub trait Console: Send {
 struct ConsoleSlot {
     raw: Option<*mut dyn Console>,
     fn_write: Option<fn(&str)>,
+    fn_read: Option<fn() -> Option<u8>>,
 }
 
 // SAFETY: Access to `raw` is serialized by `CONSOLE` (`IrqSafeSpinLock`), and
@@ -40,6 +41,7 @@ unsafe impl Send for ConsoleSlot {}
 static CONSOLE: IrqSafeSpinLock<ConsoleSlot> = IrqSafeSpinLock::new(ConsoleSlot {
     raw: None,
     fn_write: None,
+    fn_read: None,
 });
 
 /// Registers a `'static` [`Console`] implementation as the active boot console.
@@ -77,6 +79,11 @@ pub fn write_byte(b: u8) {
     }
 }
 
+/// Register an input callback for a board-owned UART.
+pub fn register_read_fn(f: fn() -> Option<u8>) {
+    CONSOLE.lock().fn_read = Some(f);
+}
+
 /// Attempts a non-blocking read from the active console.
 pub fn read_byte() -> Option<u8> {
     let slot = CONSOLE.lock();
@@ -85,7 +92,7 @@ pub fn read_byte() -> Option<u8> {
         // and `CONSOLE` is held exclusively for the duration of this call.
         unsafe { (*ptr).read_byte() }
     } else {
-        None
+        slot.fn_read.and_then(|f| f())
     }
 }
 

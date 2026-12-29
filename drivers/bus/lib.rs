@@ -16,7 +16,7 @@ pub mod spmi;
 
 pub use gcc_sm6125::{
     trinket_gcc_profile, ClockController, ClockDesc, ClockTableProfile, GccSm6125,
-    ResetController, ResetDesc, SM6125_CLOCKS, SM6125_GCC_BASE_PLACEHOLDER,
+    ResetController, ResetDesc, SM6125_CLOCKS,
 };
 pub use power_supply::{
     selftest_power_supply, BatterySnapshot, BatteryStatus, ChargerType, PowerSupplyDriver,
@@ -33,9 +33,7 @@ pub use spmi::{
     selftest_spmi, PmicRegulator, QcomSpmiArb, SpmiArbProfile, SpmiChannelDesc, SpmiPmicId,
     SpmiProbeReport, PMIC_ARB_APID_MAP_V5_BASE, PMIC_ARB_CMD, PMIC_ARB_CORE_VERSION,
     PMIC_ARB_RDATA0, PMIC_ARB_RDATA1, PMIC_ARB_REG_CHNL_V5_BASE, PMIC_ARB_STATUS, PMIC_ARB_WDATA0,
-    PMIC_ARB_WDATA1, SM6125_SPMI_CHNLS_BASE, SM6125_SPMI_CNFG_BASE, SM6125_SPMI_CNFG_PLACEHOLDER,
-    SM6125_SPMI_CNFG_SIZE, SM6125_SPMI_CORE_BASE, SM6125_SPMI_CORE_PLACEHOLDER,
-    SM6125_SPMI_CORE_SIZE, SM6125_SPMI_INTR_BASE, SM6125_SPMI_MAX_APIDS, SM6125_SPMI_OBSRVR_BASE,
+    PMIC_ARB_WDATA1, SM6125_SPMI_CORE_SIZE, SM6125_SPMI_MAX_APIDS,
 };
 
 /// Errors returned by bus, clock, power, RTC, shared memory, and SPMI drivers.

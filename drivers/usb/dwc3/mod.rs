@@ -139,17 +139,15 @@ pub struct Dwc3Profile {
 }
 
 impl Dwc3Profile {
-    /// Verified DTB #8 profile for Qualcomm SM6125 (`trinket`/`ginkgo`).
-    pub const fn sm6125() -> Self {
-        Self {
-            base: 0x04E0_0000,
-            size: 0x0000_CD00,
-            spi_irq: 255,
-            reuse_bootloader_phy: false,
-            qscratch: Some(QscratchProfile::sm6125()),
-            qusb2_phy: Some(Qusb2PhyProfile::sm6125()),
-        }
-    }
+    /// Disabled profile for statically allocated DMA buffers before discovery.
+    pub const UNBOUND: Self = Self {
+        base: 0,
+        size: 0,
+        spi_irq: 0,
+        reuse_bootloader_phy: false,
+        qscratch: None,
+        qusb2_phy: None,
+    };
 }
 
 /// Clean-room DWC3 USB 2.0 CDC-ACM device-mode controller driver.
@@ -263,6 +261,15 @@ impl Dwc3Controller {
     /// Returns a copy of the board/SoC [`Dwc3Profile`] configured for this controller.
     pub const fn profile(&self) -> Dwc3Profile {
         self.profile
+    }
+
+    /// Attach the discovered resources without moving the static DMA buffers.
+    ///
+    /// # Safety
+    /// Call once before I/O and satisfy the device mapping requirements of Self::new.
+    pub unsafe fn bind_profile(&mut self, profile: Dwc3Profile) {
+        assert!(self.profile.base == 0 && profile.base != 0);
+        self.profile = profile;
     }
 
     /// Installs board-provided D-cache clean/invalidate callbacks for DMA buffers.

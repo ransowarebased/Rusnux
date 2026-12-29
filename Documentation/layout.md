@@ -1,25 +1,85 @@
 # Rusnux source map
 
 The directory names follow the [Linux source tree](https://github.com/torvalds/linux).
-Each Cargo manifest names its entry file directly. Package names, board features
-and the public Rust imports stay stable as files move between directories.
+Each Cargo manifest names its entry file directly. The kernel links both ARM64
+platforms into the same image and selects one at boot.
 
 ## Finding code
 
 | Area | Entry points |
 | --- | --- |
-| Boot sequence, traps, platform checks | [init/main.rs](../init/main.rs), [traps.rs](../init/traps.rs), [qemu.rs](../init/qemu.rs), [ginkgo.rs](../init/ginkgo.rs) |
+| Boot sequence, root discovery and first process | [init/main.rs](../init/main.rs), [init/do_mounts.rs](../init/do_mounts.rs), [init/exec.rs](../init/exec.rs) |
+| Android partition labels, policy header and init paths | [kernel/compat/android_boot.rs](../kernel/compat/android_boot.rs) |
+| ELF reads and interpretation | [fs/exec.rs](../fs/exec.rs), [fs/binfmt_elf.rs](../fs/binfmt_elf.rs) |
+| ARM64 exception handling and EL0 supervision | [traps.rs](../arch/arm64/kernel/traps.rs), [watchdog.rs](../arch/arm64/kernel/watchdog.rs), [process.rs](../arch/arm64/kernel/process.rs) |
 | AArch64 CPU, exceptions, translation tables | [arch/arm64/kernel](../arch/arm64/kernel), [arch/arm64/mm](../arch/arm64/mm) |
-| Board profiles and linker scripts | [arch/arm64/boards](../arch/arm64/boards) |
+| Device Tree and ARM64 setup | [drivers/of/platform.rs](../drivers/of/platform.rs), [setup.rs](../arch/arm64/kernel/setup.rs), [board code](../arch/arm64/boards), [vmlinux.lds](../arch/arm64/kernel/vmlinux.lds) |
+| Early userspace | [initramfs.rs](../init/initramfs.rs), [userspace.rs](../init/userspace.rs), [user.rs](../arch/arm64/mm/user.rs), [fork.rs](../kernel/syscall/fork.rs) |
 | Tasks, credentials, kernel log | [kernel/sched/core.rs](../kernel/sched/core.rs), [kernel/cred.rs](../kernel/cred.rs), [kernel/printk](../kernel/printk) |
 | Page allocation, heap, process address spaces | [mm](../mm) |
 | Linux syscall numbers, layouts and dispatch | [unistd.rs](../arch/arm64/include/uapi/asm/unistd.rs), [include/uapi](../include/uapi), [kernel/compat](../kernel/compat) |
 | Runtime state, syscall handlers and ELF loading | [kernel/syscall](../kernel/syscall), [fs/binfmt_elf.rs](../fs/binfmt_elf.rs) |
 | Pipes and local sockets | [fs/pipe.rs](../fs/pipe.rs), [net/unix/af_unix.rs](../net/unix/af_unix.rs) |
-| Block interface, GPT and eMMC | [block](../block), [block/partitions/efi.rs](../block/partitions/efi.rs), [drivers/mmc/host](../drivers/mmc/host) |
+| Block interface and GPT | [block](../block), [block/partitions/efi.rs](../block/partitions/efi.rs) |
+| MMC protocol and eMMC reads | [drivers/mmc/core](../drivers/mmc/core), [block.rs](../drivers/mmc/core/block.rs), [mmc.rs](../drivers/mmc/core/mmc.rs) |
+| SDHCI hardware and Qualcomm extensions | [sdhci.rs](../drivers/mmc/host/sdhci.rs), [sdhci-msm.rs](../drivers/mmc/host/sdhci-msm.rs) |
 | Filesystems and virtual nodes | [fs/vfs.rs](../fs/vfs.rs), [fs/proc](../fs/proc), [fs/sysfs](../fs/sysfs), [fs/ext4](../fs/ext4), [fs/f2fs](../fs/f2fs) |
 | Android IPC, buffer sharing and audio | [drivers/android](../drivers/android), [drivers/dma-buf](../drivers/dma-buf), [sound/soc/qcom](../sound/soc/qcom) |
 | Kernel self-checks and EL0 test | [init/selftests.rs](../init/selftests.rs), [kernel/selftest.rs](../kernel/selftest.rs), [tools/testing/selftests](../tools/testing/selftests) |
+
+## Boot sequence
+
+[ARM64 entry](../arch/arm64/kernel/boot.rs) preserves the DTB pointer from
+`x0`. Before accessing device registers, the [matcher](../drivers/of/platform.rs)
+checks root and device `compatible` strings, parent and device `status`, and
+translates `reg` through bus `ranges`. A missing or unsupported tree parks
+the CPU. The [memory setup](../arch/arm64/mm/init.rs) reserves the kernel,
+DTB and any QEMU initramfs before allocating pages.
+
+- QEMU `virt` supplies PL011 and GICv2 or GICv3 resources. Without a RAM disk,
+  the kernel runs [init-smoke](../init/init_smoke.rs). With one, the kernel
+  reads `linux,initrd-start` and `linux,initrd-end` from `/chosen`, mounts
+  the uncompressed `newc` root and executes `/bin/sh -i`.
+- The [Ginkgo resource discovery](../arch/arm64/boards/sm6125-ginkgo/resources.rs)
+  accepts the vendor combination of `qcom,trinket` and MSM ID 394 or the
+  `xiaomi,ginkgo` and `qcom,sm6125` pair. The vendor ID identifies a SoC
+  family. The kernel also checks for the GICv3 and v5 SPMI resources it needs.
+  The bootloader supplies usable RAM banks and applies any overlays.
+  The original base DTB has a zero-length memory bank and disabled SDCC1.
+  A missing RAM map stops boot before MMIO.
+
+[Device Tree address translation](../drivers/of/address.rs) resolves one-cell
+and two-cell resources through each parent bus. The Ginkgo boot CPU publishes
+an immutable snapshot used by the MMU, GIC, PSCI CPU startup, SPMI, GCC, SDHCI,
+GENI console, USB controller and PHY, watchdog and PS_HOLD reset. Reserved
+memory supplies the splash and ramoops buffers and QSEECOM metadata. Optional
+devices without usable bindings stay idle. SoC register offsets, bit masks,
+PHY tuning and panel geometry remain hardware-specific.
+
+The [eMMC boot hook](../arch/arm64/boards/sm6125-ginkgo/boot.rs) runs only
+when `rusnux.android=1` is present. It needs an enabled 8-bit non-removable
+controller, valid HC and CQHCI windows, a host SPI and a matching GCC provider.
+Both vendor and [upstream SM6125 register names](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/qcom/sm6125.dtsi)
+are accepted. The Qualcomm driver receives translated addresses and the SPI
+via `SdhciProfile::msm_v5_emmc`. Reads still use polling and PIO.
+
+The QEMU process runner uses a 4 MiB arena and private translation tables per
+process. It supports five nested child-first forks via `clone(SIGCHLD, NULL)`,
+static ELF `execve`, and `wait4`. Concurrent jobs, full TTY support and streaming
+large pipes are outside the current implementation. CPU time counters in
+`/proc` are placeholders.
+
+For block boot, `prepare_namespace` scans GPT through `BlockDevice` and passes
+read-only partition views to the profile's probes. The Android profile checks
+the ext4 system root, the vendor SELinux policy header, the metadata
+superblock and the userdata F2FS signature. The ELF reader uses the first
+matching init path and follows its `PT_INTERP`. The kernel releases the syscall
+runtime lock before entering EL0 and detaches the read-only backend on return.
+
+Keep resource discovery in the BSP, hardware operations in drivers, and partition
+names and userspace paths in a boot profile. The `boot_root` check exercises
+the same discovery code on a RAM disk with a missing label and a valid ext4 root.
+A successful QEMU smoke test does not establish Android boot on hardware.
 
 ## Crate boundaries
 
@@ -45,21 +105,59 @@ those relationships explicit.
   are stable identifiers. See the [compatibility matrix](miui-compat-matrix.md)
   for current source paths.
 
+## MMC storage
+
+[drivers/mmc/lib.rs](../drivers/mmc/lib.rs) keeps the `rusnux_drv_storage`
+imports used by the boards. A read through `BlockDevice` follows this path.
+
+1. [core/block.rs](../drivers/mmc/core/block.rs) splits requests into groups
+   of up to 64 sectors and retries a failed CMD18 one sector at a time.
+2. [core/mmc.rs](../drivers/mmc/core/mmc.rs) handles card identification,
+   bootloader handoff and timing negotiation. [core/card.rs](../drivers/mmc/core/card.rs)
+   tracks the card state, addressing mode and capacity.
+3. [MmcHostOps](../drivers/mmc/core/host.rs) passes commands and optional
+   read buffers to the controller. The core forbids unsafe code.
+4. [host/sdhci.rs](../drivers/mmc/host/sdhci.rs) encodes commands, polls the
+   controller, transfers data through PIO and records diagnostics. It also
+   defines the 32-bit and 64-bit ADMA2 descriptors. CQHCI checks and disables
+   inherited command queueing before PIO.
+
+Run the protocol and read-only tests on the development machine with
+`cargo test --locked -p rusnux-drv-storage --target x86_64-pc-windows-msvc`.
+The [test host](../drivers/mmc/core/tests.rs) simulates command responses
+without accessing the phone.
+
 ## Building and testing
 
 Run from the workspace root in PowerShell. See [README.md](../README.md) for the toolchain.
 
 ```powershell
 cargo check --workspace --locked
-cargo check --workspace --locked --no-default-features --features rusnux/board-sm6125-ginkgo
-.\scripts\build.ps1 -Board all
+.\scripts\build.ps1
 .\tools\testing\run-qemu.ps1
+.\tools\testing\run-busybox.ps1 -Test -NoBuild -Trace
+.\tools\testing\run-busybox.ps1 -Test -NoBuild -GicVersion 3
 python scripts/lint.py
 cargo doc --workspace --locked --no-deps
 ```
 
-Select one board per Cargo invocation. The build script selects both in
-sequence. QEMU builds assemble the EL0 test into Cargo's `OUT_DIR` from
+For a host-side DTB check, compile the matcher with a host Rust compiler.
+Pass the byte offset as a second argument for a concatenated DTB file.
+
+```powershell
+rustc --edition 2021 tools/testing/check-dtb.rs -o target/check-dtb.exe
+qemu-system-aarch64 -M virt,dumpdtb=target/virt.dtb -cpu cortex-a53 -m 512M -nographic
+.\target\check-dtb.exe target/virt.dtb
+python tools/testing/test-device-tree.py target/check-dtb.exe
+```
+
+The [host regression suite](../tools/testing/test-device-tree.py) also accepts
+`--stock ..\devices\redminote8` when the reference firmware is available.
+It checks DTB 8, copies the SDCC1 status from DTBO 14 into a temporary tree,
+then relocates the bus above 4 GiB and changes the SPI. This reproduces one
+overlay property for testing. The bootloader applies the full overlay on a phone.
+
+The build embeds an EL0 test assembled from
 [init.S](../tools/testing/selftests/init-smoke/init.S) and its linker script.
 The QEMU run should report both a zero exit from `init-smoke` and successful
 kernel tests. This follows the [Linux selftest layout](https://docs.kernel.org/dev-tools/kselftest.html)
@@ -73,7 +171,7 @@ to Cargo lint tables. Every package inherits them. Non-ASCII identifiers
 and implicit unsafe operations inside unsafe functions fail the build.
 Rustdoc checks crate documentation and unescaped backticks.
 
-The [lint runner](../scripts/lint.py) runs Clippy on both board configurations
+The [lint runner](../scripts/lint.py) runs Clippy on the ARM64 workspace
 and adds the Linux `missing_docs` warning for this audit. It keeps the detailed
 reports in `target/lint/` so routine builds stay readable. Warnings are
 reported separately from errors. The [Clippy configuration](../.clippy.toml)

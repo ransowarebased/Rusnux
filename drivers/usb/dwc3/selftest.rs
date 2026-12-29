@@ -7,7 +7,7 @@ use crate::gadget::cdc::{
 };
 
 use super::regs::bits::{DCFG_SPEED_HIGH, GEVNTSIZ_INTMASK, GUSB2PHYCFG_SUSPENDUSB20};
-use super::{ring_len, ring_pop, ring_push, Dwc3Profile, TX_LOG_CAPACITY};
+use super::{ring_len, ring_pop, ring_push, TX_LOG_CAPACITY};
 
 /// Hardware-free self-test verifying CDC-ACM descriptors, HS/FS patching,
 /// UTF-16LE string encoding, SETUP parsing, EP0 state transitions, and ring wraparound.
@@ -153,11 +153,8 @@ pub fn selftest_usb() -> bool {
     }
 
     // 7. QSCRATCH profile & DWC3 HS-only/masking constants sanity check
-    let sm = Dwc3Profile::sm6125();
-    let Some(q) = sm.qscratch else {
-        return false;
-    };
-    if q.base != 0x04EF_8800
+    let q=super::QscratchProfile::sm6125(0x1000);
+    if q.base != 0x1000
         || q.general_cfg_off != 0x08
         || q.hs_phy_ctrl_off != 0x10
         || q.ram1_off != 0x28
@@ -175,12 +172,10 @@ pub fn selftest_usb() -> bool {
     }
 
     // 8. QUSB2 PHY profile metadata sanity check (DTB #8 + qusb_phy_init SM6125)
-    let Some(phy) = sm.qusb2_phy else {
-        return false;
-    };
-    phy.base == 0x0161_3000
-        && phy.tcsr_clamp_addr == 0x003C_B250
-        && phy.bcr_reset_addr == 0x0141_C000
+    let phy=super::Qusb2PhyProfile::sm6125(0x2000,0x3000,0x4000);
+    phy.base == 0x2000
+        && phy.tcsr_clamp_addr == 0x3000
+        && phy.bcr_reset_addr == 0x4000
         && phy.powerdown_off == 0xB4
         && phy.powerdown_enable == 0x23
         && phy.powerdown_release == 0x22

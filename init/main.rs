@@ -3,81 +3,61 @@
 
 //! `rusnux` — Generic ARM64 Rust (`no_std`) kernel binary.
 //!
-//! Zero Linux code dependency. Supports:
-//! - `--features board-qemu-virt` (default, smoke-tested in QEMU `virt` with live MMU + EL0 init-smoke)
-//! - `--features board-sm6125-ginkgo` (Redmi Note 8 / Qualcomm SM6125 / `trinket`)
+//! One relocatable Image binds the BSP using the bootloader FDT.
 
+extern crate alloc;
 use core::panic::PanicInfo;
 
 use rusnux_arch_aarch64::exceptions;
-#[cfg(feature = "board-sm6125-ginkgo")]
 use rusnux_arch_aarch64::smp::{bring_up_secondaries, set_secondary_vbar};
 use rusnux_arch_aarch64::sysregs::{self, MidrInfo};
 use rusnux_arch_aarch64::{boot::park_cpu, timer, BootInfo, IrqSafeSpinLock};
-use rusnux_kernel_core::fdt::{Fdt, MemRange, ReservedMemRange};
+use rusnux_kernel_core::fdt::Fdt;
 use rusnux_kernel_core::log::{self, LogLevel};
-use rusnux_kernel_core::mm::{heap::GLOBAL_HEAP, pmm::PMM};
+use rusnux_kernel_core::mm::heap::GLOBAL_HEAP;
 use rusnux_kernel_core::runtime::{self, KernelSyscallRuntime};
 use rusnux_kernel_core::selftest;
 use rusnux_kernel_core::{kprintln, log_info, log_warn};
 
-#[cfg(feature = "board-qemu-virt")]
-use rusnux_board_qemu_virt as board;
-
-#[cfg(feature = "board-sm6125-ginkgo")]
+use rusnux_board_qemu_virt as virt;
 use rusnux_board_sm6125_ginkgo as board;
+#[path = "../arch/arm64/kernel/setup.rs"]
+mod platform;
+use platform::Machine;
 
 extern "C" {
-    static __image_start: u8;
-    static __image_end: u8;
     static __heap_start: u8;
     static __heap_end: u8;
 }
 
-#[cfg(feature = "board-sm6125-ginkgo")]
-mod ginkgo;
-#[cfg(feature = "board-qemu-virt")]
-mod qemu;
+mod do_mounts;
+#[path = "../fs/exec.rs"]
+mod elf_files;
+mod exec;
+mod init_smoke;
+mod initramfs;
+#[path = "../arch/arm64/mm/init.rs"]
+mod memory;
+#[path = "../arch/arm64/mm/paging.rs"]
+mod paging;
+#[path = "../arch/arm64/kernel/process.rs"]
+mod process;
+#[path = "../kernel/compat/android_boot.rs"]
+mod profile;
 mod selftests;
+#[path = "../arch/arm64/kernel/traps.rs"]
 mod traps;
+#[path = "../arch/arm64/mm/user.rs"]
+mod user_mm;
+mod userspace;
+#[path = "../arch/arm64/kernel/watchdog.rs"]
+mod watchdog;
 
 // ===========================================================================
 // Global syscall runtime (wired to EL0 SVC #0 vector)
 // ===========================================================================
 
 static RUNTIME: IrqSafeSpinLock<Option<KernelSyscallRuntime>> = IrqSafeSpinLock::new(None);
-
-fn wait_ms_polling_usb(ms: u64) {
-    #[cfg(feature = "board-sm6125-ginkgo")]
-    {
-        let freq = timer::frequency_hz();
-        if freq == 0 {
-            for _ in 0..ms.saturating_mul(10) {
-                board::poll_usb_console();
-                if board::read_buttons().any_pressed() {
-                    kprintln!("[BTN] emergency reset requested");
-                    board::emergency_reset();
-                }
-            }
-            return;
-        }
-        let target = timer::us_to_ticks(ms.saturating_mul(1_000));
-        let start = timer::ticks();
-        while timer::ticks().wrapping_sub(start) < target {
-            board::poll_usb_console();
-            if board::read_buttons().any_pressed() {
-                kprintln!("[BTN] emergency reset requested");
-                board::emergency_reset();
-            }
-            timer::delay_us(100);
-        }
-        board::poll_usb_console();
-    }
-    #[cfg(not(feature = "board-sm6125-ginkgo"))]
-    {
-        timer::delay_ms(ms);
-    }
-}
 
 fn init_early_heap() {
     let heap_start = core::ptr::addr_of!(__heap_start) as usize;
@@ -91,55 +71,44 @@ fn init_early_heap() {
     }
 }
 
-fn init_pmm(boot: &BootInfo) -> (u64, u64) {
-    let mut pmm = PMM.lock();
-    let mut added_ram = false;
-
-    if boot.dtb_ptr != 0 {
-        // SAFETY: The bootloader/firmware passes either 0 or a valid, readable FDT blob
-        // in `boot.dtb_ptr` that remains mapped for early boot initialization.
-        if let Ok(fdt) = unsafe { Fdt::from_raw(boot.dtb_ptr as *const u8) } {
-            let mut mem_buf = [MemRange::default(); 8];
-            let mem_count = fdt.memory_regions(&mut mem_buf);
-            for r in &mem_buf[..mem_count] {
-                if r.size > 0 {
-                    pmm.add_ram_region(r.base, r.size);
-                    added_ram = true;
+/// Run platform diagnostics even when partition discovery fails.
+fn kernel_init(memory: &memory::BootMemory) {
+    // SAFETY: Only the boot CPU probes the root controller, once after IRQ setup.
+    let mut device = unsafe { board::boot::probe_root_device() };
+    let root =
+        device.as_mut().and_then(
+            |disk| match do_mounts::prepare_namespace(disk, &profile::ROOT) {
+                Ok(entry) => {
+                    board::boot::report_scan(disk);
+                    entry
                 }
-            }
-            let mut rsv_buf = [ReservedMemRange::default(); 32];
-            let rsv_count = fdt.reserved_memory_regions(&mut rsv_buf);
-            for r in &rsv_buf[..rsv_count] {
-                if r.size > 0 {
-                    pmm.reserve_region(r.base, r.size);
+                Err(e) => {
+                    log_warn!("gpt", "scan failed: {:?}", e);
+                    board::boot::report_scan_failure(disk);
+                    None
                 }
+            },
+        );
+    // SAFETY: Platform probe windows remain accessible through the identity map.
+    // No other CPU or IRQ handler is using these devices at this point.
+    unsafe { board::boot::probe_platform() };
+    if let Some(disk) = device {
+        if let Some(root) = root {
+            if let Err(e) =
+                exec::run_init_process(disk, root, memory, profile::INIT_PATHS, profile::ENV)
+            {
+                log_warn!("el0-init", "{}", e);
             }
+        } else {
+            board::boot::report_storage(&disk);
         }
     }
-
-    if !added_ram {
-        for &(base, size) in board::ram_regions() {
-            pmm.add_ram_region(base as u64, size as u64);
-        }
-    }
-
-    let img_start = core::ptr::addr_of!(__image_start) as u64;
-    let img_end = core::ptr::addr_of!(__image_end) as u64;
-    pmm.reserve_region(img_start, img_end.saturating_sub(img_start));
-
-    #[cfg(feature = "board-sm6125-ginkgo")]
-    for r in board::reserved_regions() {
-        pmm.reserve_region(r.base as u64, r.size as u64);
-    }
-
-    let stats = pmm.stats();
-    (stats.total_ram_bytes, stats.reserved_bytes)
 }
 
 /// Primary Rust entry point invoked from the ARM64 boot stub in EL1.
 ///
 /// Initializes trap vectors, early heap, console, FDT/PMM, GIC, VFS syscall runtime,
-/// self-tests, optional SMP/eMMC bring-up, and finally powers off, resets, or parks in WFI.
+/// self-tests, optional SMP and block-device boot, and finally powers off, resets, or parks in WFI.
 #[no_mangle]
 pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     exceptions::register_sync_handler(traps::on_sync_exception);
@@ -148,14 +117,54 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     exceptions::register_svc_handler(traps::on_svc);
 
     init_early_heap();
-    board::init_console();
+    if boot.dtb_ptr == 0 {
+        park_cpu();
+    }
+    // SAFETY: ARM64 firmware passes a readable FDT in x0, reserved before PMM allocation.
+    let Ok(tree) = (unsafe { Fdt::from_raw(boot.dtb_ptr as *const u8) }) else {
+        park_cpu()
+    };
+    let Some(machine) = Machine::discover(&tree) else {
+        park_cpu()
+    };
+    let Some(mut memory) = memory::BootMemory::discover(&tree, boot.dtb_ptr, &machine) else {
+        park_cpu()
+    };
+    machine.init_console();
+    let phone = platform::on_phone();
     log::set_level(LogLevel::Info);
 
     let midr = MidrInfo::decode(boot.midr);
     kprintln!("================================================================");
     kprintln!("  Rusnux v0.1.0 (ARM64 no_std, zero-Linux Rust kernel)");
-    kprintln!("  Board: {} | Multi-OEM DT-driven architecture", board::BOARD_NAME);
+    kprintln!(
+        "  Board: {} | Multi-OEM DT-driven architecture",
+        if phone {
+            board::BOARD_NAME
+        } else {
+            virt::BOARD_NAME
+        }
+    );
     kprintln!("================================================================");
+    if phone {
+        board::boot::report_early_devices();
+    }
+    if let Machine::Virt {
+        uart,
+        dist,
+        cpu,
+        v3,
+    } = machine
+    {
+        log_info!(
+            "of",
+            "PL011={:#x} GICv{}={:#x}/{:#x}",
+            uart,
+            if v3 { 3 } else { 2 },
+            dist,
+            cpu
+        );
+    }
 
     log_info!(
         "boot",
@@ -174,30 +183,14 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         timer::uptime_us()
     );
 
-    let mut psci_buf = [0u8; 8];
-    let mut psci_len = 0usize;
-    if boot.dtb_ptr != 0 {
-        // SAFETY: The bootloader/firmware passes either 0 or a valid, readable FDT blob
-        // in `boot.dtb_ptr` that remains mapped for early boot initialization.
-        if let Ok(fdt) = unsafe { Fdt::from_raw(boot.dtb_ptr as *const u8) } {
-            rusnux_kernel_core::rng::seed_global_rng_from_fdt(&fdt);
-            if let Some(m) = fdt.psci_method() {
-                let n = m.len().min(psci_buf.len());
-                psci_buf[..n].copy_from_slice(&m.as_bytes()[..n]);
-                psci_len = n;
-            }
-            if let Some(args) = fdt.chosen_bootargs() {
-                log_info!("fdt", "chosen/bootargs: {}", args);
-            }
-        }
-    }
-    let psci_method = if psci_len > 0 {
-        core::str::from_utf8(&psci_buf[..psci_len]).ok()
+    rusnux_kernel_core::rng::seed_global_rng_from_fdt(&tree);
+    let args = tree.chosen_bootargs().unwrap_or("");
+    let option = |key: &str| args.split_ascii_whitespace().any(|s| s == key);
+    let psci = if phone {
+        board::psci_client(tree.psci_method())
     } else {
-        None
+        virt::psci_client(tree.psci_method())
     };
-
-    let psci = board::psci_client(psci_method);
     let (psci_maj, psci_min) = psci.version();
     log_info!(
         "psci",
@@ -207,32 +200,48 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         psci_min
     );
 
-    let img_start = core::ptr::addr_of!(__image_start) as usize;
-    let img_end = core::ptr::addr_of!(__image_end) as usize;
-    let (total_ram, reserved_bytes) = init_pmm(&boot);
+    let initrd = if phone {
+        None
+    } else {
+        match initramfs::locate(&tree, &memory) {
+            Ok(found) => found,
+            Err(e) => {
+                log_warn!("initramfs", "{}", e);
+                psci.system_off();
+            }
+        }
+    };
+    if let Some(r) = initrd {
+        memory.reserved.push(r);
+    }
+    let (total_ram, reserved_bytes) = memory.init_pmm();
+    if phone {
+        paging::enable_early_mmu(&memory);
+    }
     let heap_stats = GLOBAL_HEAP.stats();
     log_info!(
         "mm",
         "image=0x{:x}..0x{:x} ({} KiB) ram={} MiB reserved={} KiB heap={} KiB",
-        img_start,
-        img_end,
-        img_end.saturating_sub(img_start) / 1024,
+        memory.image.base,
+        memory.image.end(),
+        memory.image.size / 1024,
         total_ram / (1024 * 1024),
         reserved_bytes / 1024,
         heap_stats.total_bytes / 1024
     );
 
-    let _gic = board::init_irq();
-    #[cfg(feature = "board-sm6125-ginkgo")]
-    {
-        use rusnux_arch_aarch64::gic::InterruptController;
-        let (pon_apid, vol_up_apid) = board::init_button_poll();
-        log_info!("btn", "pon_apid={:?} vol_up_apid={:?}", pon_apid, vol_up_apid);
-        _gic.set_priority(timer::VIRTUAL_TIMER_PPI, 0x80);
-        _gic.enable_irq(timer::VIRTUAL_TIMER_PPI);
-        traps::arm_hard_reset_watchdog(35);
+    machine.init_irq();
+    if phone {
+        if let Some(secs) = board::boot::init_devices() {
+            // Arm the timer PPI only just before eret, after clearing stale interrupts.
+            watchdog::set_hard_reset_deadline(secs);
+        }
     }
-    log_info!("irq", "GIC initialized (SCTLR_EL1=0x{:x})", sysregs::read_sctlr_el1());
+    log_info!(
+        "irq",
+        "GIC initialized (SCTLR_EL1=0x{:x})",
+        sysregs::read_sctlr_el1()
+    );
 
     // Initialize VFS mounts and global syscall runtime before smoke tests / EL0.
     {
@@ -257,10 +266,15 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
 
     selftests::run_driver_smoke_checks();
 
-    #[cfg(feature = "board-sm6125-ginkgo")]
-    {
+    if phone {
         set_secondary_vbar(sysregs::read_vbar_el1());
-        let smp = bring_up_secondaries(&psci, boot.mpidr, board::cpu_mpidrs(), 20_000, timer::delay_us);
+        let smp = bring_up_secondaries(
+            &psci,
+            boot.mpidr,
+            board::cpu_mpidrs(),
+            20_000,
+            timer::delay_us,
+        );
         log_info!(
             "smp",
             "attempted={} online={}/{} mask=0x{:x} errs={}",
@@ -270,35 +284,60 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
             smp.online_mask,
             smp.errors
         );
-        ginkgo::probe_emmc_readonly(boot.dtb_ptr);
     }
 
-    #[cfg(feature = "board-qemu-virt")]
-    let el0_ok = qemu::run_el0_init_smoke();
-    #[cfg(not(feature = "board-qemu-virt"))]
-    let el0_ok = true;
+    let smoke_result = match machine {
+        Machine::Virt { .. } => {
+            if let Some(r) = initrd {
+                // SAFETY: The firmware range is inside identity RAM, excluded from PMM and
+                // disjoint from the running Image and DTB. The archive is never mutated.
+                let data =
+                    unsafe { core::slice::from_raw_parts(r.base as *const u8, r.size as usize) };
+                let rc = initramfs::RamFs::parse(data)
+                    .ok_or(rusnux_linux_compat::errno::Errno::EINVAL)
+                    .and_then(|fs| userspace::start(fs, option("rusnux.trace=1")));
+                log_info!("init", "shell exit={:?}", rc);
+                Some(rc == Ok(0))
+            } else {
+                Some(init_smoke::run_el0_init_smoke())
+            }
+        }
+        Machine::Ginkgo(_) => {
+            if option("rusnux.android=1") {
+                kernel_init(&memory);
+            } else {
+                // SAFETY: Verified phone, identity-mapped platform registers, boot CPU only.
+                unsafe { board::boot::probe_platform() };
+            }
+            None
+        }
+    };
 
-    if summary.all_passed() && el0_ok {
-        kprintln!("[SELFTEST] ALL PASSED ({}/{})", summary.passed, summary.total);
+    if summary.all_passed() && smoke_result != Some(false) {
+        kprintln!(
+            "[SELFTEST] ALL PASSED ({}/{})",
+            summary.passed,
+            summary.total
+        );
     } else {
         kprintln!(
-            "[SELFTEST] FAILED ({} failed / {} total, el0_ok={})",
+            "[SELFTEST] FAILED ({} failed / {} total, init_smoke={:?})",
             summary.failed,
             summary.total,
-            el0_ok
+            smoke_result
         );
     }
 
-    if board::AUTO_POWEROFF_AFTER_SELFTEST {
+    if !phone {
         log_info!("power", "requesting PSCI SYSTEM_OFF");
         psci.system_off();
     }
 
     if let Some(secs) = board::auto_reset_seconds() {
-        log_info!("power", "auto-reset armed: rebooting back to stock MIUI in {}s", secs);
+        log_info!("power", "auto-reset armed: rebooting in {}s", secs);
         for rem in (1..=secs).rev() {
-            kprintln!("[AUTO-RESET] rebooting in {}s (eMMC untouched)...", rem);
-            wait_ms_polling_usb(1000);
+            kprintln!("[AUTO-RESET] rebooting in {}s (storage read-only)...", rem);
+            board::boot::wait_ms(1000);
         }
         board::flush_persistent_logs();
         log_info!("power", "requesting PSCI SYSTEM_RESET now");
@@ -314,10 +353,5 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     kprintln!("[PANIC] {}", info);
-    board::flush_persistent_logs();
-    if board::AUTO_RESET_AFTER_SECONDS.is_some() {
-        wait_ms_polling_usb(2000);
-        board::emergency_reset();
-    }
-    park_cpu();
+    platform::fatal()
 }
