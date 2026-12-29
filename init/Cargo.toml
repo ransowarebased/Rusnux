@@ -12,15 +12,22 @@ test = false
 bench = false
 
 [features]
-default = ["mach-qemu-virt", "board-sm6125-ginkgo", "qcom-drivers", "android-compat"]
+default = [
+    "mach-qemu-virt",
+    "board-sm6125-ginkgo",
+    "qcom-drivers",
+    "input-drivers",
+    "android-compat",
+]
 mach-qemu-virt = ["dep:rusnux-board-qemu-virt"]
-board-sm6125-ginkgo = ["dep:rusnux-board-sm6125-ginkgo", "dep:rusnux-drv-ipc"]
+board-sm6125-ginkgo = ["dep:rusnux-board-sm6125-ginkgo"]
 qcom-drivers = [
     "dep:rusnux-drv-trustzone",
     "dep:rusnux-drv-gpu",
     "dep:rusnux-drv-modem",
     "dep:rusnux-drv-audio",
 ]
+input-drivers = ["dep:rusnux-drv-input"]
 android-compat = []
 
 [dependencies]
@@ -34,8 +41,7 @@ rusnux-drv-console = { path = "../drivers/tty/serial" }
 rusnux-drv-display = { path = "../drivers/video" }
 rusnux-drv-storage = { path = "../drivers/mmc" }
 rusnux-drv-bus = { path = "../drivers/bus" }
-rusnux-drv-input = { path = "../drivers/input" }
-rusnux-drv-ipc = { path = "../drivers/dma-buf", optional = true }
+rusnux-drv-input = { path = "../drivers/input", optional = true }
 rusnux-drv-trustzone = { path = "../drivers/firmware/qcom", optional = true }
 rusnux-drv-gpu = { path = "../drivers/gpu", optional = true }
 rusnux-drv-audio = { path = "../sound/soc/qcom", optional = true }

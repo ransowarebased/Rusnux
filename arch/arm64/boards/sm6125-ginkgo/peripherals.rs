@@ -8,6 +8,7 @@ use rusnux_drv_display::{FbInfo, PixelFormat, WledProfile};
 use rusnux_drv_input::{
     GpioKeyDesc, GpioKeys, KeyCode, TouchDescriptor, TouchVariant, VibratorBackend, VibratorDesc,
 };
+use rusnux_drv_ipc::{IonHeapDescriptor, IonHeapProfile, IonHeapType};
 
 /// Redmi Note 8 (`ginkgo`) IPS LCD panel width in pixels.
 pub const GINKGO_SPLASH_WIDTH: usize = 1080;
@@ -220,3 +221,79 @@ pub const GINKGO_AUDIO_CODECS: &[AudioCodecDesc] = &[
         i2c_or_mmio_addr: None,
     },
 ];
+
+/// Qualcomm content-protection flag for trusted VM buffers.
+pub const ION_FLAG_CP_TRUSTED_VM: u32 = 1 << 15;
+/// Qualcomm content-protection flag for protected video pixel buffers.
+pub const ION_FLAG_CP_PIXEL: u32 = 1 << 17;
+/// Qualcomm content-protection flag for protected non-pixel buffers (bitstreams, metadata).
+pub const ION_FLAG_CP_NON_PIXEL: u32 = 1 << 18;
+/// Qualcomm content-protection flag for camera buffers.
+pub const ION_FLAG_CP_CAMERA: u32 = 1 << 19;
+/// Qualcomm content-protection flag for secure display buffers.
+pub const ION_FLAG_CP_SEC_DISPLAY: u32 = 1 << 25;
+
+/// Verified vendor ION heap descriptors for SM6125 (`ginkgo`, DTB #8 & `work/stock_boot/Image`).
+pub const SM6125_ION_HEAPS: &[IonHeapDescriptor] = &[
+    IonHeapDescriptor {
+        name: "system_secure",
+        heap_id: 9,
+        heap_type: IonHeapType::System,
+        base_phys: None,
+        size: None,
+        secure: true,
+    },
+    IonHeapDescriptor {
+        name: "secure_display_region",
+        heap_id: 10,
+        heap_type: IonHeapType::Dma,
+        base_phys: None, // Dynamic pool in DTB #8 (HYP_CMA)
+        size: Some(0x08c0_0000),
+        secure: true,
+    },
+    IonHeapDescriptor {
+        name: "secure_carveout",
+        heap_id: 14,
+        heap_type: IonHeapType::Carveout,
+        base_phys: None,
+        size: None,
+        secure: true,
+    },
+    IonHeapDescriptor {
+        name: "qseecom_ta_region",
+        heap_id: 19,
+        heap_type: IonHeapType::Dma,
+        base_phys: None, // Dynamic pool in DTB #8
+        size: Some(0x0100_0000),
+        secure: true,
+    },
+    IonHeapDescriptor {
+        name: "sdsp_region",
+        heap_id: 22,
+        heap_type: IonHeapType::Dma,
+        base_phys: None, // Dynamic pool in DTB #8
+        size: Some(0x0040_0000),
+        secure: false,
+    },
+    IonHeapDescriptor {
+        name: "system",
+        heap_id: 25,
+        heap_type: IonHeapType::System,
+        base_phys: None,
+        size: None,
+        secure: false,
+    },
+    IonHeapDescriptor {
+        name: "qseecom_region",
+        heap_id: 27,
+        heap_type: IonHeapType::Dma,
+        base_phys: Some(0x5e40_0000), // Verified DTB #8: qseecom_region@5e400000
+        size: Some(0x0140_0000),      // Verified DTB #8: size 0x1400000 (no-map)
+        secure: true,
+    },
+];
+
+/// Verified vendor ION heap profile for SM6125 (`trinket`/`ginkgo`) from `work/stock_boot/Image` & DTB #8.
+pub const fn sm6125_ion_profile() -> IonHeapProfile {
+    IonHeapProfile::new("qcom,trinket-ion", SM6125_ION_HEAPS)
+}

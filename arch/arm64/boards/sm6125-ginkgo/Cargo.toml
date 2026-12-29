@@ -14,6 +14,7 @@ rusnux-drv-console = { path = "../../../../drivers/tty/serial" }
 rusnux-drv-display = { path = "../../../../drivers/video" }
 rusnux-drv-audio = { path = "../../../../sound/soc/qcom" }
 rusnux-drv-input = { path = "../../../../drivers/input" }
+rusnux-drv-ipc = { path = "../../../../drivers/dma-buf" }
 rusnux-drv-usb = { path = "../../../../drivers/usb" }
 rusnux-fs = { path = "../../../../fs" }
 

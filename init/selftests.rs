@@ -1,4 +1,6 @@
 use rusnux_arch_aarch64::smp::selftest_smp_layout;
+#[cfg(feature = "board-sm6125-ginkgo")]
+use rusnux_board_sm6125_ginkgo::peripherals::sm6125_ion_profile;
 #[cfg(all(feature = "qcom-drivers", feature = "board-sm6125-ginkgo"))]
 use rusnux_board_sm6125_ginkgo::peripherals::{GINKGO_AUDIO_CODECS, GINKGO_TOUCH_VARIANTS};
 #[cfg(feature = "qcom-drivers")]
@@ -11,9 +13,8 @@ use rusnux_drv_bus::SM6125_CLOCKS;
 use rusnux_drv_display::selftest_backlight;
 #[cfg(feature = "qcom-drivers")]
 use rusnux_drv_gpu::{AdrenoProfile, GmuStateMachine};
+#[cfg(feature = "input-drivers")]
 use rusnux_drv_input::{selftest_gpio_keys, selftest_sensors, selftest_touch, selftest_vibrator};
-#[cfg(feature = "board-sm6125-ginkgo")]
-use rusnux_drv_ipc::IonHeapProfile;
 #[cfg(all(feature = "qcom-drivers", feature = "board-sm6125-ginkgo"))]
 use rusnux_drv_modem::SM6125_SUBSYSTEMS;
 use rusnux_drv_storage::selftest_sdhci;
@@ -71,7 +72,7 @@ pub(super) fn run_driver_smoke_checks() {
     let _ = ashmem.set_name(b"rusnux-smoke");
     let _ = ashmem.set_size(4096);
     #[cfg(feature = "board-sm6125-ginkgo")]
-    let ion_heaps = IonHeapProfile::sm6125().heaps.len();
+    let ion_heaps = sm6125_ion_profile().heaps.len();
     #[cfg(not(feature = "board-sm6125-ginkgo"))]
     let ion_heaps = 0usize;
     log_info!(
@@ -102,12 +103,16 @@ pub(super) fn run_driver_smoke_checks() {
     log_info!("storage", "gpt zero-sector guard ok={}", gpt_ok);
 
     // Run clean-room selftests for core drivers.
+    #[cfg(feature = "input-drivers")]
+    let (gpio_keys_ok, vibrator_ok) = (selftest_gpio_keys(), selftest_vibrator());
+    #[cfg(not(feature = "input-drivers"))]
+    let (gpio_keys_ok, vibrator_ok) = (true, true);
     let ext4_res = selftest_ext4();
     log_info!(
         "drv-test",
         "gpio_keys={} vibrator={} ashmem={} backlight={} rtc={} ext4={}",
-        selftest_gpio_keys(),
-        selftest_vibrator(),
+        gpio_keys_ok,
+        vibrator_ok,
         selftest_ashmem(),
         selftest_backlight(),
         selftest_rtc(),
@@ -122,16 +127,20 @@ pub(super) fn run_driver_smoke_checks() {
     let dlkm_ok = selftest_dlkm_stubs();
     #[cfg(not(feature = "qcom-drivers"))]
     let dlkm_ok = true;
+    #[cfg(feature = "input-drivers")]
+    let (touch_ok, sensors_ok) = (selftest_touch(), selftest_sensors());
+    #[cfg(not(feature = "input-drivers"))]
+    let (touch_ok, sensors_ok) = (true, true);
     log_info!(
         "drv-test-r4",
         "touch={} binder={} power_supply={} seccomp={} verity={} dlkm_stubs={} sensors={} usb={}",
-        selftest_touch(),
+        touch_ok,
         selftest_binder(),
         selftest_power_supply(),
         selftest_seccomp(),
         selftest_verity(),
         dlkm_ok,
-        selftest_sensors(),
+        sensors_ok,
         selftest_usb()
     );
 
