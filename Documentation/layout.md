@@ -16,6 +16,7 @@ as a unified multiplatform image (default) or without vendor/board crates:
 - `qcom-drivers`: Qualcomm vendor drivers (GPU/KGSL, TrustZone, IPA/WLAN, modem, audio)
 - `android-compat`: Optional Android IPC device registration
 - `input-drivers`: Optional generic input drivers (`rusnux-drv-input`; excluded from lean `mach-qemu-virt` builds)
+- `selftests`: Embedded boot-time kernel self-tests and driver smoke checks (forwards to `rusnux-kernel-core/selftests`; exclude for a lean kernel via `cargo check -p rusnux --target aarch64-unknown-none --no-default-features --features mach-qemu-virt`)
 
 ## Finding code
 

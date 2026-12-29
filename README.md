@@ -75,8 +75,16 @@ DTB at runtime. Pass `-Board qemu-virt`, `-Board sm6125-ginkgo`, or `-Board all`
 only if you need legacy board-named alias copies of the same binary.
 
 The `init` crate exposes Cargo features (`mach-qemu-virt`,
-`board-sm6125-ginkgo`, `qcom-drivers`, `android-compat`, `input-drivers`), all
-enabled by default for the unified multiplatform image. The Binder IPC engine
+`board-sm6125-ginkgo`, `qcom-drivers`, `android-compat`, `input-drivers`,
+`selftests`), all enabled by default for the unified multiplatform image. To
+check a lean production kernel without vendor/board crates, input drivers,
+Android IPC hooks, or embedded self-tests:
+
+```powershell
+cargo check -p rusnux --target aarch64-unknown-none --no-default-features --features mach-qemu-virt
+```
+
+The Binder IPC engine
 lives in the modular pure-Rust `no_std` tree under `drivers/android/binder/`.
 Building the kernel requires no phone or Android firmware. Board packaging
 (`-PackBootImg`) requires external device files; see the

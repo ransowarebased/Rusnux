@@ -218,7 +218,7 @@ Implemented in `arch/arm64/boards/sm6125-ginkgo/lib.rs`:
   - `cont_splash_region@5c000000` banner + scrolling `FbConsole` rendered cleanly.
   - **`[SELFTEST] ALL PASSED (9/9)`**.
   - Entered `entering low-power WFI loop` (before auto-reset was added in `a879de8`).
-- **Next build (`a879de8`+)**: mandatory **auto-reset** (`PSCI SYSTEM_RESET` + `PS_HOLD @ 0x0440_B000 = 0` fallback) and reset-on-panic/exception so a broken Power button is never stuck again, plus `drivers/usb` (`snps,dwc3` console/LKDB framing).
+- **Next build (`a879de8`+)**: mandatory **auto-reset** (`PSCI SYSTEM_RESET` + `PS_HOLD @ 0x0440_B000 = 0` fallback) and reset-on-panic/exception so a broken Power button is never stuck again, plus `drivers/usb` (`snps,dwc3` CDC-ACM console; the host `"LKDB"` debug framing spec was subsequently removed from the kernel and archived in `Rusnux OS`).
 
 ## Verified Live USB CDC-ACM (`COM3`) Serial Console Result (2026-12-28)
 
@@ -238,7 +238,7 @@ Implemented in `arch/arm64/boards/sm6125-ginkgo/lib.rs`:
   - `image=0x40080000..0x40230000 (1728 KiB)` (PIE self-relocated cleanly)
   - `[SELFTEST] ALL PASSED (10/10)`
   - `drv-test: gpio_keys=true vibrator=true ashmem=true backlight=true rtc=true ext4=true`
-  - `drv-test-r4: touch=true binder=true power_supply=true seccomp=true verity=true dlkm_stubs=true sensors=true usb=true`
+  - `drv-test-r4: touch=true binder=true power_supply=true seccomp=true verity=true sensors=true usb=true` *(that 2026-12-28 capture also included a placeholder audio module-loader stub check since removed from the kernel; userspace/host reference docs live in `Rusnux OS`)*
 
 ## Verified Phase-1 Live Silicon Result: 8/8 SMP + Real eMMC + MIUI `ext4`/`f2fs` (2026-12-28)
 

@@ -93,7 +93,7 @@
 | `smcinvoke` (`/dev/smcinvoke`) | `crw-rw---- system:drmrpc`; magic `0x98` (verified on SM6125 stock Image) | `Needs RE / HardwareBringup` | `drivers/firmware/qcom/`, `Documentation/ABI/testing/dev-qcom-platform` | RE of stock `smcinvoke` driver |
 | Qualcomm Crypto Engine (`/dev/qce`) | `crw-rw---- system:drmrpc`; FBE / Keymaster / `QTI_CRYPTO_TZ=y`; magic `0x87` (verified on SM6125 stock Image) | `Needs RE / HardwareBringup` | `drivers/firmware/qcom/`, `Documentation/ABI/testing/dev-qcom-platform` | RE of stock `qce` / `qcrypto` |
 | TrustZone log (`c125720.tz-log`) | `CONFIG_MSM_TZ_LOG=y` | `Scaffold` | `drivers/firmware/qcom/` | `parse_dtb.py` + `fastboot boot` buffer dump |
-| SELinux compatibility layer | Stock `Enforcing`, `DEVELOP=y`, `CHECKREQPROT_VALUE=0`; `/sys/fs/selinux` | `Needs RE / HardwareBringup` | `security/selinux/`, `kernel/cred.rs` | Parse Android 11 `precompiled_sepolicy` |
+| SELinux compatibility layer | Stock `Enforcing`, `DEVELOP=y`, `CHECKREQPROT_VALUE=0`; `/sys/fs/selinux` | `Needs RE / HardwareBringup` | `security/selinux/`, `kernel/cred.rs` | Parse binary SELinux `policydb` (`precompiled_sepolicy` packaging lives in userspace; see `Rusnux OS`) |
 | `seccomp` BPF & POSIX capabilities | `CONFIG_SECCOMP_FILTER=y`; `CapEff`/`CapPrm`/`CapBnd` tracked per task | `Scaffold` (ABI + `Creds`) / `Needs RE / HardwareBringup` (BPF filter VM) | `security/seccomp.rs`, `kernel/cred.rs` | Verify Zygote/app sandboxing |
 
 ---
@@ -115,7 +115,7 @@
 |---|---|---|---|---|
 | Touchscreens & GPIO keys | `evdev` ABI (`EV_SYN`/`EV_KEY`/`EV_ABS`); Goodix GT9886/GT9xx, Novatek NT36xxx, FocalTech FT8xxx panels | `Scaffold` | `drivers/input/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | `parse_dtb.py` (identify panel variant) + GENI I2C + `fastboot boot` |
 | Haptics / vibrator | PMIC / awinic haptic controller | `Scaffold` | `drivers/input/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | DT inspection + SPMI/I2C test |
-| Audio DSP / FastRPC (`/dev/adsprpc-smd{,-secure}`) | `pil_adsp_region@55300000`, `cdsp_regions@53500000`, `cdsp_sec_regions@5f800000`, 33 `*_dlkm` modules (`bolero_cdc`, `wcd937x`, `apr`, `q6`, `wglink`, etc.) | `Scaffold` (FastRPC/APR/codec tables) / `Needs RE / HardwareBringup` (full DSP stack) | `sound/soc/qcom/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | IDA 9.5 RE of vendor `*_dlkm.ko` + `fastboot boot` |
+| Audio DSP / FastRPC (`/dev/adsprpc-smd{,-secure}`) | `pil_adsp_region@55300000`, `cdsp_regions@53500000`, `cdsp_sec_regions@5f800000`, 33 `*_dlkm` modules (`bolero_cdc`, `wcd937x`, `apr`, `q6`, `wglink`, etc.); fake DLKM state-machine stubs removed from kernel | `Scaffold` (FastRPC/APR/codec tables) / `Needs RE / HardwareBringup` (full DSP stack) | `sound/soc/qcom/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | IDA 9.5 RE of vendor `*_dlkm.ko` + `fastboot boot` |
 | Video (Venus) | `pil_video_region@52e00000`, V4L2/OMX/Codec2 HAL | `Needs RE / HardwareBringup` | `drivers/remoteproc/qcom/` (PIL descriptor only) | `parse_dtb.py` + IDA 9.5 |
 | Camera (`cam_smmu`) | `soc:qcom,cam_smmu`, `msm_cam_smmu`, CCI/CSIPHY/IFE | `Needs RE / HardwareBringup` | *(not yet created)* | `parse_dtb.py` + IDA 9.5 |
 | Sensors (SLPI / SSC / ADSP) | `sdsp_region` / FastRPC sensor hub | `Needs RE / HardwareBringup` | `sound/soc/qcom/` (FastRPC scaffold) | `parse_dtb.py` + vendor sensor HAL trace |
@@ -129,9 +129,9 @@
 |---|---|---|---|---|
 | Core sockets & `AF_NETLINK` | Required by `netd`, `ueventd`, `wpa_supplicant`, `init` | `Scaffold` | `net/socket.rs`, `net/netlink/` | Host/QEMU netlink message codec test |
 | IPA / GSI offload | `ips_fw_region@57500000`, `ipa_gsi_region@57510000`, `soc:ipa_smmu_{ap,uc,wlan}` | `Scaffold` | `drivers/net/ipa/qcom/` | `parse_dtb.py` + IDA 9.5 |
-| WLAN (`qca_cld3` / `wlan.ko`) | Out-of-tree `wlan` (`7335936` bytes), `wlan_msa_region@53300000`, `cfg80211`/`nl80211` | `Scaffold` / `Needs RE / HardwareBringup` | `drivers/net/wireless/qcom/` | IDA 9.5 RE of stock `wlan.ko` |
+| WLAN (`qca_cld3` / `wlan.ko`) | Out-of-tree `wlan` (`7335936` bytes), `wlan_msa_region@53300000`; generic `nl80211` belongs in `net/wireless/` and `wpa_supplicant`/Wi-Fi HAL live in userspace (vendor-crate `Nl80211Cmd` removed; see `Rusnux OS`) | `Scaffold` / `Needs RE / HardwareBringup` | `drivers/net/wireless/qcom/` | IDA 9.5 RE of stock `wlan.ko` |
 | Bluetooth | Dedicated `bluetooth` partition, UART/slimbus HCI | `Needs RE / HardwareBringup` | *(not yet created)* | `parse_dtb.py` + vendor BT HAL |
-| Modem / PIL / QMI / GLINK / RIL | `modem_region@4b000000`, baseband `NICOBAR_GEN_PACK`, `subsys-pil-tz`, `/dev/diag` (`vendor_qti_diag`) | `Scaffold` | `drivers/remoteproc/qcom/` | IDA 9.5 (`subsys-pil-tz`, `diag`) + SCM PIL auth |
+| Modem / PIL / QMI / GLINK | `modem_region@4b000000`, baseband `NICOBAR_GEN_PACK`, `subsys-pil-tz`, `/dev/diag` (`vendor_qti_diag`); `RilBridge`/`RilError` removed (RIL/`rild` belongs in userspace; see `Rusnux OS`) | `Scaffold` | `drivers/remoteproc/qcom/` | IDA 9.5 (`subsys-pil-tz`, `diag`) + SCM PIL auth |
 
 ---
 
