@@ -1,6 +1,6 @@
 //! Common Binder domain definitions, constants, and wire serialization helpers.
 
-use super::abi::BinderTransactionData;
+use super::abi::{BinderFdObject, BinderTransactionData, FlatBinderObject};
 use super::error::BinderError;
 
 /// Hardware page size used by the Binder `mmap` page tracker (4 KiB).
@@ -176,4 +176,23 @@ pub(super) fn write_txn_data_le(val: &BinderTransactionData, dst: &mut [u8]) {
     dst[40..48].copy_from_slice(&val.offsets_size.to_le_bytes());
     dst[48..56].copy_from_slice(&val.data_buffer.to_le_bytes());
     dst[56..64].copy_from_slice(&val.data_offsets.to_le_bytes());
+}
+
+/// Encodes a [`FlatBinderObject`] struct into a 24-byte little-endian slice.
+pub(super) fn write_flat_obj_le(val: &FlatBinderObject, dst: &mut [u8]) {
+    debug_assert!(dst.len() == core::mem::size_of::<FlatBinderObject>());
+    dst[0..4].copy_from_slice(&val.hdr.obj_type.to_le_bytes());
+    dst[4..8].copy_from_slice(&val.flags.to_le_bytes());
+    dst[8..16].copy_from_slice(&val.binder_or_handle.to_le_bytes());
+    dst[16..24].copy_from_slice(&val.cookie.to_le_bytes());
+}
+
+/// Encodes a [`BinderFdObject`] struct into a 24-byte little-endian slice.
+pub(super) fn write_fd_obj_le(val: &BinderFdObject, dst: &mut [u8]) {
+    debug_assert!(dst.len() == core::mem::size_of::<BinderFdObject>());
+    dst[0..4].copy_from_slice(&val.hdr.obj_type.to_le_bytes());
+    dst[4..8].copy_from_slice(&val.pad_flags.to_le_bytes());
+    dst[8..12].copy_from_slice(&val.fd.to_le_bytes());
+    dst[12..16].copy_from_slice(&val.pad_binder.to_le_bytes());
+    dst[16..24].copy_from_slice(&val.cookie.to_le_bytes());
 }

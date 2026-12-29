@@ -107,6 +107,8 @@ pub struct BinderThread {
     pub txn_stack: BinderTransactionStack,
     /// `true` while the thread is idle and waiting for incoming work.
     pub waiting: bool,
+    /// Scheduler task identifier blocked waiting on this thread's inbox, if any.
+    pub waiter_tid: Option<u64>,
     inbox: RingBuf<BinderReturnEvent, MAX_THREAD_INBOX>,
 }
 
@@ -118,6 +120,7 @@ impl BinderThread {
             looper_state: LooperState::None,
             txn_stack: BinderTransactionStack::new(),
             waiting: false,
+            waiter_tid: None,
             inbox: RingBuf::new(),
         }
     }

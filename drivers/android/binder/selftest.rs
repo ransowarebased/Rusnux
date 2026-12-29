@@ -13,9 +13,11 @@ use super::allocation::Allocation;
 use super::binderfs::BinderfsTable;
 use super::context::BinderContext;
 use super::debug::format_context_summary;
-use super::defs::{read_unaligned_le, write_txn_data_le, BinderDomain, BinderReturnEvent, PAGE_SIZE};
+use super::defs::{
+    read_unaligned_le, write_flat_obj_le, write_txn_data_le, BinderDomain, BinderReturnEvent,
+    PAGE_SIZE,
+};
 use super::error::BinderError;
-use super::page_range::PageRangeTracker;
 use super::range_alloc::RangeAlloc;
 use super::thread::{BinderThread, LooperState, TxnStackEntry};
 
@@ -89,7 +91,7 @@ pub fn selftest_binder() -> bool {
     if !test_range_alloc_and_allocation() {
         return false;
     }
-    if !test_page_range_tracker() {
+    if !test_page_range_tracker(ctx) {
         return false;
     }
     if !test_thread_state() {
@@ -102,6 +104,9 @@ pub fn selftest_binder() -> bool {
         return false;
     }
     if !test_freeze_and_sg(ctx) {
+        return false;
+    }
+    if !test_arena_pmm_copy_and_lifecycle(ctx) {
         return false;
     }
     if !test_binderfs_table() {
@@ -338,9 +343,16 @@ fn test_range_alloc_and_allocation() -> bool {
     oob.slice(&backing) == Err(BinderError::BufferOutOfBounds)
 }
 
-fn test_page_range_tracker() -> bool {
-    let mut pt = PageRangeTracker::new();
-    pt.configure(4 * PAGE_SIZE);
+fn test_page_range_tracker(ctx: &mut BinderContext) -> bool {
+    ctx.reset(BinderDomain::Binder);
+    const PID: i32 = 90;
+    if ctx.set_mmap_arena(PID, 0x6000_0000, 4 * PAGE_SIZE).is_err() {
+        return false;
+    }
+    let Some(proc_state) = ctx.proc_state_mut(PID) else {
+        return false;
+    };
+    let pt = &mut proc_state.page_range;
     if pt.total_pages() != 4 || pt.mapped_count() != 0 || pt.unmapped_count() != 4 {
         return false;
     }
@@ -688,6 +700,291 @@ fn test_freeze_and_sg(ctx: &mut BinderContext) -> bool {
     }
     ctx.proc_state(PID_SVC)
         .is_some_and(|p| p.active_allocation_count() == 1)
+}
+
+struct MockFramePool {
+    frames: [[u8; PAGE_SIZE]; 2],
+}
+
+static mut MOCK_POOL: MockFramePool = MockFramePool {
+    frames: [[0u8; PAGE_SIZE]; 2],
+};
+
+fn test_arena_pmm_copy_and_lifecycle(ctx: &mut BinderContext) -> bool {
+    const PID_OWNER: i32 = 80;
+    const PID_SUB: i32 = 81;
+    const PA0: u64 = 0x1000_0000;
+    const PA1: u64 = 0x2000_0000;
+    const SENDER_DATA_VA: u64 = 0x4000_0000;
+    const SENDER_OFFS_VA: u64 = 0x4001_0000;
+
+    // 1. Aligned layout never puts `data_offsets` inside alignment padding.
+    let Ok((off_pos, total_sz)) = Allocation::aligned_layout(13, 8, 0) else {
+        return false;
+    };
+    if off_pos != 16 || total_sz != 24 {
+        return false;
+    }
+    let Ok((off_pos2, total_sz2)) = Allocation::aligned_layout(1, 8, 3) else {
+        return false;
+    };
+    if off_pos2 != 8 || total_sz2 != 24 {
+        return false;
+    }
+
+    // 2. Per-PID open_count, waiter_tid, and remove_thread.
+    if ctx.inc_open(PID_OWNER) != Ok(1)
+        || ctx.inc_open(PID_OWNER) != Ok(2)
+        || ctx.dec_open(PID_OWNER) != 1
+        || ctx.inc_open(PID_SUB) != Ok(1)
+    {
+        return false;
+    }
+    if ctx.set_mmap_arena(PID_OWNER, 0x9000_0000, 2 * PAGE_SIZE).is_err()
+        || ctx.set_mmap_arena(PID_SUB, 0xA000_0000, 2 * PAGE_SIZE).is_err()
+    {
+        return false;
+    }
+    if let Some(p) = ctx.proc_state_mut(PID_SUB) {
+        if p.ensure_thread(501).is_err() {
+            return false;
+        }
+        p.page_range.attach_page(0, PA0);
+        p.page_range.attach_page(1, PA1);
+        if p.page_range.page_phys(0) != Some(PA0) || p.page_range.page_phys(1) != Some(PA1) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if !ctx.remove_thread(PID_SUB, 501) || ctx.remove_thread(PID_SUB, 501) {
+        return false;
+    }
+
+    // Reset mock backing frames.
+    // SAFETY: `selftest_binder` holds `TEST_BINDER_PAIR.lock` exclusively for this entire test.
+    unsafe {
+        let pool = &mut *core::ptr::addr_of_mut!(MOCK_POOL);
+        pool.frames[0].fill(0);
+        pool.frames[1].fill(0);
+    }
+
+    let pa_to_idx = |pa: u64| -> usize { usize::from(pa != PA0) };
+    let write_mock_pa = |pa: u64, off: usize, src: &[u8]| {
+        let idx = pa_to_idx(pa);
+        // SAFETY: Serialized by `TEST_BINDER_PAIR.lock`; non-overlapping callback execution.
+        unsafe {
+            let pool = &mut *core::ptr::addr_of_mut!(MOCK_POOL);
+            pool.frames[idx][off..off + src.len()].copy_from_slice(src);
+        }
+    };
+    let read_mock_pa = |pa: u64, off: usize, dst: &mut [u8]| {
+        let idx = pa_to_idx(pa);
+        // SAFETY: Serialized by `TEST_BINDER_PAIR.lock`; non-overlapping callback execution.
+        unsafe {
+            let pool = &*core::ptr::addr_of!(MOCK_POOL);
+            dst.copy_from_slice(&pool.frames[idx][off..off + dst.len()]);
+        }
+    };
+
+    // 3. Scattered 4 KiB PMM page write_bytes / read_bytes crossing page boundary.
+    let pattern: [u8; 32] = [0x5A; 32];
+    if let Some(p) = ctx.proc_state(PID_SUB) {
+        if p.page_range
+            .write_bytes(PAGE_SIZE - 16, &pattern, write_mock_pa)
+            .is_err()
+        {
+            return false;
+        }
+        let mut readback = [0u8; 32];
+        if p.page_range
+            .read_bytes(PAGE_SIZE - 16, &mut readback, read_mock_pa)
+            .is_err()
+        {
+            return false;
+        }
+        if readback != pattern {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    // 4. `copy_txn_payload_to_arena` with unaligned data_size (29 bytes = 24-byte FlatBinderObject + 5 pad)
+    //    verifying 8-byte aligned `data_offsets`, in-place translation, and untouched sender buffer.
+    let orig_obj = FlatBinderObject {
+        hdr: BinderObjectHeader {
+            obj_type: BINDER_TYPE_BINDER,
+        },
+        flags: FLAT_BINDER_FLAG_ACCEPTS_FDS,
+        binder_or_handle: 0x1122_3344_5566_7788,
+        cookie: 0xABCD_EF01,
+    };
+    let mut sender_data = [0u8; 29];
+    write_flat_obj_le(&orig_obj, &mut sender_data[0..24]);
+    sender_data[24..29].copy_from_slice(b"HELLO");
+    let sender_data_snapshot = sender_data;
+    let sender_offsets: [u8; 8] = 0u64.to_le_bytes();
+
+    let mut txn_data = BinderTransactionData {
+        data_size: sender_data.len() as u64,
+        offsets_size: sender_offsets.len() as u64,
+        data_buffer: SENDER_DATA_VA,
+        data_offsets: SENDER_OFFS_VA,
+        flags: TF_CLEAR_BUF,
+        ..BinderTransactionData::default()
+    };
+
+    let Ok(alloc) = ctx.copy_txn_payload_to_arena(
+        PID_OWNER,
+        PID_SUB,
+        &mut txn_data,
+        0,
+        |addr, dst| {
+            if addr >= SENDER_DATA_VA
+                && addr + dst.len() as u64 <= SENDER_DATA_VA + sender_data.len() as u64
+            {
+                let start = (addr - SENDER_DATA_VA) as usize;
+                dst.copy_from_slice(&sender_data[start..start + dst.len()]);
+                Ok(())
+            } else if addr >= SENDER_OFFS_VA
+                && addr + dst.len() as u64 <= SENDER_OFFS_VA + sender_offsets.len() as u64
+            {
+                let start = (addr - SENDER_OFFS_VA) as usize;
+                dst.copy_from_slice(&sender_offsets[start..start + dst.len()]);
+                Ok(())
+            } else {
+                Err(BinderError::BufferOutOfBounds)
+            }
+        },
+        write_mock_pa,
+        read_mock_pa,
+        |_from, fd| Ok(fd + 10),
+    ) else {
+        return false;
+    };
+
+    // Sender buffer MUST remain untouched.
+    if sender_data != sender_data_snapshot {
+        return false;
+    }
+    // `offsets_offset` must be aligned up to 32 (8-byte aligned from data_size = 29).
+    if alloc.data_size != 29
+        || alloc.offsets_offset != 32
+        || alloc.size != 40
+        || txn_data.data_buffer != alloc.user_ptr
+        || txn_data.data_offsets != alloc.user_ptr + 32
+        || (txn_data.data_offsets % 8) != 0
+    {
+        return false;
+    }
+    // Receiver's PMM copy MUST contain a translated BINDER_TYPE_HANDLE.
+    // SAFETY: Serialized by `TEST_BINDER_PAIR.lock`.
+    let (rx_obj, tail_ok) = unsafe {
+        let pool = &*core::ptr::addr_of!(MOCK_POOL);
+        (
+            read_unaligned_le::<FlatBinderObject>(&pool.frames[0][alloc.offset..alloc.offset + 24]),
+            &pool.frames[0][alloc.offset + 24..alloc.offset + 29] == b"HELLO",
+        )
+    };
+    if rx_obj.hdr.obj_type != BINDER_TYPE_HANDLE || rx_obj.binder_or_handle == 0 || !tail_ok {
+        return false;
+    }
+
+    // 5. `BC_FREE_BUFFER` with `clear_on_free` zeroes PMM bytes and marks page shrinkable;
+    //    `reclaim_shrinkable_with` frees the real PA!
+    let mut freed_pas = [0u64; 4];
+    let mut freed_len = 0usize;
+    let Ok(freed_alloc) = ctx.free_proc_buffer_with_zero(PID_SUB, alloc.user_ptr, |pa, off, len| {
+        let idx = pa_to_idx(pa);
+        // SAFETY: Serialized by `TEST_BINDER_PAIR.lock`.
+        unsafe {
+            let pool = &mut *core::ptr::addr_of_mut!(MOCK_POOL);
+            pool.frames[idx][off..off + len].fill(0);
+        }
+    }) else {
+        return false;
+    };
+    // SAFETY: Serialized by `TEST_BINDER_PAIR.lock`.
+    let zeroed_ok = unsafe {
+        let pool = &*core::ptr::addr_of!(MOCK_POOL);
+        pool.frames[0][alloc.offset..alloc.offset + alloc.size]
+            .iter()
+            .all(|&b| b == 0)
+    };
+    if !freed_alloc.clear_on_free || !zeroed_ok {
+        return false;
+    }
+    if let Some(p) = ctx.proc_state_mut(PID_SUB) {
+        let reclaimed = p.page_range.reclaim_shrinkable_with(4, |pa| {
+            if freed_len < freed_pas.len() {
+                freed_pas[freed_len] = pa;
+                freed_len += 1;
+            }
+            true
+        });
+        if reclaimed != 1 || freed_len != 1 || freed_pas[0] != PA0 {
+            return false;
+        }
+        if p.page_range.page_phys(0).is_some() || p.page_range.page_phys(1) != Some(PA1) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    // 6. `unregister_process_free_pages` frees owner's real PAs, delivers BR_DEAD_BINDER,
+    //    and collects deduplicated subscriber `waiter_tid`s.
+    const OWNER_PA0: u64 = 0x3000_0000;
+    const OWNER_PA1: u64 = 0x4000_0000;
+    if let Some(p) = ctx.proc_state_mut(PID_OWNER) {
+        p.page_range.attach_page(0, OWNER_PA0);
+        p.page_range.attach_page(1, OWNER_PA1);
+    }
+    let Ok(owner_node) = ctx.create_node(PID_OWNER, 0x7777, 0x8888, 0) else {
+        return false;
+    };
+    let Ok(h_owner) = ctx.create_ref(PID_SUB, owner_node) else {
+        return false;
+    };
+    if ctx
+        .request_death_notification(PID_SUB, h_owner, 0xBEEF_DEAD)
+        .is_err()
+    {
+        return false;
+    }
+    ctx.set_waiter(PID_SUB, Some(777));
+    let mut owner_freed = [0u64; 4];
+    let mut owner_freed_len = 0usize;
+    let mut wakes = [0u64; 4];
+    let (pages_freed, wake_count) = ctx.unregister_process_free_pages(
+        PID_OWNER,
+        |pa| {
+            if owner_freed_len < owner_freed.len() {
+                owner_freed[owner_freed_len] = pa;
+                owner_freed_len += 1;
+            }
+        },
+        &mut wakes,
+    );
+    if pages_freed != 2
+        || owner_freed[..2] != [OWNER_PA0, OWNER_PA1]
+        || wake_count != 1
+        || wakes[0] != 777
+        || ctx.take_waiter(PID_SUB).is_some()
+        || !ctx.has_pending_work(PID_SUB)
+    {
+        return false;
+    }
+    let mut saw_dead = false;
+    if let Some(p) = ctx.proc_state_mut(PID_SUB) {
+        while let Some(ev) = p.pop_event() {
+            if ev == BinderReturnEvent::DeadBinder(0xBEEF_DEAD) {
+                saw_dead = true;
+            }
+        }
+    }
+    saw_dead
 }
 
 fn test_binderfs_table() -> bool {

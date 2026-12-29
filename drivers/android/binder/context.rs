@@ -113,13 +113,124 @@ impl BinderContext {
         Ok(())
     }
 
+    /// Increments the open descriptor count for `pid` (registering `pid` if needed)
+    /// and returns the new open count.
+    pub fn inc_open(&mut self, pid: i32) -> Result<usize, BinderError> {
+        let idx = self.ensure_proc(pid)?;
+        let count = self.procs[idx]
+            .as_mut()
+            .ok_or(BinderError::ProcessNotFound)?
+            .inc_open();
+        Ok(count)
+    }
+
+    /// Decrements the open descriptor count for `pid` and returns the remaining count
+    /// (`0` if `pid` is not registered or already at `0`).
+    pub fn dec_open(&mut self, pid: i32) -> usize {
+        self.proc_state_mut(pid)
+            .map(BinderProcState::dec_open)
+            .unwrap_or(0)
+    }
+
+    /// Records (or clears) the scheduler task ID currently blocked waiting for work in `pid`.
+    pub fn set_waiter(&mut self, pid: i32, tid: Option<u64>) {
+        if let Some(p) = self.proc_state_mut(pid) {
+            p.set_waiter(tid);
+        }
+    }
+
+    /// Takes and clears the scheduler task ID blocked waiting for work in `pid`, if any.
+    pub fn take_waiter(&mut self, pid: i32) -> Option<u64> {
+        self.proc_state_mut(pid).and_then(BinderProcState::take_waiter)
+    }
+
+    /// Returns `true` if `pid` is registered and has queued `BR_*` return events.
+    pub fn has_pending_work(&self, pid: i32) -> bool {
+        self.proc_state(pid)
+            .is_some_and(BinderProcState::has_pending_work)
+    }
+
+    /// Removes per-thread state for `(pid, tid)` (used by `BINDER_THREAD_EXIT`).
+    ///
+    /// Also clears `waiter_tid` on the process if it matched `tid`.
+    pub fn remove_thread(&mut self, pid: i32, tid: u64) -> bool {
+        let Some(p) = self.proc_state_mut(pid) else {
+            return false;
+        };
+        let mut removed = false;
+        if p.waiter_tid == Some(tid) {
+            p.waiter_tid = None;
+            removed = true;
+        }
+        if let Ok(tid_i32) = i32::try_from(tid) {
+            if p.remove_thread(tid_i32) {
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    /// Collects and clears any blocked `waiter_tid`s for `pid` into `wakes` (deduplicated).
+    ///
+    /// Returns the number of waiter TIDs appended. Callers should wake these TIDs after
+    /// releasing any global Binder lock.
+    pub fn wake_tids_for_event(&mut self, pid: i32, wakes: &mut [u64]) -> usize {
+        let mut len = 0usize;
+        if let Some(p) = self.proc_state_mut(pid) {
+            if let Some(tid) = p.take_waiter() {
+                push_unique_tid(wakes, &mut len, tid);
+            }
+            for t in p.threads.iter_mut().flatten() {
+                if let Some(tid) = t.waiter_tid.take() {
+                    push_unique_tid(wakes, &mut len, tid);
+                }
+            }
+        }
+        len
+    }
+
     /// Configures the `mmap` transaction arena for `pid`.
+    ///
+    /// Callers replacing an arena that already holds physical frames should drain them first via
+    /// `page_range.take_all_pages(...)` or `page_range.drain_all_pages(...)`.
     pub fn set_mmap_arena(&mut self, pid: i32, base: u64, size: usize) -> Result<(), BinderError> {
         let idx = self.ensure_proc(pid)?;
         if let Some(proc_state) = self.procs[idx].as_mut() {
             proc_state.set_mmap_arena(base, size);
         }
         Ok(())
+    }
+
+    /// Allocates a transaction buffer inside `pid`'s `mmap` arena using an explicit
+    /// 8-byte-aligned `offsets_offset` computed from `data_size`, and updates stats.
+    pub fn alloc_proc_buffer_layout(
+        &mut self,
+        pid: i32,
+        data_size: usize,
+        offsets_size: usize,
+        buffers_size: usize,
+        sender_pid: i32,
+        clear_on_free: bool,
+    ) -> Result<Allocation, BinderError> {
+        let idx = self.proc_index(pid).ok_or(BinderError::ProcessNotFound)?;
+        let res = self.procs[idx]
+            .as_mut()
+            .ok_or(BinderError::ProcessNotFound)?
+            .alloc_buffer_layout(data_size, offsets_size, buffers_size, sender_pid, clear_on_free);
+        match res {
+            Ok(alloc) => {
+                let used = self.procs[idx]
+                    .as_ref()
+                    .map(|p| p.range_alloc.used_bytes())
+                    .unwrap_or(0);
+                self.stats.record_alloc(used);
+                Ok(alloc)
+            }
+            Err(err) => {
+                self.stats.oom_errors = self.stats.oom_errors.saturating_add(1);
+                Err(err)
+            }
+        }
     }
 
     /// Allocates a transaction buffer inside `pid`'s `mmap` arena and updates stats.
@@ -164,6 +275,24 @@ impl BinderContext {
             .as_mut()
             .ok_or(BinderError::ProcessNotFound)?
             .free_buffer(user_ptr_or_offset)?;
+        self.stats.frees = self.stats.frees.saturating_add(1);
+        Ok(alloc)
+    }
+
+    /// Frees a buffer allocation inside `pid`'s `mmap` arena, zeroing its backing PMM pages
+    /// via `zero_pa_slice(pa, page_off, len)` first when `alloc.clear_on_free` is set,
+    /// marks the pages shrinkable, and updates stats.
+    pub fn free_proc_buffer_with_zero<Z: FnMut(u64, usize, usize)>(
+        &mut self,
+        pid: i32,
+        user_ptr_or_offset: u64,
+        zero_pa_slice: Z,
+    ) -> Result<Allocation, BinderError> {
+        let idx = self.proc_index(pid).ok_or(BinderError::ProcessNotFound)?;
+        let alloc = self.procs[idx]
+            .as_mut()
+            .ok_or(BinderError::ProcessNotFound)?
+            .free_buffer_with_zero(user_ptr_or_offset, zero_pa_slice)?;
         self.stats.frees = self.stats.frees.saturating_add(1);
         Ok(alloc)
     }
@@ -232,7 +361,9 @@ impl BinderContext {
         handle: u32,
         cookie: u64,
     ) -> Result<(), BinderError> {
-        let target_node_id = {
+        let target_node_id = if handle == 0 {
+            self.context_mgr_node.ok_or(BinderError::NoContextMgr)?
+        } else {
             let r = self
                 .refs
                 .find_mut(subscriber_pid, handle)
@@ -260,7 +391,9 @@ impl BinderContext {
         handle: u32,
         cookie: u64,
     ) -> Result<(), BinderError> {
-        let target_node_id = {
+        let target_node_id = if handle == 0 {
+            self.context_mgr_node.ok_or(BinderError::NoContextMgr)?
+        } else {
             let r = self
                 .refs
                 .find_mut(subscriber_pid, handle)
@@ -284,10 +417,66 @@ impl BinderContext {
         Ok(())
     }
 
+    /// Cancels a death notification subscription, queues `BR_CLEAR_DEATH_NOTIFICATION_DONE`,
+    /// and returns the subscriber's cleared `waiter_tid` if one was blocked waiting.
+    pub fn clear_death_notification_with_wake(
+        &mut self,
+        subscriber_pid: i32,
+        handle: u32,
+        cookie: u64,
+    ) -> Result<Option<u64>, BinderError> {
+        self.clear_death_notification(subscriber_pid, handle, cookie)?;
+        Ok(self.take_waiter(subscriber_pid))
+    }
+
     /// Unregisters a process, removing its owned nodes, refs, and context manager slot if held,
     /// and firing `BR_DEAD_BINDER` to all subscribed living processes.
     pub fn unregister_process(&mut self, pid: i32) -> Result<(), BinderError> {
+        let mut no_wakes = [0u64; 0];
+        let _ = self.unregister_process_inner::<fn(u64)>(pid, None, &mut no_wakes)?;
+        Ok(())
+    }
+
+    /// Unregisters `pid` (idempotent if already unregistered), delivers `BR_DEAD_BINDER` to all
+    /// subscribed living processes, and collects deduplicated subscriber `waiter_tid`s into
+    /// `wakes` so callers can wake them outside the global Binder lock.
+    ///
+    /// Returns the number of waiter TIDs written into `wakes`.
+    pub fn unregister_process_and_collect_wakes(&mut self, pid: i32, wakes: &mut [u64]) -> usize {
+        self.unregister_process_inner::<fn(u64)>(pid, None, wakes)
+            .map(|(_, woken)| woken)
+            .unwrap_or(0)
+    }
+
+    /// Unregisters `pid` (idempotent if already unregistered), frees all attached PMM backing
+    /// frames via `free_frame(pa)`, delivers `BR_DEAD_BINDER` to all subscribed living processes,
+    /// and collects deduplicated subscriber `waiter_tid`s into `wakes`.
+    ///
+    /// Returns `(pages_freed, wake_count)`.
+    pub fn unregister_process_free_pages<F: FnMut(u64)>(
+        &mut self,
+        pid: i32,
+        free_frame: F,
+        wakes: &mut [u64],
+    ) -> (usize, usize) {
+        self.unregister_process_inner(pid, Some(free_frame), wakes)
+            .unwrap_or((0, 0))
+    }
+
+    fn unregister_process_inner<F: FnMut(u64)>(
+        &mut self,
+        pid: i32,
+        mut free_frame: Option<F>,
+        wakes: &mut [u64],
+    ) -> Result<(usize, usize), BinderError> {
         let idx = self.proc_index(pid).ok_or(BinderError::ProcessNotFound)?;
+        let mut pages_freed = 0usize;
+        if let Some(p) = self.procs[idx].as_mut() {
+            if let Some(f) = free_frame.take() {
+                pages_freed = p.page_range.drain_all_pages(f);
+            }
+            p.waiter_tid = None;
+        }
         self.procs[idx] = None;
 
         // Clear context manager if owned by this process.
@@ -301,6 +490,8 @@ impl BinderContext {
                 self.context_mgr_node = None;
             }
         }
+
+        let mut wakes_len = 0usize;
 
         // Notify all death subscribers and remove owned nodes.
         for nslot in &mut self.nodes {
@@ -323,6 +514,7 @@ impl BinderContext {
                                 listener.record_pending_death(sub.cookie);
                                 self.stats.deaths_delivered =
                                     self.stats.deaths_delivered.saturating_add(1);
+                                collect_listener_waiters(listener, wakes, &mut wakes_len);
                             }
                         }
                     }
@@ -346,6 +538,11 @@ impl BinderContext {
                                             listener.record_pending_death(cookie);
                                             self.stats.deaths_delivered =
                                                 self.stats.deaths_delivered.saturating_add(1);
+                                            collect_listener_waiters(
+                                                listener,
+                                                wakes,
+                                                &mut wakes_len,
+                                            );
                                         }
                                     }
                                 }
@@ -379,7 +576,7 @@ impl BinderContext {
             ref_idx += 1;
         }
 
-        Ok(())
+        Ok((pages_freed, wakes_len))
     }
 
     /// Returns `true` if `pid` is registered in this Binder domain.
@@ -688,5 +885,26 @@ impl BinderContext {
             reserved2: 0,
             reserved3: 0,
         })
+    }
+}
+
+fn push_unique_tid(wakes: &mut [u64], len: &mut usize, tid: u64) {
+    if wakes[..*len].contains(&tid) {
+        return;
+    }
+    if *len < wakes.len() {
+        wakes[*len] = tid;
+        *len += 1;
+    }
+}
+
+fn collect_listener_waiters(listener: &mut BinderProcState, wakes: &mut [u64], len: &mut usize) {
+    if let Some(tid) = listener.take_waiter() {
+        push_unique_tid(wakes, len, tid);
+    }
+    for t in listener.threads.iter_mut().flatten() {
+        if let Some(tid) = t.waiter_tid.take() {
+            push_unique_tid(wakes, len, tid);
+        }
     }
 }

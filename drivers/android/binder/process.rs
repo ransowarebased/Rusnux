@@ -20,6 +20,10 @@ pub struct BinderProcState {
     pub pid: i32,
     /// Effective UID stamped onto outgoing transactions from this process.
     pub euid: u32,
+    /// Number of open Binder file descriptors currently held by this process.
+    pub open_count: usize,
+    /// Scheduler task identifier currently blocked waiting on this process's inbox, if any.
+    pub waiter_tid: Option<u64>,
     /// Per-process maximum looper thread limit.
     pub max_threads: u32,
     /// Count of threads currently entered or registered as loopers.
@@ -59,6 +63,8 @@ impl BinderProcState {
         Self {
             pid,
             euid,
+            open_count: 0,
+            waiter_tid: None,
             max_threads: 15,
             looper_threads: 0,
             next_handle: 1, // Handle 0 is reserved for `context_mgr_node`.
@@ -76,6 +82,33 @@ impl BinderProcState {
             reply_waiters_len: 0,
             inbox: RingBuf::new(),
         }
+    }
+
+    /// Increments the per-process open descriptor count and returns the new count.
+    pub fn inc_open(&mut self) -> usize {
+        self.open_count = self.open_count.saturating_add(1);
+        self.open_count
+    }
+
+    /// Decrements the per-process open descriptor count (saturating at `0`) and returns the new count.
+    pub fn dec_open(&mut self) -> usize {
+        self.open_count = self.open_count.saturating_sub(1);
+        self.open_count
+    }
+
+    /// Records (or clears) the scheduler task ID waiting on this process's inbox.
+    pub fn set_waiter(&mut self, tid: Option<u64>) {
+        self.waiter_tid = tid;
+    }
+
+    /// Takes and clears the scheduler task ID waiting on this process's inbox, if any.
+    pub fn take_waiter(&mut self) -> Option<u64> {
+        self.waiter_tid.take()
+    }
+
+    /// Returns `true` if the process or any tracked thread has queued `BR_*` return events.
+    pub fn has_pending_work(&self) -> bool {
+        !self.inbox.is_empty() || self.threads.iter().flatten().any(|t| t.inbox_len() > 0)
     }
 
     /// Returns the number of queued `BR_*` return events pending for this process.
@@ -120,11 +153,56 @@ impl BinderProcState {
     }
 
     /// Configures the `mmap` arena backing this process's incoming transaction buffers.
+    ///
+    /// Callers replacing an arena that already holds physical frames should drain them first via
+    /// `self.page_range.take_all_pages(...)` or `self.page_range.drain_all_pages(...)`.
     pub fn set_mmap_arena(&mut self, base: u64, size: usize) {
         self.arena_base = base;
         self.range_alloc.reset(size);
         self.page_range.configure(size);
         self.allocations.fill(None);
+    }
+
+    /// Allocates an incoming transaction buffer inside the process's `mmap` arena using an
+    /// explicit 8-byte-aligned `offsets_offset` computed from `data_size`.
+    pub fn alloc_buffer_layout(
+        &mut self,
+        data_size: usize,
+        offsets_size: usize,
+        buffers_size: usize,
+        sender_pid: i32,
+        clear_on_free: bool,
+    ) -> Result<Allocation, BinderError> {
+        let (offsets_offset, total_size) =
+            Allocation::aligned_layout(data_size, offsets_size, buffers_size)?;
+        if total_size == 0 {
+            return Err(BinderError::InvalidAllocation);
+        }
+        let slot_idx = self
+            .allocations
+            .iter()
+            .position(Option::is_none)
+            .ok_or(BinderError::TableFull)?;
+        let offset = self.range_alloc.alloc(total_size)?;
+        if let Err(err) = self.page_range.map_range(offset, total_size) {
+            let _ = self.range_alloc.free(offset, total_size);
+            return Err(err);
+        }
+        let user_ptr = self.arena_base.saturating_add(offset as u64);
+        let alloc = Allocation::new_with_layout(
+            offset,
+            total_size,
+            data_size,
+            offsets_offset,
+            offsets_size,
+            buffers_size,
+            sender_pid,
+            user_ptr,
+            clear_on_free,
+            true,
+        );
+        self.allocations[slot_idx] = Some(alloc);
+        Ok(alloc)
     }
 
     /// Allocates an incoming transaction buffer inside the process's `mmap` arena.
@@ -176,6 +254,35 @@ impl BinderProcState {
         let alloc = self.allocations[idx]
             .take()
             .ok_or(BinderError::DoubleFree)?;
+        self.range_alloc.free(alloc.offset, alloc.size)?;
+        let _ = self.page_range.mark_shrinkable(alloc.offset, alloc.size);
+        self.freed_buffers = self.freed_buffers.saturating_add(1);
+        Ok(alloc)
+    }
+
+    /// Releases an active allocation, zeroing its backing PMM pages first via `zero_pa_slice`
+    /// when `alloc.clear_on_free` is set, and marks its pages shrinkable.
+    pub fn free_buffer_with_zero<Z: FnMut(u64, usize, usize)>(
+        &mut self,
+        user_ptr_or_offset: u64,
+        zero_pa_slice: Z,
+    ) -> Result<Allocation, BinderError> {
+        let idx = self
+            .allocations
+            .iter()
+            .position(|opt| match opt {
+                Some(a) => a.user_ptr == user_ptr_or_offset || a.offset as u64 == user_ptr_or_offset,
+                None => false,
+            })
+            .ok_or(BinderError::DoubleFree)?;
+        let alloc = self.allocations[idx]
+            .take()
+            .ok_or(BinderError::DoubleFree)?;
+        if alloc.clear_on_free {
+            let _ = self
+                .page_range
+                .zero_range(alloc.offset, alloc.size, zero_pa_slice);
+        }
         self.range_alloc.free(alloc.offset, alloc.size)?;
         let _ = self.page_range.mark_shrinkable(alloc.offset, alloc.size);
         self.freed_buffers = self.freed_buffers.saturating_add(1);
@@ -255,7 +362,7 @@ impl BinderProcState {
     }
 
     /// Acknowledges a `BC_DEAD_BINDER_DONE` cookie from userspace.
-    pub(super) fn ack_death(&mut self, cookie: u64) {
+    pub fn ack_death(&mut self, cookie: u64) {
         self.dead_binder_acks = self.dead_binder_acks.saturating_add(1);
         for slot in &mut self.death_notifications {
             if matches!(slot, Some(d) if d.cookie == cookie) {
