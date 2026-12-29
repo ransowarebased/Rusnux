@@ -3,7 +3,10 @@ name = "rusnux-drv-trustzone"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
-description = "Clean-room no_std Qualcomm TrustZone drivers (SCM, QSEECOM, smcinvoke, QCE, tz-log)"
+description = "Clean-room no_std Qualcomm TrustZone firmware drivers (SCM, QSEECOM, smcinvoke, QCE, tz-log)"
+
+[dependencies]
+rusnux-ipc = { path = "../../../ipc" }
 
 [lib]
 path = "lib.rs"

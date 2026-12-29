@@ -6,4 +6,4 @@
 
 pub mod qcom_qscratch;
 
-pub use qcom_qscratch::QscratchProfile;
+pub use qcom_qscratch::{QscratchOps, QscratchProfile, SM6125_QSCRATCH_OPS};

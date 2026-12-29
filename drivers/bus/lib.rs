@@ -1,6 +1,8 @@
 #![no_std]
-//! Clock, power, shared memory and serial bus drivers for the SM6125.
+//! Generic bus, clock, reset, power, RTC, shared-memory, and SPMI interfaces and drivers.
 
+#[path = "../clk/mod.rs"]
+pub mod clk;
 #[path = "../clk/qcom/gcc_sm6125.rs"]
 pub mod gcc_sm6125;
 #[path = "../power/supply/power_supply.rs"]
@@ -11,13 +13,11 @@ pub mod qcom_geni_i2c;
 pub mod rtc;
 #[path = "../soc/qcom/smem.rs"]
 pub mod smem;
-#[path = "../spmi/spmi.rs"]
+#[path = "../spmi/mod.rs"]
 pub mod spmi;
 
-pub use gcc_sm6125::{
-    trinket_gcc_profile, ClockController, ClockDesc, ClockTableProfile, GccSm6125,
-    ResetController, ResetDesc, SM6125_CLOCKS,
-};
+pub use clk::{ClockController, ClockDesc, ClockTableProfile, ResetController, ResetDesc};
+pub use gcc_sm6125::{trinket_gcc_profile, GccSm6125, SM6125_CLOCKS};
 pub use power_supply::{
     selftest_power_supply, BatterySnapshot, BatteryStatus, ChargerType, PowerSupplyDriver,
     PowerSupplyProfile, QcomPmi632FuelGauge, SoftBattery,
@@ -30,8 +30,8 @@ pub use smem::{
     SMEM_ITEM_BOARD_INFO_LOCATION, SMEM_ITEM_VERSION_INFO, SMEM_PTABLE_MAGIC, SMEM_TOC_MAGIC,
 };
 pub use spmi::{
-    selftest_spmi, PmicRegulator, QcomSpmiArb, SpmiArbProfile, SpmiChannelDesc, SpmiPmicId,
-    SpmiProbeReport, PMIC_ARB_APID_MAP_V5_BASE, PMIC_ARB_CMD, PMIC_ARB_CORE_VERSION,
+    selftest_spmi, PmicRegulator, QcomSpmiArb, SpmiArbProfile, SpmiBus, SpmiChannelDesc,
+    SpmiPmicId, SpmiProbeReport, PMIC_ARB_APID_MAP_V5_BASE, PMIC_ARB_CMD, PMIC_ARB_CORE_VERSION,
     PMIC_ARB_RDATA0, PMIC_ARB_RDATA1, PMIC_ARB_REG_CHNL_V5_BASE, PMIC_ARB_STATUS, PMIC_ARB_WDATA0,
     PMIC_ARB_WDATA1, SM6125_SPMI_CORE_SIZE, SM6125_SPMI_MAX_APIDS,
 };

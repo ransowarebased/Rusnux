@@ -9,7 +9,7 @@ pub fn selftest_sdhci() -> bool {
         || profile.cmdq_base != Some(0x3000)
         || profile.spi_irq != 37
         || !profile.reuse_bootloader_init
-        || profile.vendor_regs.is_none()
+        || profile.vendor_ops.is_none()
     {
         return false;
     }

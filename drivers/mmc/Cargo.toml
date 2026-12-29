@@ -3,6 +3,7 @@ name = "rusnux-drv-storage"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
+description = "Generic MMC core and strictly read-only SDHCI host controller drivers"
 
 [dependencies]
 rusnux-block = { path = "../../block" }

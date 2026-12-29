@@ -1,15 +1,20 @@
 #![no_std]
-//! Clean-room `no_std` Adreno 610 / KGSL driver interfaces for SM6125 (`ginkgo`):
-//! - `kgsl`: `/dev/kgsl-3d0` ioctl ABI constants & structs
-//! - `ringbuffer`: Command Processor (CP) `RPTR`/`WPTR` ringbuffer state machine
-//! - `gmu`: Graphics Management Unit (GMU) lifecycle state machine
-//! - `smmu`: ARM SMMU v2 / Qualcomm `qsmmuv500` context bank structs (`59a0000.kgsl-smmu`)
+//! Clean-room `no_std` Qualcomm Adreno / KGSL GPU driver crate and ARM SMMU v2 descriptors:
+//! - `msm/kgsl`: `/dev/kgsl-3d0` ioctl ABI constants & structs
+//! - `msm/ringbuffer`: Command Processor (CP) `RPTR`/`WPTR` ringbuffer state machine
+//! - `msm/gmu`: Graphics Management Unit (GMU) lifecycle state machine
+//! - `iommu/arm/arm-smmu/smmu`: ARM SMMU v2 / Qualcomm `qsmmuv500` context bank structs
 
+#[path = "msm/gmu.rs"]
 pub mod gmu;
-pub mod ioctl;
+#[path = "msm/kgsl.rs"]
 pub mod kgsl;
+#[path = "msm/ringbuffer.rs"]
 pub mod ringbuffer;
+#[path = "../iommu/arm/arm-smmu/smmu.rs"]
 pub mod smmu;
+
+pub use rusnux_ipc::ioctl;
 
 pub use gmu::{GmuError, GmuMode, GmuState, GmuStateMachine};
 pub use kgsl::{

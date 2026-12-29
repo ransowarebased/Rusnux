@@ -4,6 +4,7 @@
 pub mod backlight;
 pub mod fb_console;
 pub mod font8x8;
+#[path = "msm/mdss_sde.rs"]
 pub mod mdss_sde;
 pub mod simplefb;
 

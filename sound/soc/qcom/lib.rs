@@ -1,16 +1,17 @@
 #![no_std]
-//! Clean-room `no_std` audio/DSP subsystem for SM6125 (`ginkgo`):
+//! Clean-room `no_std` Qualcomm ASoC/audio & DSP subsystem crate:
 //! - `alsa`: ALSA PCM core trait & `SNDRV_PCM_IOCTL_*` structs
 //! - `fastrpc`: `/dev/adsprpc-smd` & `/dev/adsprpc-smd-secure` ABI & handle table
 //! - `apr`: Qualcomm APR packet header codec
-//! - `codecs`: Bolero / WCD937x / WSA881x / MAX98937 descriptor table matching ginkgo `*_dlkm`
+//! - `codecs`: Audio codec descriptor table
+//! - `dlkm_stubs`: Pure-software codec/pinctrl/loader state machines
 
 pub mod alsa;
 pub mod apr;
 pub mod codecs;
 pub mod dlkm_stubs;
 pub mod fastrpc;
-pub mod ioctl;
+pub use rusnux_ipc::ioctl;
 
 pub use alsa::{
     AlsaPcmDevice, SndPcmHwParams, SndPcmInfo, SndPcmSwParams, SndXferi, SNDRV_PCM_IOCTL_DROP,

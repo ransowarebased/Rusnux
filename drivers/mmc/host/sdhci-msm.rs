@@ -1,6 +1,6 @@
 //! Qualcomm register layout and board profiles.
 
-use super::{SdhciHost, SdhciProfile};
+use super::{SdhciHost, SdhciProfile, SdhciVendorOps};
 use core::ptr::{read_volatile, write_volatile};
 
 /// Verified `sdhci_msm_offset_mci_removed` (v5) profile extracted from SM6125 / `ginkgo`
@@ -69,6 +69,13 @@ impl SdhciMsmVendorRegs {
     }
 }
 
+/// Static Qualcomm v5 MCI-removed register layout implementing [`SdhciVendorOps`].
+pub static MSM_V5_VENDOR_REGS: SdhciMsmVendorRegs = SdhciMsmVendorRegs::v5_mci_removed();
+
+const VENDOR_REG_DLL_STATUS: u32 = 0;
+const VENDOR_REG_VENDOR_SPEC: u32 = 1;
+const VENDOR_REG_PWRCTL_STATUS: u32 = 2;
+
 impl SdhciProfile {
     /// Bind a Qualcomm v5 eMMC host to its translated HC and CQHCI windows and SPI.
     pub const fn msm_v5_emmc(base: usize, queue: usize, spi_irq: u32) -> Self {
@@ -80,7 +87,7 @@ impl SdhciProfile {
             default_rca: 1,
             high_capacity: true,
             reuse_bootloader_init: true,
-            vendor_regs: Some(SdhciMsmVendorRegs::v5_mci_removed()),
+            vendor_ops: Some(&MSM_V5_VENDOR_REGS),
         }
     }
 }
@@ -92,16 +99,78 @@ const PWRCTL_IO_LOW: u32 = 1 << 2;
 const PWRCTL_IO_HIGH: u32 = 1 << 3;
 const VENDOR_SPEC_IO_SIG_LOW: u32 = 1 << 16;
 
+impl SdhciVendorOps for SdhciMsmVendorRegs {
+    unsafe fn snapshot_vendor(&self, base: usize) -> (u32, u32, u32) {
+        // SAFETY: Forwarded from `SdhciVendorOps::snapshot_vendor`.
+        unsafe {
+            (
+                read_volatile((base + self.vendor_spec) as *const u32),
+                read_volatile((base + self.pwrctl_status) as *const u32),
+                read_volatile((base + self.hc_mode) as *const u32),
+            )
+        }
+    }
+
+    unsafe fn clear_pending_pwrctl(&self, base: usize) -> u32 {
+        // SAFETY: Forwarded from `SdhciVendorOps::clear_pending_pwrctl`.
+        let st = unsafe { read_volatile((base + self.pwrctl_status) as *const u32) };
+        if st == 0 {
+            return 0;
+        }
+        // SAFETY: Forwarded from `SdhciVendorOps::clear_pending_pwrctl`.
+        unsafe { write_volatile((base + self.pwrctl_clear) as *mut u32, st) };
+        let mut ctl = 0u32;
+        if (st & PWRCTL_BUS_OFF) != 0 {
+            ctl |= PWRCTL_BUS_OFF;
+        }
+        if (st & PWRCTL_BUS_ON) != 0 {
+            ctl |= PWRCTL_BUS_ON;
+        }
+        if (st & PWRCTL_IO_LOW) != 0 {
+            // SAFETY: Forwarded from `SdhciVendorOps::clear_pending_pwrctl`.
+            let vs = unsafe { read_volatile((base + self.vendor_spec) as *const u32) };
+            // SAFETY: Forwarded from `SdhciVendorOps::clear_pending_pwrctl`.
+            unsafe {
+                write_volatile(
+                    (base + self.vendor_spec) as *mut u32,
+                    vs | VENDOR_SPEC_IO_SIG_LOW,
+                )
+            };
+        }
+        if (st & PWRCTL_IO_HIGH) != 0 {
+            ctl |= PWRCTL_IO_HIGH;
+        }
+        if ctl != 0 {
+            // SAFETY: Forwarded from `SdhciVendorOps::clear_pending_pwrctl`.
+            unsafe { write_volatile((base + self.pwrctl_ctl) as *mut u32, ctl) };
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // SAFETY: Forwarded from `SdhciVendorOps::clear_pending_pwrctl`.
+        unsafe { read_volatile((base + self.pwrctl_status) as *const u32) }
+    }
+
+    unsafe fn read_vendor_reg(&self, base: usize, slot: u32) -> Option<u32> {
+        let off = match slot {
+            VENDOR_REG_DLL_STATUS => self.dll_status,
+            VENDOR_REG_VENDOR_SPEC => self.vendor_spec,
+            VENDOR_REG_PWRCTL_STATUS => self.pwrctl_status,
+            _ => return None,
+        };
+        // SAFETY: Forwarded from `SdhciVendorOps::read_vendor_reg`.
+        Some(unsafe { read_volatile((base + off) as *const u32) })
+    }
+}
+
 impl SdhciHost {
-    /// Creates a host at MMIO `base` with an attached Qualcomm vendor register table.
+    /// Creates a host at MMIO `base` with an attached static vendor hook implementation.
     ///
     /// # Safety
     /// If `base != 0`, `base` (covering both the standard SDHCI frame and every
-    /// offset in `vendor_profile`) must map valid, aligned, read/write device MMIO
-    /// for the lifetime of this host, with exclusive access.
+    /// register accessed by `vendor_ops`) must map valid, aligned, read/write device
+    /// MMIO for the lifetime of this host, with exclusive access.
     pub const unsafe fn with_vendor_profile(
         base: usize,
-        vendor_profile: SdhciMsmVendorRegs,
+        vendor_ops: &'static dyn SdhciVendorOps,
     ) -> Self {
         // SAFETY: Forwarded from this function's `# Safety` contract.
         unsafe {
@@ -113,93 +182,42 @@ impl SdhciHost {
                 default_rca: 1,
                 high_capacity: true,
                 reuse_bootloader_init: true,
-                vendor_regs: Some(vendor_profile),
+                vendor_ops: Some(vendor_ops),
             })
         }
     }
 
-    /// Installs or clears the Qualcomm vendor register offset table.
-    pub fn set_vendor_profile(&mut self, profile: Option<SdhciMsmVendorRegs>) {
-        self.profile.vendor_regs = profile;
+    /// Installs or clears the vendor hook implementation.
+    pub fn set_vendor_ops(&mut self, ops: Option<&'static dyn SdhciVendorOps>) {
+        self.profile.vendor_ops = ops;
     }
 
-    /// Returns the attached vendor register offset table, if any.
-    pub const fn vendor_profile(&self) -> Option<&SdhciMsmVendorRegs> {
-        self.profile.vendor_regs.as_ref()
+    /// Returns the attached vendor hook implementation, if any.
+    pub const fn vendor_ops(&self) -> Option<&'static dyn SdhciVendorOps> {
+        self.profile.vendor_ops
     }
 
-    #[inline]
-    fn read32_abs(&self, off: usize) -> u32 {
-        // SAFETY: Caller contract requires `self.profile.base + off` to map readable, aligned controller MMIO.
-        unsafe { read_volatile((self.profile.base + off) as *const u32) }
-    }
-
-    /// Read the vendor `DLL_STATUS` register if a vendor profile is attached.
+    /// Read the vendor `DLL_STATUS` register if a vendor hook is attached.
     pub fn read_vendor_dll_status(&self) -> Option<u32> {
+        // SAFETY: Caller contract requires `self.profile.base` to map readable vendor MMIO.
         self.profile
-            .vendor_regs
-            .map(|p| self.read32_abs(p.dll_status))
+            .vendor_ops
+            .and_then(|ops| unsafe { ops.read_vendor_reg(self.profile.base, VENDOR_REG_DLL_STATUS) })
     }
 
-    /// Read the vendor `VENDOR_SPEC` register if a vendor profile is attached.
+    /// Read the vendor `VENDOR_SPEC` register if a vendor hook is attached.
     pub fn read_vendor_spec(&self) -> Option<u32> {
+        // SAFETY: Caller contract requires `self.profile.base` to map readable vendor MMIO.
         self.profile
-            .vendor_regs
-            .map(|p| self.read32_abs(p.vendor_spec))
+            .vendor_ops
+            .and_then(|ops| unsafe { ops.read_vendor_reg(self.profile.base, VENDOR_REG_VENDOR_SPEC) })
     }
 
-    /// Read the vendor `PWRCTL_STATUS` register if a vendor profile is attached.
+    /// Read the vendor `PWRCTL_STATUS` register if a vendor hook is attached.
     pub fn read_vendor_pwrctl_status(&self) -> Option<u32> {
-        self.profile
-            .vendor_regs
-            .map(|p| self.read32_abs(p.pwrctl_status))
-    }
-
-    pub(super) fn snapshot_vendor(&mut self) {
-        if let Some(p) = self.profile.vendor_regs {
-            self.diag.vendor_spec = self.read32_abs(p.vendor_spec);
-            self.diag.pwrctl_status = self.read32_abs(p.pwrctl_status);
-            self.diag.hc_mode = self.read32_abs(p.hc_mode);
-        }
-    }
-
-    /// Clear any pending `CORE_PWRCTL_STATUS` transition bits before issuing
-    /// commands (`#125`). Leaves untouched when `0x240 == 0`.
-    pub(super) fn clear_pending_pwrctl(&mut self) {
-        if let Some(p) = self.profile.vendor_regs {
-            let st = self.read32_abs(p.pwrctl_status);
-            self.diag.pwrctl_status = st;
-            if st == 0 {
-                return;
-            }
-            // SAFETY: Caller contract requires `self.profile.base + p.pwrctl_clear` to map writable, aligned vendor MMIO.
-            unsafe { write_volatile((self.profile.base + p.pwrctl_clear) as *mut u32, st) };
-            let mut ctl = 0u32;
-            if (st & PWRCTL_BUS_OFF) != 0 {
-                ctl |= PWRCTL_BUS_OFF;
-            }
-            if (st & PWRCTL_BUS_ON) != 0 {
-                ctl |= PWRCTL_BUS_ON;
-            }
-            if (st & PWRCTL_IO_LOW) != 0 {
-                let vs = self.read32_abs(p.vendor_spec);
-                // SAFETY: Caller contract requires `self.profile.base + p.vendor_spec` to map writable, aligned vendor MMIO.
-                unsafe {
-                    write_volatile(
-                        (self.profile.base + p.vendor_spec) as *mut u32,
-                        vs | VENDOR_SPEC_IO_SIG_LOW,
-                    )
-                };
-            }
-            if (st & PWRCTL_IO_HIGH) != 0 {
-                ctl |= PWRCTL_IO_HIGH;
-            }
-            if ctl != 0 {
-                // SAFETY: Caller contract requires `self.profile.base + p.pwrctl_ctl` to map writable, aligned vendor MMIO.
-                unsafe { write_volatile((self.profile.base + p.pwrctl_ctl) as *mut u32, ctl) };
-            }
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            self.diag.pwrctl_status = self.read32_abs(p.pwrctl_status);
-        }
+        // SAFETY: Caller contract requires `self.profile.base` to map readable vendor MMIO.
+        self.profile.vendor_ops.and_then(|ops| unsafe {
+            ops.read_vendor_reg(self.profile.base, VENDOR_REG_PWRCTL_STATUS)
+        })
     }
 }

@@ -3,7 +3,10 @@ name = "rusnux-drv-gpu"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
-description = "Clean-room no_std Adreno 610 GPU (KGSL, CP ringbuffer, GMU, SMMU v2/v500) driver crate"
+description = "Clean-room no_std Qualcomm Adreno GPU (KGSL, CP ringbuffer, GMU) and ARM SMMU v2 descriptors"
+
+[dependencies]
+rusnux-ipc = { path = "../../ipc" }
 
 [lib]
 path = "lib.rs"

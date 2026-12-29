@@ -3,6 +3,7 @@ name = "rusnux-drv-usb"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
+description = "Generic no_std USB DWC3 device-mode controller, CDC-ACM gadget, and SoC glue/PHY abstractions"
 
 [lib]
 path = "lib.rs"

@@ -2,7 +2,7 @@
 //!
 //! Targets `46d00000.qseecom` and `qseecom_region@5e400000` on SM6125 (`ginkgo`).
 
-use crate::ioctl::{io, ior, iow, iowr};
+use rusnux_ipc::ioctl::{io, ior, iow, iowr};
 
 /// Ioctl type (magic) byte for `/dev/qseecom` requests.
 pub const QSEECOM_IOC_MAGIC: u8 = 0x97;

@@ -1,11 +1,14 @@
 #![no_std]
-//! Clean-room `no_std` Qualcomm subsystem & modem IPC crate for SM6125 (`ginkgo`):
-//! - `pil`: Peripheral Image Loader lifecycle state machine (`modem`, `adsp`, `cdsp`, `venus`, `wlan`, `slpi`)
-//! - `qmi`: `QMUX` / `QMI` header encoder & decoder
-//! - `transport`: `GlinkChannel`, `SmdPacket`, and `RilBridge` trait
+//! Clean-room `no_std` Qualcomm subsystem remoteproc & modem IPC crate:
+//! - `qcom/pil`: Peripheral Image Loader lifecycle state machine
+//! - `qcom/qmi`: `QMUX` / `QMI` header encoder & decoder
+//! - `qcom/transport`: `GlinkChannel`, `SmdPacket`, and `RilBridge` trait
 
+#[path = "qcom/pil.rs"]
 pub mod pil;
+#[path = "qcom/qmi.rs"]
 pub mod qmi;
+#[path = "qcom/transport.rs"]
 pub mod transport;
 
 pub use pil::{

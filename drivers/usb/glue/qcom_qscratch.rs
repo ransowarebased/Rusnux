@@ -6,6 +6,8 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{compiler_fence, Ordering};
 
+use crate::dwc3::{Dwc3Glue, Dwc3GlueOps};
+
 const UTMI_MUX_SETTLE_SPINS: u32 = 500;
 const QSCRATCH_SETTLE_SPINS: u32 = 10_000;
 
@@ -56,6 +58,14 @@ impl QscratchProfile {
             utmi_mux_cfg_bits: 0x009,
             vbus_valid_bit: 0x0010_0000,
             sw_sessvld_sel_bit: 0,
+        }
+    }
+
+    /// Returns a [`Dwc3Glue`] binding using the SM6125 `QSCRATCH` register layout at `base`.
+    pub const fn sm6125_glue(base: usize) -> Dwc3Glue {
+        Dwc3Glue {
+            base,
+            ops: &SM6125_QSCRATCH_OPS,
         }
     }
 
@@ -170,5 +180,37 @@ impl QscratchProfile {
         for _ in 0..QSCRATCH_SETTLE_SPINS {
             core::hint::spin_loop();
         }
+    }
+}
+
+/// Static [`Dwc3GlueOps`] implementation for the SM6125 `QSCRATCH` wrapper layout.
+pub static SM6125_QSCRATCH_OPS: QscratchOps = QscratchOps(QscratchProfile::sm6125(0));
+
+/// Zero-base wrapper layout descriptor implementing [`Dwc3GlueOps`] for any runtime `base`.
+pub struct QscratchOps(pub QscratchProfile);
+
+impl Dwc3GlueOps for QscratchOps {
+    unsafe fn read_diag(&self, base: usize) -> (u32, u32) {
+        let p = QscratchProfile { base, ..self.0 };
+        // SAFETY: Forwarded from `Dwc3GlueOps::read_diag`.
+        unsafe { p.read_diag() }
+    }
+
+    unsafe fn apply_utmi_mux(&self, base: usize) {
+        let p = QscratchProfile { base, ..self.0 };
+        // SAFETY: Forwarded from `Dwc3GlueOps::apply_utmi_mux`.
+        unsafe { p.apply_utmi_mux() };
+    }
+
+    unsafe fn drop_vbus(&self, base: usize) {
+        let p = QscratchProfile { base, ..self.0 };
+        // SAFETY: Forwarded from `Dwc3GlueOps::drop_vbus`.
+        unsafe { p.drop_vbus() };
+    }
+
+    unsafe fn assert_vbus(&self, base: usize) {
+        let p = QscratchProfile { base, ..self.0 };
+        // SAFETY: Forwarded from `Dwc3GlueOps::assert_vbus`.
+        unsafe { p.assert_vbus() };
     }
 }

@@ -1,9 +1,40 @@
-//! Board-supplied platform parameters.
+//! Board-supplied platform parameters and generic vendor-hook trait.
 
-use super::SdhciMsmVendorRegs;
+/// Generic vendor-specific register hook interface attached to an [`SdhciProfile`].
+///
+/// SoC vendor modules (such as Qualcomm `sdhci-msm`) implement this trait so
+/// `sdhci-pltfm` and the core SDHCI driver remain vendor-neutral.
+pub trait SdhciVendorOps: Sync {
+    /// Reads vendor-specific `(vendor_spec, pwrctl_status, hc_mode)` diagnostics from `base`.
+    ///
+    /// # Safety
+    /// If `base != 0`, `base` must map valid, aligned, readable vendor MMIO.
+    unsafe fn snapshot_vendor(&self, base: usize) -> (u32, u32, u32) {
+        let _ = base;
+        (0, 0, 0)
+    }
+
+    /// Clears pending vendor power-control transition bits at `base`, returning updated status.
+    ///
+    /// # Safety
+    /// If `base != 0`, `base` must map valid, aligned, read/write vendor MMIO.
+    unsafe fn clear_pending_pwrctl(&self, base: usize) -> u32 {
+        let _ = base;
+        0
+    }
+
+    /// Reads an optional vendor diagnostic register selected by a vendor-defined `slot` ID.
+    ///
+    /// # Safety
+    /// If `base != 0`, `base` must map valid, aligned, readable vendor MMIO.
+    unsafe fn read_vendor_reg(&self, base: usize, slot: u32) -> Option<u32> {
+        let _ = (base, slot);
+        None
+    }
+}
 
 /// Board configuration for [`super::SdhciHost`] and its optional vendor extensions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct SdhciProfile {
     /// Physical/MMIO base address of the controller aperture (`0` disables MMIO).
     pub base: usize,
@@ -19,8 +50,8 @@ pub struct SdhciProfile {
     pub high_capacity: bool,
     /// When `true`, attempt to reuse bootloader-initialized clocks and card state.
     pub reuse_bootloader_init: bool,
-    /// Optional Qualcomm vendor register offset table.
-    pub vendor_regs: Option<SdhciMsmVendorRegs>,
+    /// Optional vendor-specific SDHCI hook implementation.
+    pub vendor_ops: Option<&'static dyn SdhciVendorOps>,
 }
 
 impl SdhciProfile {
@@ -34,7 +65,7 @@ impl SdhciProfile {
             default_rca: 1,
             high_capacity: true,
             reuse_bootloader_init: true,
-            vendor_regs: None,
+            vendor_ops: None,
         }
     }
 }

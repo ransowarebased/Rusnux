@@ -181,8 +181,8 @@ pub const DEFAULT_LINE_CODING: [u8; 7] = [
 pub const STR_MANUFACTURER: &str = "Rusnux";
 /// Product string descriptor text (index 2).
 pub const STR_PRODUCT: &str = "Rusnux USB Console";
-/// Serial number string descriptor text (index 3).
-pub const STR_SERIAL: &str = "ginkgo-001";
+/// Default serial number string descriptor text (index 3).
+pub const STR_SERIAL: &str = "rusnux-001";
 
 /// Writes the 67-byte CDC-ACM configuration descriptor into `out`, dynamically
 /// patching EP1 OUT/IN Bulk `wMaxPacketSize` for High-Speed (512) or Full-Speed (64).
@@ -201,9 +201,16 @@ pub fn build_config_desc(high_speed: bool, out: &mut [u8; USB_CONFIG_DESC_LEN]) 
 }
 
 /// Encodes a USB UTF-16LE string descriptor for `index` (`0` = LANGID `0x0409`,
-/// `1` = manufacturer, `2` = product, `3` = serial).
+/// `1` = manufacturer, `2` = product, `3` = serial) using [`STR_SERIAL`].
 /// Returns the descriptor byte length, or `None` for unknown indices / tiny buffers.
 pub fn encode_string_desc(index: u8, out: &mut [u8]) -> Option<usize> {
+    encode_string_desc_with_serial(index, STR_SERIAL, out)
+}
+
+/// Encodes a USB UTF-16LE string descriptor for `index` using a caller-supplied
+/// `serial` string for index `3`.
+/// Returns the descriptor byte length, or `None` for unknown indices / tiny buffers.
+pub fn encode_string_desc_with_serial(index: u8, serial: &str, out: &mut [u8]) -> Option<usize> {
     if index == 0 {
         if out.len() < 4 {
             return None;
@@ -218,7 +225,7 @@ pub fn encode_string_desc(index: u8, out: &mut [u8]) -> Option<usize> {
     let s = match index {
         1 => STR_MANUFACTURER,
         2 => STR_PRODUCT,
-        3 => STR_SERIAL,
+        3 => serial,
         _ => return None,
     };
     let total = 2 + s.len() * 2;

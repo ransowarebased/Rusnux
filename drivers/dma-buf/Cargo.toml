@@ -3,6 +3,7 @@ name = "rusnux-drv-ipc"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
+description = "Generic dma-buf/ION memory-pool allocator driver framework"
 
 [dependencies]
 rusnux-ipc = { path = "../../ipc" }

@@ -1,5 +1,8 @@
 #![no_std]
-//! Serial consoles and the persistent RAM log backend.
+//! Generic serial console trait and UART backends.
+//!
+//! NOTE(wave2): `ramoops` is temporarily re-exported from `fs/pstore/ramoops.rs`
+//! until board callers migrate to a dedicated pstore crate.
 
 pub mod pl011;
 pub mod qcom_geni;

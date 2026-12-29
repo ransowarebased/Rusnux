@@ -1,8 +1,8 @@
 //! Strictly read-only SD Host Controller v4/v5 (SDHCI) PIO driver.
 //!
 //! Designed for generic multi-OEM AArch64 platforms; all SoC/board MMIO bases,
-//! IRQs, and vendor register offsets live in [`SdhciProfile`] /
-//! [`SdhciMsmVendorRegs`].
+//! IRQs, and optional vendor hooks live in [`SdhciProfile`] /
+//! [`SdhciVendorOps`].
 //!
 //! **Safety invariant**: This driver is strictly read-only. Write and erase
 //! commands (`CMD24`, `CMD25`, `CMD35`, `CMD36`, `CMD38`) are unconditionally
@@ -34,7 +34,7 @@ mod selftest;
 pub use crate::core::{block::MAX_MULTI_BLOCKS, card::CardState, mmc::*, mmc_ops::*};
 pub use cqhci::*;
 pub use msm::*;
-pub use pltfm::SdhciProfile;
+pub use pltfm::{SdhciProfile, SdhciVendorOps};
 pub use selftest::selftest_sdhci;
 
 // Standard SDHCI register offsets (SD Host Controller Spec v4.20).
@@ -491,7 +491,7 @@ impl SdhciHost {
     ///
     /// # Safety
     /// The caller must ensure that any non-zero `profile.base` (plus `profile.sdhci_off`
-    /// and any attached `profile.vendor_regs` offsets) and any `profile.cmdq_base`
+    /// and any attached `profile.vendor_ops` registers) and any `profile.cmdq_base`
     /// (plus `CQE_CFG_OFFSET`) map valid, aligned, read/write device MMIO for the
     /// lifetime of this host, with exclusive access (no conflicting concurrent driver).
     pub const unsafe fn from_profile(profile: SdhciProfile) -> Self {
@@ -646,7 +646,14 @@ impl SdhciHost {
             self.diag.host_ctl2 = self.read16(SDHCI_HOST_CONTROL2);
             self.diag.int_enable = self.read32(SDHCI_INT_ENABLE);
 
-            self.snapshot_vendor();
+            if let Some(ops) = self.profile.vendor_ops {
+                // SAFETY: Caller contract requires `self.profile.base` to map readable vendor MMIO.
+                let (vendor_spec, pwrctl_status, hc_mode) =
+                    unsafe { ops.snapshot_vendor(self.profile.base) };
+                self.diag.vendor_spec = vendor_spec;
+                self.diag.pwrctl_status = pwrctl_status;
+                self.diag.hc_mode = hc_mode;
+            }
             self.snapshot_cqe();
         }
         self.diag()
@@ -922,7 +929,10 @@ impl SdhciHost {
             return Err(StorageError::NotInitialized);
         }
         self.disable_cqe_if_enabled();
-        self.clear_pending_pwrctl();
+        if let Some(ops) = self.profile.vendor_ops {
+            // SAFETY: Caller contract requires `self.profile.base` to map read/write vendor MMIO.
+            self.diag.pwrctl_status = unsafe { ops.clear_pending_pwrctl(self.profile.base) };
+        }
         self.ensure_poll_int_enabled();
         self.write8(SDHCI_TIMEOUT_CONTROL, 0x0E);
 

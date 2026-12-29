@@ -1,13 +1,17 @@
-//! ARM PrimeCell PL011 UART driver (used on QEMU `virt` at `0x0900_0000`).
+//! ARM PrimeCell PL011 UART driver (ARM DDI 0183).
+//!
+//! Board-specific MMIO bases and reference clocks should be supplied via DT or
+//! [`Pl011Uart::with_clock_and_baud`]; fallback constants below are retained for
+//! virtual/board bring-up compatibility.
 
 use core::ptr::{read_volatile, write_volatile};
 
 use crate::{ConsoleDriver, ConsoleError};
 
-/// Standard QEMU `virt` machine PL011 UART0 MMIO base address.
+/// Fallback board-config MMIO base address for standard virtual PL011 UART0 (QEMU `virt`).
 pub const QEMU_VIRT_PL011_BASE: usize = 0x0900_0000;
 
-/// Default QEMU `virt` PL011 reference clock (24 MHz).
+/// Fallback board-config reference clock (24 MHz) for standard virtual PL011 UART0 (QEMU `virt`).
 pub const QEMU_VIRT_PL011_CLK_HZ: u32 = 24_000_000;
 
 // PL011 register offsets (ARM DDI 0183).
@@ -48,7 +52,9 @@ pub struct Pl011Uart {
 }
 
 impl Pl011Uart {
-    /// Create a PL011 handle with QEMU `virt` default clock (24 MHz) and 115200 baud.
+    /// Create a PL011 handle with the fallback 24 MHz reference clock and 115200 baud.
+    ///
+    /// Prefer [`Self::with_clock_and_baud`] when the board clock is supplied by DT/config.
     ///
     /// # Safety
     /// `base` must be the valid, mapped, 4-byte-aligned MMIO base address of an ARM PrimeCell

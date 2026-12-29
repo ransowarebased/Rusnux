@@ -3,6 +3,7 @@
 use core::ptr::{read_volatile, write_volatile};
 
 use crate::BusError;
+use super::SpmiBus;
 
 /// Verified size of the SM6125 SPMI PMIC Arbiter `core` MMIO window (DTB #8).
 pub const SM6125_SPMI_CORE_SIZE: usize = 0x1100;
@@ -468,6 +469,16 @@ impl QcomSpmiArb {
     /// reads PMIC REVID bytes (`0x0100..=0x0105`) on SID 0/2 via observer `EXT_READL` only.
     pub fn probe_readonly(&self) -> SpmiProbeReport {
         self.probe_readonly_opts(SM6125_SPMI_MAX_APIDS as u16, self.obsrvr_base != 0)
+    }
+}
+
+impl SpmiBus for QcomSpmiArb {
+    fn read_bytes(&self, apid: u16, reg_off: u8, out: &mut [u8]) -> Result<(), BusError> {
+        QcomSpmiArb::read_bytes(self, apid, reg_off, out)
+    }
+
+    fn write_bytes(&self, apid: u16, reg_off: u8, data: &[u8]) -> Result<(), BusError> {
+        QcomSpmiArb::write_bytes(self, apid, reg_off, data)
     }
 }
 

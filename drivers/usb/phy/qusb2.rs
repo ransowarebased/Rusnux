@@ -21,6 +21,8 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{compiler_fence, Ordering};
 
+use crate::dwc3::UsbPhy;
+
 /// DT-verified SM6125 (`trinket`/`ginkgo`) `qusb@1613000` init sequence:
 /// 11 `(value, offset)` pairs extracted directly from `work/stock_boot/dtb` #8.
 pub const SM6125_QUSB2_INIT_SEQ: &[(u8, u16)] = &[
@@ -214,4 +216,15 @@ pub unsafe fn init_qusb2_phy(profile: &Qusb2PhyProfile, delay_us: fn(u32)) -> bo
         waited += PLL_POLL_STEP_US;
     }
     true
+}
+
+impl UsbPhy for Qusb2PhyProfile {
+    fn uses_8bit_utmi(&self) -> bool {
+        true
+    }
+
+    unsafe fn init(&self, delay_us: fn(u32)) -> bool {
+        // SAFETY: Forwarded from `UsbPhy::init`.
+        unsafe { init_qusb2_phy(self, delay_us) }
+    }
 }

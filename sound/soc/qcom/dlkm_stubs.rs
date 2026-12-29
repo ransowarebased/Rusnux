@@ -1,6 +1,5 @@
-//! Clean-room typed stubs matching stock `ginkgo` audio `*_dlkm` helper modules.
+//! Clean-room pure-software typed stubs matching ASoC/QCOM audio helper modules.
 //!
-//! Reference: `Documentation/re-backlog.md` and `devices/redminote8/docs/kernel-and-mitigations.md`.
 //! Pure `#![no_std]`, zero external deps, zero SoC hardcoded offsets.
 
 use crate::alsa::{PcmError, SndPcmHwParams};
@@ -63,7 +62,7 @@ impl StubCodecDlkm {
 
 /// Logical pin identifiers managed by `pinctrl_wcd_dlkm`.
 ///
-/// TODO(re): bind exact TLMM/WCD pin numbers from `work/stock_boot/dtb` / DTBO #14.
+/// Exact TLMM/WCD pin numbers must be supplied from device tree / board data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WcdPin {
     /// Analog codec hardware reset pin.

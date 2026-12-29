@@ -67,7 +67,7 @@ pub fn selftest_usb() -> bool {
         || &str_buf[2..14] != b"R\0u\0s\0n\0u\0x\0"
         || encode_string_desc(2, &mut str_buf) != Some(2 + "Rusnux USB Console".len() * 2)
         || encode_string_desc(3, &mut str_buf) != Some(2 + 10 * 2)
-        || str_buf[2] != b'g'
+        || str_buf[2] != b'r'
         || encode_string_desc(99, &mut str_buf).is_some()
     {
         return false;
@@ -153,7 +153,7 @@ pub fn selftest_usb() -> bool {
     }
 
     // 7. QSCRATCH profile & DWC3 HS-only/masking constants sanity check
-    let q=super::QscratchProfile::sm6125(0x1000);
+    let q = crate::glue::QscratchProfile::sm6125(0x1000);
     if q.base != 0x1000
         || q.general_cfg_off != 0x08
         || q.hs_phy_ctrl_off != 0x10
@@ -172,7 +172,7 @@ pub fn selftest_usb() -> bool {
     }
 
     // 8. QUSB2 PHY profile metadata sanity check (DTB #8 + qusb_phy_init SM6125)
-    let phy=super::Qusb2PhyProfile::sm6125(0x2000,0x3000,0x4000);
+    let phy = crate::phy::Qusb2PhyProfile::sm6125(0x2000, 0x3000, 0x4000);
     phy.base == 0x2000
         && phy.tcsr_clamp_addr == 0x3000
         && phy.bcr_reset_addr == 0x4000

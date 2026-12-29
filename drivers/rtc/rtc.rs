@@ -1,7 +1,7 @@
 //! Generic Real-Time Clock (RTC) trait, leap-year `DateTime` codec, `SoftRtc`, and
 //! Qualcomm PMIC RTC profile/reader.
 
-use crate::{BusError, QcomSpmiArb};
+use crate::{BusError, SpmiBus};
 
 /// Calendar date and time in UTC (proleptic Gregorian calendar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,16 +179,16 @@ impl RtcProfile {
     }
 }
 
-/// Read-only Qualcomm SPMI PMIC RTC reader (4-byte little-endian epoch register).
+/// Read-only Qualcomm SPMI PMIC RTC reader over a generic [`SpmiBus`] (4-byte little-endian epoch register).
 pub struct QcomPmicRtc<'a> {
-    spmi: &'a QcomSpmiArb,
+    spmi: &'a dyn SpmiBus,
     profile: RtcProfile,
     apid: u16,
 }
 
 impl<'a> QcomPmicRtc<'a> {
     /// Creates a read-only PMIC RTC driver backed by `spmi` at channel `apid`.
-    pub const fn new(spmi: &'a QcomSpmiArb, profile: RtcProfile, apid: u16) -> Self {
+    pub const fn new(spmi: &'a dyn SpmiBus, profile: RtcProfile, apid: u16) -> Self {
         Self {
             spmi,
             profile,

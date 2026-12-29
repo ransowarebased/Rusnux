@@ -1,12 +1,12 @@
 #![no_std]
-//! Clean-room `no_std` Qualcomm TrustZone / EL3 / QSEE interfaces for SM6125 (`ginkgo`):
+//! Clean-room `no_std` Qualcomm TrustZone / EL3 / QSEE firmware interfaces:
 //! - `scm`: ARM64 SMCCC-based Qualcomm Secure Channel Manager
-//! - `qseecom`: `/dev/qseecom` ioctl ABI & `qseecom_region@5e400000` shared pool
+//! - `qseecom`: `/dev/qseecom` ioctl ABI & shared memory pool descriptor
 //! - `smcinvoke`: `/dev/smcinvoke` ioctl ABI & object handle table
 //! - `qce`: Qualcomm Crypto Engine (`/dev/qce`) command/descriptor structs
-//! - `tzlog`: TrustZone diagnostic log reader (`c125720.tz-log`)
+//! - `tzlog`: TrustZone diagnostic log reader
 
-pub mod ioctl;
+pub use rusnux_ipc::ioctl;
 pub mod qce;
 pub mod qseecom;
 pub mod scm;

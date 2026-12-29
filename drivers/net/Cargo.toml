@@ -3,7 +3,7 @@ name = "rusnux-drv-net"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
-description = "Clean-room no_std network core, Netlink, Qualcomm IPA/GSI, and WLAN qca_cld3 scaffold"
+description = "Clean-room no_std Qualcomm IPA/GSI offload and WLAN hardware driver scaffolds"
 
 [lib]
 path = "lib.rs"

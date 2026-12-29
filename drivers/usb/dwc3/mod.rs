@@ -16,8 +16,68 @@ use core::sync::atomic::{compiler_fence, Ordering};
 use crate::gadget::cdc::{
     CdcAcmState, UsbSetupPacket, USB_MAXPKT_BULK_FS, USB_MAXPKT_BULK_HS, USB_MAXPKT_EP0,
 };
-use crate::glue::qcom_qscratch::QscratchProfile;
-use crate::phy::qusb2::Qusb2PhyProfile;
+
+/// Generic SoC wrapper glue hooks for `snps,dwc3` controllers.
+///
+/// Vendor-specific wrappers (such as Qualcomm `QSCRATCH`) implement this trait
+/// outside `dwc3/` so the Synopsys core contains zero vendor MMIO knowledge.
+pub trait Dwc3GlueOps: Sync {
+    /// Reads `(general_cfg, phy_ctrl)` diagnostic words from wrapper MMIO at `base`.
+    ///
+    /// # Safety
+    /// If `base != 0`, `base` must map valid, aligned, readable wrapper MMIO for this controller.
+    unsafe fn read_diag(&self, base: usize) -> (u32, u32) {
+        let _ = base;
+        (0, 0)
+    }
+
+    /// Applies RAM/UTMI clock mux configuration prior to controller halt/reset.
+    ///
+    /// # Safety
+    /// If `base != 0`, `base` must map valid, aligned, writable wrapper MMIO for this controller.
+    unsafe fn apply_utmi_mux(&self, base: usize) {
+        let _ = base;
+    }
+
+    /// Drops VBUS session valid prior to soft-disconnect delay.
+    ///
+    /// # Safety
+    /// If `base != 0`, `base` must map valid, aligned, writable wrapper MMIO for this controller.
+    unsafe fn drop_vbus(&self, base: usize) {
+        let _ = base;
+    }
+
+    /// Re-asserts VBUS session valid before setting `DCTL.RUN_STOP`.
+    ///
+    /// # Safety
+    /// If `base != 0`, `base` must map valid, aligned, writable wrapper MMIO for this controller.
+    unsafe fn assert_vbus(&self, base: usize) {
+        let _ = base;
+    }
+}
+
+/// Runtime-bound SoC wrapper glue reference (`base` + static [`Dwc3GlueOps`] impl).
+#[derive(Clone, Copy)]
+pub struct Dwc3Glue {
+    /// Physical/MMIO base address of the SoC wrapper register block (`0` disables access).
+    pub base: usize,
+    /// Static wrapper glue implementation.
+    pub ops: &'static dyn Dwc3GlueOps,
+}
+
+/// Generic USB PHY interface for controllers pairing `snps,dwc3` with external PHYs.
+pub trait UsbPhy: Sync {
+    /// Returns `true` if the PHY uses 8-bit 60 MHz UTMI signaling.
+    fn uses_8bit_utmi(&self) -> bool {
+        false
+    }
+
+    /// Executes PHY power-up initialization using the supplied microsecond delay helper.
+    ///
+    /// # Safety
+    /// Any MMIO addresses referenced by the implementation must be validly mapped.
+    unsafe fn init(&self, delay_us: fn(u32)) -> bool;
+}
 
 use ep0::Ep0Phase;
 pub use regs::{bits, reg, DWC3_GSNPSID_CORE_2X, DWC3_GSNPSID_CORE_31, DWC3_GSNPSID_DWC3_MASK};
@@ -122,7 +182,7 @@ pub struct Dwc3Diag {
 }
 
 /// Board/DT-injected hardware descriptor for any `snps,dwc3` instance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct Dwc3Profile {
     /// Physical/MMIO base address of the DWC3 core register bank (`0` disables access).
     pub base: usize,
@@ -132,10 +192,10 @@ pub struct Dwc3Profile {
     pub spi_irq: u32,
     /// When `true`, skip destructive `DCTL.CSFTRST` and tolerate halt timeout to reuse bootloader PHY state.
     pub reuse_bootloader_phy: bool,
-    /// Optional Qualcomm `QSCRATCH` wrapper profile.
-    pub qscratch: Option<QscratchProfile>,
-    /// Optional Qualcomm QUSB2 HS PHY profile.
-    pub qusb2_phy: Option<Qusb2PhyProfile>,
+    /// Optional SoC wrapper glue hooks (e.g. `QSCRATCH` on Qualcomm SoCs).
+    pub glue: Option<Dwc3Glue>,
+    /// When `true`, configure `GUSB2PHYCFG0` for 8-bit 60 MHz UTMI signaling.
+    pub utmi_8bit: bool,
 }
 
 impl Dwc3Profile {
@@ -145,8 +205,8 @@ impl Dwc3Profile {
         size: 0,
         spi_irq: 0,
         reuse_bootloader_phy: false,
-        qscratch: None,
-        qusb2_phy: None,
+        glue: None,
+        utmi_8bit: false,
     };
 }
 
@@ -200,8 +260,8 @@ impl Dwc3Controller {
     /// - Any non-zero `profile.base` maps a valid, aligned, writable DWC3 register
     ///   aperture for the lifetime of this controller, with exclusive access (no
     ///   conflicting concurrent driver accessing the same MMIO registers).
-    /// - If `profile.qscratch` is `Some(q)` with non-zero `q.base`, `q.base` maps
-    ///   valid, aligned, writable `QSCRATCH` MMIO for the same controller with
+    /// - If `profile.glue` is `Some(g)` with non-zero `g.base`, `g.base` maps
+    ///   valid, aligned, writable wrapper MMIO for the same controller with
     ///   exclusive access.
     /// - This instance remains pinned at a fixed, identity-mapped physical address
     ///   once [`Self::init_device_mode`] or [`Self::init_device_mode_with_delay`]
@@ -306,9 +366,9 @@ impl Dwc3Controller {
                 ..Dwc3Diag::default()
             };
         }
-        let (qscratch_general_cfg, qscratch_hs_phy_ctrl) = match self.profile.qscratch {
-            // SAFETY: Guaranteed by `Dwc3Controller::new`'s `# Safety` contract for `profile.qscratch`.
-            Some(q) => unsafe { q.read_diag() },
+        let (qscratch_general_cfg, qscratch_hs_phy_ctrl) = match self.profile.glue {
+            // SAFETY: Guaranteed by `Dwc3Controller::new`'s `# Safety` contract for `profile.glue`.
+            Some(g) => unsafe { g.ops.read_diag(g.base) },
             None => (0, 0),
         };
         // SAFETY: Caller must ensure a non-zero `self.profile.base` maps valid, readable DWC3 MMIO.
@@ -437,9 +497,9 @@ impl Dwc3Controller {
         self.evt_idx = 0;
 
         // 0. Vendor wrapper RAM1 + HS-only UTMI clock mux BEFORE DCTL halt / DEPCMD.
-        if let Some(q) = self.profile.qscratch {
-            // SAFETY: Caller contract guarantees `q.base` maps valid QSCRATCH MMIO for this controller.
-            unsafe { q.apply_utmi_mux() };
+        if let Some(g) = self.profile.glue {
+            // SAFETY: Caller contract guarantees `g.base` maps valid wrapper MMIO for this controller.
+            unsafe { g.ops.apply_utmi_mux(g.base) };
         }
 
         // Wake PHY / disable internal clock gating before halting so DSTS responds.
@@ -491,9 +551,9 @@ impl Dwc3Controller {
         self.init_stage = 2;
 
         // Optional vendor wrapper soft-disconnect: drop VBUS valid before delay.
-        if let Some(q) = self.profile.qscratch {
-            // SAFETY: Caller contract guarantees `q.base` maps valid QSCRATCH MMIO for this controller.
-            unsafe { q.drop_vbus() };
+        if let Some(g) = self.profile.glue {
+            // SAFETY: Caller contract guarantees `g.base` maps valid wrapper MMIO for this controller.
+            unsafe { g.ops.drop_vbus(g.base) };
         }
 
         // 2. Soft-reset core unless reusing bootloader PHY/state directly.
@@ -514,9 +574,9 @@ impl Dwc3Controller {
                 self.last_err = Some(Dwc3Error::Timeout);
                 return Err(Dwc3Error::Timeout);
             }
-            if let Some(q) = self.profile.qscratch {
-                // SAFETY: Caller contract guarantees `q.base` maps valid QSCRATCH MMIO for this controller.
-                unsafe { q.apply_utmi_mux() };
+            if let Some(g) = self.profile.glue {
+                // SAFETY: Caller contract guarantees `g.base` maps valid wrapper MMIO for this controller.
+                unsafe { g.ops.apply_utmi_mux(g.base) };
             }
         }
         // SAFETY: `self.profile.base` is assumed to map valid DWC3 MMIO.
@@ -529,7 +589,7 @@ impl Dwc3Controller {
         // SAFETY: `self.profile.base` is assumed to map valid DWC3 MMIO.
         let mut phy_cfg = unsafe { self.rd32(reg::GUSB2PHYCFG0) };
         phy_cfg &= !wake_mask;
-        if self.profile.qusb2_phy.is_some() {
+        if self.profile.utmi_8bit {
             // 8-bit 60 MHz UTMI: PHYIF=0 (bit 3), USBTRDTIM=9 (bits [13:10]).
             phy_cfg &= !(GUSB2PHYCFG_PHYIF | GUSB2PHYCFG_USBTRDTIM_MASK);
             phy_cfg |= GUSB2PHYCFG_USBTRDTIM_8BIT;
@@ -625,9 +685,9 @@ impl Dwc3Controller {
         self.init_stage = 4;
 
         // 8. Re-assert vendor wrapper VBUS valid, then assert DCTL_RUN_STOP to attach.
-        if let Some(q) = self.profile.qscratch {
-            // SAFETY: Caller contract guarantees `q.base` maps valid QSCRATCH MMIO for this controller.
-            unsafe { q.assert_vbus() };
+        if let Some(g) = self.profile.glue {
+            // SAFETY: Caller contract guarantees `g.base` maps valid wrapper MMIO for this controller.
+            unsafe { g.ops.assert_vbus(g.base) };
         }
 
         // SAFETY: `self.profile.base` is assumed to map valid, writable DWC3 MMIO.

@@ -5,8 +5,9 @@
 //!
 //! Pure-software packet buffers & Netlink protocols live in `rusnux-net`.
 
+#[path = "ipa/qcom/mod.rs"]
 pub mod ipa;
-#[path = "wireless/wlan.rs"]
+#[path = "wireless/qcom/wlan.rs"]
 pub mod wlan;
 
 pub use ipa::{GsiChannelDesc, GsiChannelState, IpaHwDesc, IPA_GSI_REGION_BASE, IPS_FW_REGION_BASE};

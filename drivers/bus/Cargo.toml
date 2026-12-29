@@ -3,7 +3,7 @@ name = "rusnux-drv-bus"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
-description = "Zero-Linux I2C/SPI traits, QCOM GENI I2C, SPMI Arbiter v5, SMEM, and SM6125 GCC"
+description = "Generic I2C/SPI/SPMI/clock/reset bus traits and SoC peripheral drivers"
 
 [lib]
 name = "rusnux_drv_bus"

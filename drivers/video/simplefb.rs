@@ -25,16 +25,35 @@ pub struct FbInfo {
 }
 
 impl FbInfo {
-    /// Returns the provisional continuous-splash descriptor for Redmi Note 8 (`ginkgo`).
-    pub const fn ginkgo_splash(base: usize) -> Self {
+    /// Creates a linear framebuffer descriptor from explicit geometry and format parameters.
+    pub const fn from_params(
+        base: usize,
+        width: usize,
+        height: usize,
+        stride_bytes: usize,
+        format: PixelFormat,
+    ) -> Self {
         Self {
             base,
-            width: GINKGO_WIDTH,
-            height: GINKGO_HEIGHT,
-            // TODO(re): verify on SM6125 — confirm ABL uses XRGB8888/ARGB8888 (vs RGB888/BGR).
-            stride_bytes: GINKGO_WIDTH * 4,
-            format: PixelFormat::Xrgb8888,
+            width,
+            height,
+            stride_bytes,
+            format,
         }
+    }
+
+    /// Returns the provisional continuous-splash descriptor for Redmi Note 8 (`ginkgo`).
+    ///
+    /// Board callers should prefer [`Self::from_params`] with DT/board-supplied geometry.
+    pub const fn ginkgo_splash(base: usize) -> Self {
+        Self::from_params(
+            base,
+            GINKGO_WIDTH,
+            GINKGO_HEIGHT,
+            // TODO(re): verify on SM6125 — confirm ABL uses XRGB8888/ARGB8888 (vs RGB888/BGR).
+            GINKGO_WIDTH * 4,
+            PixelFormat::Xrgb8888,
+        )
     }
 
     /// Returns the total framebuffer footprint in bytes (`stride_bytes * height`).

@@ -3,7 +3,7 @@
 
 use core::fmt::Write;
 
-use crate::{BusError, QcomSpmiArb};
+use crate::{BusError, SpmiBus};
 
 /// Battery charging state exposed through `power_supply` sysfs attributes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,16 +224,16 @@ impl PowerSupplyProfile {
     }
 }
 
-/// Qualcomm PMI632 fuel-gauge reader over SPMI Arbiter v5.
+/// Qualcomm PMI632 fuel-gauge reader over a generic [`SpmiBus`].
 pub struct QcomPmi632FuelGauge<'a> {
-    spmi: &'a QcomSpmiArb,
+    spmi: &'a dyn SpmiBus,
     profile: PowerSupplyProfile,
     apid: u16,
 }
 
 impl<'a> QcomPmi632FuelGauge<'a> {
     /// Creates a PMI632 fuel-gauge reader backed by `spmi` at channel `apid`.
-    pub const fn new(spmi: &'a QcomSpmiArb, profile: PowerSupplyProfile, apid: u16) -> Self {
+    pub const fn new(spmi: &'a dyn SpmiBus, profile: PowerSupplyProfile, apid: u16) -> Self {
         Self {
             spmi,
             profile,

@@ -3,7 +3,7 @@ name = "rusnux-drv-console"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
-description = "Zero-Linux console drivers (PL011, Qualcomm GENI SE UART, ramoops/pstore)"
+description = "Generic serial console trait, PL011 UART, Qualcomm GENI SE UART, and pstore/ramoops re-export"
 
 [lib]
 name = "rusnux_drv_console"
