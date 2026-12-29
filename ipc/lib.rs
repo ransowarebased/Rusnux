@@ -4,6 +4,9 @@
 //! - `ashmem` (`/dev/ashmem`)
 //! - Shared ioctl encoding helpers
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 #[path = "../drivers/android/ashmem.rs"]
 pub mod ashmem;
 #[path = "../drivers/android/binder/mod.rs"]
@@ -12,7 +15,10 @@ pub mod ioctl;
 
 pub use ashmem::{
     selftest_ashmem, AshmemError, AshmemIoctlArg, AshmemPin, AshmemRegion, AshmemTable,
+    ASHMEM_PAGE_MASK, ASHMEM_PAGE_SIZE,
 };
+#[cfg(feature = "alloc")]
+pub use ashmem::{AshmemEntry, AshmemRuntimeTable};
 pub use binder::{
     format_context_summary, selftest_binder, Allocation, BinderContext, BinderDomain, BinderError,
     BinderNode, BinderProcState, BinderRef, BinderReturnEvent, BinderStats, BinderThread,
