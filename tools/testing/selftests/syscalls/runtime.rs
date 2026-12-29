@@ -2,7 +2,8 @@ use super::capability::{CapUserData, CapUserHeader, LINUX_CAPABILITY_VERSION_3};
 use super::sched::{SchedParam, SCHED_FIFO, SCHED_NORMAL, SCHED_RR};
 use super::seccomp::SockFprog;
 use super::{
-    init_vfs_mounts, KernelSyscallRuntime, ReadOnlyFsBackend, AF_UNIX, AT_EMPTY_PATH, AT_FDCWD,
+    init_vfs_mounts, init_vfs_mounts_with_android_ipc, KernelSyscallRuntime, ReadOnlyFsBackend,
+    AF_UNIX, AT_EMPTY_PATH, AT_FDCWD,
     DEFAULT_NOFILE_RLIMIT, DEFAULT_STACK_RLIMIT, DEFAULT_USER_BRK_BASE, FD_CLOEXEC,
     F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, MAX_SYSCALL_TRACE, O_CLOEXEC, O_NONBLOCK,
     PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_SECCOMP, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
@@ -18,8 +19,11 @@ use rusnux_ipc::ashmem::{
     ASHMEM_UNPIN,
 };
 use rusnux_ipc::binder::{
-    BinderVersion, BinderWriteRead, BINDER_SET_CONTEXT_MGR, BINDER_SET_MAX_THREADS,
-    BINDER_THREAD_EXIT, BINDER_VERSION, BINDER_WRITE_READ,
+    BinderHandleCookie, BinderTransactionData, BinderVersion, BinderWriteRead, BinderfsDevice,
+    FlatBinderObject, BC_ACQUIRE, BC_FREE_BUFFER, BC_REQUEST_DEATH_NOTIFICATION, BC_TRANSACTION,
+    BINDER_CTL_ADD, BINDER_SET_CONTEXT_MGR, BINDER_SET_MAX_THREADS, BINDER_THREAD_EXIT,
+    BINDER_TYPE_BINDER, BINDER_TYPE_HANDLE, BINDER_VERSION, BINDER_WRITE_READ, BR_DEAD_BINDER,
+    BR_TRANSACTION, BR_TRANSACTION_COMPLETE, TF_CLEAR_BUF,
 };
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
@@ -279,7 +283,7 @@ pub fn selftest_runtime_phase2() -> bool {
 
     let mut rt = Box::new(KernelSyscallRuntime::new());
     rt.unwind_on_exit = false;
-    rt.attach_vfs(init_vfs_mounts());
+    rt.attach_vfs(init_vfs_mounts_with_android_ipc());
     rt.attach_ro_fs(Box::new(MockRoFs));
 
     // 1. /dev/binder + /dev/hwbinder domain isolation
@@ -344,6 +348,375 @@ pub fn selftest_runtime_phase2() -> bool {
     }
     let _ = rt.sys_close(hwfd);
     let _ = rt.sys_close(bfd);
+
+    // 1b. Wave 5 global Binder integration:
+    //     - BINDER_CTL_ADD("mybinder") creates real /dev/binderfs/mybinder (stat/openat/readdir)
+    //     - /dev/binder mmap rejects PROT_WRITE, maps RO PMM frames, mprotect(PROT_WRITE) rejected
+    //     - cross-process BINDER_WRITE_READ copies real payload + 8-byte-aligned offsets into
+    //       receiver's RO PMM arena leaving sender buffer untouched
+    //     - BC_FREE_BUFFER (TF_CLEAR_BUF) zeroes pages, exit/unregister delivers BR_DEAD_BINDER,
+    //       and munmap frees arena PMM frames.
+    {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use rusnux_arch_aarch64::mmu::PageFlags;
+
+        static LAST_BINDER_PA: AtomicUsize = AtomicUsize::new(0);
+        static LAST_BINDER_WRITABLE: AtomicUsize = AtomicUsize::new(1);
+        fn record_binder_map(_va: usize, pa: usize, flags: PageFlags) -> Result<(), ()> {
+            LAST_BINDER_PA.store(pa, Ordering::Release);
+            LAST_BINDER_WRITABLE.store(usize::from(flags.writable), Ordering::Release);
+            Ok(())
+        }
+
+        // BINDER_CTL_ADD("mybinder") visible via stat, openat, and readdir("/dev/binderfs").
+        let ctl_bfd = match rt.sys_openat(AT_FDCWD, bpath.as_ptr() as usize, 0, 0) {
+            Ok(fd) => fd as i32,
+            Err(_) => return false,
+        };
+        let mut dev = BinderfsDevice::default();
+        let dyn_name = b"mybinder";
+        dev.name[..dyn_name.len()].copy_from_slice(dyn_name);
+        if rt.sys_ioctl(ctl_bfd, BINDER_CTL_ADD, core::ptr::from_mut(&mut dev) as usize) != Ok(0)
+            || dev.major == 0
+        {
+            return false;
+        }
+        // Duplicate dynamic name and static name must both fail EEXIST.
+        if rt.sys_ioctl(ctl_bfd, BINDER_CTL_ADD, core::ptr::from_mut(&mut dev) as usize)
+            != Err(Errno::EEXIST)
+        {
+            return false;
+        }
+        let mut dup_static = BinderfsDevice::default();
+        dup_static.name[..6].copy_from_slice(b"binder");
+        if rt.sys_ioctl(
+            ctl_bfd,
+            BINDER_CTL_ADD,
+            core::ptr::from_mut(&mut dup_static) as usize,
+        ) != Err(Errno::EEXIST)
+        {
+            return false;
+        }
+        let myb_path = b"/dev/binderfs/mybinder\0";
+        let mut myb_stat = AbiStat::default();
+        if rt.sys_newfstatat(
+            AT_FDCWD,
+            myb_path.as_ptr() as usize,
+            core::ptr::from_mut(&mut myb_stat) as usize,
+            0,
+        ) != Ok(0)
+            || (myb_stat.st_mode & 0o170_000) != 0o020_000
+        {
+            return false;
+        }
+        let myb_fd = match rt.sys_openat(AT_FDCWD, myb_path.as_ptr() as usize, 0, 0) {
+            Ok(fd) => fd as i32,
+            Err(_) => return false,
+        };
+        let bfs_entries = match rt.vfs.as_ref().and_then(|v| v.readdir("/dev/binderfs").ok()) {
+            Some(e) => e,
+            None => return false,
+        };
+        if !bfs_entries.iter().any(|e| e.name == "mybinder") {
+            return false;
+        }
+        let _ = rt.sys_close(myb_fd);
+        let _ = rt.sys_close(ctl_bfd);
+
+        // Cross-process IPC: server (pid 10) vs client (pid 20) on /dev/binder.
+        let mut rt_srv = Box::new(KernelSyscallRuntime::new());
+        rt_srv.unwind_on_exit = false;
+        rt_srv.pid = 10;
+        rt_srv.tid = 10;
+        rt_srv.attach_vfs(init_vfs_mounts());
+        rt_srv.set_map_page_cb(record_binder_map);
+
+        let mut rt_cli = Box::new(KernelSyscallRuntime::new());
+        rt_cli.unwind_on_exit = false;
+        rt_cli.pid = 20;
+        rt_cli.tid = 20;
+        rt_cli.attach_vfs(init_vfs_mounts());
+
+        let srv_fd = match rt_srv.sys_openat(AT_FDCWD, bpath.as_ptr() as usize, 0, 0) {
+            Ok(fd) => fd as i32,
+            Err(_) => return false,
+        };
+        let cli_fd = match rt_cli.sys_openat(AT_FDCWD, bpath.as_ptr() as usize, 0, 0) {
+            Ok(fd) => fd as i32,
+            Err(_) => return false,
+        };
+
+        // Server mmap rejects PROT_WRITE and PROT_EXEC, succeeds PROT_READ (RO PMM page).
+        if rt_srv.sys_mmap(
+            0,
+            PAGE_SIZE,
+            MmapProt::READ | MmapProt::WRITE,
+            MmapFlags::SHARED,
+            srv_fd,
+            0,
+        ) != Err(Errno::EPERM)
+            || rt_srv.sys_mmap(
+                0,
+                PAGE_SIZE,
+                MmapProt::READ | MmapProt::EXEC,
+                MmapFlags::SHARED,
+                srv_fd,
+                0,
+            ) != Err(Errno::EPERM)
+        {
+            return false;
+        }
+        LAST_BINDER_PA.store(0, Ordering::Release);
+        LAST_BINDER_WRITABLE.store(1, Ordering::Release);
+        let srv_va = match rt_srv.sys_mmap(0, PAGE_SIZE, MmapProt::READ, MmapFlags::SHARED, srv_fd, 0)
+        {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let srv_pa = LAST_BINDER_PA.load(Ordering::Acquire);
+        if srv_pa == 0 || LAST_BINDER_WRITABLE.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        // mprotect(PROT_WRITE) and mprotect(PROT_EXEC) must be rejected on VmKind::Binder.
+        if rt_srv.sys_mprotect(srv_va, PAGE_SIZE, MmapProt::READ | MmapProt::WRITE)
+            != Err(Errno::EACCES)
+            || rt_srv.sys_mprotect(srv_va, PAGE_SIZE, MmapProt::READ | MmapProt::EXEC)
+                != Err(Errno::EACCES)
+        {
+            return false;
+        }
+
+        // Server becomes context manager (handle 0).
+        if rt_srv.sys_ioctl(srv_fd, BINDER_SET_CONTEXT_MGR, 0) != Ok(0) {
+            return false;
+        }
+
+        // Client acquires handle 0 and subscribes to server death notification.
+        let death_cookie: u64 = 0xDEAD_BEEF_1234_5678;
+        let hc = BinderHandleCookie {
+            handle: 0,
+            cookie: death_cookie,
+        };
+        let mut death_cmd = alloc::vec![0u8; 8 + 4 + core::mem::size_of::<BinderHandleCookie>()];
+        death_cmd[0..4].copy_from_slice(&BC_ACQUIRE.to_le_bytes());
+        death_cmd[4..8].copy_from_slice(&0u32.to_le_bytes());
+        death_cmd[8..12].copy_from_slice(&BC_REQUEST_DEATH_NOTIFICATION.to_le_bytes());
+        // SAFETY: `hc` is a plain-old-data `#[repr(C)]` struct copied into an exact-size byte slice.
+        let hc_bytes = unsafe {
+            core::slice::from_raw_parts(
+                core::ptr::from_ref(&hc).cast::<u8>(),
+                core::mem::size_of::<BinderHandleCookie>(),
+            )
+        };
+        death_cmd[12..].copy_from_slice(hc_bytes);
+        let mut reg_bwr = BinderWriteRead {
+            write_size: death_cmd.len() as u64,
+            write_consumed: 0,
+            write_buffer: death_cmd.as_ptr() as u64,
+            read_size: 0,
+            read_consumed: 0,
+            read_buffer: 0,
+        };
+        if rt_cli.sys_ioctl(
+            cli_fd,
+            BINDER_WRITE_READ,
+            core::ptr::from_mut(&mut reg_bwr) as usize,
+        ) != Ok(0)
+        {
+            return false;
+        }
+
+        // Client sends BC_TRANSACTION with non-8-byte-aligned payload (FlatBinderObject + 1 byte = 25 bytes)
+        // plus an offsets table to verify copy into receiver RO PMM arena, 8-byte-aligned `data_offsets`,
+        // in-place `BINDER_TYPE_BINDER` -> `BINDER_TYPE_HANDLE` translation, and untouched sender buffer.
+        let fbo_sz = core::mem::size_of::<FlatBinderObject>();
+        let fbo = FlatBinderObject {
+            hdr: rusnux_ipc::binder::BinderObjectHeader {
+                obj_type: BINDER_TYPE_BINDER,
+            },
+            flags: 0,
+            binder_or_handle: 0x1122_3344_5566_7788,
+            cookie: 0xAABB_CCDD,
+        };
+        let mut sender_payload = alloc::vec![0u8; fbo_sz + 1];
+        // SAFETY: `fbo` is a plain-old-data `#[repr(C)]` struct copied into `sender_payload[..fbo_sz]`.
+        let fbo_bytes = unsafe {
+            core::slice::from_raw_parts(core::ptr::from_ref(&fbo).cast::<u8>(), fbo_sz)
+        };
+        sender_payload[..fbo_sz].copy_from_slice(fbo_bytes);
+        sender_payload[fbo_sz] = 0x5A;
+        let sender_copy = sender_payload.clone();
+        let sender_offsets: [u64; 1] = [0];
+        let txn = BinderTransactionData {
+            target: 0,
+            cookie: 0,
+            code: 0x42,
+            flags: TF_CLEAR_BUF,
+            sender_pid: 0,
+            sender_euid: 0,
+            data_size: sender_copy.len() as u64,
+            offsets_size: 8,
+            data_buffer: sender_copy.as_ptr() as u64,
+            data_offsets: sender_offsets.as_ptr() as u64,
+        };
+        let mut tx_cmd = alloc::vec![0u8; 4 + core::mem::size_of::<BinderTransactionData>()];
+        tx_cmd[0..4].copy_from_slice(&BC_TRANSACTION.to_le_bytes());
+        // SAFETY: `txn` is a plain-old-data `#[repr(C)]` struct copied into an exact-size byte slice.
+        let txn_bytes = unsafe {
+            core::slice::from_raw_parts(
+                core::ptr::from_ref(&txn).cast::<u8>(),
+                core::mem::size_of::<BinderTransactionData>(),
+            )
+        };
+        tx_cmd[4..].copy_from_slice(txn_bytes);
+        let mut cli_rbuf = [0u8; 64];
+        let mut cli_bwr = BinderWriteRead {
+            write_size: tx_cmd.len() as u64,
+            write_consumed: 0,
+            write_buffer: tx_cmd.as_ptr() as u64,
+            read_size: cli_rbuf.len() as u64,
+            read_consumed: 0,
+            read_buffer: cli_rbuf.as_mut_ptr() as u64,
+        };
+        if rt_cli.sys_ioctl(
+            cli_fd,
+            BINDER_WRITE_READ,
+            core::ptr::from_mut(&mut cli_bwr) as usize,
+        ) != Ok(0)
+            || cli_bwr.write_consumed != tx_cmd.len() as u64
+            || cli_bwr.read_consumed < 4
+            || u32::from_le_bytes([cli_rbuf[0], cli_rbuf[1], cli_rbuf[2], cli_rbuf[3]])
+                != BR_TRANSACTION_COMPLETE
+            || sender_copy != sender_payload
+        {
+            return false;
+        }
+
+        // Server receives BR_TRANSACTION pointing into server's RO PMM arena.
+        let mut srv_rbuf = [0u8; 128];
+        let mut srv_bwr = BinderWriteRead {
+            write_size: 0,
+            write_consumed: 0,
+            write_buffer: 0,
+            read_size: srv_rbuf.len() as u64,
+            read_consumed: 0,
+            read_buffer: srv_rbuf.as_mut_ptr() as u64,
+        };
+        if rt_srv.sys_ioctl(
+            srv_fd,
+            BINDER_WRITE_READ,
+            core::ptr::from_mut(&mut srv_bwr) as usize,
+        ) != Ok(0)
+            || srv_bwr.read_consumed as usize != 4 + core::mem::size_of::<BinderTransactionData>()
+            || u32::from_le_bytes([srv_rbuf[0], srv_rbuf[1], srv_rbuf[2], srv_rbuf[3]])
+                != BR_TRANSACTION
+        {
+            return false;
+        }
+        // SAFETY: `srv_rbuf[4..4+size_of::<BinderTransactionData>()]` holds the decoded ABI struct.
+        let rx_txn: BinderTransactionData = unsafe {
+            core::ptr::read_unaligned(srv_rbuf[4..].as_ptr().cast::<BinderTransactionData>())
+        };
+        let aligned_off_start = (sender_payload.len() + 7) & !7;
+        if rx_txn.data_buffer < srv_va as u64
+            || rx_txn.data_buffer >= (srv_va + PAGE_SIZE) as u64
+            || rx_txn.data_size != sender_payload.len() as u64
+            || (rx_txn.data_buffer % 8) != 0
+            || rx_txn.offsets_size != 8
+            || (rx_txn.data_offsets % 8) != 0
+            || rx_txn.data_offsets != rx_txn.data_buffer + aligned_off_start as u64
+        {
+            return false;
+        }
+        let rx_off = (rx_txn.data_buffer - srv_va as u64) as usize;
+        let mut got_payload = alloc::vec![0u8; sender_payload.len()];
+        super::mmap::copy_from_phys_page(srv_pa as u64, rx_off, &mut got_payload);
+        // Receiver copy must have translated obj_type to BINDER_TYPE_HANDLE while preserving tail byte.
+        let rx_obj_type = u32::from_le_bytes([
+            got_payload[0],
+            got_payload[1],
+            got_payload[2],
+            got_payload[3],
+        ]);
+        let mut got_offset_bytes = [0u8; 8];
+        super::mmap::copy_from_phys_page(
+            srv_pa as u64,
+            rx_off + aligned_off_start,
+            &mut got_offset_bytes,
+        );
+        if rx_obj_type != BINDER_TYPE_HANDLE
+            || got_payload[fbo_sz] != 0x5A
+            || u64::from_le_bytes(got_offset_bytes) != 0
+        {
+            return false;
+        }
+
+        // BC_FREE_BUFFER with TF_CLEAR_BUF zeroes the payload in the server's PMM frame.
+        let mut free_cmd = [0u8; 12];
+        free_cmd[0..4].copy_from_slice(&BC_FREE_BUFFER.to_le_bytes());
+        free_cmd[4..12].copy_from_slice(&rx_txn.data_buffer.to_le_bytes());
+        let mut free_bwr = BinderWriteRead {
+            write_size: free_cmd.len() as u64,
+            write_consumed: 0,
+            write_buffer: free_cmd.as_ptr() as u64,
+            read_size: 0,
+            read_consumed: 0,
+            read_buffer: 0,
+        };
+        if rt_srv.sys_ioctl(
+            srv_fd,
+            BINDER_WRITE_READ,
+            core::ptr::from_mut(&mut free_bwr) as usize,
+        ) != Ok(0)
+        {
+            return false;
+        }
+        let mut zero_check = alloc::vec![0xFFu8; sender_payload.len()];
+        super::mmap::copy_from_phys_page(srv_pa as u64, rx_off, &mut zero_check);
+        if zero_check.iter().any(|&b| b != 0) {
+            return false;
+        }
+
+        // Server munmap frees arena PMM frames.
+        if rt_srv.sys_munmap(srv_va, PAGE_SIZE) != Ok(0) {
+            return false;
+        }
+        let still_attached = super::binder_file::with_binder_ctx(0, |ctx| {
+            ctx.proc_state(10)
+                .map(|p| p.page_range.attached_page_count())
+                .unwrap_or(0)
+        });
+        if still_attached != Ok(0) {
+            return false;
+        }
+
+        // Server exit (unregister_pid_all) delivers BR_DEAD_BINDER to client.
+        super::binder_file::binder_unregister_pid_all(10);
+        let mut death_rbuf = [0u8; 32];
+        let mut death_bwr = BinderWriteRead {
+            write_size: 0,
+            write_consumed: 0,
+            write_buffer: 0,
+            read_size: death_rbuf.len() as u64,
+            read_consumed: 0,
+            read_buffer: death_rbuf.as_mut_ptr() as u64,
+        };
+        if rt_cli.sys_ioctl(
+            cli_fd,
+            BINDER_WRITE_READ,
+            core::ptr::from_mut(&mut death_bwr) as usize,
+        ) != Ok(0)
+            || death_bwr.read_consumed != 12
+            || u32::from_le_bytes([death_rbuf[0], death_rbuf[1], death_rbuf[2], death_rbuf[3]])
+                != BR_DEAD_BINDER
+            || u64::from_le_bytes(death_rbuf[4..12].try_into().unwrap_or([0; 8])) != death_cookie
+        {
+            return false;
+        }
+
+        let _ = rt_srv.sys_close(srv_fd);
+        let _ = rt_cli.sys_close(cli_fd);
+    }
 
     // 2. /dev/ashmem ioctls + R/W + MAP_SHARED + prot_mask + shrinker + SCM_RIGHTS
     let apath = b"/dev/ashmem\0";

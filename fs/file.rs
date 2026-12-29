@@ -2,7 +2,6 @@ use super::eventpoll::EpollEntry;
 use super::{KernelSyscallRuntime, FD_CLOEXEC, O_CLOEXEC};
 use alloc::string::String;
 use alloc::vec::Vec;
-use rusnux_ipc::binder::BinderDomain;
 use rusnux_linux_compat::errno::Errno;
 
 #[derive(Clone, Debug)]
@@ -35,7 +34,7 @@ pub(super) enum FdKind {
     UnixSock { id: usize },
     NetlinkSock { id: usize },
     InetSock { id: usize },
-    Binder { domain: BinderDomain, offset: usize },
+    Binder { instance_id: u32, offset: usize },
     Ashmem { id: usize, offset: usize },
     SelinuxNode { name: String, offset: usize },
     Ext4File { path: String, offset: u64 },
@@ -205,11 +204,13 @@ impl KernelSyscallRuntime {
                 self.inet_socks.inc_ref(*id);
                 FdKind::InetSock { id: *id }
             }
-            FdKind::Binder { domain, offset } => {
-                let idx = Self::binder_index(*domain);
-                self.binders_open[idx] = self.binders_open[idx].saturating_add(1);
+            FdKind::Binder {
+                instance_id,
+                offset,
+            } => {
+                crate::binder_file::binder_inc_open(*instance_id, self.pid as i32);
                 FdKind::Binder {
-                    domain: *domain,
+                    instance_id: *instance_id,
                     offset: *offset,
                 }
             }
@@ -232,8 +233,18 @@ impl KernelSyscallRuntime {
         let mut pending = alloc::vec![kind];
         while let Some(cur) = pending.pop() {
             match cur {
-                FdKind::PipeRead { id } => self.pipes.close_reader(id),
-                FdKind::PipeWrite { id } => self.pipes.close_writer(id),
+                FdKind::PipeRead { id } => {
+                    self.pipes.close_reader(id);
+                    let _ = self.scheduler.wake_matching(|t| {
+                        matches!(t.wait_reason, crate::task::WaitReason::Pipe { id: wid, write: true } if wid == id)
+                    });
+                }
+                FdKind::PipeWrite { id } => {
+                    self.pipes.close_writer(id);
+                    let _ = self.scheduler.wake_matching(|t| {
+                        matches!(t.wait_reason, crate::task::WaitReason::Pipe { id: wid, write: false } if wid == id)
+                    });
+                }
                 FdKind::Memfd { id, .. } => self.memfds.close(id),
                 FdKind::UnixSock { id } => {
                     let drained = self.unix_socks.close_take_fds(id);
@@ -245,15 +256,11 @@ impl KernelSyscallRuntime {
                     let _ = self.ashmem.close_with(id, crate::mm::pmm::pmm_free_frame);
                 }
                 FdKind::EventFd { id } => self.posix.close_eventfd(id),
-                FdKind::Binder { domain, .. } => {
-                    let idx = Self::binder_index(domain);
-                    self.binders_open[idx] = self.binders_open[idx].saturating_sub(1);
-                    if self.binders_open[idx] == 0 {
-                        let pid = self.pid as i32;
-                        if let Some(ref mut ctx) = self.binders[idx] {
-                            let _ = ctx.unregister_process(pid);
-                        }
-                    }
+                FdKind::Binder { instance_id, .. } => {
+                    crate::binder_file::binder_dec_open_and_maybe_unregister(
+                        instance_id,
+                        self.pid as i32,
+                    );
                 }
                 _ => {}
             }

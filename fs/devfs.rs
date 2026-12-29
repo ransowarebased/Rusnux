@@ -8,6 +8,8 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use rusnux_arch_aarch64::IrqSafeSpinLock;
 
 use super::{read_slice_at, DirEntry, FileOps, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
 use crate::log_info;
@@ -310,7 +312,9 @@ struct DevNode {
 /// In-memory device node registry mounted at `/dev`.
 pub struct DevFs {
     nodes: Vec<DevNode>,
+    dyn_nodes: IrqSafeSpinLock<Vec<DevNode>>,
     next_ino: u64,
+    dyn_next_ino: AtomicU64,
 }
 
 impl DevFs {
@@ -318,7 +322,9 @@ impl DevFs {
     pub const fn new() -> Self {
         Self {
             nodes: Vec::new(),
+            dyn_nodes: IrqSafeSpinLock::new(Vec::new()),
             next_ino: 2,
+            dyn_next_ino: AtomicU64::new(0x1_8000),
         }
     }
 
@@ -460,7 +466,34 @@ impl Filesystem for DevFs {
         if let Some(node) = self.nodes.iter().find(|n| n.name == clean) {
             return node.entry.stat();
         }
-        if self.has_dir(clean) {
+        if let Some(node) = self.dyn_nodes.lock().iter().find(|n| n.name == clean) {
+            return node.entry.stat();
+        }
+        if self.has_dir("binderfs") {
+            if let Some(sub) = clean.strip_prefix("binderfs/") {
+                if !sub.is_empty() && !sub.contains('/') {
+                    for info in crate::binder_file::binder_instance_list() {
+                        if info.name == sub {
+                            let rdev = (u64::from(info.major) << 8) | u64::from(info.minor);
+                            return Ok(Stat::new(
+                                0x2_0000 + u64::from(info.id),
+                                NodeKind::CharDevice,
+                                0o666,
+                                rdev,
+                                0,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if self.has_dir(clean)
+            || self
+                .dyn_nodes
+                .lock()
+                .iter()
+                .any(|n| n.name.starts_with(clean) && n.name.as_bytes().get(clean.len()) == Some(&b'/'))
+        {
             return Ok(Stat::new(0x1_0000, NodeKind::Directory, 0o755, 0, 0));
         }
         Err(VfsError::NotFound)
@@ -504,7 +537,13 @@ impl Filesystem for DevFs {
 
     fn readdir(&self, rel_path: &str) -> Result<Vec<DirEntry>, VfsError> {
         let clean = rel_path.trim_matches('/');
-        if !clean.is_empty() && !self.has_dir(clean) {
+        let has_dyn_dir = !clean.is_empty()
+            && self
+                .dyn_nodes
+                .lock()
+                .iter()
+                .any(|n| n.name.starts_with(clean) && n.name.as_bytes().get(clean.len()) == Some(&b'/'));
+        if !clean.is_empty() && !self.has_dir(clean) && !has_dyn_dir {
             return Err(VfsError::NotADirectory);
         }
         let mut out = Vec::new();
@@ -537,7 +576,77 @@ impl Filesystem for DevFs {
                 });
             }
         }
+        let dyn_nodes = self.dyn_nodes.lock();
+        for node in dyn_nodes.iter() {
+            let rest = if clean.is_empty() {
+                node.name.as_str()
+            } else if let Some(after) = node
+                .name
+                .strip_prefix(clean)
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                after
+            } else {
+                continue;
+            };
+            if let Some((dir, _)) = rest.split_once('/') {
+                if !out.iter().any(|e: &DirEntry| e.name == dir) {
+                    out.push(DirEntry {
+                        ino: 0x1_0000,
+                        kind: NodeKind::Directory,
+                        name: dir.to_string(),
+                    });
+                }
+            } else if !out.iter().any(|e: &DirEntry| e.name == rest) {
+                let st = node.entry.stat()?;
+                out.push(DirEntry {
+                    ino: st.ino,
+                    kind: st.kind,
+                    name: rest.to_string(),
+                });
+            }
+        }
+        drop(dyn_nodes);
+        if clean == "binderfs" && self.has_dir("binderfs") {
+            for info in crate::binder_file::binder_instance_list() {
+                if !out.iter().any(|e: &DirEntry| e.name == info.name) {
+                    out.push(DirEntry {
+                        ino: 0x2_0000 + u64::from(info.id),
+                        kind: NodeKind::CharDevice,
+                        name: info.name,
+                    });
+                }
+            }
+        }
         Ok(out)
+    }
+
+    fn mknod(
+        &self,
+        rel_path: &str,
+        kind: NodeKind,
+        mode: u32,
+        rdev: u64,
+    ) -> Result<Stat, VfsError> {
+        let clean = rel_path.trim_matches('/');
+        if clean.is_empty() {
+            return Err(VfsError::InvalidArg);
+        }
+        if self.nodes.iter().any(|n| n.name == clean) {
+            return Err(VfsError::AlreadyExists);
+        }
+        let mut dyn_nodes = self.dyn_nodes.lock();
+        if dyn_nodes.iter().any(|n| n.name == clean) {
+            return Err(VfsError::AlreadyExists);
+        }
+        let ino = self.dyn_next_ino.fetch_add(1, Ordering::Relaxed);
+        let ops = Box::new(StubDeviceOps::new(ino, kind, mode & 0o7777, rdev));
+        let st = ops.stat()?;
+        dyn_nodes.push(DevNode {
+            name: clean.to_string(),
+            entry: DevEntry::Device(ops),
+        });
+        Ok(st)
     }
 
     fn statfs(&self) -> Result<VfsStatFs, VfsError> {

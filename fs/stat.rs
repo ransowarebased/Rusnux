@@ -109,7 +109,7 @@ pub(super) fn sys_readlinkat(
             Err(e) => return Err(vfs_to_errno(e)),
         }
     }
-    if KernelSyscallRuntime::parse_binder_domain(&path).is_some() || path == "/dev/ashmem" {
+    if crate::binder_file::binder_lookup_instance(&path).is_some() || path == "/dev/ashmem" {
         return Err(Errno::EINVAL);
     }
     if let Some(ref mut backend) = rt.ro_fs {
@@ -143,8 +143,8 @@ pub(super) fn sys_newfstatat(
         st_blksize: 4096,
         ..AbiStat::default()
     };
-    if let Some(domain) = KernelSyscallRuntime::parse_binder_domain(&path) {
-        st.st_ino = 5000 + KernelSyscallRuntime::binder_index(domain) as u64;
+    if let Some(instance_id) = crate::binder_file::binder_lookup_instance(&path) {
+        st.st_ino = 5000 + u64::from(instance_id);
         st.st_mode = 0o020_666;
         uaccess::write_user_val(statbuf, st)?;
         return Ok(0);
@@ -270,8 +270,8 @@ pub(super) fn sys_fstat(
             st.st_ino = 4300 + *id as u64;
             st.st_mode = 0o010_600;
         }
-        FdKind::Binder { domain, .. } => {
-            st.st_ino = 5000 + KernelSyscallRuntime::binder_index(*domain) as u64;
+        FdKind::Binder { instance_id, .. } => {
+            st.st_ino = 5000 + u64::from(*instance_id);
             st.st_mode = 0o020_666; // S_IFCHR | 0666
         }
         FdKind::Ashmem { id, .. } => {
@@ -440,8 +440,8 @@ impl KernelSyscallRuntime {
                 st.st_ino = 4300 + *id as u64;
                 st.st_mode = 0o010_600;
             }
-            FdKind::Binder { domain, .. } => {
-                st.st_ino = 5000 + Self::binder_index(*domain) as u64;
+            FdKind::Binder { instance_id, .. } => {
+                st.st_ino = 5000 + u64::from(*instance_id);
                 st.st_mode = 0o020_666;
             }
             FdKind::Ashmem { id, .. } => {
@@ -509,8 +509,8 @@ impl KernelSyscallRuntime {
             st_blksize: 4096,
             ..AbiStat::default()
         };
-        if let Some(domain) = Self::parse_binder_domain(&path) {
-            st.st_ino = 5000 + Self::binder_index(domain) as u64;
+        if let Some(instance_id) = crate::binder_file::binder_lookup_instance(&path) {
+            st.st_ino = 5000 + u64::from(instance_id);
             st.st_mode = 0o020_666;
             return Ok(st);
         }
@@ -573,7 +573,7 @@ impl KernelSyscallRuntime {
     }
 
     pub(super) fn ensure_path_exists(&mut self, path: &str) -> Result<(), Errno> {
-        if Self::parse_binder_domain(path).is_some() || path == "/dev/ashmem" {
+        if crate::binder_file::binder_lookup_instance(path).is_some() || path == "/dev/ashmem" {
             return Ok(());
         }
         if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {

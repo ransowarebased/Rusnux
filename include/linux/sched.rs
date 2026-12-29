@@ -10,6 +10,7 @@ use crate::itimer::ItimerVal;
 use crate::memfd::MemfdTable;
 use crate::mm::vmm::AddressSpace;
 use crate::task::Scheduler;
+pub use crate::task::{WaitReason, WaitRequest};
 use crate::trace::SyscallTraceBuffer;
 use crate::tty_io::{KernelTermios, WinSize};
 use crate::vfs::Vfs;
@@ -18,7 +19,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::mmu::PageFlags;
 use rusnux_arch_aarch64::TaskContext;
-use rusnux_ipc::binder::BinderContext;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{Rlimit, SigAltStack};
 use rusnux_net::inet::InetSocketTable;
@@ -26,6 +26,7 @@ use rusnux_net::netlink::NetlinkSocketTable;
 use rusnux_security::seccomp::SeccompFilterStack;
 use rusnux_security::selinux::SelinuxState;
 
+pub use crate::binder_file::binder_unregister_pid_all;
 pub use crate::af_unix::UnixSocketTable;
 pub use crate::elf_load::{
     load_dynamic_elf_user_image_with_backing, load_elf_user_image,
@@ -206,8 +207,6 @@ pub struct KernelSyscallRuntime {
     pub(crate) pipes: PipeTable,
     pub(crate) memfds: MemfdTable,
     pub(crate) ashmem: AshmemRuntimeTable,
-    pub(crate) binders: [Option<Box<BinderContext>>; 3],
-    pub(crate) binders_open: [usize; 3],
     pub(crate) ro_fs: Option<Box<dyn ReadOnlyFsBackend + Send>>,
     pub(crate) unix_socks: UnixSocketTable,
     pub(crate) netlink_socks: NetlinkSocketTable,
@@ -292,4 +291,10 @@ pub struct Task {
     pub user_stack_top: usize,
     /// `true` if the task runs exclusively in EL1 without a userspace context.
     pub is_kernel_thread: bool,
+    /// Current wait reason while [`Self::state`] is `Blocked` or `Sleeping`.
+    pub wait_reason: WaitReason,
+    /// Optional monotonic wakeup deadline in nanoseconds.
+    pub wakeup_deadline_ns: Option<u64>,
+    /// Set by timer preemption when this task should yield on return to EL0.
+    pub need_resched: bool,
 }

@@ -327,9 +327,33 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
             // SAFETY: The firmware range is inside identity RAM, excluded from PMM and
             // disjoint from the running Image and DTB. The archive is never mutated.
             let data = unsafe { core::slice::from_raw_parts(r.base as *const u8, r.size as usize) };
+            let preempt_gic = match machine {
+                platform::Machine::Virt { dist, cpu, v3, .. } => {
+                    // SAFETY: Same DT-validated windows used by platform::init_irq().
+                    unsafe {
+                        if v3 {
+                            Some(watchdog::Gic::V3(rusnux_arch_aarch64::GicV3::new(
+                                dist, cpu,
+                            )))
+                        } else {
+                            Some(watchdog::Gic::V2(rusnux_arch_aarch64::GicV2::new(
+                                dist, cpu,
+                            )))
+                        }
+                    }
+                }
+                _ => None,
+            };
             let rc = initramfs::RamFs::parse(data)
                 .ok_or(rusnux_linux_compat::errno::Errno::EINVAL)
-                .and_then(|fs| userspace::start(fs, option("rusnux.trace=1")));
+                .and_then(|fs| {
+                    userspace::start(
+                        fs,
+                        option("rusnux.trace=1"),
+                        preempt_gic,
+                        platform::timer_ppis(),
+                    )
+                });
             log_info!("init", "shell exit={:?}", rc);
             Some(rc == Ok(0))
         } else {

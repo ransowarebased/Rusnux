@@ -1,5 +1,4 @@
 use super::ashmem_to_errno;
-use super::binder_file::binder_to_errno;
 use super::file::{FdEntry, FdKind};
 use super::namespace::vfs_to_errno;
 use super::selinuxfs::is_known_selinux_node;
@@ -9,7 +8,6 @@ use super::{
 };
 use crate::vfs::{NodeKind, VfsError};
 use alloc::string::String;
-use rusnux_ipc::binder::BinderError;
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
 
@@ -53,32 +51,22 @@ pub(super) fn sys_openat(
     };
     let status_flags = flags & (O_NONBLOCK | O_APPEND);
 
-    if let Some(domain) = KernelSyscallRuntime::parse_binder_domain(&path) {
+    if let Some(instance_id) = crate::binder_file::binder_lookup_instance(&path) {
         let pid = rt.pid as i32;
         let euid = rt.euid;
-        let idx = KernelSyscallRuntime::binder_index(domain);
-        {
-            let ctx = rt.ensure_binder_ctx(domain);
-            match ctx.register_process_with_euid(pid, euid) {
-                Ok(()) | Err(BinderError::ProcessAlreadyExists) => {}
-                Err(e) => return Err(binder_to_errno(e)),
-            }
-        }
-        rt.binders_open[idx] = rt.binders_open[idx].saturating_add(1);
+        crate::binder_file::binder_open_instance(instance_id, pid, euid)?;
         match rt.alloc_fd_from(
             0,
-            FdKind::Binder { domain, offset: 0 },
+            FdKind::Binder {
+                instance_id,
+                offset: 0,
+            },
             fd_flags,
             status_flags,
         ) {
             Ok(fd) => return Ok(fd as usize),
             Err(e) => {
-                rt.binders_open[idx] = rt.binders_open[idx].saturating_sub(1);
-                if rt.binders_open[idx] == 0 {
-                    if let Some(ref mut ctx) = rt.binders[idx] {
-                        let _ = ctx.unregister_process(pid);
-                    }
-                }
+                crate::binder_file::binder_dec_open_and_maybe_unregister(instance_id, pid);
                 return Err(e);
             }
         }
@@ -201,7 +189,7 @@ pub(super) fn sys_faccessat(
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
-    if KernelSyscallRuntime::parse_binder_domain(&path).is_some() {
+    if crate::binder_file::binder_lookup_instance(&path).is_some() {
         return Ok(0);
     }
     if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {

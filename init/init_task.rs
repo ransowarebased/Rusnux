@@ -117,8 +117,6 @@ impl KernelSyscallRuntime {
             pipes: PipeTable::new(),
             memfds: MemfdTable::new(),
             ashmem: AshmemRuntimeTable::new(MAX_ASHMEM),
-            binders: [None, None, None],
-            binders_open: [0; 3],
             ro_fs: None,
             unix_socks: UnixSocketTable::new(),
             netlink_socks: NetlinkSocketTable::new(),
