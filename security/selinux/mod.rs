@@ -201,7 +201,7 @@ impl HandleUnknown {
 /// Summary metadata decoded from a binary SELinux `policydb` header or full blob.
 ///
 /// Stores only fixed-size header fields (zero heap allocation, safe for early
-/// boot and multi-MiB policies such as `precompiled_sepolicy`).
+/// boot and multi-MiB binary `policydb` images).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicydbSummary {
     /// Policy format version (`15..=33`).
@@ -251,7 +251,7 @@ impl PolicydbSummary {
 /// Parse and validate a binary SELinux `policydb` header (or full policy blob)
 /// without allocating or copying the policy body.
 ///
-/// Accepts either a full `precompiled_sepolicy` blob or a prefix of at least
+/// Accepts either a full binary `policydb` blob or a prefix of at least
 /// [`POLICYDB_MIN_HEADER_LEN`] bytes (`24` bytes; [`POLICYDB_EXT_HEADER_LEN`] = `32`
 /// bytes to also decode `sym_num` and `ocon_num`).
 pub fn parse_policydb_summary(bytes: &[u8]) -> Result<PolicydbSummary, SelinuxError> {
@@ -537,8 +537,8 @@ impl SelinuxState {
         Ok(info)
     }
 
-    /// Validate and load a binary SELinux `policydb` (such as
-    /// `precompiled_sepolicy`) from `bytes`, returning its [`PolicydbSummary`].
+    /// Validate and load a binary SELinux `policydb` from `bytes`, returning its
+    /// [`PolicydbSummary`].
     ///
     /// Stores only fixed-size header metadata inside [`SelinuxState`] and never
     /// copies the policy body.

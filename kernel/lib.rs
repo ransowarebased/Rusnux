@@ -25,6 +25,7 @@ pub use rusnux_mm as mm;
 pub mod rng;
 #[path = "../include/linux/sched.rs"]
 pub mod runtime;
+#[cfg(feature = "selftests")]
 #[path = "../tools/testing/selftests/kernel.rs"]
 pub mod selftest;
 #[path = "sched/core.rs"]

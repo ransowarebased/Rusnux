@@ -602,7 +602,7 @@ impl<'a> Elf64Image<'a> {
         self.find_phdr(PT_PHDR).is_some()
     }
 
-    /// Returns the dynamic linker path from `PT_INTERP` (e.g. `"/system/bin/linker64"`).
+    /// Returns the dynamic linker path from `PT_INTERP` (e.g. `"/lib/ld-rusnux.so"`).
     pub fn interp(&self) -> Option<&'a str> {
         let ph = self.find_phdr(PT_INTERP)?;
         let end = ph.p_offset.checked_add(ph.p_filesz)?;
@@ -1169,7 +1169,7 @@ pub fn selftest_elf_dynamic() -> bool {
     const EXE_BIAS: u64 = 0x0040_0000;
     const INTERP_BIAS: u64 = 0x2000_0000;
     const STACK_TOP: u64 = 0x0080_0000;
-    const INTERP_STR: &[u8] = b"/system/bin/linker64\0";
+    const INTERP_STR: &[u8] = b"/lib/ld-rusnux.so\0";
 
     // Build synthetic ET_DYN main executable with 8 program headers.
     let phoff: usize = 64;
@@ -1276,7 +1276,7 @@ pub fn selftest_elf_dynamic() -> bool {
         return false;
     };
 
-    if main_img.interp_path() != Some("/system/bin/linker64") {
+    if main_img.interp_path() != Some("/lib/ld-rusnux.so") {
         return false;
     }
     if main_img.phdr_vaddr(EXE_BIAS) != EXE_BIAS + phoff as u64 {
@@ -1324,13 +1324,13 @@ pub fn selftest_elf_dynamic() -> bool {
     }
 
     // Build and verify AArch64 initial stack layout.
-    let argv = ["/system/bin/init", "second_stage"];
-    let envp = ["PATH=/system/bin", "ANDROID_ROOT=/system"];
+    let argv = ["/bin/init", "second_stage"];
+    let envp = ["PATH=/bin", "ROOT=/"];
     let random = [
         0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe,
         0x0f,
     ];
-    let params = InitialStackParams::new(EXE_BIAS, INTERP_BIAS, random, "/system/bin/init");
+    let params = InitialStackParams::new(EXE_BIAS, INTERP_BIAS, random, "/bin/init");
     let mut stack_buf = alloc::vec![0xaau8; 4096];
     let stack_base = STACK_TOP - stack_buf.len() as u64;
 
@@ -1412,7 +1412,7 @@ pub fn selftest_elf_dynamic() -> bool {
                     seen_random = stack_buf.get(off..off + 16) == Some(&random[..]);
                 }
             }
-            AT_EXECFN => seen_execfn = read_cstr(v) == Some("/system/bin/init"),
+            AT_EXECFN => seen_execfn = read_cstr(v) == Some("/bin/init"),
             AT_NULL => {
                 seen_null = v == 0;
                 break;

@@ -3,8 +3,6 @@ use rusnux_arch_aarch64::smp::selftest_smp_layout;
 use rusnux_board_sm6125_ginkgo::peripherals::sm6125_ion_profile;
 #[cfg(all(feature = "qcom-drivers", feature = "board-sm6125-ginkgo"))]
 use rusnux_board_sm6125_ginkgo::peripherals::{GINKGO_AUDIO_CODECS, GINKGO_TOUCH_VARIANTS};
-#[cfg(feature = "qcom-drivers")]
-use rusnux_drv_audio::selftest_dlkm_stubs;
 use rusnux_drv_bus::{selftest_power_supply, selftest_rtc};
 #[cfg(feature = "qcom-drivers")]
 use rusnux_drv_bus::selftest_spmi;
@@ -123,23 +121,18 @@ pub(super) fn run_driver_smoke_checks() {
     }
 
     // Run clean-room selftests for extended subsystems.
-    #[cfg(feature = "qcom-drivers")]
-    let dlkm_ok = selftest_dlkm_stubs();
-    #[cfg(not(feature = "qcom-drivers"))]
-    let dlkm_ok = true;
     #[cfg(feature = "input-drivers")]
     let (touch_ok, sensors_ok) = (selftest_touch(), selftest_sensors());
     #[cfg(not(feature = "input-drivers"))]
     let (touch_ok, sensors_ok) = (true, true);
     log_info!(
         "drv-test-r4",
-        "touch={} binder={} power_supply={} seccomp={} verity={} dlkm_stubs={} sensors={} usb={}",
+        "touch={} binder={} power_supply={} seccomp={} verity={} sensors={} usb={}",
         touch_ok,
         selftest_binder(),
         selftest_power_supply(),
         selftest_seccomp(),
         selftest_verity(),
-        dlkm_ok,
         sensors_ok,
         selftest_usb()
     );

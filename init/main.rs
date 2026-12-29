@@ -16,6 +16,7 @@ use rusnux_kernel_core::log::{self, LogLevel};
 use rusnux_kernel_core::mm::heap::GLOBAL_HEAP;
 use rusnux_kernel_core::runtime::{self, KernelSyscallRuntime, RUNTIME};
 use rusnux_linux_compat::errno::Errno;
+#[cfg(feature = "selftests")]
 use rusnux_kernel_core::selftest;
 use rusnux_kernel_core::{kprintln, log_info, log_warn};
 
@@ -40,6 +41,7 @@ mod paging;
 mod process;
 #[path = "../arch/arm64/kernel/recovery.rs"]
 mod recovery;
+#[cfg(feature = "selftests")]
 mod selftests;
 #[path = "../arch/arm64/kernel/traps.rs"]
 mod traps;
@@ -343,23 +345,27 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         *RUNTIME.lock() = Some(rt);
     }
 
-    let dtb_opt = if boot.dtb_ptr != 0 {
-        Some(boot.dtb_ptr)
-    } else {
-        None
-    };
-    let summary = selftest::run_selftests(dtb_opt);
-    for r in &summary.results {
-        if r.passed {
-            log_info!("selftest", "PASS {:<8} - {}", r.name, r.detail);
+    #[cfg(feature = "selftests")]
+    let summary = {
+        let dtb_opt = if boot.dtb_ptr != 0 {
+            Some(boot.dtb_ptr)
         } else {
-            log_warn!("selftest", "FAIL {:<8} - {}", r.name, r.detail);
+            None
+        };
+        let summary = selftest::run_selftests(dtb_opt);
+        for r in &summary.results {
+            if r.passed {
+                log_info!("selftest", "PASS {:<8} - {}", r.name, r.detail);
+            } else {
+                log_warn!("selftest", "FAIL {:<8} - {}", r.name, r.detail);
+            }
         }
-    }
 
-    recovery::progress();
-    selftests::run_driver_smoke_checks();
-    recovery::progress();
+        recovery::progress();
+        selftests::run_driver_smoke_checks();
+        recovery::progress();
+        summary
+    };
 
     let smoke_result = if plat.load_initrd {
         if let Some(r) = initrd {
@@ -426,6 +432,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         }
     };
 
+    #[cfg(feature = "selftests")]
     if summary.all_passed() && smoke_result != Some(false) {
         kprintln!(
             "[SELFTEST] ALL PASSED ({}/{})",
@@ -439,6 +446,10 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
             summary.total,
             smoke_result
         );
+    }
+    #[cfg(not(feature = "selftests"))]
+    if smoke_result == Some(false) {
+        log_warn!("init", "boot smoke failed (init_smoke={:?})", smoke_result);
     }
 
     if !plat.supervised_boot {

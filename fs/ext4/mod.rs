@@ -913,7 +913,7 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
     ///
     /// Succeeds even when the file is larger than `out.len()`, returning
     /// `(bytes_read, total_file_size)`. Callers on constrained early heaps can
-    /// inspect headers (e.g., ELF or `precompiled_sepolicy`) or pass `&mut []`
+    /// inspect headers (e.g., ELF or SELinux `policydb`) or pass `&mut []`
     /// to query the size before deciding whether to allocate.
     ///
     /// Note: [`Self::lookup_path`] does not follow symlinks.

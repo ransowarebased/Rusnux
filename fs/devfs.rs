@@ -68,7 +68,9 @@ impl FileOps for AshmemDevOps {
     }
 }
 
-/// Default no-op device node placeholder used until a real driver binds.
+/// Temporary no-op placeholder [`FileOps`] strictly for unimplemented character
+/// devices (NOT a Linux kernel API). Real drivers bind dedicated ops instead
+/// (for example, `/dev/ashmem` uses [`AshmemDevOps`]).
 pub struct StubDeviceOps {
     stat: Stat,
 }

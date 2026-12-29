@@ -10,6 +10,8 @@ default = []
 android-ipc = []
 # Optional convenience global allocator wired to `mm::heap::KernelHeap`.
 global-alloc = ["rusnux-mm/global-alloc"]
+# Embedded boot-time kernel self-tests (like Linux CONFIG_KUNIT / RUNTIME_TESTING_MENU).
+selftests = []
 
 [dependencies]
 rusnux-mm = { path = "../mm" }
