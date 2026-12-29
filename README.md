@@ -1,9 +1,11 @@
 # Rusnux
 
-**An independent ARM64 kernel written in Rust.** Rusnux boots on QEMU's `virt`
-machine and targets the Redmi Note 8 (`ginkgo`, Snapdragon 665). Its long-term
-goal is to run existing Android userspace through a Linux-compatible AArch64
-system call interface.
+**An independent, generic multi-device ARM64 kernel written in Rust.**
+Rusnux follows the Linux kernel source layout, keeping generic core subsystems
+separate from vendor, SoC, and board directories. It currently includes platform
+support for QEMU `virt` and experimental board support for the Redmi Note 8
+(`ginkgo`, Qualcomm `SM6125`), with an optional Linux/Android syscall and IPC
+compatibility layer.
 
 The kernel uses `no_std` Rust and AArch64 assembly. It implements its own kernel
 services and drivers without linking the Linux kernel.
@@ -65,14 +67,18 @@ The first two QEMU runs exercise the shell with GICv2 and GICv3. The last
 boots without an initramfs to run [init-smoke](tools/testing/selftests/init-smoke/init.S).
 Look for `BusyBox serial regression PASSED` and `[SELFTEST] ALL PASSED (10/10)`.
 
-### One ARM64 image
+### Build outputs and feature flags
 
-The build writes `out/rusnux.Image` and `out/rusnux.elf`. The kernel selects
-a supported platform from the bootloader DTB. The old `-Board` parameter
-and board-specific output names remain for compatibility. Both aliases use
-the same binary. Building the kernel requires no phone or Android firmware.
-Packaging a phone boot image still requires external device files.
-See the [hardware bring-up notes](Documentation/ginkgo-ram-boot.md).
+By default, `scripts/build.ps1` writes only the generic `out/rusnux.Image` and
+`out/rusnux.elf`. The kernel selects a supported platform from the bootloader
+DTB at runtime. Pass `-Board qemu-virt`, `-Board sm6125-ginkgo`, or `-Board all`
+only if you need legacy board-named alias copies of the same binary.
+
+The `init` crate exposes Cargo features (`mach-qemu-virt`,
+`board-sm6125-ginkgo`, `qcom-drivers`, `android-compat`), all enabled by
+default for the unified multiplatform image. Building the kernel requires no
+phone or Android firmware. Board packaging (`-PackBootImg`) requires external
+device files; see the [SM6125/ginkgo bring-up notes](Documentation/boards/sm6125-ginkgo/ginkgo-ram-boot.md).
 
 ## Explore the code
 
@@ -82,8 +88,9 @@ See the [hardware bring-up notes](Documentation/ginkgo-ram-boot.md).
 - Trace a syscall through [ABI dispatch](kernel/compat/dispatch.rs) and
   [the runtime bindings](kernel/compat/syscalls.rs) to its
   [subsystem implementation](Documentation/layout.md#system-calls).
-- Browse the [source map](Documentation/layout.md), [hardware map](Documentation/ginkgo-dt-map.md)
-  and [Android compatibility matrix](Documentation/miui-compat-matrix.md).
+- Browse the [source map](Documentation/layout.md), [ABI contracts](Documentation/ABI/README),
+  [Android compatibility matrix](Documentation/miui-compat-matrix.md), and
+  [SM6125/ginkgo board docs](Documentation/boards/sm6125-ginkgo/ginkgo-dt-map.md).
 
 ## Contributing
 

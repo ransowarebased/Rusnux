@@ -1,9 +1,10 @@
-# MIUI `V12.5.2.0.RCOMIXM` Compatibility Matrix — `rusnux`
+# Linux / Android ABI Compatibility Matrix — `rusnux`
 
-> **Target device**: Xiaomi Redmi Note 8 (`ginkgo` / Qualcomm `SM6125` / Snapdragon 665 / `trinket`)
-> **Target userspace**: Android 11 (SDK 30), MIUI `V12.5.2.0.RCOMIXM` (`RKQ1.201004.002`), security patch `2022-02-01`
-> **Reference stock kernel**: `4.14.190-perf-gceaf914a4ae1-dirty` (AArch64, 4K pages, `VA_BITS=39`, non-A/B eMMC)
-> **Design rule**: Zero Linux C source/header dependency — clean-room `#![no_std]` Rust informed by hardware specifications, extracted DTBs, and IDA 9.5 reverse engineering.
+> **Scope**: Tracks Rusnux's **generic AArch64 Linux & Android userspace ABI** compatibility alongside reference **board/distro bring-up notes** for our first hardware target.
+> **Reference device profile**: Xiaomi Redmi Note 8 (`ginkgo` / Qualcomm `SM6125` / Snapdragon 665 / `trinket`), Android 11 (SDK 30), MIUI `V12.5.2.0.RCOMIXM` (`RKQ1.201004.002`), security patch `2022-02-01` — see [`Documentation/boards/sm6125-ginkgo/miui-v12.5.2-profile.md`](boards/sm6125-ginkgo/miui-v12.5.2-profile.md).
+> **Generic ABI specs**: [`Documentation/ABI/`](ABI/README) (`stable/dev-core`, `testing/dev-android-ipc`, `testing/dev-qcom-platform`, `testing/procfs-entries`, `testing/sysfs-entries`).
+> **Reference stock kernel**: `4.14.190-perf-gceaf914a4ae1-dirty` (AArch64, 4K pages, `VA_BITS=39`, non-A/B eMMC).
+> **Design rule**: Zero Linux C source/header dependency — clean-room `#![no_std]` Rust informed by hardware specifications, extracted DTBs, and reverse engineering. Vendor- and board-specific contracts are kept out of generic kernel code.
 
 ## Status Legend
 
@@ -50,7 +51,7 @@
 | AArch64 syscall numbers (`asm-generic`) | `0..=294`, `424..=440` (`io_setup`..`clone3`, `faccessat2`, `process_madvise`), `syscall_name()` | `Implemented` | `arch/arm64/include/uapi/asm/unistd.rs` | `cargo check --target aarch64-unknown-none` |
 | ABI-exact `#[repr(C)]` structs & ioctl codecs | `UtsName` (390B), `Timespec` (16B), `Timeval` (16B), `Stat` (128B arm64), `StatFs` (120B), `IoVec` (16B), `Sysinfo` (112B), `LinuxDirent64`, `Rlimit` (16B), `EpollEvent` (16B aligned), `KernelSigAction` (32B), `SigAltStack` (24B), `AuxvType`, `CloneFlags`, `MmapProt`, `MmapFlags`, `FutexOp`, `_IO`/`_IOR`/`_IOW`/`_IOWR` | `Implemented` | `include/uapi/linux/types.rs` | Compile-time `size_of` assertions on `aarch64-unknown-none` |
 | Syscall dispatcher & trace hooks | `SyscallHandler` trait, `dispatch_syscall(handler, nr, args)`, default `Rusnux` `uname`, enter/exit hooks | `Implemented` (dispatch layer) / `Scaffold` (kernel backends) | `kernel/compat/dispatch.rs`, `kernel/compat/syscalls.rs`, `kernel/trace/trace_syscalls.rs` | Unit/QEMU SVC dispatch test; bionic static binary smoke test |
-| MIUI `/dev`, `/proc`, `/sys` contracts | Registry of 18 `/dev/*`, 11 `/proc/*`, and 7 `/sys/*` entries with stock owner/mode & ioctl magics | `Implemented` (contract registry) / `Scaffold` (VFS nodes) | `kernel/compat/miui_contracts.rs`, `fs/vfs.rs` | Cross-check vs `devices/redminote8/docs/kernel-and-mitigations.md` |
+| `/dev`, `/proc`, `/sys` ABI contracts | Generic core/Android/QCOM node specs + separate MIUI V12.5.2.0 device profile (18 `/dev/*`, 11 `/proc/*`, 7 `/sys/*`) | `Implemented` (docs) / `Scaffold` (VFS nodes) | `Documentation/ABI/`, `Documentation/boards/sm6125-ginkgo/miui-v12.5.2-profile.md`, `fs/devfs.rs` | Cross-check vs `devices/redminote8/docs/kernel-and-mitigations.md` |
 | ELF64 loader & `linker64` auxv | `EM_AARCH64`, `PT_LOAD`, `PT_INTERP`, `PT_PHDR`, `PT_DYNAMIC`, `AT_PHDR`/`AT_BASE`/`AT_ENTRY`/`AT_RANDOM`/`AT_SYSINFO_EHDR` | `Scaffold` | `fs/binfmt_elf.rs` | QEMU `virt` load static & PIE ELF64 test binary |
 | Userspace `[vdso]` / `[vvar]` | Fast `clock_gettime`/`gettimeofday` mapped in ASLR region (verified active on stock) | `Needs RE / HardwareBringup` | `kernel/compat/`, `mm/` | Run stock Android 11 bionic `/system/bin/toybox` |
 | ASLR (`mmap_rnd_bits=18`) & KASLR | Stock uses `CONFIG_ARCH_MMAP_RND_BITS=18`, `CONFIG_RANDOMIZE_BASE=y`, `chosen/kaslr-seed` | `Needs RE / HardwareBringup` | `mm/mmap.rs`, `arch/arm64/` | Verify randomized `/proc/self/maps` across runs |
@@ -89,8 +90,8 @@
 |---|---|---|---|---|
 | Qualcomm SCM (EL1 → EL2/EL3) | `CONFIG_QCOM_SCM=y`, `QCOM_SCM_64=y`; PAS/PIL auth, mem-protect via SMCCC | `Scaffold` | `drivers/firmware/qcom/` | IDA 9.5 analysis of `hyp.mbn` / stock `Image` + `fastboot boot` |
 | QSEECOM (`/dev/qseecom`) | `crw-rw---- system:drmrpc`, magic `0x97`, `qseecom_region@5e400000`, `46d00000.qseecom` | `Scaffold` | `drivers/firmware/qcom/` | IDA 9.5 (`qseecom`) + `keymaster-4-0` / `gatekeeper-1-0` handshake |
-| `smcinvoke` (`/dev/smcinvoke`) | `crw-rw---- system:drmrpc`; magic marked `TODO(re)` (`0x98` placeholder) | `Needs RE / HardwareBringup` | `drivers/firmware/qcom/`, `kernel/compat/miui_contracts.rs` | IDA 9.5 RE of stock `smcinvoke` driver |
-| Qualcomm Crypto Engine (`/dev/qce`) | `crw-rw---- system:drmrpc`; FBE / Keymaster / `QTI_CRYPTO_TZ=y`; magic marked `TODO(re)` | `Needs RE / HardwareBringup` | `drivers/firmware/qcom/`, `kernel/compat/miui_contracts.rs` | IDA 9.5 RE of stock `qce` / `qcrypto` |
+| `smcinvoke` (`/dev/smcinvoke`) | `crw-rw---- system:drmrpc`; magic `0x98` (verified on SM6125 stock Image) | `Needs RE / HardwareBringup` | `drivers/firmware/qcom/`, `Documentation/ABI/testing/dev-qcom-platform` | RE of stock `smcinvoke` driver |
+| Qualcomm Crypto Engine (`/dev/qce`) | `crw-rw---- system:drmrpc`; FBE / Keymaster / `QTI_CRYPTO_TZ=y`; magic `0x87` (verified on SM6125 stock Image) | `Needs RE / HardwareBringup` | `drivers/firmware/qcom/`, `Documentation/ABI/testing/dev-qcom-platform` | RE of stock `qce` / `qcrypto` |
 | TrustZone log (`c125720.tz-log`) | `CONFIG_MSM_TZ_LOG=y` | `Scaffold` | `drivers/firmware/qcom/` | `parse_dtb.py` + `fastboot boot` buffer dump |
 | SELinux compatibility layer | Stock `Enforcing`, `DEVELOP=y`, `CHECKREQPROT_VALUE=0`; `/sys/fs/selinux` | `Needs RE / HardwareBringup` | `security/selinux/`, `kernel/cred.rs` | Parse Android 11 `precompiled_sepolicy` |
 | `seccomp` BPF & POSIX capabilities | `CONFIG_SECCOMP_FILTER=y`; `CapEff`/`CapPrm`/`CapBnd` tracked per task | `Scaffold` (ABI + `Creds`) / `Needs RE / HardwareBringup` (BPF filter VM) | `security/seccomp.rs`, `kernel/cred.rs` | Verify Zygote/app sandboxing |
@@ -102,9 +103,9 @@
 | Component | Stock / Hardware Fact | Status | Source Crate / Path | Verification Method |
 |---|---|---|---|---|
 | Continuous splash framebuffer | `cont_splash_region@5c000000`, 1080×2340 linear FB (`SimpleFb` + 8×8 `FbConsole`) | `Scaffold` | `drivers/video/` | `fastboot boot` visible kernel log on Redmi Note 8 screen |
-| MDSS / SDE / DPU DRM | `msmdrm_smmu`, `sde_smmu`, `dfps_data_region@5cf00000`, `disp_rdump_region@5c000000` | `Needs RE / HardwareBringup` | `drivers/video/` | `parse_dtb.py` + IDA 9.5 (`sde_kms`) |
-| Adreno 610 KGSL (`/dev/kgsl-3d0`) | `crw-rw-rw- system:system`, magic `0x09`, `gpu_region@57515000`, `59a0000.kgsl-smmu`, `soc:qcom,kgsl-hyp` | `Scaffold` | `drivers/gpu/` | IDA 9.5 (`kgsl`) + SMMU/GMU bring-up on device |
-| SurfaceFlinger / HWC / Vulkan | Requires `KGSL` + `ION` + `sync_file` fences + DRM/SDE vsync | `Needs RE / HardwareBringup` | `drivers/gpu/`, `drivers/video/`, `drivers/dma-buf/` | Run Android `hwcomposer` + `surfaceflinger` |
+| MDSS / SDE / DPU DRM | `msmdrm_smmu`, `sde_smmu`, `dfps_data_region@5cf00000`, `disp_rdump_region@5c000000` | `Needs RE / HardwareBringup` | `drivers/video/msm/` | `parse_dtb.py` + IDA 9.5 (`sde_kms`) |
+| Adreno 610 KGSL (`/dev/kgsl-3d0`) | `crw-rw-rw- system:system`, magic `0x09`, `gpu_region@57515000`, `59a0000.kgsl-smmu`, `soc:qcom,kgsl-hyp` | `Scaffold` | `drivers/gpu/msm/`, `drivers/iommu/arm/arm-smmu/` | IDA 9.5 (`kgsl`) + SMMU/GMU bring-up on device |
+| SurfaceFlinger / HWC / Vulkan | Requires `KGSL` + `ION` + `sync_file` fences + DRM/SDE vsync | `Needs RE / HardwareBringup` | `drivers/gpu/msm/`, `drivers/video/msm/`, `drivers/dma-buf/` | Run Android `hwcomposer` + `surfaceflinger` |
 
 ---
 
@@ -115,7 +116,7 @@
 | Touchscreens & GPIO keys | `evdev` ABI (`EV_SYN`/`EV_KEY`/`EV_ABS`); Goodix GT9886/GT9xx, Novatek NT36xxx, FocalTech FT8xxx panels | `Scaffold` | `drivers/input/` | `parse_dtb.py` (identify panel variant) + GENI I2C + `fastboot boot` |
 | Haptics / vibrator | PMIC / awinic haptic controller | `Scaffold` | `drivers/input/` | DT inspection + SPMI/I2C test |
 | Audio DSP / FastRPC (`/dev/adsprpc-smd{,-secure}`) | `pil_adsp_region@55300000`, `cdsp_regions@53500000`, `cdsp_sec_regions@5f800000`, 33 `*_dlkm` modules (`bolero_cdc`, `wcd937x`, `apr`, `q6`, `wglink`, etc.) | `Scaffold` (FastRPC/APR/codec tables) / `Needs RE / HardwareBringup` (full DSP stack) | `sound/soc/qcom/` | IDA 9.5 RE of vendor `*_dlkm.ko` + `fastboot boot` |
-| Video (Venus) | `pil_video_region@52e00000`, V4L2/OMX/Codec2 HAL | `Needs RE / HardwareBringup` | `drivers/remoteproc/` (PIL descriptor only) | `parse_dtb.py` + IDA 9.5 |
+| Video (Venus) | `pil_video_region@52e00000`, V4L2/OMX/Codec2 HAL | `Needs RE / HardwareBringup` | `drivers/remoteproc/qcom/` (PIL descriptor only) | `parse_dtb.py` + IDA 9.5 |
 | Camera (`cam_smmu`) | `soc:qcom,cam_smmu`, `msm_cam_smmu`, CCI/CSIPHY/IFE | `Needs RE / HardwareBringup` | *(not yet created)* | `parse_dtb.py` + IDA 9.5 |
 | Sensors (SLPI / SSC / ADSP) | `sdsp_region` / FastRPC sensor hub | `Needs RE / HardwareBringup` | `sound/soc/qcom/` (FastRPC scaffold) | `parse_dtb.py` + vendor sensor HAL trace |
 | Power, Clocks, PMIC & Thermal | `PM6125`/`PMI632` via SPMI Arbiter v5, `GCC`, `RPMh`/`AOP` (`xbl_aop_mem@45e00000`), `/sys/class/power_supply` | `Scaffold` (SPMI/GCC skeletons) / `Needs RE / HardwareBringup` (RPMh/thermal) | `drivers/bus/` | `parse_dtb.py` + IDA 9.5 + `fastboot boot` |
@@ -127,16 +128,16 @@
 | Component | Stock / Hardware Fact | Status | Source Crate / Path | Verification Method |
 |---|---|---|---|---|
 | Core sockets & `AF_NETLINK` | Required by `netd`, `ueventd`, `wpa_supplicant`, `init` | `Scaffold` | `net/socket.rs`, `net/netlink/` | Host/QEMU netlink message codec test |
-| IPA / GSI offload | `ips_fw_region@57500000`, `ipa_gsi_region@57510000`, `soc:ipa_smmu_{ap,uc,wlan}` | `Scaffold` | `drivers/net/` | `parse_dtb.py` + IDA 9.5 |
-| WLAN (`qca_cld3` / `wlan.ko`) | Out-of-tree `wlan` (`7335936` bytes), `wlan_msa_region@53300000`, `cfg80211`/`nl80211` | `Scaffold` / `Needs RE / HardwareBringup` | `drivers/net/` | IDA 9.5 RE of stock `wlan.ko` |
+| IPA / GSI offload | `ips_fw_region@57500000`, `ipa_gsi_region@57510000`, `soc:ipa_smmu_{ap,uc,wlan}` | `Scaffold` | `drivers/net/ipa/qcom/` | `parse_dtb.py` + IDA 9.5 |
+| WLAN (`qca_cld3` / `wlan.ko`) | Out-of-tree `wlan` (`7335936` bytes), `wlan_msa_region@53300000`, `cfg80211`/`nl80211` | `Scaffold` / `Needs RE / HardwareBringup` | `drivers/net/wireless/qcom/` | IDA 9.5 RE of stock `wlan.ko` |
 | Bluetooth | Dedicated `bluetooth` partition, UART/slimbus HCI | `Needs RE / HardwareBringup` | *(not yet created)* | `parse_dtb.py` + vendor BT HAL |
-| Modem / PIL / QMI / GLINK / RIL | `modem_region@4b000000`, baseband `NICOBAR_GEN_PACK`, `subsys-pil-tz`, `/dev/diag` (`vendor_qti_diag`) | `Scaffold` | `drivers/remoteproc/` | IDA 9.5 (`subsys-pil-tz`, `diag`) + SCM PIL auth |
+| Modem / PIL / QMI / GLINK / RIL | `modem_region@4b000000`, baseband `NICOBAR_GEN_PACK`, `subsys-pil-tz`, `/dev/diag` (`vendor_qti_diag`) | `Scaffold` | `drivers/remoteproc/qcom/` | IDA 9.5 (`subsys-pil-tz`, `diag`) + SCM PIL auth |
 
 ---
 
 ## 10. Bring-Up Milestones (Recommended Order)
 
-1. **Milestone 0 — QEMU `virt` boot & selftests** *(current sprint)*: `Image` boots via `tools/run-qemu.ps1`, prints `Rusnux` banner on PL011, passes PMM/heap/FDT/VFS/ELF/GPT/timer selftests, dispatches AArch64 `SVC` (`uname` returning `Rusnux`).
+1. **Milestone 0 — QEMU `virt` boot & selftests**: `Image` boots via `tools/testing/run-qemu.ps1`, prints `Rusnux` banner on PL011, passes PMM/heap/FDT/VFS/ELF/GPT/timer selftests, dispatches AArch64 `SVC` (`uname` returning `Rusnux`).
 2. **Milestone 1 — Static ARM64 bionic binary on QEMU**: `rusnux` loads and executes a static ELF64 test binary exercising `openat`, `read`, `write`, `mmap`, `brk`, `uname`, `clock_gettime`, `exit_group`.
 3. **Milestone 2 — `ginkgo` RAM-only boot (`fastboot boot`)**: Verified DT map from `parse_dtb.py` drives GICv3, `ttyMSM0` GENI UART (or `cont_splash_region@5c000000` `FbConsole`), `ramoops@61600000`, and 8-core PSCI bring-up without modifying eMMC.
 4. **Milestone 3 — Storage & Android `init` stage 1**: `4744000.sdhci` eMMC + GPT + read-only `ext4` mounts `/system` and `/vendor`; `linker64` loads `/system/bin/init` with Binder/ashmem/ION/devfs/procfs/sysfs.

@@ -1,8 +1,8 @@
 # SM6125 (`ginkgo` / `trinket`) Reverse Engineering Findings
 
 > Binary analysis of stock `Image` (`4.14.190-perf`, `35,795,456` B), `dtb` index `8`, and `abl.elf`.
-> Machine-readable output: [`tools/re/ida_findings.json`](../tools/re/ida_findings.json).
-> Extraction script: [`tools/re/extract_sm6125_offsets.py`](../tools/re/extract_sm6125_offsets.py).
+> Machine-readable output: [`tools/re/ida_findings.json`](../../../tools/re/ida_findings.json).
+> Extraction script: [`tools/re/extract_sm6125_offsets.py`](../../../tools/re/extract_sm6125_offsets.py).
 > Full `kallsyms` dump (gitignored): `re-work/ginkgo_kallsyms.txt` (**109,929 symbols**).
 
 ---

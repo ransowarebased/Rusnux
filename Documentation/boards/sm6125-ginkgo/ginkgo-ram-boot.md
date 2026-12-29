@@ -7,7 +7,7 @@ proof path (`cont_splash_region@5c000000` + `ramoops@61600000`), and ABL
 position-independence caveats verified on `out/rusnux-sm6125-ginkgo.elf`.
 
 > **Safety invariant:** Never run `fastboot flash` during bring-up.
-> `tools/boot-ginkgo-ram.ps1` only ever invokes `fastboot boot`, which loads
+> `tools/boards/sm6125-ginkgo/boot-ginkgo-ram.ps1` only ever invokes `fastboot boot`, which loads
 > the image into DDR RAM without touching eMMC. The test phone has an
 > unreliable Power button. A RAM boot can still hang until the battery drains.
 
@@ -23,7 +23,7 @@ Build separate RAM images and check their headers offline with PowerShell.
 foreach ($test in 'Reset', 'Heartbeat', 'Wdt', 'El0') {
     .\scripts\build.ps1 -Release -PackBootImg -RecoveryTest $test
     $image = "out/rusnux-ginkgo-$($test.ToLowerInvariant())-test.img"
-    .\tools\boot-ginkgo-ram.ps1 -DryRun -BootImg $image
+    .\tools\boards\sm6125-ginkgo\boot-ginkgo-ram.ps1 -DryRun -BootImg $image
 }
 ```
 
@@ -180,7 +180,7 @@ Implemented in `arch/arm64/boards/sm6125-ginkgo/lib.rs`:
 1. **Build and validate (dry-run by default)**:
    ```powershell
    .\tools\build.ps1 -Board sm6125-ginkgo -PackBootImg
-   .\tools\boot-ginkgo-ram.ps1
+   .\tools\boards\sm6125-ginkgo\boot-ginkgo-ram.ps1
    ```
    Dry-run validates `ANDROID!` magic, header version, page size, DTB size, and embedded `ARM\x64` magic (supports both uncompressed `Image` and gzipped `Image.gz`).
 
@@ -191,7 +191,7 @@ Implemented in `arch/arm64/boards/sm6125-ginkgo/lib.rs`:
 
 3. **Execute temporary RAM-only boot**:
    ```powershell
-   .\tools\boot-ginkgo-ram.ps1 -Execute
+   .\tools\boards\sm6125-ginkgo\boot-ginkgo-ram.ps1 -Execute
    ```
 
 4. **What to look for on the LCD**:
@@ -223,7 +223,7 @@ Implemented in `arch/arm64/boards/sm6125-ginkgo/lib.rs`:
 ## Verified Live USB CDC-ACM (`COM3`) Serial Console Result (2026-12-28)
 
 - **Host enumeration**: `USB\VID_1D6B&PID_0104\GINKGO-001` bound natively to Windows `usbser.sys` as **`COM3`** in **`4.76s`** (zero Zadig, zero custom INF).
-- **Captured output**: `4,107` bytes live via `tools/capture-ginkgo-usb.ps1 -Execute` (RAM-only `fastboot boot`, eMMC untouched).
+- **Captured output**: `4,107` bytes live via `tools/boards/sm6125-ginkgo/capture-ginkgo-usb.ps1 -Execute` (RAM-only `fastboot boot`, eMMC untouched).
 - **Root-cause fixes verified against `work/stock_boot/Image` (`qusb_phy_init @ 0x8cc0a8..0x8cc67c`, `dwc3_msm`, `gcc_trinket`)**:
   1. `usb30_prim_gdsc` (`GCC + 0x1A004`): clear `SW_COLLAPSE` (bit 0) and poll `PWR_ON` (bit 31).
   2. `QUSB2 v1` (`0x0161_3000`): `tcsr_clamp_dig_n_1p8 (0x003C_B250) &= !1`, pulse `gcc_qusb2phy_prim_bcr (GCC + 0x1C000)` bit 0, `+0xB4 = 0x23`, `+0xC4 = 0`, 11 DTB #8 tuning pairs, `+0xB4 = 0x22`, `"cmos"` `+0x04 |= 0x80`, poll `+0x38` bit 5.

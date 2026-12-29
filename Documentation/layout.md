@@ -1,8 +1,20 @@
 # Rusnux source map
 
-The directory names follow the [Linux source tree](https://github.com/torvalds/linux).
-Each Cargo manifest names its entry file directly. The kernel links both ARM64
-platforms into the same image and selects one at boot.
+The directory names follow the [Linux source tree](https://github.com/torvalds/linux),
+isolating vendor, SoC, and board code inside dedicated subdirectories.
+Each Cargo manifest names its entry file directly. By default, the kernel
+links enabled ARM64 platforms into one generic `out/rusnux.Image` and selects
+the active platform from the bootloader DTB.
+
+## Feature flags
+
+The `init` package supports Cargo feature flags so Rusnux can be built either
+as a unified multiplatform image (default) or without vendor/board crates:
+
+- `mach-qemu-virt`: QEMU `virt` machine support
+- `board-sm6125-ginkgo`: Redmi Note 8 (`SM6125` / `ginkgo`) board support
+- `qcom-drivers`: Qualcomm vendor drivers (GPU/KGSL, TrustZone, IPA/WLAN, modem, audio)
+- `android-compat`: Optional Android boot profile and IPC compatibility hooks
 
 ## Finding code
 
@@ -24,7 +36,9 @@ platforms into the same image and selects one at boot.
 | MMC protocol and eMMC reads | [drivers/mmc/core](../drivers/mmc/core), [block.rs](../drivers/mmc/core/block.rs), [mmc.rs](../drivers/mmc/core/mmc.rs) |
 | SDHCI hardware and Qualcomm extensions | [sdhci.rs](../drivers/mmc/host/sdhci.rs), [sdhci-msm.rs](../drivers/mmc/host/sdhci-msm.rs) |
 | Filesystems and virtual nodes | [fs/vfs.rs](../fs/vfs.rs), [fs/proc](../fs/proc), [fs/sysfs](../fs/sysfs), [fs/ext4](../fs/ext4), [fs/f2fs](../fs/f2fs) |
-| Android IPC, buffer sharing and audio | [drivers/android](../drivers/android), [drivers/dma-buf](../drivers/dma-buf), [sound/soc/qcom](../sound/soc/qcom) |
+| Android IPC, buffer sharing and Qualcomm audio | [drivers/android](../drivers/android), [drivers/dma-buf](../drivers/dma-buf), [sound/soc/qcom](../sound/soc/qcom) |
+| Vendor-isolated drivers | [drivers/gpu/msm](../drivers/gpu/msm), [drivers/iommu/arm/arm-smmu](../drivers/iommu/arm/arm-smmu), [drivers/video/msm](../drivers/video/msm), [drivers/remoteproc/qcom](../drivers/remoteproc/qcom), [drivers/net/ipa/qcom](../drivers/net/ipa/qcom), [drivers/net/wireless/qcom](../drivers/net/wireless/qcom) |
+| ABI contracts and board docs | [Documentation/ABI](ABI/README), [Documentation/boards/sm6125-ginkgo](boards/sm6125-ginkgo/ginkgo-dt-map.md) |
 | Kernel self-checks and EL0 test | [init/selftests.rs](../init/selftests.rs), [kernel/selftest.rs](../kernel/selftest.rs), [tools/testing/selftests](../tools/testing/selftests) |
 
 ## System calls
@@ -76,21 +90,21 @@ DTB and any QEMU initramfs before allocating pages.
   the kernel runs [init-smoke](../init/init_smoke.rs). With one, the kernel
   reads `linux,initrd-start` and `linux,initrd-end` from `/chosen`, mounts
   the uncompressed `newc` root and executes `/bin/sh -i`.
-- The [Ginkgo resource discovery](../arch/arm64/boards/sm6125-ginkgo/resources.rs)
+- Supported boards are discovered via Device Tree `compatible` matching
+  and registered platform callbacks. For example,
+  [SM6125/ginkgo resource discovery](../arch/arm64/boards/sm6125-ginkgo/resources.rs)
   accepts the vendor combination of `qcom,trinket` and MSM ID 394 or the
-  `xiaomi,ginkgo` and `qcom,sm6125` pair. The vendor ID identifies a SoC
-  family. The kernel also checks for the GICv3 and v5 SPMI resources it needs.
-  The bootloader supplies usable RAM banks and applies any overlays.
-  The original base DTB has a zero-length memory bank and disabled SDCC1.
-  A missing RAM map stops boot before MMIO.
+  `xiaomi,ginkgo` and `qcom,sm6125` pair, validates required GICv3 and v5 SPMI
+  resources, and relies on the bootloader to supply usable RAM banks and
+  overlays. A missing RAM map stops boot before MMIO.
 
 [Device Tree address translation](../drivers/of/address.rs) resolves one-cell
-and two-cell resources through each parent bus. The Ginkgo boot CPU publishes
-an immutable snapshot used by the MMU, GIC, PSCI CPU startup, SPMI, GCC, SDHCI,
-GENI console, USB controller and PHY, watchdog and PS_HOLD reset. Reserved
-memory supplies the splash and ramoops buffers and QSEECOM metadata. Optional
-devices without usable bindings stay idle. SoC register offsets, bit masks,
-PHY tuning and panel geometry remain hardware-specific.
+and two-cell resources through each parent bus. On SM6125/ginkgo, the boot CPU
+publishes an immutable snapshot used by the MMU, GIC, PSCI CPU startup, SPMI,
+GCC, SDHCI, GENI console, USB controller and PHY, watchdog and PS_HOLD reset.
+Reserved memory supplies the splash and ramoops buffers and QSEECOM metadata.
+Optional devices without usable bindings stay idle. SoC register offsets, bit
+masks, PHY tuning and panel geometry stay inside their vendor/board layers.
 
 The [eMMC boot hook](../arch/arm64/boards/sm6125-ginkgo/boot.rs) runs only
 when `rusnux.android=1` is present. It needs an enabled 8-bit non-removable
@@ -135,12 +149,18 @@ those relationships explicit.
   host driver and filesystem readers. [fs/lib.rs](../fs/lib.rs) re-exports it.
   The GPT-to-ext4 test stays in [fs/gpt.rs](../fs/gpt.rs) to keep the dependency
   directed from filesystems to block storage.
-- [ipc/lib.rs](../ipc/lib.rs) exports the Android drivers. The shared Binder
-  wire format lives under [include/uapi/linux/android](../include/uapi/linux/android).
+- [ipc/lib.rs](../ipc/lib.rs) exports the Android drivers and shared ioctl
+  helpers. The shared Binder wire format lives under
+  [include/uapi/linux/android](../include/uapi/linux/android). For Android
+  userspace, the kernel exposes `binderfs` nodes while userspace (`init.rc` /
+  `ueventd.rc`) manages `/dev/{binder,hwbinder,vndbinder}` symlinks, ownership,
+  and SELinux labels.
 - [drivers/bus/lib.rs](../drivers/bus/lib.rs) exports the clock, I2C, power,
-  RTC, SMEM and SPMI modules. The `subsystem` strings in the MIUI contract table
-  are stable identifiers. See the [compatibility matrix](miui-compat-matrix.md)
-  for current source paths.
+  RTC, SMEM and SPMI modules. Generic ABI interface definitions live in
+  [Documentation/ABI/](ABI/README); see the
+  [compatibility matrix](miui-compat-matrix.md) and
+  [SM6125/ginkgo MIUI profile](boards/sm6125-ginkgo/miui-v12.5.2-profile.md)
+  for current source paths and device-specific notes.
 
 ## MMC storage
 

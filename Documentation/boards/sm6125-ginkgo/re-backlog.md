@@ -2,11 +2,11 @@
 
 > Clean-room driver & ABI specification backlog for `rusnux` (`no_std` Rust).
 > Ground truth inputs:
-> - **Device Tree**: `..\devices\redminote8\work\stock_boot\dtb` (DTB index `8`) + `stockfirmware\images\dtbo.img` (DTBO index `14`) — parsed into [`Documentation/ginkgo-dt-map.md`](./ginkgo-dt-map.md) and [`tools/re/ginkgo_dt_map.json`](../tools/re/ginkgo_dt_map.json).
+> - **Device Tree**: `..\devices\redminote8\work\stock_boot\dtb` (DTB index `8`) + `stockfirmware\images\dtbo.img` (DTBO index `14`) — parsed into [`ginkgo-dt-map.md`](./ginkgo-dt-map.md) and [`tools/re/ginkgo_dt_map.json`](../../../tools/re/ginkgo_dt_map.json).
 > - **Stock Kernel `Image`**: `..\devices\redminote8\work\stock_boot\Image` (`35,795,456` B, Linux `4.14.190-perf`, `CONFIG_KALLSYMS=y`, `CONFIG_KALLSYMS_ALL=y`, `CONFIG_KALLSYMS_BASE_RELATIVE=y`).
 > - **Firmware Blobs**: `..\devices\redminote8\stockfirmware\images\` (`abl.elf`, `hyp.mbn`, `tz.mbn`, `devcfg.mbn`, `xbl.elf`, `xbl_config.elf`, `vbmeta.img`).
 > - **Kernel Config**: `..\devices\redminote8\dumps\stock.config` (`35,368` B gzipped source).
-> - **Disassembler**: IDA Professional 9.5 (`D:\Programacao\RE Tools\IDA Professional 9.5\idat.exe` / `ida.exe`) with [`tools/re/ida_extract_drivers.py`](../tools/re/ida_extract_drivers.py).
+> - **Disassembler**: IDA Professional 9.5 (`D:\Programacao\RE Tools\IDA Professional 9.5\idat.exe` / `ida.exe`) with [`tools/re/ida_extract_drivers.py`](../../../tools/re/ida_extract_drivers.py).
 
 > **Strict rule:** Zero Linux C source or headers are linked/vendored. RE findings inform clean-room Rust `no_std` register maps, protocol state machines, and MIUI/Android ABI ioctl contracts.
 
@@ -25,7 +25,7 @@
    - For EL2/EL3 interfaces (PSCI, SCM call IDs, hyp secure-buffer calls), inspect `hyp.mbn` and `tz.mbn` read-only in IDA 9.5 solely to document the exact SMC/HVC calling convention used by EL1.
    - For vendor modules (`wlan.ko`, `*_dlkm.ko` from `/vendor/lib/modules/`), run `ida_extract_drivers.py` per `.ko` once pulled from the vendor image.
 4. **Validation**
-   - Document verified offsets in `Documentation/ginkgo-dt-map.md` / driver crate docs. Mark any unverified offset with `TODO(re)`.
+   - Document verified offsets in `Documentation/boards/sm6125-ginkgo/ginkgo-dt-map.md` / driver crate docs. Mark any unverified offset with `TODO(re)`.
 
 ---
 

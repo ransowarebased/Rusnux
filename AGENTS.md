@@ -1,44 +1,44 @@
 # AGENTS.md — Rusnux
 
-> Independent, zero-Linux-dependency ARM64 kernel written in Rust (`no_std`),
-> designed as a generic AArch64 platform kernel with a board/SoC layer targeting
-> **Redmi Note 8 (`ginkgo` / Qualcomm `SM6125` / Snapdragon 665 / `trinket`)**
-> and a Linux/Android/MIUI syscall & driver ABI compatibility layer for eventual MIUI
-> userspace support.
+> Independent, zero-Linux-dependency, **generic multi-device ARM64 kernel**
+> written in Rust (`no_std`), structured like the upstream Linux kernel so
+> vendor, SoC, and board code stays strictly isolated in its own vendor/board
+> directories. `qemu-virt` and `sm6125-ginkgo` are two supported platforms —
+> not the identity of the kernel.
 
 ---
 
 ## 1. Build environment
 
 Follow [README.md](README.md) for the Windows toolchain, QEMU boot and
-Clippy commands. Use the workspace target `aarch64-unknown-none`. The
-hardware notes below describe the development setup. Device artifacts
-are external to this repository.
+Clippy commands. Use the workspace target `aarch64-unknown-none`.
+By default `.\scripts\build.ps1` emits only `out/rusnux.Image` and
+`out/rusnux.elf`; board-named alias copies are emitted only when `-Board`
+explicitly selects a board.
 
-## 2. Target Device Reference Files (Redmi Note 8 / `ginkgo`)
+Cargo feature flags on `init` (all enabled by default for the unified image):
+- `mach-qemu-virt` — QEMU `virt` platform support
+- `board-sm6125-ginkgo` — Redmi Note 8 (`SM6125` / `ginkgo`) board support
+- `qcom-drivers` — Qualcomm vendor drivers (GPU/KGSL, TrustZone, IPA/WLAN, modem, audio)
+- `android-compat` — Optional Android boot profile and IPC compatibility hooks
 
-All hardware evidence and stock firmware artifacts live in `..\devices\redminote8\`:
+## 2. Board Profiles & External Reference Artifacts
 
-| Path | Description |
-|---|---|
-| `docs/README.md` | Device summary (`ginkgo`, `SM6125` / `trinket`, MIUI `V12.5.2.0.RCOMIXM`, Android 11) |
-| `docs/hardware-and-boot.md` | Unlocked bootloader, AVB, Secure Boot, CPU topology, RAM, eMMC partitions |
-| `docs/el2-and-firmware.md` | Qualcomm `hyp` EL2 ownership, `reserved-memory` map, SCM/PSCI/QSEECOM/SMMU interfaces |
-| `docs/kernel-and-mitigations.md` | Stock `4.14.190` config, loaded `*_dlkm` modules, `/dev/*` nodes |
-| `dumps/stock.config` | Extracted `/proc/config.gz` (reference for required MIUI features/syscalls/nodes) |
-| `work/stock_boot/dtb` | Concatenated stock FDT blobs (`1,172,101` bytes; device reports `ro.boot.dtb_idx=8`) |
-| `work/stock_boot/Image` | Stock uncompressed ARM64 kernel (`35,795,456` bytes) — RE input for IDA 9.5 |
-| `stockfirmware/images/` | `abl.elf`, `boot.img`, `devcfg.mbn`, `dtbo.img`, `hyp.mbn`, `recovery.img`, `tz.mbn`, `vbmeta.img`, `xbl.elf`, `xbl_config.elf` |
-| `baremetal/` | Reference bare-metal ARM64 stub (`entry.S`, `linker.ld`, `sysregs.h`, `vectors.S`) |
+Device-specific documentation, ABI expectations, and bring-up notes live under
+`Documentation/boards/<board>/` rather than in generic kernel docs or code.
 
-### Key Hardware Facts (Verified)
-- **SoC**: Qualcomm `SM6125` / Snapdragon 665 (`trinket`), 8x Kryo 260 (4x little `0x51:0x801` + 4x big `0x51:0x800`), 4K pages, `VA_BITS=39` in stock kernel.
-- **Entry EL**: **EL1** (EL2 is owned by signed Qualcomm `hyp`/QHEE; `ro.boot.secureboot=1`). Kernel interacts with EL2/EL3 strictly via **SMCCC / PSCI / Qualcomm SCM**.
-- **Bootloader**: Unlocked (`ro.boot.flash.locked=0`). Non-A/B partition layout. Always prefer `fastboot boot` for RAM-only experiments before touching any partition.
-- **Storage**: eMMC (`4744000.sdhci`), `system` (ext4 ro), `vendor` (ext4 ro), `metadata` (ext4 rw), `userdata` (f2fs rw, FBE inlinecrypt).
-- **RAM**: ~3.7 GB (`3,720,708 kB`). Key reserved regions: `hyp_region@45700000`, `xbl_aop_mem@45e00000`, `smem@46000000`, `modem_region@4b000000`, `pil_video_region@52e00000`, `wlan_msa_region@53300000`, `cdsp_regions@53500000`, `pil_adsp_region@55300000`, `ipa_gsi_region@57510000`, `gpu_region@57515000`, `cont_splash_region@5c000000`, `qseecom_region@5e400000`, `ramoops@61600000`.
-- **Console**: `ttyMSM0` (Qualcomm GENI SE UART) on device; PL011 UART (`0x0900_0000`) on QEMU `virt`.
-- **MIUI userspace requirements**: Linux AArch64 syscall ABI, Binder/HwBinder/VndBinder (`binderfs`), `ashmem`, `ion`/`dma-buf`, `KGSL` (`/dev/kgsl-3d0`), `QSEECOM` (`/dev/qseecom`), `smcinvoke`, `QCE`, `FastRPC` (`/dev/adsprpc-smd`), `diag`, `drm`/`fb`, `input`/`touch`, `ext4`/`f2fs`/`dm-verity`, `FBE`, `SELinux` policy compat layer, `epoll`/`futex`/`clone`/`execve`/`mmap`, `netlink`/sockets/Wi-Fi (`wlan`)/RIL, `ALSA`/ADSP audio, sensors, camera, power/thermal/charging.
+For the **Redmi Note 8 (`ginkgo` / Qualcomm `SM6125` / `trinket`)** board:
+- [DT hardware map](Documentation/boards/sm6125-ginkgo/ginkgo-dt-map.md)
+- [RAM-only boot guide](Documentation/boards/sm6125-ginkgo/ginkgo-ram-boot.md)
+- [MIUI V12.5.2.0 userspace profile](Documentation/boards/sm6125-ginkgo/miui-v12.5.2-profile.md)
+- [RE backlog](Documentation/boards/sm6125-ginkgo/re-backlog.md) & [RE findings](Documentation/boards/sm6125-ginkgo/re-ida-findings.md)
+- Board scripts: `tools/boards/sm6125-ginkgo/` (`boot-ginkgo-ram.ps1`, `capture-ginkgo-usb.ps1`)
+- External stock firmware and hardware evidence live outside this repo in `..\devices\redminote8\` (`docs/`, `dumps/stock.config`, `work/stock_boot/{dtb,Image}`, `stockfirmware/images/`).
+
+Generic userspace interface contracts live in [`Documentation/ABI/`](Documentation/ABI/README).
+For Android IPC, the kernel exposes `binderfs` nodes; userspace (`init.rc` /
+`ueventd.rc`) owns `/dev/{binder,hwbinder,vndbinder}` symlinks, permissions,
+and SELinux labels.
 
 ---
 
@@ -48,27 +48,38 @@ See [Documentation/layout.md](Documentation/layout.md) for the source map, crate
 
 ```text
 rusnux/
-├── arch/arm64/               # ARM64 HAL, kernel/, mm/, boards/ and linker scripts
+├── arch/arm64/               # Generic ARM64 HAL, kernel/, mm/, linker scripts, and boards/
 ├── block/                    # BlockDevice, RAM disks, GPT
-├── drivers/                  # Hardware drivers, Android Binder and ashmem
-├── fs/                       # VFS, pseudo filesystems, ext4, f2fs and ELF
-├── include/uapi/             # Shared ABI types and constants
-├── init/                     # Kernel entry, traps and boot checks
-├── ipc/                      # IPC crate and ioctl helpers
+├── drivers/                  # Generic frameworks + isolated vendor subdirs:
+│   ├── android/              # Generic Android kernel drivers (binder, ashmem)
+│   ├── clk/qcom/             # Qualcomm clock controllers
+│   ├── dma-buf/              # Buffer sharing / ION
+│   ├── firmware/qcom/        # Qualcomm SCM / QSEECOM / smcinvoke / QCE / tzlog
+│   ├── gpu/msm/              # Qualcomm Adreno KGSL / GMU / ringbuffer
+│   ├── iommu/arm/arm-smmu/   # ARM SMMU v2
+│   ├── net/ipa/qcom/         # Qualcomm IPA/GSI offload
+│   ├── net/wireless/qcom/    # Qualcomm WLAN
+│   ├── remoteproc/qcom/      # Qualcomm PIL / QMI / transport
+│   └── video/msm/            # Qualcomm MDSS/SDE display
+├── fs/                       # VFS, devfs, pseudo filesystems, ext4, f2fs and ELF
+├── include/uapi/             # Generic Linux AArch64 UAPI types and constants
+├── init/                     # Kernel entry, traps, boot profiles and checks
+├── ipc/                      # IPC crate and shared ioctl helpers
 ├── kernel/                   # sched/, syscall/, compat/, printk/ and core services
 ├── lib/                      # Common software routines
 ├── mm/                       # Physical memory, heap and virtual memory
 ├── net/                      # Buffers, Netlink and UNIX sockets
 ├── security/                 # SELinux and seccomp
-├── sound/soc/qcom/           # Audio
-├── scripts/                  # Build and lint commands
-├── tools/                    # Compatibility scripts, testing/ and re/
-└── Documentation/            # Architecture, compatibility, bring-up and RE
+├── sound/soc/qcom/           # Qualcomm ASoC / FastRPC audio
+├── scripts/                  # Build, initramfs and lint commands
+├── tools/                    # Host tools, boards/<board>/, testing/ and re/
+└── Documentation/            # Layout, ABI/, compatibility matrix, and boards/<board>/
 ```
 
 ### Strict Rules for Agents
-1. **Zero Linux code dependency**: Do not link against or vendor Linux kernel C source/headers. Clean-room Rust `no_std` implementation informed by hardware specs, extracted DTBs, and reverse engineering with IDA 9.5.
+1. **Zero Linux code dependency**: Do not link against or vendor Linux kernel C source/headers. Clean-room Rust `no_std` implementation informed by hardware specs, extracted DTBs, and reverse engineering.
 2. **Never flash eMMC automatically**: Only produce bootable `Image`/`boot.img` artifacts and verify in QEMU; on-device testing uses `fastboot boot` explicitly requested by the user.
-3. **Evidence over guessing**: Extract every SM6125 MMIO address, IRQ, and reserved-memory range from `work/stock_boot/dtb` (via `tools/re/`) or IDA 9.5 analysis of `work/stock_boot/Image` and clearly mark any unverified register offset as `TODO(re)`.
-4. **Always keep the build green**: `cargo check` / `cargo build --target aarch64-unknown-none` and `tools/run-qemu.ps1` must pass before merging changes.
-5. **Commit cleanly**: Small, logical git commits with clear prefixes (`arch:`, `kernel:`, `drivers:`, `board:`, `abi:`, `re:`, `docs:`, `build:`).
+3. **Evidence over guessing**: Extract every SoC MMIO address, IRQ, and reserved-memory range from device DTBs (via `tools/re/`) or binary analysis of stock firmware/images and clearly mark any unverified register offset as `TODO(re)`.
+4. **Keep vendor/board isolation clean**: Do not leak board names, vendor MMIO addresses, or distro-specific policy into generic core crates, `include/uapi/`, `arch/arm64/` core, or generic `Documentation/ABI/` files.
+5. **Always keep the build green**: `cargo check` / `.\scripts\build.ps1` and `.\tools\testing\run-qemu.ps1` must pass before merging changes.
+6. **Commit cleanly**: Small, logical git commits with clear prefixes (`arch:`, `kernel:`, `drivers:`, `board:`, `abi:`, `re:`, `docs:`, `build:`).
