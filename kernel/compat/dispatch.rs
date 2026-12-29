@@ -96,6 +96,74 @@ pub trait SyscallHandler {
     fn sys_unlinkat(&mut self, _dirfd: i32, _pathname: usize, _flags: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `symlinkat(target, newdirfd, linkpath)`: create a symbolic link.
     fn sys_symlinkat(&mut self, _target: usize, _newdirfd: i32, _linkpath: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `linkat(olddirfd, oldpath, newdirfd, newpath, flags)`: create a hard link.
+    fn sys_linkat(&mut self, _olddirfd: i32, _oldpath: usize, _newdirfd: i32, _newpath: usize, _flags: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `mknodat(dirfd, pathname, mode, dev)`: create a special or regular filesystem node.
+    fn sys_mknodat(&mut self, _dirfd: i32, _pathname: usize, _mode: u32, _dev: u64) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `ioprio_set(which, who, ioprio)`: set I/O scheduling class and priority.
+    fn sys_ioprio_set(&mut self, _which: i32, _who: i32, _ioprio: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `ioprio_get(which, who)`: get I/O scheduling class and priority.
+    fn sys_ioprio_get(&mut self, _which: i32, _who: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `syslog(ty, bufp, len)`: read or control kernel log ring buffer.
+    fn sys_syslog(&mut self, _ty: i32, _bufp: usize, _len: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `adjtimex(buf)`: read or tune kernel clock parameters.
+    fn sys_adjtimex(&mut self, _buf: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `flock(fd, operation)`: apply or remove an advisory lock on an open file.
+    fn sys_flock(&mut self, _fd: i32, _operation: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `truncate(path, length)`: resize a file specified by pathname.
+    fn sys_truncate(&mut self, _path: usize, _length: isize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `ftruncate(fd, length)`: resize an open file descriptor.
+    fn sys_ftruncate(&mut self, _fd: i32, _length: isize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `fallocate(fd, mode, offset, len)`: manipulate allocated space for a file range.
+    fn sys_fallocate(&mut self, _fd: i32, _mode: i32, _offset: isize, _len: isize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `fchdir(fd)`: change the calling process's working directory to `fd`.
+    fn sys_fchdir(&mut self, _fd: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `chroot(path)`: change the calling process's root directory.
+    fn sys_chroot(&mut self, _path: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `utimensat(dirfd, pathname, times, flags)`: update file timestamps.
+    fn sys_utimensat(&mut self, _dirfd: i32, _pathname: usize, _times: usize, _flags: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `preadv(fd, iov, iovcnt, offset)` and `preadv2`.
+    fn sys_preadv(&mut self, _fd: i32, _iov: usize, _iovcnt: i32, _offset: isize, _flags: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `pwritev(fd, iov, iovcnt, offset)` and `pwritev2`.
+    fn sys_pwritev(&mut self, _fd: i32, _iov: usize, _iovcnt: i32, _offset: isize, _flags: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `sendfile(out_fd, in_fd, offset, count)`: transfer bytes between descriptors.
+    fn sys_sendfile(&mut self, _out_fd: i32, _in_fd: i32, _offset: usize, _count: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)`.
+    fn sys_copy_file_range(&mut self, _fd_in: i32, _off_in: usize, _fd_out: i32, _off_out: usize, _len: usize, _flags: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `pselect6(nfds, readfds, writefds, exceptfds, timeout, sigmask)`.
+    fn sys_pselect6(&mut self, _nfds: i32, _readfds: usize, _writefds: usize, _exceptfds: usize, _timeout: usize, _sigmask: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `statx(dirfd, pathname, flags, mask, statxbuf)`: retrieve extended file metadata.
+    fn sys_statx(&mut self, _dirfd: i32, _pathname: usize, _flags: i32, _mask: u32, _statxbuf: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `sync()`: flush all dirty filesystem buffers.
+    fn sys_sync(&mut self) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `fsync(fd)`: flush file data and metadata for `fd`.
+    fn sys_fsync(&mut self, _fd: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `fdatasync(fd)`: flush file data for `fd`.
+    fn sys_fdatasync(&mut self, _fd: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `syncfs(fd)`: flush filesystem containing `fd`.
+    fn sys_syncfs(&mut self, _fd: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `close_range(first, last, flags)`: close a range of file descriptors.
+    fn sys_close_range(&mut self, _first: u32, _last: u32, _flags: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `fadvise64(fd, offset, len, advice)`: advise expected file access pattern.
+    fn sys_fadvise64(&mut self, _fd: i32, _offset: isize, _len: isize, _advice: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `readahead(fd, offset, count)`: initiate page-cache read-ahead.
+    fn sys_readahead(&mut self, _fd: i32, _offset: isize, _count: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setxattr`/`lsetxattr`: set an extended attribute on a path.
+    fn sys_setxattr(&mut self, _path: usize, _name: usize, _value: usize, _size: usize, _flags: i32, _follow: bool) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `fsetxattr`: set an extended attribute on an open descriptor.
+    fn sys_fsetxattr(&mut self, _fd: i32, _name: usize, _value: usize, _size: usize, _flags: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `getxattr`/`lgetxattr`: retrieve an extended attribute value for a path.
+    fn sys_getxattr(&mut self, _path: usize, _name: usize, _value: usize, _size: usize, _follow: bool) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `fgetxattr`: retrieve an extended attribute value for an open descriptor.
+    fn sys_fgetxattr(&mut self, _fd: i32, _name: usize, _value: usize, _size: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `listxattr`/`llistxattr`: list extended attributes for a path.
+    fn sys_listxattr(&mut self, _path: usize, _list: usize, _size: usize, _follow: bool) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `flistxattr`: list extended attributes for an open descriptor.
+    fn sys_flistxattr(&mut self, _fd: i32, _list: usize, _size: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `removexattr`/`lremovexattr`: remove an extended attribute from a path.
+    fn sys_removexattr(&mut self, _path: usize, _name: usize, _follow: bool) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `fremovexattr`: remove an extended attribute from an open descriptor.
+    fn sys_fremovexattr(&mut self, _fd: i32, _name: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `renameat` (with `flags = 0`) and `renameat2(olddirfd, oldpath, newdirfd, newpath, flags)`.
     fn sys_renameat2(&mut self, _olddirfd: i32, _oldpath: usize, _newdirfd: i32, _newpath: usize, _flags: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `umount2(target, flags)`: unmount the filesystem at `target`.
@@ -180,6 +248,80 @@ pub trait SyscallHandler {
     fn sys_nanosleep(&mut self, _req: usize, _rem: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `clock_gettime(clockid, tp)`: read the current value of `clockid`.
     fn sys_clock_gettime(&mut self, _clockid: i32, _tp: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `clock_settime(clockid, tp)`: set the time of `clockid`.
+    fn sys_clock_settime(&mut self, _clockid: i32, _tp: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `clock_nanosleep(clockid, flags, req, rem)`: high-resolution sleep on `clockid`.
+    fn sys_clock_nanosleep(&mut self, _clockid: i32, _flags: i32, _req: usize, _rem: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `getitimer(which, curr_value)`: read an interval timer.
+    fn sys_getitimer(&mut self, _which: i32, _curr_value: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setitimer(which, new_value, old_value)`: arm or disarm an interval timer.
+    fn sys_setitimer(&mut self, _which: i32, _new_value: usize, _old_value: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `times(buf)`: retrieve process and child CPU times.
+    fn sys_times(&mut self, _buf: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `getrusage(who, usage)`: retrieve resource usage statistics.
+    fn sys_getrusage(&mut self, _who: i32, _usage: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `umask(mask)`: set file creation mode mask and return previous value.
+    fn sys_umask(&mut self, _mask: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `personality(persona)`: query or set execution domain.
+    fn sys_personality(&mut self, _persona: u64) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `getpriority(which, who)`: query scheduling nice value.
+    fn sys_getpriority(&mut self, _which: i32, _who: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setpriority(which, who, prio)`: set scheduling nice value.
+    fn sys_setpriority(&mut self, _which: i32, _who: i32, _prio: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `tkill(tid, sig)`: send signal `sig` to thread `tid`.
+    fn sys_tkill(&mut self, _tid: i32, _sig: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `rt_sigpending(set, sigsetsize)`: read pending blocked signals.
+    fn sys_rt_sigpending(&mut self, _set: usize, _sigsetsize: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `rt_sigsuspend(mask, sigsetsize)`: temporarily replace signal mask and wait.
+    fn sys_rt_sigsuspend(&mut self, _mask: usize, _sigsetsize: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `rt_sigtimedwait(set, info, timeout, sigsetsize)`: synchronously wait for a signal.
+    fn sys_rt_sigtimedwait(&mut self, _set: usize, _info: usize, _timeout: usize, _sigsetsize: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setpgid(pid, pgid)`: set process group ID.
+    fn sys_setpgid(&mut self, _pid: i32, _pgid: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `getpgid(pid)`: retrieve process group ID.
+    fn sys_getpgid(&mut self, _pid: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `getsid(pid)`: retrieve session ID.
+    fn sys_getsid(&mut self, _pid: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setsid()`: create a new session and become its leader.
+    fn sys_setsid(&mut self) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `getgroups(size, list)`: get supplementary group IDs.
+    fn sys_getgroups(&mut self, _size: i32, _list: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setgroups(size, list)`: set supplementary group IDs.
+    fn sys_setgroups(&mut self, _size: i32, _list: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setreuid(ruid, euid)`: set real and effective user IDs.
+    fn sys_setreuid(&mut self, _ruid: u32, _euid: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setregid(rgid, egid)`: set real and effective group IDs.
+    fn sys_setregid(&mut self, _rgid: u32, _egid: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setresuid(ruid, euid, suid)`: set real, effective, and saved user IDs.
+    fn sys_setresuid(&mut self, _ruid: u32, _euid: u32, _suid: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `getresuid(ruid, euid, suid)`: retrieve real, effective, and saved user IDs.
+    fn sys_getresuid(&mut self, _ruid: usize, _euid: usize, _suid: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setresgid(rgid, egid, sgid)`: set real, effective, and saved group IDs.
+    fn sys_setresgid(&mut self, _rgid: u32, _egid: u32, _sgid: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `getresgid(rgid, egid, sgid)`: retrieve real, effective, and saved group IDs.
+    fn sys_getresgid(&mut self, _rgid: usize, _egid: usize, _sgid: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setfsuid(fsuid)`: set filesystem user ID.
+    fn sys_setfsuid(&mut self, _fsuid: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setfsgid(fsgid)`: set filesystem group ID.
+    fn sys_setfsgid(&mut self, _fsgid: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `sethostname(name, len)`: set the UTS nodename.
+    fn sys_sethostname(&mut self, _name: usize, _len: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setdomainname(name, len)`: set the UTS domainname.
+    fn sys_setdomainname(&mut self, _name: usize, _len: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `getcpu(cpu, node, tcache)`: query executing CPU and NUMA node.
+    fn sys_getcpu(&mut self, _cpu: usize, _node: usize, _tcache: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `mremap(old_addr, old_size, new_size, flags, new_addr)`: resize or move a mapping.
+    fn sys_mremap(&mut self, _old_addr: usize, _old_size: usize, _new_size: usize, _flags: u32, _new_addr: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `msync(addr, length, flags)`: synchronize a mapped region.
+    fn sys_msync(&mut self, _addr: usize, _length: usize, _flags: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `mlock(addr, len)`: lock pages in memory.
+    fn sys_mlock(&mut self, _addr: usize, _len: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `munlock(addr, len)`: unlock pages in memory.
+    fn sys_munlock(&mut self, _addr: usize, _len: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `mlockall(flags)`: lock all pages in memory.
+    fn sys_mlockall(&mut self, _flags: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `munlockall()`: unlock all pages in memory.
+    fn sys_munlockall(&mut self) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `clock_getres(clockid, tp)`: query the resolution of `clockid`.
     fn sys_clock_getres(&mut self, _clockid: i32, _tp: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `gettimeofday(tv, tz)`: read wall-clock time into `timeval` (and legacy `timezone`).
@@ -335,7 +477,84 @@ pub fn dispatch_syscall<H: SyscallHandler + ?Sized>(
     });
 
     let res = match nr {
+        SYS_SETXATTR => handler.sys_setxattr(args[0], args[1], args[2], args[3], args[4] as i32, true),
+        SYS_LSETXATTR => handler.sys_setxattr(args[0], args[1], args[2], args[3], args[4] as i32, false),
+        SYS_FSETXATTR => handler.sys_fsetxattr(args[0] as i32, args[1], args[2], args[3], args[4] as i32),
+        SYS_GETXATTR => handler.sys_getxattr(args[0], args[1], args[2], args[3], true),
+        SYS_LGETXATTR => handler.sys_getxattr(args[0], args[1], args[2], args[3], false),
+        SYS_FGETXATTR => handler.sys_fgetxattr(args[0] as i32, args[1], args[2], args[3]),
+        SYS_LISTXATTR => handler.sys_listxattr(args[0], args[1], args[2], true),
+        SYS_LLISTXATTR => handler.sys_listxattr(args[0], args[1], args[2], false),
+        SYS_FLISTXATTR => handler.sys_flistxattr(args[0] as i32, args[1], args[2]),
+        SYS_REMOVEXATTR => handler.sys_removexattr(args[0], args[1], true),
+        SYS_LREMOVEXATTR => handler.sys_removexattr(args[0], args[1], false),
+        SYS_FREMOVEXATTR => handler.sys_fremovexattr(args[0] as i32, args[1]),
         SYS_GETCWD => handler.sys_getcwd(args[0], args[1]),
+        SYS_IOPRIO_SET => handler.sys_ioprio_set(args[0] as i32, args[1] as i32, args[2] as i32),
+        SYS_IOPRIO_GET => handler.sys_ioprio_get(args[0] as i32, args[1] as i32),
+        SYS_SYSLOG => handler.sys_syslog(args[0] as i32, args[1], args[2] as i32),
+        SYS_ADJTIMEX => handler.sys_adjtimex(args[0]),
+        SYS_FLOCK => handler.sys_flock(args[0] as i32, args[1] as i32),
+        SYS_MKNODAT => handler.sys_mknodat(args[0] as i32, args[1], args[2] as u32, args[3] as u64),
+        SYS_LINKAT => handler.sys_linkat(args[0] as i32, args[1], args[2] as i32, args[3], args[4] as i32),
+        SYS_TRUNCATE => handler.sys_truncate(args[0], args[1] as isize),
+        SYS_FTRUNCATE => handler.sys_ftruncate(args[0] as i32, args[1] as isize),
+        SYS_FALLOCATE => handler.sys_fallocate(args[0] as i32, args[1] as i32, args[2] as isize, args[3] as isize),
+        SYS_FCHDIR => handler.sys_fchdir(args[0] as i32),
+        SYS_CHROOT => handler.sys_chroot(args[0]),
+        SYS_PREADV => handler.sys_preadv(args[0] as i32, args[1], args[2] as i32, args[3] as isize, 0),
+        SYS_PWRITEV => handler.sys_pwritev(args[0] as i32, args[1], args[2] as i32, args[3] as isize, 0),
+        SYS_PREADV2 => handler.sys_preadv(args[0] as i32, args[1], args[2] as i32, args[3] as isize, args[5] as i32),
+        SYS_PWRITEV2 => handler.sys_pwritev(args[0] as i32, args[1], args[2] as i32, args[3] as isize, args[5] as i32),
+        SYS_SENDFILE => handler.sys_sendfile(args[0] as i32, args[1] as i32, args[2], args[3]),
+        SYS_PSELECT6 => handler.sys_pselect6(args[0] as i32, args[1], args[2], args[3], args[4], args[5]),
+        SYS_COPY_FILE_RANGE => handler.sys_copy_file_range(args[0] as i32, args[1], args[2] as i32, args[3], args[4], args[5] as u32),
+        SYS_STATX => handler.sys_statx(args[0] as i32, args[1], args[2] as i32, args[3] as u32, args[4]),
+        SYS_SYNC => handler.sys_sync(),
+        SYS_FSYNC => handler.sys_fsync(args[0] as i32),
+        SYS_FDATASYNC => handler.sys_fdatasync(args[0] as i32),
+        SYS_SYNCFS => handler.sys_syncfs(args[0] as i32),
+        SYS_UTIMENSAT => handler.sys_utimensat(args[0] as i32, args[1], args[2], args[3] as i32),
+        SYS_PERSONALITY => handler.sys_personality(args[0] as u64),
+        SYS_GETITIMER => handler.sys_getitimer(args[0] as i32, args[1]),
+        SYS_SETITIMER => handler.sys_setitimer(args[0] as i32, args[1], args[2]),
+        SYS_CLOCK_SETTIME => handler.sys_clock_settime(args[0] as i32, args[1]),
+        SYS_CLOCK_NANOSLEEP => handler.sys_clock_nanosleep(args[0] as i32, args[1] as i32, args[2], args[3]),
+        SYS_TKILL => handler.sys_tkill(args[0] as i32, args[1] as i32),
+        SYS_RT_SIGSUSPEND => handler.sys_rt_sigsuspend(args[0], args[1]),
+        SYS_RT_SIGPENDING => handler.sys_rt_sigpending(args[0], args[1]),
+        SYS_RT_SIGTIMEDWAIT => handler.sys_rt_sigtimedwait(args[0], args[1], args[2], args[3]),
+        SYS_SETPRIORITY => handler.sys_setpriority(args[0] as i32, args[1] as i32, args[2] as i32),
+        SYS_GETPRIORITY => handler.sys_getpriority(args[0] as i32, args[1] as i32),
+        SYS_SETREGID => handler.sys_setregid(args[0] as u32, args[1] as u32),
+        SYS_SETREUID => handler.sys_setreuid(args[0] as u32, args[1] as u32),
+        SYS_SETRESUID => handler.sys_setresuid(args[0] as u32, args[1] as u32, args[2] as u32),
+        SYS_GETRESUID => handler.sys_getresuid(args[0], args[1], args[2]),
+        SYS_SETRESGID => handler.sys_setresgid(args[0] as u32, args[1] as u32, args[2] as u32),
+        SYS_GETRESGID => handler.sys_getresgid(args[0], args[1], args[2]),
+        SYS_SETFSUID => handler.sys_setfsuid(args[0] as u32),
+        SYS_SETFSGID => handler.sys_setfsgid(args[0] as u32),
+        SYS_TIMES => handler.sys_times(args[0]),
+        SYS_SETPGID => handler.sys_setpgid(args[0] as i32, args[1] as i32),
+        SYS_GETPGID => handler.sys_getpgid(args[0] as i32),
+        SYS_GETSID => handler.sys_getsid(args[0] as i32),
+        SYS_SETSID => handler.sys_setsid(),
+        SYS_GETGROUPS => handler.sys_getgroups(args[0] as i32, args[1]),
+        SYS_SETGROUPS => handler.sys_setgroups(args[0] as i32, args[1]),
+        SYS_SETHOSTNAME => handler.sys_sethostname(args[0], args[1]),
+        SYS_SETDOMAINNAME => handler.sys_setdomainname(args[0], args[1]),
+        SYS_GETRUSAGE => handler.sys_getrusage(args[0] as i32, args[1]),
+        SYS_UMASK => handler.sys_umask(args[0] as u32),
+        SYS_GETCPU => handler.sys_getcpu(args[0], args[1], args[2]),
+        SYS_READAHEAD => handler.sys_readahead(args[0] as i32, args[1] as isize, args[2]),
+        SYS_MREMAP => handler.sys_mremap(args[0], args[1], args[2], args[3] as u32, args[4]),
+        SYS_FADVISE64 => handler.sys_fadvise64(args[0] as i32, args[1] as isize, args[2] as isize, args[3] as i32),
+        SYS_MSYNC => handler.sys_msync(args[0], args[1], args[2] as i32),
+        SYS_MLOCK => handler.sys_mlock(args[0], args[1]),
+        SYS_MUNLOCK => handler.sys_munlock(args[0], args[1]),
+        SYS_MLOCKALL => handler.sys_mlockall(args[0] as i32),
+        SYS_MUNLOCKALL => handler.sys_munlockall(),
+        SYS_CLOSE_RANGE => handler.sys_close_range(args[0] as u32, args[1] as u32, args[2] as u32),
         SYS_EVENTFD2 => handler.sys_eventfd2(args[0] as u32, args[1] as i32),
         SYS_EPOLL_CREATE1 => handler.sys_epoll_create1(args[0] as i32),
         SYS_EPOLL_CTL => handler.sys_epoll_ctl(args[0] as i32, args[1] as i32, args[2] as i32, args[3]),

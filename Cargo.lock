@@ -132,6 +132,7 @@ dependencies = [
  "rusnux-ipc",
  "rusnux-linux-compat",
  "rusnux-mm",
+ "rusnux-net",
  "rusnux-security",
 ]
 

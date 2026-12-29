@@ -30,8 +30,13 @@ use rusnux_linux_compat::syscall_nr::{
     SYS_EXIT, SYS_EXIT_GROUP, SYS_PERSONALITY, SYS_READ, SYS_RT_SIGRETURN, SYS_UMASK, SYS_WRITE,
 };
 use rusnux_linux_compat::types::{
-    EpollEvent, FutexOp, IoVec, MmapFlags, MmapProt, Rlimit, Stat as AbiStat, Timespec, UtsName,
+    EpollEvent, FutexOp, IoVec, MmapFlags, MmapProt, Rlimit, SigAltStack, Stat as AbiStat,
+    StatFs, Sysinfo, Timespec, Timeval, UtsName,
 };
+use rusnux_net::inet::{InetAddr, InetSocketTable};
+use rusnux_net::loopback;
+use rusnux_net::netbuf::NetError;
+use rusnux_net::netlink::NetlinkSocketTable;
 use rusnux_security::seccomp::{
     seccomp_ret_action, seccomp_ret_data, SeccompData, SeccompError, SeccompFilterStack,
     SockFilter, AUDIT_ARCH_AARCH64, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO,
@@ -70,7 +75,7 @@ pub use pipe::PipeTable;
 pub use selftest::{selftest_runtime_android, selftest_runtime_phase2, selftest_runtime_phase3};
 
 /// Maximum number of open file descriptors per process runtime.
-pub const MAX_FDS: usize = 32;
+pub const MAX_FDS: usize = 128;
 /// Maximum number of descriptors registered in a single epoll instance.
 pub const MAX_EPOLL_EVENTS: usize = 16;
 /// Maximum number of concurrent pending futex waiters tracked by the runtime.
@@ -102,10 +107,27 @@ const EPOLLOUT: u32 = 0x004;
 const O_ACCMODE: i32 = 0o3;
 const O_RDONLY: i32 = 0o0;
 const O_CREAT: i32 = 0o100;
+const O_EXCL: i32 = 0o200;
 const O_TRUNC: i32 = 0o1_000;
+const O_APPEND: i32 = 0o2_000;
+const O_DIRECTORY: i32 = 0o200_000;
+const O_NOFOLLOW: i32 = 0o400_000;
 const O_CLOEXEC: i32 = 0o2_000_000;
 const O_NONBLOCK: i32 = 0o4_000;
 const FD_CLOEXEC: i32 = 1;
+const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+const AT_REMOVEDIR: i32 = 0x200;
+const RENAME_NOREPLACE: u32 = 1;
+const UTIME_NOW: i64 = (1 << 30) - 1;
+const UTIME_OMIT: i64 = (1 << 30) - 2;
+const S_IFMT: u32 = 0o170_000;
+const S_IFIFO: u32 = 0o010_000;
+const S_IFCHR: u32 = 0o020_000;
+const S_IFDIR: u32 = 0o040_000;
+const S_IFBLK: u32 = 0o060_000;
+const S_IFREG: u32 = 0o100_000;
+const S_IFSOCK: u32 = 0o140_000;
+const SIOCGIFCONF: u32 = 0x8912;
 
 // `fcntl` commands.
 const F_DUPFD: i32 = 0;
@@ -113,7 +135,88 @@ const F_GETFD: i32 = 1;
 const F_SETFD: i32 = 2;
 const F_GETFL: i32 = 3;
 const F_SETFL: i32 = 4;
+const F_GETLK: i32 = 5;
+const F_SETLK: i32 = 6;
+const F_SETLKW: i32 = 7;
+const F_SETOWN: i32 = 8;
+const F_GETOWN: i32 = 9;
+const F_OFD_GETLK: i32 = 36;
+const F_OFD_SETLK: i32 = 37;
+const F_OFD_SETLKW: i32 = 38;
 const F_DUPFD_CLOEXEC: i32 = 1030;
+const F_UNLCK: i16 = 2;
+
+// `flock` operations.
+const LOCK_SH: i32 = 1;
+const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
+const LOCK_UN: i32 = 8;
+
+// `poll` / `ppoll` event flags (Linux AArch64 ABI).
+const POLLIN: i16 = 0x0001;
+const POLLOUT: i16 = 0x0004;
+const POLLHUP: i16 = 0x0010;
+const POLLNVAL: i16 = 0x0020;
+
+// `ioctl` TTY / descriptor requests (Linux AArch64 ABI).
+const TCGETS: u32 = 0x5401;
+const TCSETS: u32 = 0x5402;
+const TCSETSW: u32 = 0x5403;
+const TCSETSF: u32 = 0x5404;
+const TCSBRK: u32 = 0x5409;
+const TCXONC: u32 = 0x540a;
+const TCFLSH: u32 = 0x540b;
+const TIOCSCTTY: u32 = 0x540e;
+const TIOCGPGRP: u32 = 0x540f;
+const TIOCSPGRP: u32 = 0x5410;
+const TIOCGWINSZ: u32 = 0x5413;
+const TIOCSWINSZ: u32 = 0x5414;
+const FIONREAD: u32 = 0x541b;
+const TIOCNOTTY: u32 = 0x5422;
+const TIOCGSID: u32 = 0x5429;
+const TCGETS2: u32 = 0x802c_542a;
+const TCSETS2: u32 = 0x402c_542b;
+const FIONCLEX: u32 = 0x5450;
+const FIOCLEX: u32 = 0x5451;
+const FIONBIO: u32 = 0x5421;
+
+// `eventfd2` flags.
+const EFD_SEMAPHORE: i32 = 1;
+const EFD_CLOEXEC: i32 = O_CLOEXEC;
+const EFD_NONBLOCK: i32 = O_NONBLOCK;
+const MAX_EVENTFDS: usize = 16;
+
+// `sigprocmask` how values.
+const SIG_BLOCK: i32 = 0;
+const SIG_UNBLOCK: i32 = 1;
+const SIG_SETMASK: i32 = 2;
+
+// `getpriority` / `setpriority` targets.
+const PRIO_PROCESS: i32 = 0;
+const PRIO_PGRP: i32 = 1;
+const PRIO_USER: i32 = 2;
+
+// `clock_nanosleep` flags.
+const TIMER_ABSTIME: i32 = 1;
+
+// `termios` flags used by console `read` / `ppoll`.
+const ICRNL: u32 = 0x0100;
+const ICANON: u32 = 0x0002;
+const ECHO: u32 = 0x0008;
+
+// `statx` mask.
+const STATX_BASIC_STATS: u32 = 0x07ff;
+
+// `rlimit` slots.
+const RLIM_NLIMITS: usize = 16;
+const RLIMIT_NOFILE_IDX: usize = RLIMIT_NOFILE as usize;
+const RLIMIT_STACK_IDX: usize = RLIMIT_STACK as usize;
+
+// `mremap` flags.
+const MREMAP_MAYMOVE: u32 = 1;
+
+// `sigaltstack` flags.
+const SS_DISABLE: i32 = 2;
 
 // `lseek` whence values.
 const SEEK_SET: i32 = 0;
@@ -166,12 +269,16 @@ struct SockFprog {
 
 const _: () = assert!(size_of::<SockFprog>() == 16);
 
-// Socket constants (`AF_UNIX` / `SOCK_STREAM`).
+// Socket constants (`AF_UNIX`, `AF_INET`, `AF_INET6`, `AF_NETLINK`).
 const AF_UNIX: i32 = 1;
+const AF_INET: i32 = 2;
+const AF_INET6: i32 = 10;
+const AF_NETLINK: i32 = 16;
 const SOCK_STREAM: i32 = 1;
 const SOCK_TYPE_MASK: i32 = 0xf;
 const SOCK_NONBLOCK: i32 = 0o4_000;
 const SOCK_CLOEXEC: i32 = 0o2_000_000;
+const POLLERR: i16 = 0x0008;
 
 // `SYS_FTRUNCATE` on AArch64 (routed via `sys_unhandled` so `kernel/compat` stays untouched).
 const SYS_FTRUNCATE_NR: usize = 46;
@@ -182,7 +289,6 @@ const AT_EMPTY_PATH: i32 = 0x1000;
 // `rlimit` resource constants (Linux AArch64 ABI).
 const RLIMIT_STACK: u32 = 3;
 const RLIMIT_NOFILE: u32 = 7;
-const RLIMIT_AS: u32 = 9;
 const DEFAULT_STACK_RLIMIT: u64 = 8 * 1024 * 1024;
 const DEFAULT_NOFILE_RLIMIT: u64 = 1024;
 const RLIM_INFINITY: u64 = u64::MAX;
@@ -370,9 +476,9 @@ struct SchedParam {
 const _: () = assert!(size_of::<SchedParam>() == 4);
 
 /// Maximum number of concurrent pipes in [`PipeTable`].
-pub const MAX_PIPES: usize = 8;
+pub const MAX_PIPES: usize = 32;
 /// Ring buffer capacity in bytes for each pipe.
-pub const PIPE_BUF_CAP: usize = 16384;
+pub const PIPE_BUF_CAP: usize = 65536;
 /// Maximum number of concurrent anonymous `memfd` objects.
 pub const MAX_MEMFDS: usize = 8;
 /// Maximum size in bytes permitted for a single `memfd` object.
@@ -561,6 +667,286 @@ impl FdEntry {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct StatxTimestamp {
+    tv_sec: i64,
+    tv_nsec: u32,
+    _reserved: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Statx {
+    stx_mask: u32,
+    stx_blksize: u32,
+    stx_attributes: u64,
+    stx_nlink: u32,
+    stx_uid: u32,
+    stx_gid: u32,
+    stx_mode: u16,
+    _spare0: u16,
+    stx_ino: u64,
+    stx_size: u64,
+    stx_blocks: u64,
+    stx_attributes_mask: u64,
+    stx_atime: StatxTimestamp,
+    stx_btime: StatxTimestamp,
+    stx_ctime: StatxTimestamp,
+    stx_mtime: StatxTimestamp,
+    stx_rdev_major: u32,
+    stx_rdev_minor: u32,
+    stx_dev_major: u32,
+    stx_dev_minor: u32,
+    stx_mnt_id: u64,
+    _spare2: u64,
+    _spare3: [u64; 12],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct KernelTermios {
+    c_iflag: u32,
+    c_oflag: u32,
+    c_cflag: u32,
+    c_lflag: u32,
+    c_line: u8,
+    c_cc: [u8; 19],
+}
+
+impl Default for KernelTermios {
+    fn default() -> Self {
+        let mut c_cc = [0u8; 19];
+        c_cc[0] = 3;   // VINTR (^C)
+        c_cc[1] = 28;  // VQUIT (^\)
+        c_cc[2] = 127; // VERASE
+        c_cc[3] = 21;  // VKILL (^U)
+        c_cc[4] = 4;   // VEOF (^D)
+        c_cc[5] = 0;   // VTIME
+        c_cc[6] = 1;   // VMIN
+        c_cc[8] = 17;  // VSTART (^Q)
+        c_cc[9] = 19;  // VSTOP (^S)
+        c_cc[10] = 26; // VSUSP (^Z)
+        Self {
+            c_iflag: 0x0500, // ICRNL | IXON
+            c_oflag: 0x0005, // OPOST | ONLCR
+            c_cflag: 0x1cb2, // B115200 | CS8 | CREAD
+            c_lflag: 0x8a3b, // ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN
+            c_line: 0,
+            c_cc,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct KernelTermios2 {
+    base: KernelTermios,
+    c_ispeed: u32,
+    c_ospeed: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct WinSize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+impl Default for WinSize {
+    fn default() -> Self {
+        Self {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Tms {
+    tms_utime: i64,
+    tms_stime: i64,
+    tms_cutime: i64,
+    tms_cstime: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Rusage {
+    ru_utime: Timeval,
+    ru_stime: Timeval,
+    ru_maxrss: i64,
+    ru_ixrss: i64,
+    ru_idrss: i64,
+    ru_isrss: i64,
+    ru_minflt: i64,
+    ru_majflt: i64,
+    ru_nswap: i64,
+    ru_inblock: i64,
+    ru_oublock: i64,
+    ru_msgsnd: i64,
+    ru_msgrcv: i64,
+    ru_nsignals: i64,
+    ru_nvcsw: i64,
+    ru_nivcsw: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct ItimerVal {
+    it_interval: Timeval,
+    it_value: Timeval,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Flock {
+    l_type: i16,
+    l_whence: i16,
+    _pad: i32,
+    l_start: i64,
+    l_len: i64,
+    l_pid: i32,
+    _pad2: i32,
+}
+
+const _: () = {
+    assert!(size_of::<Statx>() == 256);
+    assert!(size_of::<PollFd>() == 8);
+    assert!(size_of::<KernelTermios>() == 36);
+    assert!(size_of::<KernelTermios2>() == 44);
+    assert!(size_of::<WinSize>() == 8);
+    assert!(size_of::<Tms>() == 32);
+    assert!(size_of::<Rusage>() == 144);
+    assert!(size_of::<ItimerVal>() == 32);
+    assert!(size_of::<Flock>() == 32);
+};
+
+#[derive(Clone, Copy, Debug)]
+struct EventFdState {
+    counter: u64,
+    semaphore: bool,
+    refs: usize,
+}
+
+struct PosixState {
+    suid: u32,
+    sgid: u32,
+    fsuid: u32,
+    fsgid: u32,
+    groups: Vec<u32>,
+    pgid: u64,
+    sid: u64,
+    tty_pgid: u64,
+    nice: i32,
+    hostname: String,
+    domainname: String,
+    root_dir: String,
+    rlimits: [Rlimit; RLIM_NLIMITS],
+    sig_mask: u64,
+    sig_pending: u64,
+    sig_altstack: SigAltStack,
+    termios: KernelTermios,
+    winsize: WinSize,
+    itimers: [ItimerVal; 3],
+    eventfds: Vec<Option<EventFdState>>,
+    stdin_peek: Option<u8>,
+}
+
+impl PosixState {
+    fn new() -> Self {
+        let mut rlimits = [Rlimit {
+            rlim_cur: RLIM_INFINITY,
+            rlim_max: RLIM_INFINITY,
+        }; RLIM_NLIMITS];
+        rlimits[RLIMIT_STACK_IDX] = Rlimit {
+            rlim_cur: DEFAULT_STACK_RLIMIT,
+            rlim_max: RLIM_INFINITY,
+        };
+        rlimits[RLIMIT_NOFILE_IDX] = Rlimit {
+            rlim_cur: DEFAULT_NOFILE_RLIMIT,
+            rlim_max: DEFAULT_NOFILE_RLIMIT * 4,
+        };
+        let mut eventfds = Vec::with_capacity(MAX_EVENTFDS);
+        for _ in 0..MAX_EVENTFDS {
+            eventfds.push(None);
+        }
+        Self {
+            suid: 0,
+            sgid: 0,
+            fsuid: 0,
+            fsgid: 0,
+            groups: Vec::new(),
+            pgid: 1,
+            sid: 1,
+            tty_pgid: 1,
+            nice: 0,
+            hostname: String::from(rusnux_linux_compat::DEFAULT_COMPAT_NODENAME),
+            domainname: String::from(rusnux_linux_compat::DEFAULT_COMPAT_DOMAIN),
+            root_dir: String::from("/"),
+            rlimits,
+            sig_mask: 0,
+            sig_pending: 0,
+            sig_altstack: SigAltStack {
+                ss_sp: 0,
+                ss_flags: SS_DISABLE,
+                _pad: 0,
+                ss_size: 0,
+            },
+            termios: KernelTermios::default(),
+            winsize: WinSize::default(),
+            itimers: [ItimerVal::default(); 3],
+            eventfds,
+            stdin_peek: None,
+        }
+    }
+
+    fn create_eventfd(&mut self, initval: u32, semaphore: bool) -> Result<usize, Errno> {
+        for (i, slot) in self.eventfds.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(EventFdState {
+                    counter: u64::from(initval),
+                    semaphore,
+                    refs: 1,
+                });
+                return Ok(i);
+            }
+        }
+        Err(Errno::EMFILE)
+    }
+
+    fn inc_eventfd(&mut self, id: usize) {
+        if let Some(Some(ev)) = self.eventfds.get_mut(id) {
+            ev.refs = ev.refs.saturating_add(1);
+        }
+    }
+
+    fn close_eventfd(&mut self, id: usize) {
+        let drop_slot = if let Some(Some(ev)) = self.eventfds.get_mut(id) {
+            ev.refs = ev.refs.saturating_sub(1);
+            ev.refs == 0
+        } else {
+            false
+        };
+        if drop_slot {
+            self.eventfds[id] = None;
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum FdKind {
     Stdin,
@@ -572,10 +958,13 @@ enum FdKind {
     PipeWrite { id: usize },
     Memfd { id: usize, offset: usize },
     UnixSock { id: usize },
+    NetlinkSock { id: usize },
+    InetSock { id: usize },
     Binder { domain: BinderDomain, offset: usize },
     Ashmem { id: usize, offset: usize },
     SelinuxNode { name: String, offset: usize },
     Ext4File { path: String, offset: u64 },
+    EventFd { id: usize },
 }
 
 /// Fixed-capacity byte ring buffer heap-allocated to keep kernel stack tiny.
@@ -775,6 +1164,8 @@ pub struct KernelSyscallRuntime {
     binders_open: [usize; 3],
     ro_fs: Option<Box<dyn ReadOnlyFsBackend + Send>>,
     unix_socks: UnixSocketTable,
+    netlink_socks: NetlinkSocketTable,
+    inet_socks: InetSocketTable,
     futex_waiters: [FutexWaiter; MAX_FUTEX_WAITERS],
     map_page_cb: Option<MapPageFn>,
     fallback_pool: UserPagePool,
@@ -783,6 +1174,7 @@ pub struct KernelSyscallRuntime {
     zombies: Vec<(u64,i32)>,
     next_child_pid: u64,
     execve_hook: Option<ExecveHookFn>,
+    posix: Box<PosixState>,
 }
 
 impl KernelSyscallRuntime {
@@ -839,6 +1231,8 @@ impl KernelSyscallRuntime {
             binders_open: [0; 3],
             ro_fs: None,
             unix_socks: UnixSocketTable::new(),
+            netlink_socks: NetlinkSocketTable::new(),
+            inet_socks: InetSocketTable::new(),
             futex_waiters: [FutexWaiter::empty(); MAX_FUTEX_WAITERS],
             map_page_cb: None,
             fallback_pool: UserPagePool::empty(),
@@ -847,6 +1241,7 @@ impl KernelSyscallRuntime {
             zombies: Vec::new(),
             next_child_pid: 2,
             execve_hook: None,
+            posix: Box::new(PosixState::new()),
         }
     }
 
@@ -1092,6 +1487,14 @@ impl KernelSyscallRuntime {
                 self.unix_socks.inc_ref(*id);
                 FdKind::UnixSock { id: *id }
             }
+            FdKind::NetlinkSock { id } => {
+                self.netlink_socks.inc_ref(*id);
+                FdKind::NetlinkSock { id: *id }
+            }
+            FdKind::InetSock { id } => {
+                self.inet_socks.inc_ref(*id);
+                FdKind::InetSock { id: *id }
+            }
             FdKind::Binder { domain, offset } => {
                 let idx = Self::binder_index(*domain);
                 self.binders_open[idx] = self.binders_open[idx].saturating_add(1);
@@ -1107,6 +1510,10 @@ impl KernelSyscallRuntime {
                     offset: *offset,
                 }
             }
+            FdKind::EventFd { id } => {
+                self.posix.inc_eventfd(*id);
+                FdKind::EventFd { id: *id }
+            }
             other => other.clone(),
         }
     }
@@ -1117,7 +1524,10 @@ impl KernelSyscallRuntime {
             FdKind::PipeWrite { id } => self.pipes.close_writer(id),
             FdKind::Memfd { id, .. } => self.memfds.close(id),
             FdKind::UnixSock { id } => self.unix_socks.close(id),
+            FdKind::NetlinkSock { id } => self.netlink_socks.close(id),
+            FdKind::InetSock { id } => self.inet_socks.close(id),
             FdKind::Ashmem { id, .. } => self.ashmem.close(id),
+            FdKind::EventFd { id } => self.posix.close_eventfd(id),
             FdKind::Binder { domain, .. } => {
                 let idx = Self::binder_index(domain);
                 self.binders_open[idx] = self.binders_open[idx].saturating_sub(1);
@@ -1157,16 +1567,23 @@ impl KernelSyscallRuntime {
         }
     }
 
-    /// Resizes a `memfd`-backed file descriptor (mirrors Linux `ftruncate`).
+    /// Resizes a `memfd`- or writable-VFS-backed file descriptor (mirrors Linux `ftruncate`).
     pub fn ftruncate_fd(&mut self, fd: i32, length: usize) -> Result<usize, Errno> {
-        let Some(Some(entry)) = self.fds.get(fd as usize) else {
-            return Err(Errno::EBADF);
+        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
         };
-        match entry.kind {
+        match kind {
             FdKind::Memfd { id, .. } => {
                 self.memfds.truncate(id, length)?;
                 Ok(0)
             }
+            FdKind::VfsFile { path, .. } => {
+                let vfs = self.vfs.as_ref().ok_or(Errno::ENOSYS)?;
+                vfs.truncate(&path, length as u64).map_err(vfs_to_errno)?;
+                Ok(0)
+            }
+            FdKind::Ext4File { .. } => Err(Errno::EROFS),
             _ => Err(Errno::EINVAL),
         }
     }
@@ -1250,7 +1667,14 @@ fn vfs_to_errno(err: VfsError) -> Errno {
         VfsError::ReadOnly => Errno::EROFS,
         VfsError::IoError => Errno::EIO,
         VfsError::NoSpace => Errno::ENOSPC,
+        VfsError::NotEmpty => Errno::ENOTEMPTY,
+        VfsError::CrossDevice => Errno::EXDEV,
+        VfsError::Loop => Errno::ELOOP,
     }
+}
+
+fn net_to_errno(err: NetError) -> Errno {
+    Errno::from_code(err.errno()).unwrap_or(Errno::EINVAL)
 }
 
 fn binder_to_errno(err: BinderError) -> Errno {

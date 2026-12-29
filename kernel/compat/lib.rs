@@ -27,6 +27,6 @@ pub use errno::Errno;
 pub use syscall_nr::syscall_name;
 pub use types::{
     ioc, ioc_dir, ioc_nr, ioc_size, ioc_type, ior, iow, iowr, AuxvType, CloneFlags, EpollEvent,
-    FutexOp, IoVec, IoctlDir, KernelSigAction, LinuxDirent64, MmapFlags, MmapProt, Rlimit, Stat,
-    StatFs, Sysinfo, Timespec, Timeval, UtsName,
+    FutexOp, IoVec, IoctlDir, KernelSigAction, LinuxDirent64, MmapFlags, MmapProt, Rlimit,
+    SigAltStack, Stat, StatFs, Sysinfo, Timespec, Timeval, UtsName,
 };

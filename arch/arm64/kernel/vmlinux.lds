@@ -60,7 +60,7 @@ SECTIONS
         __stack_top = .;
         . = ALIGN(16);
         __heap_start = .;
-        . += 0x100000; /* 1 MiB early kernel heap */
+        . += 0x800000; /* 8 MiB early kernel heap */
         __heap_end = .;
     }
     __bss_end = .;

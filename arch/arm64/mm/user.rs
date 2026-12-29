@@ -13,8 +13,8 @@ use rusnux_kernel_core::runtime::{
 };
 use rusnux_linux_compat::errno::Errno;
 
-const SIZE: usize = 4 * 1024 * 1024;
-const TABLES: usize = 64;
+const SIZE: usize = 16 * 1024 * 1024;
+const TABLES: usize = 128;
 const STACK: u64 = 0x07f0_0000;
 static USED: AtomicUsize = AtomicUsize::new(0);
 
@@ -120,7 +120,7 @@ impl Space {
             interp_bytes: None,
             interp_load_bias: 0,
             stack_top: STACK,
-            stack_pages: 64,
+            stack_pages: 128,
             argv,
             envp,
             execfn: path,
@@ -160,14 +160,31 @@ impl Space {
         rt.set_map_page_cb(map);
     }
 
-    pub(super) fn copy_to(&mut self, child: &mut Self) {
+    pub(super) fn copy_to(&mut self, child: &mut Self, used_end: usize) {
         self.tables = USED.load(Ordering::Acquire);
         child.tables = self.tables;
         child.heap = child.base + (self.heap - self.base);
+        let tables_bytes = self.tables.saturating_mul(PAGE_SIZE).min(SIZE);
+        let data_start = TABLES * PAGE_SIZE;
+        let data_end = used_end
+            .saturating_sub(self.base)
+            .max(self.heap.saturating_sub(self.base))
+            .clamp(data_start, SIZE);
         // SAFETY: Source and destination are separate PMM allocations. The child root
         // is inactive until every table and leaf has been rebased.
         unsafe {
-            core::ptr::copy_nonoverlapping(self.base as *const u8, child.base as *mut u8, SIZE);
+            core::ptr::copy_nonoverlapping(
+                self.base as *const u8,
+                child.base as *mut u8,
+                tables_bytes,
+            );
+            if data_end > data_start {
+                core::ptr::copy_nonoverlapping(
+                    (self.base + data_start) as *const u8,
+                    (child.base + data_start) as *mut u8,
+                    data_end - data_start,
+                );
+            }
             let tables =
                 core::slice::from_raw_parts_mut(child.base as *mut TranslationTable, self.tables);
             for table in tables {

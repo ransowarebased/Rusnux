@@ -1,11 +1,12 @@
 //! Virtual File System (VFS) core traits, mount table, and built-in
-//! virtual filesystems (`devfs`, `procfs`, `sysfs`).
+//! virtual filesystems (`devfs`, `procfs`, `sysfs`, `tmpfs`).
 
 pub mod devfs;
 #[path = "proc/base.rs"]
 pub mod procfs;
 #[path = "sysfs/dir.rs"]
 pub mod sysfs;
+pub mod tmpfs;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -15,8 +16,12 @@ use alloc::vec::Vec;
 pub use devfs::DevFs;
 pub use procfs::ProcFs;
 pub use sysfs::SysFs;
+pub use tmpfs::TmpFs;
 
-/// Error returned by VFS lookup, mount, and I/O operations.
+/// Maximum number of symlink expansions performed during path resolution.
+pub const MAX_SYMLINK_DEPTH: usize = 16;
+
+/// Error returned by VFS lookup, mount, mutation, and I/O operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VfsError {
     /// Target path or mount point does not exist.
@@ -27,18 +32,24 @@ pub enum VfsError {
     NotADirectory,
     /// A non-directory operation was requested on a directory node.
     IsADirectory,
+    /// Directory is not empty and cannot be removed or replaced.
+    NotEmpty,
     /// Caller lacks permission to perform the operation.
     PermissionDenied,
     /// One or more arguments were invalid.
     InvalidArg,
     /// Operation is not implemented by the target filesystem or device.
     NotSupported,
-    /// Write attempted against a read-only filesystem or node.
+    /// Write or mutation attempted against a read-only filesystem or node.
     ReadOnly,
     /// Underlying device or storage I/O failure.
     IoError,
-    /// Filesystem has no free space to satisfy the request.
+    /// Filesystem has no free space or inodes to satisfy the request.
     NoSpace,
+    /// Operation would span two different mounted filesystems (`EXDEV`).
+    CrossDevice,
+    /// Too many levels of symbolic links (`ELOOP`).
+    Loop,
 }
 
 /// Classification of a VFS node.
@@ -73,6 +84,8 @@ impl OpenFlags {
     pub const O_RDWR: Self = Self(2);
     /// Create the file if it does not exist (`O_CREAT`).
     pub const O_CREAT: Self = Self(0o100);
+    /// Fail if creating a file that already exists (`O_EXCL`).
+    pub const O_EXCL: Self = Self(0o200);
     /// Truncate existing regular file to zero length (`O_TRUNC`).
     pub const O_TRUNC: Self = Self(0o1000);
     /// Append writes to the end of the file (`O_APPEND`).
@@ -81,9 +94,11 @@ impl OpenFlags {
     pub const O_NONBLOCK: Self = Self(0o4000);
     /// Fail if the path is not a directory (`O_DIRECTORY`).
     pub const O_DIRECTORY: Self = Self(0o200000);
+    /// Do not follow a trailing symbolic link (`O_NOFOLLOW`).
+    pub const O_NOFOLLOW: Self = Self(0o400000);
 }
 
-/// Minimal inode metadata returned by [`Filesystem::lookup`] and [`FileOps::stat`].
+/// Inode metadata returned by [`Filesystem::lookup`] and [`FileOps::stat`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stat {
     /// Filesystem-local inode number.
@@ -92,6 +107,8 @@ pub struct Stat {
     pub kind: NodeKind,
     /// POSIX permission mode bits (without file-type bits).
     pub mode: u32,
+    /// Hard-link count.
+    pub nlink: u32,
     /// Owner user ID.
     pub uid: u32,
     /// Owner group ID.
@@ -100,21 +117,67 @@ pub struct Stat {
     pub rdev: u64,
     /// Logical size in bytes (0 for virtual/streaming nodes).
     pub size: u64,
+    /// Last access time (seconds component).
+    pub atime_sec: u64,
+    /// Last access time (nanoseconds component).
+    pub atime_nsec: u64,
+    /// Last modification time (seconds component).
+    pub mtime_sec: u64,
+    /// Last modification time (nanoseconds component).
+    pub mtime_nsec: u64,
+    /// Last status-change time (seconds component).
+    pub ctime_sec: u64,
+    /// Last status-change time (nanoseconds component).
+    pub ctime_nsec: u64,
 }
 
 impl Stat {
-    /// Constructs a [`Stat`] owned by `uid = 0`, `gid = 0`.
+    /// Constructs a [`Stat`] owned by `uid = 0`, `gid = 0` with default link count and zero timestamps.
     pub const fn new(ino: u64, kind: NodeKind, mode: u32, rdev: u64, size: u64) -> Self {
+        let nlink = match kind {
+            NodeKind::Directory => 2,
+            _ => 1,
+        };
         Self {
             ino,
             kind,
             mode,
+            nlink,
             uid: 0,
             gid: 0,
             rdev,
             size,
+            atime_sec: 0,
+            atime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
         }
     }
+}
+
+/// Filesystem-level statistics returned by [`Filesystem::statfs`] and [`Vfs::statfs`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VfsStatFs {
+    /// Filesystem type magic constant (e.g. `0x0102_1994` for `tmpfs`).
+    pub fs_type: i64,
+    /// Optimal transfer block size in bytes.
+    pub block_size: i64,
+    /// Total data blocks in filesystem.
+    pub blocks: u64,
+    /// Free blocks in filesystem.
+    pub bfree: u64,
+    /// Free blocks available to unprivileged users.
+    pub bavail: u64,
+    /// Total file nodes (inodes) in filesystem.
+    pub files: u64,
+    /// Free file nodes (inodes) in filesystem.
+    pub ffree: u64,
+    /// Maximum length of filenames in bytes.
+    pub namelen: i64,
+    /// Mount flags (`ST_*`).
+    pub flags: i64,
 }
 
 /// Single directory entry returned by `readdir`.
@@ -173,11 +236,18 @@ pub struct Inode {
 }
 
 /// Filesystem instance mounted into [`Vfs`].
+///
+/// Mutating and metadata methods provide default `ReadOnly` / `NotSupported`
+/// implementations so read-only filesystems only need to implement core methods.
 pub trait Filesystem: Send + Sync {
     /// Returns the filesystem type name reported in `/proc/mounts` (e.g. `"proc"`, `"devtmpfs"`).
     fn fs_type(&self) -> &'static str;
-    /// Looks up metadata for a mount-relative path.
+    /// Looks up metadata for a mount-relative path, following a trailing symlink when supported.
     fn lookup(&self, rel_path: &str) -> Result<Stat, VfsError>;
+    /// Looks up metadata for a mount-relative path without following a trailing symlink.
+    fn llookup(&self, rel_path: &str) -> Result<Stat, VfsError> {
+        self.lookup(rel_path)
+    }
     /// Reads data from `rel_path` at `offset` into `buf`.
     fn read(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError>;
     /// Writes `buf` to `rel_path` at `offset`.
@@ -186,6 +256,91 @@ pub trait Filesystem: Send + Sync {
     fn ioctl(&self, rel_path: &str, cmd: u32, arg: usize) -> Result<isize, VfsError>;
     /// Lists directory entries under `rel_path`.
     fn readdir(&self, rel_path: &str) -> Result<Vec<DirEntry>, VfsError>;
+
+    /// Creates a regular file at `rel_path` with permission `mode` (and `O_EXCL` semantics if `exclusive`).
+    fn create(&self, _rel_path: &str, _mode: u32, _exclusive: bool) -> Result<Stat, VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    /// Creates a directory at `rel_path` with permission `mode`.
+    fn mkdir(&self, _rel_path: &str, _mode: u32) -> Result<Stat, VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    /// Removes a non-directory entry at `rel_path`.
+    fn unlink(&self, _rel_path: &str) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    /// Removes an empty directory at `rel_path`.
+    fn rmdir(&self, _rel_path: &str) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    /// Renames or moves `old_rel` to `new_rel` within this filesystem.
+    fn rename(&self, _old_rel: &str, _new_rel: &str) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    /// Creates a symbolic link at `link_rel` pointing to `target`.
+    fn symlink(&self, _target: &str, _link_rel: &str) -> Result<Stat, VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    /// Creates a hard link at `new_rel` referring to `old_rel` within this filesystem.
+    fn link(&self, _old_rel: &str, _new_rel: &str) -> Result<Stat, VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    /// Reads the target string of a symbolic link at `rel_path`.
+    fn readlink(&self, _rel_path: &str) -> Result<String, VfsError> {
+        Err(VfsError::NotSupported)
+    }
+    /// Resizes a regular file at `rel_path` to `size` bytes (zero-filling when growing).
+    fn truncate(&self, _rel_path: &str, _size: u64) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    /// Updates POSIX permission bits (`mode & 0o7777`) on `rel_path`.
+    fn chmod(&self, _rel_path: &str, _mode: u32) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    /// Updates owner user/group IDs on `rel_path` (`None` leaves the field unchanged).
+    fn chown(
+        &self,
+        _rel_path: &str,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+    ) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    /// Updates access/modification timestamps (`(sec, nsec)`) on `rel_path`.
+    fn utimes(
+        &self,
+        _rel_path: &str,
+        _atime: Option<(u64, u64)>,
+        _mtime: Option<(u64, u64)>,
+    ) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    /// Creates a special or regular node at `rel_path`.
+    fn mknod(
+        &self,
+        _rel_path: &str,
+        _kind: NodeKind,
+        _mode: u32,
+        _rdev: u64,
+    ) -> Result<Stat, VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+    /// Returns filesystem-level statistics for `statfs` / `fstatfs`.
+    fn statfs(&self) -> Result<VfsStatFs, VfsError> {
+        Err(VfsError::NotSupported)
+    }
+    /// Returns `true` when this filesystem is read-only.
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    /// Returns mount options text emitted by [`Vfs::format_mounts`].
+    fn mount_opts(&self) -> &'static str {
+        if self.is_read_only() {
+            "ro"
+        } else {
+            "rw,nosuid,nodev"
+        }
+    }
 }
 
 /// Entry binding an absolute mount path to a mounted [`Filesystem`].
@@ -196,7 +351,8 @@ pub struct MountPoint {
     pub fs: Box<dyn Filesystem>,
 }
 
-/// Minimal mount-table VFS dispatching absolute paths by longest mount prefix.
+/// Mount-table VFS dispatching absolute paths by longest mount prefix with
+/// path normalization and cross-mount symlink resolution.
 pub struct Vfs {
     mounts: Vec<MountPoint>,
 }
@@ -207,7 +363,7 @@ impl Vfs {
         Self { mounts: Vec::new() }
     }
 
-    /// Mounts `fs` at absolute path `mount_path` (e.g. `"/dev"`, `"/proc"`, `"/sys"`).
+    /// Mounts `fs` at absolute path `mount_path` (e.g. `"/dev"`, `"/proc"`, `"/sys"`, `"/tmp"`).
     pub fn mount(&mut self, mount_path: &str, fs: Box<dyn Filesystem>) -> Result<(), VfsError> {
         let normalized = normalize_mount_path(mount_path);
         if self.mounts.iter().any(|m| m.path == normalized) {
@@ -220,19 +376,22 @@ impl Vfs {
         Ok(())
     }
 
-    fn resolve<'a>(&'a self, abs_path: &'a str) -> Result<(&'a MountPoint, &'a str), VfsError> {
+    fn resolve_mount<'a, 'b>(
+        &'a self,
+        abs_norm: &'b str,
+    ) -> Result<(&'a MountPoint, &'b str), VfsError> {
         let mut best: Option<(&MountPoint, &str)> = None;
         for mp in &self.mounts {
             if mp.path == "/" {
-                let rel = abs_path.trim_start_matches('/');
+                let rel = abs_norm.trim_start_matches('/');
                 if best.is_none() {
                     best = Some((mp, rel));
                 }
-            } else if abs_path == mp.path {
+            } else if abs_norm == mp.path {
                 if best.map(|(b, _)| mp.path.len() > b.path.len()).unwrap_or(true) {
                     best = Some((mp, ""));
                 }
-            } else if let Some(rest) = abs_path.strip_prefix(mp.path.as_str()) {
+            } else if let Some(rest) = abs_norm.strip_prefix(mp.path.as_str()) {
                 if let Some(rel) = rest.strip_prefix('/') {
                     if best.map(|(b, _)| mp.path.len() > b.path.len()).unwrap_or(true) {
                         best = Some((mp, rel));
@@ -243,16 +402,116 @@ impl Vfs {
         best.ok_or(VfsError::NotFound)
     }
 
-    /// Looks up metadata for absolute `path` via the longest matching mount.
+    fn expand_symlink(&self, link_abs: &str, rest: &str) -> Result<String, VfsError> {
+        let (mp, rel) = self.resolve_mount(link_abs)?;
+        let target = mp.fs.readlink(rel)?;
+        let base = if target.starts_with('/') {
+            target
+        } else {
+            let parent = parent_abs(link_abs);
+            join_abs(parent, &target)
+        };
+        if rest.is_empty() {
+            Ok(normalize_abs(&base))
+        } else {
+            Ok(normalize_abs(&join_abs(&base, rest)))
+        }
+    }
+
+    fn find_intermediate_symlink(&self, abs_norm: &str, include_last: bool) -> Result<Option<(String, String)>, VfsError> {
+        let trimmed = abs_norm.trim_start_matches('/');
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let mut prefix = String::new();
+        let mut parts = trimmed.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let is_last = parts.peek().is_none();
+            if is_last && !include_last {
+                break;
+            }
+            prefix.push('/');
+            prefix.push_str(part);
+            let Ok((mp, rel)) = self.resolve_mount(&prefix) else {
+                continue;
+            };
+            if rel.is_empty() {
+                continue;
+            }
+            match mp.fs.llookup(rel) {
+                Ok(st) if st.kind == NodeKind::Symlink => {
+                    let rest = if is_last {
+                        String::new()
+                    } else {
+                        let tail_start = prefix.len().saturating_add(1);
+                        abs_norm.get(tail_start..).unwrap_or("").to_string()
+                    };
+                    return Ok(Some((prefix, rest)));
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        Ok(None)
+    }
+
+    fn resolve_follow(
+        &self,
+        abs_path: &str,
+        follow_last: bool,
+    ) -> Result<(&MountPoint, String), VfsError> {
+        let mut current = normalize_abs(abs_path);
+        for _ in 0..=MAX_SYMLINK_DEPTH {
+            let (mp, rel) = self.resolve_mount(&current)?;
+            // Exact mount root never expands as a symlink.
+            if rel.is_empty() {
+                return Ok((mp, String::new()));
+            }
+            if follow_last {
+                match mp.fs.llookup(rel) {
+                    Ok(st) if st.kind == NodeKind::Symlink => {
+                        current = self.expand_symlink(&current, "")?;
+                        continue;
+                    }
+                    Ok(_) => return Ok((mp, rel.to_string())),
+                    Err(VfsError::NotFound | VfsError::NotADirectory) => {
+                        if let Some((link_abs, rest)) =
+                            self.find_intermediate_symlink(&current, false)?
+                        {
+                            current = self.expand_symlink(&link_abs, &rest)?;
+                            continue;
+                        }
+                        return Ok((mp, rel.to_string()));
+                    }
+                    Err(_) => return Ok((mp, rel.to_string())),
+                }
+            } else {
+                if let Some((link_abs, rest)) = self.find_intermediate_symlink(&current, false)? {
+                    current = self.expand_symlink(&link_abs, &rest)?;
+                    continue;
+                }
+                return Ok((mp, rel.to_string()));
+            }
+        }
+        Err(VfsError::Loop)
+    }
+
+    /// Looks up metadata for absolute `path`, following symbolic links.
     pub fn stat(&self, path: &str) -> Result<Stat, VfsError> {
-        let (mp, rel) = self.resolve(path)?;
-        mp.fs.lookup(rel)
+        let (mp, rel) = self.resolve_follow(path, true)?;
+        mp.fs.lookup(&rel)
+    }
+
+    /// Looks up metadata for absolute `path` without following a trailing symlink.
+    pub fn lstat(&self, path: &str) -> Result<Stat, VfsError> {
+        let (mp, rel) = self.resolve_follow(path, false)?;
+        mp.fs.llookup(&rel)
     }
 
     /// Reads bytes from absolute `path` at `offset` into `buf`.
     pub fn read(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        let (mp, rel) = self.resolve(path)?;
-        mp.fs.read(rel, offset, buf)
+        let (mp, rel) = self.resolve_follow(path, true)?;
+        mp.fs.read(&rel, offset, buf)
     }
 
     /// Reads up to 4096 bytes from the beginning of `path` into an owned buffer.
@@ -265,20 +524,209 @@ impl Vfs {
 
     /// Writes `buf` to absolute `path` at `offset`.
     pub fn write(&self, path: &str, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
-        let (mp, rel) = self.resolve(path)?;
-        mp.fs.write(rel, offset, buf)
+        let (mp, rel) = self.resolve_follow(path, true)?;
+        mp.fs.write(&rel, offset, buf)
     }
 
     /// Dispatches an `ioctl` command to absolute `path`.
     pub fn ioctl(&self, path: &str, cmd: u32, arg: usize) -> Result<isize, VfsError> {
-        let (mp, rel) = self.resolve(path)?;
-        mp.fs.ioctl(rel, cmd, arg)
+        let (mp, rel) = self.resolve_follow(path, true)?;
+        mp.fs.ioctl(&rel, cmd, arg)
     }
 
-    /// Lists entries in the directory at absolute `path`.
+    /// Lists entries in the directory at absolute `path`, synthesizing direct
+    /// child mount points when they are absent from the underlying directory.
     pub fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, VfsError> {
-        let (mp, rel) = self.resolve(path)?;
-        mp.fs.readdir(rel)
+        let dir_abs = {
+            let mut current = normalize_abs(path);
+            let mut resolved = None;
+            for _ in 0..=MAX_SYMLINK_DEPTH {
+                let (mp, rel) = self.resolve_mount(&current)?;
+                if !rel.is_empty() {
+                    if let Ok(st) = mp.fs.llookup(rel) {
+                        if st.kind == NodeKind::Symlink {
+                            current = self.expand_symlink(&current, "")?;
+                            continue;
+                        }
+                    } else if let Some((link_abs, rest)) =
+                        self.find_intermediate_symlink(&current, false)?
+                    {
+                        current = self.expand_symlink(&link_abs, &rest)?;
+                        continue;
+                    }
+                }
+                resolved = Some(current);
+                break;
+            }
+            resolved.ok_or(VfsError::Loop)?
+        };
+        let (mp, rel) = self.resolve_mount(&dir_abs)?;
+        let mut entries = mp.fs.readdir(rel)?;
+        for child_mp in &self.mounts {
+            if child_mp.path == "/" || child_mp.path == dir_abs {
+                continue;
+            }
+            if parent_abs(&child_mp.path) == dir_abs {
+                let name = child_mp
+                    .path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
+                if !name.is_empty() && !entries.iter().any(|e| e.name == name) {
+                    let ino = child_mp.fs.lookup("").map(|s| s.ino).unwrap_or(1);
+                    entries.push(DirEntry {
+                        ino,
+                        kind: NodeKind::Directory,
+                        name: name.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Creates a regular file at absolute `path`.
+    pub fn create(&self, path: &str, mode: u32, exclusive: bool) -> Result<Stat, VfsError> {
+        let (mp, rel) = self.resolve_follow(path, false)?;
+        if rel.is_empty() {
+            return Err(if exclusive {
+                VfsError::AlreadyExists
+            } else {
+                VfsError::IsADirectory
+            });
+        }
+        mp.fs.create(&rel, mode, exclusive)
+    }
+
+    /// Creates a directory at absolute `path`.
+    pub fn mkdir(&self, path: &str, mode: u32) -> Result<Stat, VfsError> {
+        let (mp, rel) = self.resolve_follow(path, false)?;
+        if rel.is_empty() {
+            return Err(VfsError::AlreadyExists);
+        }
+        mp.fs.mkdir(&rel, mode)
+    }
+
+    /// Removes a non-directory entry at absolute `path` (does not follow trailing symlink).
+    pub fn unlink(&self, path: &str) -> Result<(), VfsError> {
+        let (mp, rel) = self.resolve_follow(path, false)?;
+        if rel.is_empty() {
+            return Err(VfsError::IsADirectory);
+        }
+        mp.fs.unlink(&rel)
+    }
+
+    /// Removes an empty directory at absolute `path`.
+    pub fn rmdir(&self, path: &str) -> Result<(), VfsError> {
+        let (mp, rel) = self.resolve_follow(path, false)?;
+        if rel.is_empty() {
+            return Err(VfsError::InvalidArg);
+        }
+        mp.fs.rmdir(&rel)
+    }
+
+    /// Renames or moves `old_path` to `new_path` within the same mounted filesystem.
+    pub fn rename(&self, old_path: &str, new_path: &str) -> Result<(), VfsError> {
+        let (old_mp, old_rel) = self.resolve_follow(old_path, false)?;
+        let (new_mp, new_rel) = self.resolve_follow(new_path, false)?;
+        if old_mp.path != new_mp.path {
+            return Err(VfsError::CrossDevice);
+        }
+        old_mp.fs.rename(&old_rel, &new_rel)
+    }
+
+    /// Creates a symbolic link at `link_path` pointing to `target`.
+    pub fn symlink(&self, target: &str, link_path: &str) -> Result<Stat, VfsError> {
+        let (mp, rel) = self.resolve_follow(link_path, false)?;
+        if rel.is_empty() {
+            return Err(VfsError::AlreadyExists);
+        }
+        mp.fs.symlink(target, &rel)
+    }
+
+    /// Creates a hard link at `new_path` referring to `old_path` within the same mount.
+    pub fn link(&self, old_path: &str, new_path: &str) -> Result<Stat, VfsError> {
+        let (old_mp, old_rel) = self.resolve_follow(old_path, false)?;
+        let (new_mp, new_rel) = self.resolve_follow(new_path, false)?;
+        if old_mp.path != new_mp.path {
+            return Err(VfsError::CrossDevice);
+        }
+        if new_rel.is_empty() {
+            return Err(VfsError::AlreadyExists);
+        }
+        old_mp.fs.link(&old_rel, &new_rel)
+    }
+
+    /// Reads the target string of a symbolic link at `path` (does not follow trailing symlink).
+    pub fn readlink(&self, path: &str) -> Result<String, VfsError> {
+        let (mp, rel) = self.resolve_follow(path, false)?;
+        mp.fs.readlink(&rel)
+    }
+
+    /// Resizes a regular file at `path` to `size` bytes.
+    pub fn truncate(&self, path: &str, size: u64) -> Result<(), VfsError> {
+        let (mp, rel) = self.resolve_follow(path, true)?;
+        mp.fs.truncate(&rel, size)
+    }
+
+    /// Updates permission bits on `path`.
+    pub fn chmod(&self, path: &str, mode: u32) -> Result<(), VfsError> {
+        let (mp, rel) = self.resolve_follow(path, true)?;
+        mp.fs.chmod(&rel, mode)
+    }
+
+    /// Updates owner `uid`/`gid` on `path` (`None` leaves the field unchanged).
+    pub fn chown(
+        &self,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), VfsError> {
+        let (mp, rel) = self.resolve_follow(path, true)?;
+        mp.fs.chown(&rel, uid, gid)
+    }
+
+    /// Updates owner `uid`/`gid` on `path` without following a trailing symlink.
+    pub fn lchown(
+        &self,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), VfsError> {
+        let (mp, rel) = self.resolve_follow(path, false)?;
+        mp.fs.chown(&rel, uid, gid)
+    }
+
+    /// Updates access/modification timestamps (`(sec, nsec)`) on `path`.
+    pub fn utimes(
+        &self,
+        path: &str,
+        atime: Option<(u64, u64)>,
+        mtime: Option<(u64, u64)>,
+    ) -> Result<(), VfsError> {
+        let (mp, rel) = self.resolve_follow(path, true)?;
+        mp.fs.utimes(&rel, atime, mtime)
+    }
+
+    /// Creates a special or regular node at `path`.
+    pub fn mknod(
+        &self,
+        path: &str,
+        kind: NodeKind,
+        mode: u32,
+        rdev: u64,
+    ) -> Result<Stat, VfsError> {
+        let (mp, rel) = self.resolve_follow(path, false)?;
+        if rel.is_empty() {
+            return Err(VfsError::AlreadyExists);
+        }
+        mp.fs.mknod(&rel, kind, mode, rdev)
+    }
+
+    /// Returns filesystem-level statistics for the mount owning `path`.
+    pub fn statfs(&self, path: &str) -> Result<VfsStatFs, VfsError> {
+        let (mp, _) = self.resolve_follow(path, true)?;
+        mp.fs.statfs()
     }
 
     /// Formats active mounts in `/proc/mounts` format.
@@ -290,7 +738,9 @@ impl Vfs {
             out.push_str(&mp.path);
             out.push(' ');
             out.push_str(mp.fs.fs_type());
-            out.push_str(" rw,nosuid,nodev 0 0\n");
+            out.push(' ');
+            out.push_str(mp.fs.mount_opts());
+            out.push_str(" 0 0\n");
         }
         out
     }
@@ -307,13 +757,57 @@ impl Default for Vfs {
     }
 }
 
-fn normalize_mount_path(path: &str) -> String {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
+/// Normalizes a path by collapsing `.`, `..`, and repeated `/` separators,
+/// returning a relative path without leading or trailing slashes (`""` for root).
+pub fn normalize_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+/// Normalizes an absolute path, returning `"/"` for root or `"/a/b/c"`.
+pub fn normalize_abs(path: &str) -> String {
+    let rel = normalize_path(path);
+    if rel.is_empty() {
         "/".to_string()
     } else {
-        trimmed.to_string()
+        let mut out = String::with_capacity(rel.len() + 1);
+        out.push('/');
+        out.push_str(&rel);
+        out
     }
+}
+
+fn normalize_mount_path(path: &str) -> String {
+    normalize_abs(path)
+}
+
+fn parent_abs(abs_norm: &str) -> &str {
+    if abs_norm == "/" {
+        return "/";
+    }
+    match abs_norm.rsplit_once('/') {
+        Some(("", _)) | None => "/",
+        Some((p, _)) => p,
+    }
+}
+
+fn join_abs(base: &str, rel: &str) -> String {
+    let mut out = String::with_capacity(base.len() + 1 + rel.len());
+    out.push_str(base);
+    if !base.ends_with('/') {
+        out.push('/');
+    }
+    out.push_str(rel);
+    out
 }
 
 /// Helper copying a slice starting at `offset` into `dst`.

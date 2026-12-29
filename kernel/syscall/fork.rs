@@ -21,6 +21,13 @@ pub struct ParentState {
     umask: u32,
 }
 
+impl ParentState {
+    /// Returns the saved parent PID.
+    pub fn pid_value(&self) -> u64 {
+        self.pid
+    }
+}
+
 /// Owned arguments copied before switching away from the calling address space.
 pub struct ExecArgs {
     /// Normalized executable name.
@@ -36,8 +43,8 @@ fn strings(ptr: usize) -> Result<Vec<String>, Errno> {
     if ptr == 0 {
         return Ok(result);
     }
-    let mut remaining = 16384;
-    for i in 0..128 {
+    let mut remaining = 65536;
+    for i in 0..1024 {
         let p: usize = uaccess::read_user_val(ptr.checked_add(i * 8).ok_or(Errno::EFAULT)?)?;
         if p == 0 {
             return Ok(result);
@@ -80,7 +87,7 @@ impl KernelSyscallRuntime {
 
     /// Resolve relative *at paths against the caller's open directory.
     pub(super) fn resolve_at(&self, dirfd: i32, pathname: usize) -> Result<String, Errno> {
-        let name = self.read_cstr(pathname, 256)?;
+        let name = self.read_cstr(pathname, 1024)?;
         if name.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -120,12 +127,93 @@ impl KernelSyscallRuntime {
 
     /// Copy the three arguments of execve using the caller's page tables.
     pub fn exec_args(&self, args: [usize; 6]) -> Result<ExecArgs, Errno> {
-        let path = self.absolute(&self.read_cstr(args[0], 256)?);
+        let path = self.absolute(&self.read_cstr(args[0], 1024)?);
         Ok(ExecArgs {
             path,
             argv: strings(args[1])?,
             env: strings(args[2])?,
         })
+    }
+
+    /// Returns the high-water physical address of the active user page pool.
+    pub fn pool_next_pa(&self) -> usize {
+        self.fallback_pool.next_pa
+    }
+
+    /// Reads an executable regular file from the mounted VFS (fallback for writable tmpfs).
+    pub fn vfs_read_executable(&self, path: &str) -> Result<Vec<u8>, Errno> {
+        const MAX_EXEC_BYTES: u64 = 4 * 1024 * 1024;
+        let vfs = self.vfs.as_ref().ok_or(Errno::ENOENT)?;
+        let stat = vfs.stat(path).map_err(vfs_to_errno)?;
+        if stat.kind != NodeKind::Regular || (stat.mode & 0o111) == 0 {
+            return Err(Errno::EACCES);
+        }
+        if stat.size == 0 || stat.size > MAX_EXEC_BYTES {
+            return Err(Errno::ENOEXEC);
+        }
+        let total = stat.size as usize;
+        let mut buf = alloc::vec![0u8; total];
+        let mut off = 0usize;
+        while off < total {
+            let n = vfs.read(path, off as u64, &mut buf[off..]).map_err(vfs_to_errno)?;
+            if n == 0 {
+                break;
+            }
+            off += n;
+        }
+        buf.truncate(off);
+        Ok(buf)
+    }
+
+    /// Handles `wait4(pid, wstatus, options, rusage)` for the child-first process runner.
+    pub fn copy_out_wait_status(
+        &mut self,
+        pid: i32,
+        wstatus: usize,
+        options: i32,
+        rusage: usize,
+    ) -> Result<usize, Errno> {
+        const WNOHANG: i32 = 1;
+        const RUSAGE_SIZE: usize = 144;
+        if self.zombies.is_empty() {
+            return Err(Errno::ECHILD);
+        }
+        let idx = self
+            .zombies
+            .iter()
+            .position(|(p, _)| pid <= 0 || *p == pid as u64);
+        let Some(i) = idx else {
+            return if (options & WNOHANG) != 0 {
+                Ok(0)
+            } else {
+                Err(Errno::ECHILD)
+            };
+        };
+        let (child, status) = self.zombies[i];
+        if wstatus != 0 {
+            uaccess::write_user_val(wstatus, status)?;
+        }
+        if rusage != 0 {
+            let zeros = [0u8; RUSAGE_SIZE];
+            uaccess::copy_to_user(rusage, &zeros)?;
+        }
+        self.zombies.remove(i);
+        Ok(child as usize)
+    }
+
+    /// Returns `true` if `pid` matches a zombie awaiting reaping.
+    pub fn has_zombie(&self, pid: u64) -> bool {
+        self.zombies.iter().any(|(p, _)| *p == pid)
+    }
+
+    /// Records the `CLONE_CHILD_CLEARTID` address on the active process.
+    pub fn set_clear_child_tid(&mut self, addr: usize) {
+        self.clear_child_tid = addr;
+    }
+
+    /// Writes a 32-bit PID value to user memory (`CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID`).
+    pub fn write_user_pid(&self, addr: usize, pid: u64) -> Result<(), Errno> {
+        uaccess::write_user_val(addr, pid as u32)
     }
 
     /// Install a new image and honor close-on-exec.

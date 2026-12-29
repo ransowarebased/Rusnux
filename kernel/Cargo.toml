@@ -17,6 +17,7 @@ rusnux-linux-compat = { path = "compat" }
 rusnux-ipc = { path = "../ipc", features = ["alloc"] }
 rusnux-security = { path = "../security" }
 rusnux-fs = { path = "../fs" }
+rusnux-net = { path = "../net" }
 
 [lib]
 path = "lib.rs"

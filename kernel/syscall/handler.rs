@@ -59,6 +59,21 @@ impl SyscallHandler for KernelSyscallRuntime {
         if matches!(kind, FdKind::Ext4File { .. }) {
             return Err(Errno::EROFS);
         }
+        if let FdKind::EventFd { id } = &kind {
+            if count < size_of::<u64>() {
+                return Err(Errno::EINVAL);
+            }
+            let val: u64 = uaccess::read_user_val(buf)?;
+            if val == u64::MAX {
+                return Err(Errno::EINVAL);
+            }
+            let slot = self.posix.eventfds.get_mut(*id).and_then(Option::as_mut).ok_or(Errno::EBADF)?;
+            slot.counter = slot.counter.checked_add(val).ok_or(Errno::EAGAIN)?;
+            return Ok(size_of::<u64>());
+        }
+        if matches!(kind, FdKind::NetlinkSock { .. } | FdKind::InetSock { .. }) {
+            return self.sys_sendto(fd, buf, count, 0, 0, 0);
+        }
         if let FdKind::SelinuxNode { name, .. } = &kind {
             if count == 0 {
                 return self.selinux.write_node(name, &[]).map_err(selinux_to_errno);
@@ -130,21 +145,27 @@ impl SyscallHandler for KernelSyscallRuntime {
                     Ok(chunk.len())
                 }
                 FdKind::VfsFile { path, .. } => {
-                    let off = match self.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+                    let (mut off, status_flags) = match self.fds.get(fd as usize).and_then(|s| s.as_ref()) {
                         Some(FdEntry {
                             kind: FdKind::VfsFile { offset, .. },
+                            status_flags,
                             ..
-                        }) => *offset,
+                        }) => (*offset, *status_flags),
                         _ => return Err(Errno::EBADF),
                     };
                     let vfs = self.vfs.as_ref().ok_or(Errno::ENOSYS)?;
+                    if (status_flags & O_APPEND) != 0 {
+                        if let Ok(st) = vfs.stat(path) {
+                            off = st.size;
+                        }
+                    }
                     let n = vfs.write(path, off, chunk).map_err(vfs_to_errno)?;
                     if let Some(Some(FdEntry {
                         kind: FdKind::VfsFile { offset: o, .. },
                         ..
                     })) = self.fds.get_mut(fd as usize)
                     {
-                        *o = o.saturating_add(n as u64);
+                        *o = off.saturating_add(n as u64);
                     }
                     Ok(n)
                 }
@@ -229,6 +250,28 @@ impl SyscallHandler for KernelSyscallRuntime {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
+        if let FdKind::EventFd { id } = &kind {
+            if count < size_of::<u64>() {
+                return Err(Errno::EINVAL);
+            }
+            let slot = self.posix.eventfds.get_mut(*id).and_then(Option::as_mut).ok_or(Errno::EBADF)?;
+            if slot.counter == 0 {
+                return Err(Errno::EAGAIN);
+            }
+            let out = if slot.semaphore {
+                slot.counter -= 1;
+                1u64
+            } else {
+                let v = slot.counter;
+                slot.counter = 0;
+                v
+            };
+            uaccess::write_user_val(buf, out)?;
+            return Ok(size_of::<u64>());
+        }
+        if matches!(kind, FdKind::NetlinkSock { .. } | FdKind::InetSock { .. }) {
+            return self.sys_recvfrom(fd, buf, count, 0, 0, 0);
+        }
         if let FdKind::SelinuxNode { name, offset } = &kind {
             if count == 0 {
                 return Ok(0);
@@ -283,32 +326,64 @@ impl SyscallHandler for KernelSyscallRuntime {
             };
             let res = match &kind {
                 FdKind::Stdin => {
+                    let icanon = (self.posix.termios.c_lflag & ICANON) != 0;
+                    let echo = (self.posix.termios.c_lflag & ECHO) != 0;
+                    let icrnl = (self.posix.termios.c_iflag & ICRNL) != 0;
                     let mut n = 0usize;
                     while n < chunk.len() {
-                        if let Some(b) = console::read_byte() {
+                        if let Some(b) = self.stdin_next_byte() {
                             if self.serial_shell {
+                                if !icanon {
+                                    let out = if icrnl && b == 13 { 10 } else { b };
+                                    if echo {
+                                        console::write_byte(out);
+                                    }
+                                    chunk[n] = out;
+                                    n += 1;
+                                    // Return immediately in raw/non-canonical mode once >=1 byte is read
+                                    // unless more bytes are already queued in UART FIFO.
+                                    if self.posix.stdin_peek.is_none() {
+                                        if let Some(next) = console::read_byte() {
+                                            self.posix.stdin_peek = Some(next);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 match b {
                                     4 => break,
                                     8 | 127 => {
                                         if n > 0 {
                                             n -= 1;
-                                            console::write_str("\x08 \x08");
+                                            if echo {
+                                                console::write_str("\x08 \x08");
+                                            }
                                         }
                                         continue;
                                     }
-                                    13 | 10 => console::write_str("\n"),
+                                    13 | 10 => {
+                                        if echo {
+                                            console::write_str("\n");
+                                        }
+                                    }
                                     32..=126 => {
-                                        console::write_str(core::str::from_utf8(&[b]).unwrap_or(""))
+                                        if echo {
+                                            console::write_byte(b);
+                                        }
                                     }
                                     _ => (),
                                 }
                             }
-                            chunk[n] = if self.serial_shell && b == 13 { 10 } else { b };
+                            chunk[n] = if self.serial_shell && icrnl && b == 13 { 10 } else { b };
                             n += 1;
                             if self.serial_shell && (b == 10 || b == 13) {
                                 break;
                             }
                         } else if usermode::is_user_mode_active() && self.serial_shell {
+                            if n > 0 && !icanon {
+                                break;
+                            }
                             core::hint::spin_loop();
                         } else {
                             break;
@@ -545,7 +620,41 @@ impl SyscallHandler for KernelSyscallRuntime {
                 let Some(Some(entry)) = self.fds.get_mut(fd as usize) else {
                     return Err(Errno::EBADF);
                 };
-                entry.status_flags = (arg as i32) & O_NONBLOCK;
+                entry.status_flags = (arg as i32) & (O_NONBLOCK | O_APPEND);
+                Ok(0)
+            }
+            F_GETLK | F_OFD_GETLK => {
+                if self.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+                    return Err(Errno::EBADF);
+                }
+                if arg == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                let mut fl: Flock = uaccess::read_user_val(arg)?;
+                fl.l_type = F_UNLCK;
+                uaccess::write_user_val(arg, fl)?;
+                Ok(0)
+            }
+            F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => {
+                if self.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+                    return Err(Errno::EBADF);
+                }
+                if arg == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                let _fl: Flock = uaccess::read_user_val(arg)?;
+                Ok(0)
+            }
+            F_GETOWN => {
+                if self.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+                    return Err(Errno::EBADF);
+                }
+                Ok(self.pid as usize)
+            }
+            F_SETOWN => {
+                if self.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+                    return Err(Errno::EBADF);
+                }
                 Ok(0)
             }
             _ => Err(Errno::EINVAL),
@@ -582,10 +691,14 @@ impl SyscallHandler for KernelSyscallRuntime {
                 }
                 Ok(next as usize)
             }
-            FdKind::VfsFile { offset: cur, .. } => {
+            FdKind::VfsFile { path, offset: cur } => {
                 let base = match whence {
                     SEEK_SET => 0isize,
                     SEEK_CUR => *cur as isize,
+                    SEEK_END => {
+                        let vfs = self.vfs.as_ref().ok_or(Errno::ENOENT)?;
+                        vfs.stat(path).map_err(vfs_to_errno)?.size as isize
+                    }
                     _ => return Err(Errno::EINVAL),
                 };
                 let next = base.checked_add(offset).ok_or(Errno::EINVAL)?;
@@ -694,23 +807,59 @@ impl SyscallHandler for KernelSyscallRuntime {
         }
     }
 
-    fn sys_socket(&mut self, domain: i32, ty: i32, _protocol: i32) -> Result<usize, Errno> {
+    fn sys_socket(&mut self, domain: i32, ty: i32, protocol: i32) -> Result<usize, Errno> {
         self.seccomp_guard()?;
-        if domain != AF_UNIX {
-            return Err(Errno::EAFNOSUPPORT);
-        }
-        if (ty & SOCK_TYPE_MASK) != SOCK_STREAM {
-            return Err(Errno::EPROTONOSUPPORT);
-        }
+        let sock_type = ty & SOCK_TYPE_MASK;
         let fd_flags = if (ty & SOCK_CLOEXEC) != 0 { FD_CLOEXEC } else { 0 };
         let status_flags = ty & SOCK_NONBLOCK;
-        let id = self.unix_socks.create()?;
-        match self.alloc_fd_from(0, FdKind::UnixSock { id }, fd_flags, status_flags) {
-            Ok(fd) => Ok(fd as usize),
-            Err(e) => {
-                self.unix_socks.close(id);
-                Err(e)
+        let nonblock = status_flags != 0;
+        match domain {
+            AF_UNIX => {
+                let id = self.unix_socks.create_with_type(sock_type)?;
+                if nonblock {
+                    let _ = self.unix_socks.set_nonblock(id, true);
+                }
+                match self.alloc_fd_from(0, FdKind::UnixSock { id }, fd_flags, status_flags) {
+                    Ok(fd) => Ok(fd as usize),
+                    Err(e) => {
+                        self.unix_socks.close(id);
+                        Err(e)
+                    }
+                }
             }
+            AF_NETLINK => {
+                let id = self
+                    .netlink_socks
+                    .create(sock_type, protocol as u32)
+                    .map_err(net_to_errno)?;
+                if nonblock {
+                    let _ = self.netlink_socks.set_nonblock(id, true);
+                }
+                match self.alloc_fd_from(0, FdKind::NetlinkSock { id }, fd_flags, status_flags) {
+                    Ok(fd) => Ok(fd as usize),
+                    Err(e) => {
+                        self.netlink_socks.close(id);
+                        Err(e)
+                    }
+                }
+            }
+            AF_INET | AF_INET6 => {
+                let id = self
+                    .inet_socks
+                    .create(domain as u16, sock_type, protocol)
+                    .map_err(net_to_errno)?;
+                if nonblock {
+                    let _ = self.inet_socks.set_nonblock(id, true);
+                }
+                match self.alloc_fd_from(0, FdKind::InetSock { id }, fd_flags, status_flags) {
+                    Ok(fd) => Ok(fd as usize),
+                    Err(e) => {
+                        self.inet_socks.close(id);
+                        Err(e)
+                    }
+                }
+            }
+            _ => Err(Errno::EAFNOSUPPORT),
         }
     }
 
@@ -728,13 +877,16 @@ impl SyscallHandler for KernelSyscallRuntime {
         if domain != AF_UNIX {
             return Err(Errno::EAFNOSUPPORT);
         }
-        if (ty & SOCK_TYPE_MASK) != SOCK_STREAM {
-            return Err(Errno::EPROTONOSUPPORT);
-        }
+        let sock_type = ty & SOCK_TYPE_MASK;
         uaccess::validate_user_range(sv, size_of::<[i32; 2]>(), true)?;
         let fd_flags = if (ty & SOCK_CLOEXEC) != 0 { FD_CLOEXEC } else { 0 };
         let status_flags = ty & SOCK_NONBLOCK;
-        let (a, b) = self.unix_socks.create_pair()?;
+        let nonblock = status_flags != 0;
+        let (a, b) = self.unix_socks.create_pair_with_type(sock_type)?;
+        if nonblock {
+            let _ = self.unix_socks.set_nonblock(a, true);
+            let _ = self.unix_socks.set_nonblock(b, true);
+        }
         let fd0 = match self.alloc_fd_from(0, FdKind::UnixSock { id: a }, fd_flags, status_flags) {
             Ok(fd) => fd,
             Err(e) => {
@@ -758,73 +910,142 @@ impl SyscallHandler for KernelSyscallRuntime {
 
     fn sys_bind(&mut self, sockfd: i32, addr: usize, addrlen: u32) -> Result<usize, Errno> {
         self.seccomp_guard()?;
-        let path = self.read_sockaddr_un_path(addr, addrlen)?;
-        let id = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
-            Some(FdEntry {
-                kind: FdKind::UnixSock { id },
-                ..
-            }) => *id,
-            Some(_) => return Err(Errno::ENOTSOCK),
+        let kind = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
-        self.unix_socks.bind(id, &path)?;
-        Ok(0)
+        match kind {
+            FdKind::UnixSock { id } => {
+                let path = self.read_sockaddr_un_path(addr, addrlen)?;
+                self.unix_socks.bind(id, &path)?;
+                Ok(0)
+            }
+            FdKind::NetlinkSock { id } => {
+                if addr == 0 || addrlen < 12 {
+                    return Err(Errno::EINVAL);
+                }
+                let mut raw = [0u8; 12];
+                uaccess::copy_from_user(addr, &mut raw)?;
+                let family = u16::from_ne_bytes([raw[0], raw[1]]);
+                if i32::from(family) != AF_NETLINK {
+                    return Err(Errno::EAFNOSUPPORT);
+                }
+                let pid = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                let groups = u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
+                let effective_pid = if pid == 0 { self.pid as u32 } else { pid };
+                self.netlink_socks
+                    .bind(id, effective_pid, groups)
+                    .map_err(net_to_errno)?;
+                Ok(0)
+            }
+            FdKind::InetSock { id } => {
+                let sa_len = (addrlen as usize).min(28);
+                let mut raw = [0u8; 28];
+                uaccess::copy_from_user(addr, &mut raw[..sa_len])?;
+                let ia = InetAddr::parse_sockaddr(&raw[..sa_len]).map_err(net_to_errno)?;
+                self.inet_socks.bind(id, ia).map_err(net_to_errno)?;
+                Ok(0)
+            }
+            _ => Err(Errno::ENOTSOCK),
+        }
     }
 
     fn sys_listen(&mut self, sockfd: i32, backlog: i32) -> Result<usize, Errno> {
         self.seccomp_guard()?;
-        let id = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
-            Some(FdEntry {
-                kind: FdKind::UnixSock { id },
-                ..
-            }) => *id,
-            Some(_) => return Err(Errno::ENOTSOCK),
+        let kind = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
-        self.unix_socks.listen(id, backlog)?;
-        Ok(0)
+        match kind {
+            FdKind::UnixSock { id } => {
+                self.unix_socks.listen(id, backlog)?;
+                Ok(0)
+            }
+            FdKind::InetSock { id } => {
+                self.inet_socks.listen(id, backlog).map_err(net_to_errno)?;
+                Ok(0)
+            }
+            FdKind::NetlinkSock { .. } => Err(Errno::EOPNOTSUPP),
+            _ => Err(Errno::ENOTSOCK),
+        }
     }
 
     fn sys_connect(&mut self, sockfd: i32, addr: usize, addrlen: u32) -> Result<usize, Errno> {
         self.seccomp_guard()?;
-        let path = self.read_sockaddr_un_path(addr, addrlen)?;
-        let id = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
-            Some(FdEntry {
-                kind: FdKind::UnixSock { id },
-                ..
-            }) => *id,
-            Some(_) => return Err(Errno::ENOTSOCK),
+        let kind = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
-        self.unix_socks.connect(id, &path)?;
-        Ok(0)
+        match kind {
+            FdKind::UnixSock { id } => {
+                let path = self.read_sockaddr_un_path(addr, addrlen)?;
+                self.unix_socks.connect(id, &path)?;
+                Ok(0)
+            }
+            FdKind::NetlinkSock { .. } => Ok(0),
+            FdKind::InetSock { id } => {
+                let sa_len = (addrlen as usize).min(28);
+                let mut raw = [0u8; 28];
+                uaccess::copy_from_user(addr, &mut raw[..sa_len])?;
+                let ia = InetAddr::parse_sockaddr(&raw[..sa_len]).map_err(net_to_errno)?;
+                self.inet_socks.connect(id, ia).map_err(net_to_errno)?;
+                Ok(0)
+            }
+            _ => Err(Errno::ENOTSOCK),
+        }
     }
 
     fn sys_accept4(
         &mut self,
         sockfd: i32,
-        _addr: usize,
-        _addrlen: usize,
+        addr: usize,
+        addrlen: usize,
         flags: i32,
     ) -> Result<usize, Errno> {
         self.seccomp_guard()?;
-        let id = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
-            Some(FdEntry {
-                kind: FdKind::UnixSock { id },
-                ..
-            }) => *id,
-            Some(_) => return Err(Errno::ENOTSOCK),
+        let kind = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
         let fd_flags = if (flags & SOCK_CLOEXEC) != 0 { FD_CLOEXEC } else { 0 };
         let status_flags = flags & SOCK_NONBLOCK;
-        let conn_id = self.unix_socks.accept(id)?;
-        match self.alloc_fd_from(0, FdKind::UnixSock { id: conn_id }, fd_flags, status_flags) {
-            Ok(fd) => Ok(fd as usize),
-            Err(e) => {
-                self.unix_socks.close(conn_id);
-                Err(e)
+        match kind {
+            FdKind::UnixSock { id } => {
+                let (conn_id, peer) = self.unix_socks.accept_with_peer(id)?;
+                if status_flags != 0 {
+                    let _ = self.unix_socks.set_nonblock(conn_id, true);
+                }
+                if addr != 0 && addrlen != 0 {
+                    let _ = self.write_sockaddr_un(addr, addrlen, peer.as_deref());
+                }
+                match self.alloc_fd_from(0, FdKind::UnixSock { id: conn_id }, fd_flags, status_flags) {
+                    Ok(fd) => Ok(fd as usize),
+                    Err(e) => {
+                        self.unix_socks.close(conn_id);
+                        Err(e)
+                    }
+                }
             }
+            FdKind::InetSock { id } => {
+                let (conn_id, peer) = self.inet_socks.accept_with_peer(id).map_err(net_to_errno)?;
+                if status_flags != 0 {
+                    let _ = self.inet_socks.set_nonblock(conn_id, true);
+                }
+                if addr != 0 && addrlen != 0 {
+                    if let Some(ia) = peer {
+                        let _ = self.write_sockaddr_inet(addr, addrlen, ia);
+                    }
+                }
+                match self.alloc_fd_from(0, FdKind::InetSock { id: conn_id }, fd_flags, status_flags) {
+                    Ok(fd) => Ok(fd as usize),
+                    Err(e) => {
+                        self.inet_socks.close(conn_id);
+                        Err(e)
+                    }
+                }
+            }
+            FdKind::NetlinkSock { .. } => Err(Errno::EOPNOTSUPP),
+            _ => Err(Errno::ENOTSOCK),
         }
     }
 
@@ -833,42 +1054,70 @@ impl SyscallHandler for KernelSyscallRuntime {
         sockfd: i32,
         buf: usize,
         len: usize,
-        _flags: i32,
-        _dest_addr: usize,
-        _addrlen: u32,
+        flags: i32,
+        dest_addr: usize,
+        addrlen: u32,
     ) -> Result<usize, Errno> {
         self.seccomp_guard()?;
         if buf == 0 && len > 0 {
             return Err(Errno::EFAULT);
         }
-        let id = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
-            Some(FdEntry {
-                kind: FdKind::UnixSock { id },
-                ..
-            }) => *id,
-            Some(_) => return Err(Errno::ENOTSOCK),
+        let kind = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
-        if len == 0 {
-            return self.unix_socks.send(id, &[]);
-        }
-        uaccess::validate_user_range(buf, len, false)?;
-        let mut chunk = [0u8; 256];
-        let mut total = 0usize;
-        while total < len {
-            let take = (len - total).min(chunk.len());
-            uaccess::copy_from_user(buf + total, &mut chunk[..take])?;
-            match self.unix_socks.send(id, &chunk[..take]) {
-                Ok(n) => {
-                    total += n;
-                    if n < take {
-                        break;
+        match kind {
+            FdKind::UnixSock { id } => {
+                let dest = if dest_addr != 0 && addrlen >= 3 {
+                    Some(self.read_sockaddr_un_path(dest_addr, addrlen)?)
+                } else {
+                    None
+                };
+                if len == 0 {
+                    return self.unix_socks.sendto(id, &[], dest.as_deref(), flags);
+                }
+                uaccess::validate_user_range(buf, len, false)?;
+                let mut data = alloc::vec![0u8; len.min(4096)];
+                if len <= 4096 {
+                    uaccess::copy_from_user(buf, &mut data)?;
+                    return self.unix_socks.sendto(id, &data, dest.as_deref(), flags);
+                }
+                let mut total = 0usize;
+                while total < len {
+                    let take = (len - total).min(data.len());
+                    uaccess::copy_from_user(buf + total, &mut data[..take])?;
+                    match self.unix_socks.sendto(id, &data[..take], dest.as_deref(), flags) {
+                        Ok(n) => {
+                            total += n;
+                            if n < take {
+                                break;
+                            }
+                        }
+                        Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
                     }
                 }
-                Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
+                Ok(total)
             }
+            FdKind::NetlinkSock { id } => {
+                let mut data = alloc::vec![0u8; len.min(4096)];
+                uaccess::copy_from_user(buf, &mut data)?;
+                self.netlink_socks.send(id, &data).map_err(net_to_errno)
+            }
+            FdKind::InetSock { id } => {
+                let dest = if dest_addr != 0 && addrlen > 0 {
+                    let sa_len = (addrlen as usize).min(28);
+                    let mut raw = [0u8; 28];
+                    uaccess::copy_from_user(dest_addr, &mut raw[..sa_len])?;
+                    Some(InetAddr::parse_sockaddr(&raw[..sa_len]).map_err(net_to_errno)?)
+                } else {
+                    None
+                };
+                let mut data = alloc::vec![0u8; len.min(4096)];
+                uaccess::copy_from_user(buf, &mut data)?;
+                self.inet_socks.sendto(id, &data, dest, flags).map_err(net_to_errno)
+            }
+            _ => Err(Errno::ENOTSOCK),
         }
-        Ok(total)
     }
 
     fn sys_recvfrom(
@@ -876,44 +1125,397 @@ impl SyscallHandler for KernelSyscallRuntime {
         sockfd: i32,
         buf: usize,
         len: usize,
-        _flags: i32,
-        _src_addr: usize,
-        _addrlen: usize,
+        flags: i32,
+        src_addr: usize,
+        addrlen: usize,
     ) -> Result<usize, Errno> {
         self.seccomp_guard()?;
         if buf == 0 && len > 0 {
             return Err(Errno::EFAULT);
         }
-        let id = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
-            Some(FdEntry {
-                kind: FdKind::UnixSock { id },
-                ..
-            }) => *id,
-            Some(_) => return Err(Errno::ENOTSOCK),
+        let kind = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
-        if len == 0 {
-            return self.unix_socks.recv(id, &mut []);
-        }
-        uaccess::validate_user_range(buf, len, true)?;
-        let mut chunk = [0u8; 256];
-        let mut total = 0usize;
-        while total < len {
-            let take = (len - total).min(chunk.len());
-            match self.unix_socks.recv(id, &mut chunk[..take]) {
-                Ok(n) => {
-                    if n > 0 {
-                        uaccess::copy_to_user(buf + total, &chunk[..n])?;
+        match kind {
+            FdKind::UnixSock { id } => {
+                if len == 0 {
+                    let (n, peer) = self.unix_socks.recvfrom(id, &mut [], flags)?;
+                    if src_addr != 0 && addrlen != 0 {
+                        let _ = self.write_sockaddr_un(src_addr, addrlen, peer.as_deref());
                     }
-                    total += n;
-                    if n < take {
-                        break;
+                    return Ok(n);
+                }
+                uaccess::validate_user_range(buf, len, true)?;
+                let mut tmp = alloc::vec![0u8; len.min(4096)];
+                let (n, peer) = self.unix_socks.recvfrom(id, &mut tmp, flags)?;
+                if n > 0 {
+                    uaccess::copy_to_user(buf, &tmp[..n.min(len)])?;
+                }
+                if src_addr != 0 && addrlen != 0 {
+                    let _ = self.write_sockaddr_un(src_addr, addrlen, peer.as_deref());
+                }
+                Ok(n)
+            }
+            FdKind::NetlinkSock { id } => {
+                uaccess::validate_user_range(buf, len, true)?;
+                let mut tmp = alloc::vec![0u8; len.min(8192)];
+                let (n, pid, groups) = self.netlink_socks.recv(id, &mut tmp, flags).map_err(net_to_errno)?;
+                let copy_n = n.min(tmp.len());
+                if copy_n > 0 {
+                    uaccess::copy_to_user(buf, &tmp[..copy_n])?;
+                }
+                if src_addr != 0 && addrlen != 0 {
+                    let mut raw = [0u8; 12];
+                    raw[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
+                    raw[4..8].copy_from_slice(&pid.to_ne_bytes());
+                    raw[8..12].copy_from_slice(&groups.to_ne_bytes());
+                    let cur_len: u32 = uaccess::read_user_val(addrlen)?;
+                    let w = (cur_len as usize).min(raw.len());
+                    uaccess::copy_to_user(src_addr, &raw[..w])?;
+                    uaccess::write_user_val(addrlen, raw.len() as u32)?;
+                }
+                Ok(n)
+            }
+            FdKind::InetSock { id } => {
+                uaccess::validate_user_range(buf, len, true)?;
+                let mut tmp = alloc::vec![0u8; len.min(4096)];
+                let (n, peer) = self.inet_socks.recvfrom(id, &mut tmp, flags).map_err(net_to_errno)?;
+                let copy_n = n.min(tmp.len());
+                if copy_n > 0 {
+                    uaccess::copy_to_user(buf, &tmp[..copy_n])?;
+                }
+                if src_addr != 0 && addrlen != 0 {
+                    if let Some(ia) = peer {
+                        let _ = self.write_sockaddr_inet(src_addr, addrlen, ia);
                     }
                 }
-                Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
+                Ok(n)
+            }
+            _ => Err(Errno::ENOTSOCK),
+        }
+    }
+
+    fn sys_shutdown(&mut self, sockfd: i32, how: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let kind = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        match kind {
+            FdKind::UnixSock { id } => {
+                self.unix_socks.shutdown(id, how)?;
+                Ok(0)
+            }
+            FdKind::InetSock { id } => {
+                self.inet_socks.shutdown(id, how).map_err(net_to_errno)?;
+                Ok(0)
+            }
+            FdKind::NetlinkSock { .. } => Ok(0),
+            _ => Err(Errno::ENOTSOCK),
+        }
+    }
+
+    fn sys_getsockname(&mut self, sockfd: i32, addr: usize, addrlen: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if addr == 0 || addrlen == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let kind = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        match kind {
+            FdKind::UnixSock { id } => {
+                let path = self.unix_socks.getsockname(id)?;
+                self.write_sockaddr_un(addr, addrlen, path.as_deref())?;
+                Ok(0)
+            }
+            FdKind::NetlinkSock { id } => {
+                let (pid, groups) = self.netlink_socks.getsockname(id).map_err(net_to_errno)?;
+                let mut raw = [0u8; 12];
+                raw[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
+                raw[4..8].copy_from_slice(&pid.to_ne_bytes());
+                raw[8..12].copy_from_slice(&groups.to_ne_bytes());
+                let cur_len: u32 = uaccess::read_user_val(addrlen)?;
+                let w = (cur_len as usize).min(raw.len());
+                uaccess::copy_to_user(addr, &raw[..w])?;
+                uaccess::write_user_val(addrlen, raw.len() as u32)?;
+                Ok(0)
+            }
+            FdKind::InetSock { id } => {
+                let ia = self.inet_socks.getsockname(id).map_err(net_to_errno)?;
+                self.write_sockaddr_inet(addr, addrlen, ia)?;
+                Ok(0)
+            }
+            _ => Err(Errno::ENOTSOCK),
+        }
+    }
+
+    fn sys_getpeername(&mut self, sockfd: i32, addr: usize, addrlen: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if addr == 0 || addrlen == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let kind = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        match kind {
+            FdKind::UnixSock { id } => {
+                let peer = self.unix_socks.getpeername(id)?;
+                self.write_sockaddr_un(addr, addrlen, peer.as_deref())?;
+                Ok(0)
+            }
+            FdKind::InetSock { id } => {
+                let ia = self.inet_socks.getpeername(id).map_err(net_to_errno)?;
+                self.write_sockaddr_inet(addr, addrlen, ia)?;
+                Ok(0)
+            }
+            FdKind::NetlinkSock { .. } => Err(Errno::ENOTCONN),
+            _ => Err(Errno::ENOTSOCK),
+        }
+    }
+
+    fn sys_setsockopt(
+        &mut self,
+        sockfd: i32,
+        level: i32,
+        optname: i32,
+        optval: usize,
+        optlen: u32,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let kind = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        let mut val = [0u8; 32];
+        let vlen = (optlen as usize).min(val.len());
+        if vlen > 0 && optval != 0 {
+            uaccess::copy_from_user(optval, &mut val[..vlen])?;
+        }
+        match kind {
+            FdKind::UnixSock { id } => {
+                self.unix_socks.setsockopt(id, level, optname, &val[..vlen])?;
+                Ok(0)
+            }
+            FdKind::NetlinkSock { id } => {
+                self.netlink_socks
+                    .setsockopt(id, level, optname, &val[..vlen])
+                    .map_err(net_to_errno)?;
+                Ok(0)
+            }
+            FdKind::InetSock { id } => {
+                self.inet_socks
+                    .setsockopt(id, level, optname, &val[..vlen])
+                    .map_err(net_to_errno)?;
+                Ok(0)
+            }
+            _ => Err(Errno::ENOTSOCK),
+        }
+    }
+
+    fn sys_getsockopt(
+        &mut self,
+        sockfd: i32,
+        level: i32,
+        optname: i32,
+        optval: usize,
+        optlen: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if optlen == 0 || optval == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let kind = match self.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        let req_len: u32 = uaccess::read_user_val(optlen)?;
+        let mut out = [0u8; 32];
+        let cap = (req_len as usize).min(out.len());
+        let written = match kind {
+            FdKind::UnixSock { id } => self.unix_socks.getsockopt(id, level, optname, &mut out[..cap])?,
+            FdKind::NetlinkSock { id } => self
+                .netlink_socks
+                .getsockopt(id, level, optname, &mut out[..cap])
+                .map_err(net_to_errno)?,
+            FdKind::InetSock { id } => self
+                .inet_socks
+                .getsockopt(id, level, optname, &mut out[..cap])
+                .map_err(net_to_errno)?,
+            _ => return Err(Errno::ENOTSOCK),
+        };
+        uaccess::copy_to_user(optval, &out[..written])?;
+        uaccess::write_user_val(optlen, written as u32)?;
+        Ok(0)
+    }
+
+    fn sys_sendmsg(&mut self, sockfd: i32, msg: usize, flags: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if msg == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let kind = match self.fds.get(sockfd as usize).and_then(Option::as_ref) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        let mut hdr = [0u8; 56];
+        uaccess::copy_from_user(msg, &mut hdr)?;
+        let msg_name = u64::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let msg_namelen = u32::from_ne_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        let msg_iov = u64::from_ne_bytes([hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23]]) as usize;
+        let msg_iovlen = u64::from_ne_bytes([hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+        let mut combined = Vec::new();
+        for i in 0..msg_iovlen.min(64) {
+            let addr = msg_iov
+                .checked_add(i.checked_mul(size_of::<IoVec>()).ok_or(Errno::EFAULT)?)
+                .ok_or(Errno::EFAULT)?;
+            let vec: IoVec = uaccess::read_user_val(addr)?;
+            if vec.iov_len > 0 {
+                let start = combined.len();
+                let take = vec.iov_len.min(8192usize.saturating_sub(start));
+                combined.resize(start + take, 0);
+                uaccess::copy_from_user(vec.iov_base, &mut combined[start..])?;
             }
         }
-        Ok(total)
+        match kind {
+            FdKind::UnixSock { id } => {
+                let dest = if msg_name != 0 && msg_namelen >= 3 {
+                    Some(self.read_sockaddr_un_path(msg_name, msg_namelen)?)
+                } else {
+                    None
+                };
+                self.unix_socks
+                    .sendto(id, &combined, dest.as_deref(), flags)
+            }
+            FdKind::NetlinkSock { id } => self
+                .netlink_socks
+                .send(id, &combined)
+                .map_err(net_to_errno),
+            FdKind::InetSock { id } => {
+                let dest = if msg_name != 0 && msg_namelen > 0 {
+                    let sa_len = (msg_namelen as usize).min(28);
+                    let mut raw = [0u8; 28];
+                    uaccess::copy_from_user(msg_name, &mut raw[..sa_len])?;
+                    Some(InetAddr::parse_sockaddr(&raw[..sa_len]).map_err(net_to_errno)?)
+                } else {
+                    None
+                };
+                self.inet_socks
+                    .sendto(id, &combined, dest, flags)
+                    .map_err(net_to_errno)
+            }
+            _ => Err(Errno::ENOTSOCK),
+        }
+    }
+
+    fn sys_recvmsg(&mut self, sockfd: i32, msg: usize, flags: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if msg == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let kind = match self.fds.get(sockfd as usize).and_then(Option::as_ref) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        let mut hdr = [0u8; 56];
+        uaccess::copy_from_user(msg, &mut hdr)?;
+        let msg_name = u64::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let mut msg_namelen = u32::from_ne_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        let msg_iov = u64::from_ne_bytes([hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23]]) as usize;
+        let msg_iovlen = u64::from_ne_bytes([hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
+        if msg_iovlen == 0 {
+            hdr[40..52].fill(0);
+            uaccess::copy_to_user(msg, &hdr)?;
+            return Ok(0);
+        }
+        let vec: IoVec = uaccess::read_user_val(msg_iov)?;
+        if vec.iov_base == 0 && vec.iov_len > 0 {
+            return Err(Errno::EFAULT);
+        }
+        let mut out_flags: i32 = 0;
+        let n = match kind {
+            FdKind::UnixSock { id } => {
+                let mut tmp = alloc::vec![0u8; vec.iov_len.min(8192)];
+                let (n, peer) = self.unix_socks.recvfrom(id, &mut tmp, flags)?;
+                let copy_n = n.min(tmp.len());
+                if copy_n > 0 {
+                    uaccess::copy_to_user(vec.iov_base, &tmp[..copy_n])?;
+                }
+                if msg_name != 0 {
+                    let mut raw = [0u8; 110];
+                    raw[0..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
+                    let total = if let Some(p) = peer.as_deref() {
+                        let plen = p.len().min(MAX_UNIX_PATH);
+                        raw[2..2 + plen].copy_from_slice(&p[..plen]);
+                        if !p.is_empty() && p[0] != 0 && plen < MAX_UNIX_PATH {
+                            2 + plen + 1
+                        } else {
+                            2 + plen
+                        }
+                    } else {
+                        2
+                    };
+                    let w = (msg_namelen as usize).min(total);
+                    uaccess::copy_to_user(msg_name, &raw[..w])?;
+                    msg_namelen = total as u32;
+                }
+                n
+            }
+            FdKind::NetlinkSock { id } => {
+                let mut tmp = alloc::vec![0u8; vec.iov_len.min(8192)];
+                let (n, pid, groups) = self
+                    .netlink_socks
+                    .recv(id, &mut tmp, flags)
+                    .map_err(net_to_errno)?;
+                let copy_n = n.min(tmp.len());
+                if copy_n > 0 {
+                    uaccess::copy_to_user(vec.iov_base, &tmp[..copy_n])?;
+                }
+                if n > vec.iov_len {
+                    out_flags |= 0x20; // MSG_TRUNC
+                }
+                if msg_name != 0 {
+                    let mut raw = [0u8; 12];
+                    raw[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
+                    raw[4..8].copy_from_slice(&pid.to_ne_bytes());
+                    raw[8..12].copy_from_slice(&groups.to_ne_bytes());
+                    let w = (msg_namelen as usize).min(raw.len());
+                    uaccess::copy_to_user(msg_name, &raw[..w])?;
+                    msg_namelen = raw.len() as u32;
+                }
+                n
+            }
+            FdKind::InetSock { id } => {
+                let mut tmp = alloc::vec![0u8; vec.iov_len.min(8192)];
+                let (n, peer) = self
+                    .inet_socks
+                    .recvfrom(id, &mut tmp, flags)
+                    .map_err(net_to_errno)?;
+                let copy_n = n.min(tmp.len());
+                if copy_n > 0 {
+                    uaccess::copy_to_user(vec.iov_base, &tmp[..copy_n])?;
+                }
+                if msg_name != 0 {
+                    if let Some(ia) = peer {
+                        let mut raw = [0u8; 28];
+                        let total = ia.write_sockaddr(&mut raw);
+                        let w = (msg_namelen as usize).min(total);
+                        uaccess::copy_to_user(msg_name, &raw[..w])?;
+                        msg_namelen = total as u32;
+                    }
+                }
+                n
+            }
+            _ => return Err(Errno::ENOTSOCK),
+        };
+        hdr[8..12].copy_from_slice(&msg_namelen.to_ne_bytes());
+        hdr[40..48].fill(0); // msg_controllen = 0
+        hdr[48..52].copy_from_slice(&out_flags.to_ne_bytes());
+        uaccess::copy_to_user(msg, &hdr)?;
+        Ok(n)
     }
 
     fn sys_getrandom(&mut self, buf: usize, buflen: usize, _flags: u32) -> Result<usize, Errno> {
@@ -1018,19 +1620,9 @@ impl SyscallHandler for KernelSyscallRuntime {
     fn sys_unhandled(&mut self, nr: usize, args: [usize; 6]) -> Result<usize, Errno> {
         self.seccomp_guard()?;
         match nr {
-            SYS_FTRUNCATE_NR => self.ftruncate_fd(args[0] as i32, args[1]),
-            SYS_UMASK => {
-                let prev = self.umask;
-                self.umask = (args[0] as u32) & 0o777;
-                Ok(prev as usize)
-            }
-            SYS_PERSONALITY => {
-                let prev = self.personality;
-                if args[0] != u32::MAX as usize && args[0] != usize::MAX {
-                    self.personality = args[0] as u32;
-                }
-                Ok(prev as usize)
-            }
+            SYS_FTRUNCATE_NR => self.sys_ftruncate(args[0] as i32, args[1] as isize),
+            SYS_UMASK => self.sys_umask(args[0] as u32),
+            SYS_PERSONALITY => self.sys_personality(args[0] as u64),
             _ => Err(Errno::ENOSYS),
         }
     }
@@ -1113,12 +1705,12 @@ impl SyscallHandler for KernelSyscallRuntime {
         dirfd: i32,
         pathname: usize,
         flags: i32,
-        _mode: u32,
+        mode: u32,
     ) -> Result<usize, Errno> {
         self.seccomp_guard()?;
         let path = self.resolve_at(dirfd, pathname)?;
         let fd_flags = if (flags & O_CLOEXEC) != 0 { FD_CLOEXEC } else { 0 };
-        let status_flags = flags & O_NONBLOCK;
+        let status_flags = flags & (O_NONBLOCK | O_APPEND);
 
         if let Some(domain) = Self::parse_binder_domain(&path) {
             let pid = self.pid as i32;
@@ -1174,8 +1766,34 @@ impl SyscallHandler for KernelSyscallRuntime {
         }
 
         let vfs_err = if let Some(ref vfs) = self.vfs {
-            match vfs.stat(&path) {
-                Ok(_) => {
+            let nofollow = (flags & O_NOFOLLOW) != 0;
+            let stat_res = if nofollow { vfs.lstat(&path) } else { vfs.stat(&path) };
+            match stat_res {
+                Ok(st) => {
+                    if nofollow && st.kind == NodeKind::Symlink {
+                        return Err(Errno::ELOOP);
+                    }
+                    if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 {
+                        return Err(Errno::EEXIST);
+                    }
+                    if (flags & O_DIRECTORY) != 0 && st.kind != NodeKind::Directory {
+                        return Err(Errno::ENOTDIR);
+                    }
+                    if (flags & O_TRUNC) != 0 && st.kind == NodeKind::Regular {
+                        vfs.truncate(&path, 0).map_err(vfs_to_errno)?;
+                    }
+                    let fd = self.alloc_fd_from(
+                        0,
+                        FdKind::VfsFile { path, offset: 0 },
+                        fd_flags,
+                        status_flags,
+                    )?;
+                    return Ok(fd as usize);
+                }
+                Err(VfsError::NotFound) if (flags & O_CREAT) != 0 => {
+                    let create_mode = (mode & 0o7777) & !self.umask;
+                    let excl = (flags & O_EXCL) != 0;
+                    vfs.create(&path, create_mode, excl).map_err(vfs_to_errno)?;
                     let fd = self.alloc_fd_from(
                         0,
                         FdKind::VfsFile { path, offset: 0 },
@@ -1373,6 +1991,17 @@ impl SyscallHandler for KernelSyscallRuntime {
             }
             return Ok(n);
         }
+        if matches!(path.as_str(), "/proc/self/fd/0" | "/proc/self/fd/1" | "/proc/self/fd/2") {
+            let target = b"/dev/console";
+            let n = target.len().min(bufsiz);
+            if n > 0 {
+                if buf == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                uaccess::copy_to_user(buf, &target[..n])?;
+            }
+            return Ok(n);
+        }
         if Self::parse_binder_domain(&path).is_some() || path == "/dev/ashmem" {
             return Err(Errno::EINVAL);
         }
@@ -1384,8 +2013,20 @@ impl SyscallHandler for KernelSyscallRuntime {
             };
         }
         if let Some(ref vfs) = self.vfs {
-            if vfs.stat(&path).is_ok() {
-                return Err(Errno::EINVAL);
+            match vfs.readlink(&path) {
+                Ok(target) => {
+                    let bytes = target.as_bytes();
+                    let n = bytes.len().min(bufsiz);
+                    if n > 0 {
+                        if buf == 0 {
+                            return Err(Errno::EFAULT);
+                        }
+                        uaccess::copy_to_user(buf, &bytes[..n])?;
+                    }
+                    return Ok(n);
+                }
+                Err(VfsError::NotFound) => {}
+                Err(e) => return Err(vfs_to_errno(e)),
             }
         }
         if let Some(ref mut backend) = self.ro_fs {
@@ -1440,7 +2081,12 @@ impl SyscallHandler for KernelSyscallRuntime {
             return Ok(0);
         }
         if let Some(ref vfs) = self.vfs {
-            if let Ok(vst) = vfs.stat(&path) {
+            let vst_res = if (flags & AT_SYMLINK_NOFOLLOW) != 0 {
+                vfs.lstat(&path)
+            } else {
+                vfs.stat(&path)
+            };
+            if let Ok(vst) = vst_res {
                 let ftype = match vst.kind {
                     NodeKind::Regular => 0o100_000,
                     NodeKind::Directory => 0o040_000,
@@ -1452,10 +2098,18 @@ impl SyscallHandler for KernelSyscallRuntime {
                 };
                 st.st_ino = vst.ino;
                 st.st_mode = ftype | (vst.mode & 0o7777);
+                st.st_nlink = vst.nlink.max(1);
                 st.st_uid = vst.uid;
                 st.st_gid = vst.gid;
                 st.st_rdev = vst.rdev;
                 st.st_size = vst.size as i64;
+                st.st_blocks = vst.size.div_ceil(512) as i64;
+                st.st_atime = vst.atime_sec as i64;
+                st.st_atime_nsec = vst.atime_nsec as i64;
+                st.st_mtime = vst.mtime_sec as i64;
+                st.st_mtime_nsec = vst.mtime_nsec as i64;
+                st.st_ctime = vst.ctime_sec as i64;
+                st.st_ctime_nsec = vst.ctime_nsec as i64;
                 uaccess::write_user_val(statbuf, st)?;
                 return Ok(0);
             }
@@ -1504,38 +2158,50 @@ impl SyscallHandler for KernelSyscallRuntime {
         if rlim == 0 {
             return Err(Errno::EFAULT);
         }
-        let lim = match resource {
-            RLIMIT_STACK => Rlimit {
-                rlim_cur: DEFAULT_STACK_RLIMIT,
-                rlim_max: RLIM_INFINITY,
-            },
-            RLIMIT_NOFILE => Rlimit {
-                rlim_cur: DEFAULT_NOFILE_RLIMIT,
-                rlim_max: DEFAULT_NOFILE_RLIMIT * 4,
-            },
-            RLIMIT_AS => Rlimit {
-                rlim_cur: RLIM_INFINITY,
-                rlim_max: RLIM_INFINITY,
-            },
-            _ => Rlimit {
-                rlim_cur: RLIM_INFINITY,
-                rlim_max: RLIM_INFINITY,
-            },
-        };
-        uaccess::write_user_val(rlim, lim)?;
+        let idx = resource as usize;
+        if idx >= RLIM_NLIMITS {
+            return Err(Errno::EINVAL);
+        }
+        uaccess::write_user_val(rlim, self.posix.rlimits[idx])?;
+        Ok(0)
+    }
+
+    fn sys_setrlimit(&mut self, resource: u32, rlim: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if rlim == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let idx = resource as usize;
+        if idx >= RLIM_NLIMITS {
+            return Err(Errno::EINVAL);
+        }
+        let new_lim: Rlimit = uaccess::read_user_val(rlim)?;
+        if new_lim.rlim_cur > new_lim.rlim_max {
+            return Err(Errno::EINVAL);
+        }
+        if self.euid != 0 && new_lim.rlim_max > self.posix.rlimits[idx].rlim_max {
+            return Err(Errno::EPERM);
+        }
+        self.posix.rlimits[idx] = new_lim;
         Ok(0)
     }
 
     fn sys_prlimit64(
         &mut self,
-        _pid: i32,
+        pid: i32,
         resource: u32,
-        _new_limit: usize,
+        new_limit: usize,
         old_limit: usize,
     ) -> Result<usize, Errno> {
         self.seccomp_guard()?;
+        if pid != 0 && pid as u64 != self.pid {
+            return Err(Errno::ESRCH);
+        }
         if old_limit != 0 {
             self.sys_getrlimit(resource, old_limit)?;
+        }
+        if new_limit != 0 {
+            self.sys_setrlimit(resource, new_limit)?;
         }
         Ok(0)
     }
@@ -1556,22 +2222,42 @@ impl SyscallHandler for KernelSyscallRuntime {
 
     fn sys_rt_sigprocmask(
         &mut self,
-        _how: i32,
-        _set: usize,
+        how: i32,
+        set: usize,
         oldset: usize,
         sigsetsize: usize,
     ) -> Result<usize, Errno> {
         self.seccomp_guard()?;
-        if oldset != 0 && sigsetsize > 0 {
-            let zeros = [0u8; 8];
-            let n = sigsetsize.min(zeros.len());
-            uaccess::copy_to_user(oldset, &zeros[..n])?;
+        if sigsetsize != 8 && sigsetsize != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let prev = self.posix.sig_mask;
+        if set != 0 && sigsetsize == 8 {
+            let val: u64 = uaccess::read_user_val(set)?;
+            // SIGKILL (9) and SIGSTOP (19) can never be blocked.
+            let unblockable = (1u64 << 8) | (1u64 << 18);
+            match how {
+                SIG_BLOCK => self.posix.sig_mask = (prev | val) & !unblockable,
+                SIG_UNBLOCK => self.posix.sig_mask = prev & !val,
+                SIG_SETMASK => self.posix.sig_mask = val & !unblockable,
+                _ => return Err(Errno::EINVAL),
+            }
+        }
+        if oldset != 0 && sigsetsize == 8 {
+            uaccess::write_user_val(oldset, prev)?;
         }
         Ok(0)
     }
 
-    fn sys_sigaltstack(&mut self, _ss: usize, _old_ss: usize) -> Result<usize, Errno> {
+    fn sys_sigaltstack(&mut self, ss: usize, old_ss: usize) -> Result<usize, Errno> {
         self.seccomp_guard()?;
+        if old_ss != 0 {
+            uaccess::write_user_val(old_ss, self.posix.sig_altstack)?;
+        }
+        if ss != 0 {
+            let next: SigAltStack = uaccess::read_user_val(ss)?;
+            self.posix.sig_altstack = next;
+        }
         Ok(0)
     }
 
@@ -1711,8 +2397,15 @@ impl SyscallHandler for KernelSyscallRuntime {
         };
         match &entry.kind {
             FdKind::Stdin | FdKind::Stdout | FdKind::Stderr => {
-                st.st_ino = (fd + 1) as u64;
-                st.st_mode = 0o020_666; // S_IFCHR | 0666
+                if let Some(vst) = self.vfs.as_ref().and_then(|v| v.stat("/dev/console").ok()) {
+                    st.st_ino = vst.ino;
+                    st.st_mode = 0o020_000 | (vst.mode & 0o7777);
+                    st.st_rdev = vst.rdev;
+                } else {
+                    st.st_ino = (fd + 1) as u64;
+                    st.st_mode = 0o020_666; // S_IFCHR | 0666
+                    st.st_rdev = 0x0501; // /dev/console (5, 1)
+                }
             }
             FdKind::Epoll { .. } => {
                 st.st_ino = 1000 + fd as u64;
@@ -1730,6 +2423,18 @@ impl SyscallHandler for KernelSyscallRuntime {
             FdKind::UnixSock { id } => {
                 st.st_ino = 4000 + *id as u64;
                 st.st_mode = 0o140_777; // S_IFSOCK | 0777
+            }
+            FdKind::NetlinkSock { id } => {
+                st.st_ino = 4100 + *id as u64;
+                st.st_mode = 0o140_777; // S_IFSOCK | 0777
+            }
+            FdKind::InetSock { id } => {
+                st.st_ino = 4200 + *id as u64;
+                st.st_mode = 0o140_777; // S_IFSOCK | 0777
+            }
+            FdKind::EventFd { id } => {
+                st.st_ino = 4300 + *id as u64;
+                st.st_mode = 0o010_600;
             }
             FdKind::Binder { domain, .. } => {
                 st.st_ino = 5000 + Self::binder_index(*domain) as u64;
@@ -1770,10 +2475,18 @@ impl SyscallHandler for KernelSyscallRuntime {
                 };
                 st.st_ino = vst.ino;
                 st.st_mode = ftype | (vst.mode & 0o7777);
+                st.st_nlink = vst.nlink.max(1);
                 st.st_uid = vst.uid;
                 st.st_gid = vst.gid;
                 st.st_rdev = vst.rdev;
                 st.st_size = vst.size as i64;
+                st.st_blocks = vst.size.div_ceil(512) as i64;
+                st.st_atime = vst.atime_sec as i64;
+                st.st_atime_nsec = vst.atime_nsec as i64;
+                st.st_mtime = vst.mtime_sec as i64;
+                st.st_mtime_nsec = vst.mtime_nsec as i64;
+                st.st_ctime = vst.ctime_sec as i64;
+                st.st_ctime_nsec = vst.ctime_nsec as i64;
             }
         }
         uaccess::write_user_val(statbuf, st)?;
@@ -1784,6 +2497,8 @@ impl SyscallHandler for KernelSyscallRuntime {
         self.seccomp_guard()?;
         let mut uts = UtsName::default();
         write_default_utsname(&mut uts);
+        UtsName::copy_field(&mut uts.nodename, &self.posix.hostname);
+        UtsName::copy_field(&mut uts.domainname, &self.posix.domainname);
         self.write_user_utsname(buf, &uts)?;
         Ok(0)
     }
@@ -2460,13 +3175,1674 @@ impl SyscallHandler for KernelSyscallRuntime {
                 _ => Err(Errno::ENOTTY),
             },
             FdKind::VfsFile { path, .. } => {
-                let vfs = self.vfs.as_ref().ok_or(Errno::ENOTTY)?;
-                vfs.ioctl(&path, cmd, arg)
-                    .map(|v| v as usize)
-                    .map_err(vfs_to_errno)
+                if path == "/dev/tty" || path == "/dev/console" {
+                    return self.tty_ioctl(fd, cmd, arg);
+                }
+                match cmd {
+                    FIOCLEX => {
+                        if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
+                            entry.fd_flags |= FD_CLOEXEC;
+                        }
+                        Ok(0)
+                    }
+                    FIONCLEX => {
+                        if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
+                            entry.fd_flags &= !FD_CLOEXEC;
+                        }
+                        Ok(0)
+                    }
+                    FIONBIO => {
+                        if arg == 0 {
+                            return Err(Errno::EFAULT);
+                        }
+                        let on: i32 = uaccess::read_user_val(arg)?;
+                        if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
+                            if on != 0 {
+                                entry.status_flags |= O_NONBLOCK;
+                            } else {
+                                entry.status_flags &= !O_NONBLOCK;
+                            }
+                        }
+                        Ok(0)
+                    }
+                    FIONREAD => {
+                        if arg == 0 {
+                            return Err(Errno::EFAULT);
+                        }
+                        let avail = self.fd_bytes_available(fd).unwrap_or(0);
+                        uaccess::write_user_val(arg, avail as i32)?;
+                        Ok(0)
+                    }
+                    _ => {
+                        let vfs = self.vfs.as_ref().ok_or(Errno::ENOTTY)?;
+                        vfs.ioctl(&path, cmd, arg)
+                            .map(|v| v as usize)
+                            .map_err(vfs_to_errno)
+                    }
+                }
             }
-            _ => Err(Errno::ENOTTY),
+            FdKind::Stdin | FdKind::Stdout | FdKind::Stderr => self.tty_ioctl(fd, cmd, arg),
+            _ => match cmd {
+                FIOCLEX => {
+                    if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
+                        entry.fd_flags |= FD_CLOEXEC;
+                    }
+                    Ok(0)
+                }
+                FIONCLEX => {
+                    if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
+                        entry.fd_flags &= !FD_CLOEXEC;
+                    }
+                    Ok(0)
+                }
+                FIONBIO => {
+                    if arg == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    let on: i32 = uaccess::read_user_val(arg)?;
+                    let nb = on != 0;
+                    let kind_copy = if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
+                        if nb {
+                            entry.status_flags |= O_NONBLOCK;
+                        } else {
+                            entry.status_flags &= !O_NONBLOCK;
+                        }
+                        Some(entry.kind.clone())
+                    } else {
+                        None
+                    };
+                    match kind_copy {
+                        Some(FdKind::UnixSock { id }) => {
+                            let _ = self.unix_socks.set_nonblock(id, nb);
+                        }
+                        Some(FdKind::NetlinkSock { id }) => {
+                            let _ = self.netlink_socks.set_nonblock(id, nb);
+                        }
+                        Some(FdKind::InetSock { id }) => {
+                            let _ = self.inet_socks.set_nonblock(id, nb);
+                        }
+                        _ => {}
+                    }
+                    Ok(0)
+                }
+                FIONREAD => {
+                    if arg == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    let avail = self.fd_bytes_available(fd).unwrap_or(0);
+                    uaccess::write_user_val(arg, avail as i32)?;
+                    Ok(0)
+                }
+                c if matches!(kind, FdKind::UnixSock { .. } | FdKind::NetlinkSock { .. } | FdKind::InetSock { .. }) => {
+                    self.socket_ioctl(c, arg)
+                }
+                _ => Err(Errno::ENOTTY),
+            },
         }
+    }
+
+    fn sys_eventfd2(&mut self, initval: u32, flags: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if (flags & !(EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE)) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let fd_flags = if (flags & EFD_CLOEXEC) != 0 { FD_CLOEXEC } else { 0 };
+        let status_flags = flags & EFD_NONBLOCK;
+        let semaphore = (flags & EFD_SEMAPHORE) != 0;
+        let id = self.posix.create_eventfd(initval, semaphore)?;
+        match self.alloc_fd_from(0, FdKind::EventFd { id }, fd_flags, status_flags) {
+            Ok(fd) => Ok(fd as usize),
+            Err(e) => {
+                self.posix.close_eventfd(id);
+                Err(e)
+            }
+        }
+    }
+
+    fn sys_flock(&mut self, fd: i32, operation: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if fd < 0 || self.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+            return Err(Errno::EBADF);
+        }
+        let op = operation & !LOCK_NB;
+        if !matches!(op, LOCK_SH | LOCK_EX | LOCK_UN) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(0)
+    }
+
+    fn sys_ftruncate(&mut self, fd: i32, length: isize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if length < 0 {
+            return Err(Errno::EINVAL);
+        }
+        if fd < 0 {
+            return Err(Errno::EBADF);
+        }
+        self.ftruncate_fd(fd, length as usize)
+    }
+
+    fn sys_fallocate(&mut self, fd: i32, mode: i32, offset: isize, len: isize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if offset < 0 || len <= 0 {
+            return Err(Errno::EINVAL);
+        }
+        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        match kind {
+            FdKind::Memfd { id, .. } => {
+                let end = (offset as usize)
+                    .checked_add(len as usize)
+                    .ok_or(Errno::EFBIG)?;
+                let cur = self.memfds.size(id)?;
+                if end > cur {
+                    self.memfds.truncate(id, end)?;
+                }
+                Ok(0)
+            }
+            FdKind::VfsFile { path, .. } => {
+                if mode != 0 && mode != 1 {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                let end = (offset as u64)
+                    .checked_add(len as u64)
+                    .ok_or(Errno::EFBIG)?;
+                let vfs = self.vfs.as_ref().ok_or(Errno::EROFS)?;
+                let cur = vfs.stat(&path).map_err(vfs_to_errno)?.size;
+                // mode == 0 grows the file; mode == 1 (FALLOC_FL_KEEP_SIZE) keeps logical size.
+                if mode == 0 && end > cur {
+                    vfs.truncate(&path, end).map_err(vfs_to_errno)?;
+                }
+                Ok(0)
+            }
+            FdKind::Ext4File { .. } => Err(Errno::EROFS),
+            _ => Err(Errno::EOPNOTSUPP),
+        }
+    }
+
+    fn sys_fchdir(&mut self, fd: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if fd < 0 {
+            return Err(Errno::EBADF);
+        }
+        let path = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+            Some(FdEntry {
+                kind: FdKind::VfsFile { path, .. },
+                ..
+            }) => path.clone(),
+            Some(_) => return Err(Errno::ENOTDIR),
+            None => return Err(Errno::EBADF),
+        };
+        let st = self
+            .vfs
+            .as_ref()
+            .ok_or(Errno::ENOENT)?
+            .stat(&path)
+            .map_err(vfs_to_errno)?;
+        if st.kind != NodeKind::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        self.cwd = path;
+        Ok(0)
+    }
+
+    fn sys_chroot(&mut self, ptr: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if self.euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        let path = self.absolute(&self.read_cstr(ptr, 256)?);
+        let st = self
+            .vfs
+            .as_ref()
+            .ok_or(Errno::ENOENT)?
+            .stat(&path)
+            .map_err(vfs_to_errno)?;
+        if st.kind != NodeKind::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        self.posix.root_dir = path;
+        Ok(0)
+    }
+
+    fn sys_readv(&mut self, fd: i32, iov: usize, iovcnt: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if !(0..=1024).contains(&iovcnt) {
+            return Err(Errno::EINVAL);
+        }
+        if iovcnt == 0 {
+            return Ok(0);
+        }
+        if iov == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let mut total = 0usize;
+        for i in 0..(iovcnt as usize) {
+            let entry_addr = iov
+                .checked_add(i.checked_mul(size_of::<IoVec>()).ok_or(Errno::EFAULT)?)
+                .ok_or(Errno::EFAULT)?;
+            let vec: IoVec = uaccess::read_user_val(entry_addr)?;
+            if vec.iov_len == 0 {
+                continue;
+            }
+            let n = self.sys_read(fd, vec.iov_base, vec.iov_len)?;
+            total = total.saturating_add(n);
+            if n < vec.iov_len {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    fn sys_pwrite64(
+        &mut self,
+        fd: i32,
+        buf: usize,
+        count: usize,
+        offset: isize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if offset < 0 {
+            return Err(Errno::EINVAL);
+        }
+        if buf == 0 && count > 0 {
+            return Err(Errno::EFAULT);
+        }
+        if fd < 0 {
+            return Err(Errno::EBADF);
+        }
+        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        if count == 0 {
+            return Ok(0);
+        }
+        uaccess::validate_user_range(buf, count, false)?;
+        let off_u64 = offset as u64;
+        let mut stack_buf = [0u8; 256];
+        let mut total = 0usize;
+        while total < count {
+            let take = (count - total).min(stack_buf.len());
+            let chunk = &mut stack_buf[..take];
+            uaccess::copy_from_user(buf + total, chunk)?;
+            let cur_off = off_u64.checked_add(total as u64).ok_or(Errno::EINVAL)?;
+            let n = match &kind {
+                FdKind::Ext4File { .. } => return Err(Errno::EROFS),
+                FdKind::Memfd { id, .. } => self.memfds.write(*id, cur_off as usize, chunk)?,
+                FdKind::VfsFile { path, .. } => {
+                    let vfs = self.vfs.as_ref().ok_or(Errno::ENOSYS)?;
+                    vfs.write(path, cur_off, chunk).map_err(vfs_to_errno)?
+                }
+                FdKind::PipeRead { .. } | FdKind::PipeWrite { .. } | FdKind::UnixSock { .. } => {
+                    return Err(Errno::ESPIPE);
+                }
+                _ => return Err(Errno::EINVAL),
+            };
+            total += n;
+            if n < take {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    fn sys_preadv(
+        &mut self,
+        fd: i32,
+        iov: usize,
+        iovcnt: i32,
+        offset: isize,
+        _flags: i32,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if offset < -1 || !(0..=1024).contains(&iovcnt) {
+            return Err(Errno::EINVAL);
+        }
+        if offset == -1 {
+            return self.sys_readv(fd, iov, iovcnt);
+        }
+        if iovcnt == 0 {
+            return Ok(0);
+        }
+        if iov == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let mut cur = offset;
+        let mut total = 0usize;
+        for i in 0..(iovcnt as usize) {
+            let entry_addr = iov
+                .checked_add(i.checked_mul(size_of::<IoVec>()).ok_or(Errno::EFAULT)?)
+                .ok_or(Errno::EFAULT)?;
+            let vec: IoVec = uaccess::read_user_val(entry_addr)?;
+            if vec.iov_len == 0 {
+                continue;
+            }
+            let n = self.sys_pread64(fd, vec.iov_base, vec.iov_len, cur)?;
+            total = total.saturating_add(n);
+            cur = cur.saturating_add(n as isize);
+            if n < vec.iov_len {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    fn sys_pwritev(
+        &mut self,
+        fd: i32,
+        iov: usize,
+        iovcnt: i32,
+        offset: isize,
+        _flags: i32,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if offset < -1 || !(0..=1024).contains(&iovcnt) {
+            return Err(Errno::EINVAL);
+        }
+        if offset == -1 {
+            return self.sys_writev(fd, iov, iovcnt);
+        }
+        if iovcnt == 0 {
+            return Ok(0);
+        }
+        if iov == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let mut cur = offset;
+        let mut total = 0usize;
+        for i in 0..(iovcnt as usize) {
+            let entry_addr = iov
+                .checked_add(i.checked_mul(size_of::<IoVec>()).ok_or(Errno::EFAULT)?)
+                .ok_or(Errno::EFAULT)?;
+            let vec: IoVec = uaccess::read_user_val(entry_addr)?;
+            if vec.iov_len == 0 {
+                continue;
+            }
+            let n = self.sys_pwrite64(fd, vec.iov_base, vec.iov_len, cur)?;
+            total = total.saturating_add(n);
+            cur = cur.saturating_add(n as isize);
+            if n < vec.iov_len {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    fn sys_sendfile(
+        &mut self,
+        out_fd: i32,
+        in_fd: i32,
+        offset: usize,
+        count: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        self.copy_between_fds(in_fd, offset, out_fd, 0, count)
+    }
+
+    fn sys_copy_file_range(
+        &mut self,
+        fd_in: i32,
+        off_in: usize,
+        fd_out: i32,
+        off_out: usize,
+        len: usize,
+        flags: u32,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if flags != 0 {
+            return Err(Errno::EINVAL);
+        }
+        self.copy_between_fds(fd_in, off_in, fd_out, off_out, len)
+    }
+
+    fn sys_ppoll(
+        &mut self,
+        fds: usize,
+        nfds: usize,
+        tmo_p: usize,
+        sigmask: usize,
+        sigsetsize: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if nfds > 1024 {
+            return Err(Errno::EINVAL);
+        }
+        if fds == 0 && nfds > 0 {
+            return Err(Errno::EFAULT);
+        }
+        let saved_mask = if sigmask != 0 && sigsetsize == 8 {
+            let prev = self.posix.sig_mask;
+            let next: u64 = uaccess::read_user_val(sigmask)?;
+            self.posix.sig_mask = next;
+            Some(prev)
+        } else {
+            None
+        };
+        let deadline_ns: Option<u64> = if tmo_p != 0 {
+            let ts: Timespec = uaccess::read_user_val(tmo_p)?;
+            if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+                if let Some(prev) = saved_mask {
+                    self.posix.sig_mask = prev;
+                }
+                return Err(Errno::EINVAL);
+            }
+            let dur_ns = (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64);
+            Some(timer::uptime_ns().saturating_add(dur_ns))
+        } else {
+            None
+        };
+        let wait_enabled = self.serial_shell && usermode::is_user_mode_active();
+        let ready = loop {
+            let mut ready = 0usize;
+            let mut watches_stdin = false;
+            for i in 0..nfds {
+                let addr = fds
+                    .checked_add(i.checked_mul(size_of::<PollFd>()).ok_or(Errno::EFAULT)?)
+                    .ok_or(Errno::EFAULT)?;
+                let mut pfd: PollFd = uaccess::read_user_val(addr)?;
+                if pfd.fd >= 0 && self.fd_is_tty_in(pfd.fd) && (pfd.events & POLLIN) != 0 {
+                    watches_stdin = true;
+                }
+                pfd.revents = if pfd.fd < 0 {
+                    0
+                } else {
+                    self.fd_poll_events(pfd.fd, pfd.events)
+                };
+                if pfd.revents != 0 {
+                    ready += 1;
+                }
+                uaccess::write_user_val(addr, pfd)?;
+            }
+            if ready > 0 || !wait_enabled {
+                break ready;
+            }
+            if let Some(deadline) = deadline_ns {
+                if timer::uptime_ns() >= deadline {
+                    break ready;
+                }
+            } else if !watches_stdin {
+                // Avoid single-core infinite spin when no console input fd is being polled.
+                break ready;
+            }
+            if watches_stdin {
+                let _ = self.stdin_has_byte();
+            }
+            core::hint::spin_loop();
+        };
+        if let Some(prev) = saved_mask {
+            self.posix.sig_mask = prev;
+        }
+        Ok(ready)
+    }
+
+    fn sys_pselect6(
+        &mut self,
+        nfds: i32,
+        readfds: usize,
+        writefds: usize,
+        exceptfds: usize,
+        timeout: usize,
+        _sigmask: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if !(0..=1024).contains(&nfds) {
+            return Err(Errno::EINVAL);
+        }
+        let nbytes = (nfds as usize).div_ceil(8).clamp(8, 128);
+        let mut rbits = [0u8; 128];
+        let mut wbits = [0u8; 128];
+        if readfds != 0 {
+            uaccess::copy_from_user(readfds, &mut rbits[..nbytes])?;
+        }
+        if writefds != 0 {
+            uaccess::copy_from_user(writefds, &mut wbits[..nbytes])?;
+        }
+        let mut rout = [0u8; 128];
+        let mut wout = [0u8; 128];
+        let mut ready = 0usize;
+        for fd in 0..(nfds as usize) {
+            let byte = fd / 8;
+            let bit = 1u8 << (fd % 8);
+            let want_r = readfds != 0 && (rbits[byte] & bit) != 0;
+            let want_w = writefds != 0 && (wbits[byte] & bit) != 0;
+            if !want_r && !want_w {
+                continue;
+            }
+            let req = (if want_r { POLLIN } else { 0 }) | (if want_w { POLLOUT } else { 0 });
+            let rev = self.fd_poll_events(fd as i32, req);
+            if (rev & POLLNVAL) != 0 {
+                return Err(Errno::EBADF);
+            }
+            if want_r && (rev & (POLLIN | POLLHUP)) != 0 {
+                rout[byte] |= bit;
+                ready += 1;
+            }
+            if want_w && (rev & POLLOUT) != 0 {
+                wout[byte] |= bit;
+                ready += 1;
+            }
+        }
+        if readfds != 0 {
+            uaccess::copy_to_user(readfds, &rout[..nbytes])?;
+        }
+        if writefds != 0 {
+            uaccess::copy_to_user(writefds, &wout[..nbytes])?;
+        }
+        if exceptfds != 0 {
+            let zeros = [0u8; 128];
+            uaccess::copy_to_user(exceptfds, &zeros[..nbytes])?;
+        }
+        if ready == 0 && timeout != 0 {
+            let ts: Timespec = uaccess::read_user_val(timeout)?;
+            if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+                return Err(Errno::EINVAL);
+            }
+            let us = (ts.tv_sec as u64)
+                .saturating_mul(1_000_000)
+                .saturating_add((ts.tv_nsec as u64) / 1_000)
+                .min(50_000);
+            if us > 0 {
+                timer::delay_us(us);
+            }
+        }
+        Ok(ready)
+    }
+
+    fn sys_statx(
+        &mut self,
+        dirfd: i32,
+        pathname: usize,
+        flags: i32,
+        _mask: u32,
+        statxbuf: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if statxbuf == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let st = if (flags & AT_EMPTY_PATH) != 0 && pathname != 0 {
+            let p = self.read_cstr(pathname, 256)?;
+            if p.is_empty() {
+                self.stat_fd_kernel(dirfd)?
+            } else {
+                self.stat_path_kernel(dirfd, pathname, flags)?
+            }
+        } else {
+            self.stat_path_kernel(dirfd, pathname, flags)?
+        };
+        let stx = Statx {
+            stx_mask: STATX_BASIC_STATS,
+            stx_blksize: st.st_blksize.max(0) as u32,
+            stx_nlink: st.st_nlink,
+            stx_uid: st.st_uid,
+            stx_gid: st.st_gid,
+            stx_mode: st.st_mode as u16,
+            stx_ino: st.st_ino,
+            stx_size: st.st_size.max(0) as u64,
+            stx_blocks: st.st_blocks.max(0) as u64,
+            stx_atime: StatxTimestamp {
+                tv_sec: st.st_atime,
+                tv_nsec: st.st_atime_nsec.max(0) as u32,
+                _reserved: 0,
+            },
+            stx_ctime: StatxTimestamp {
+                tv_sec: st.st_ctime,
+                tv_nsec: st.st_ctime_nsec.max(0) as u32,
+                _reserved: 0,
+            },
+            stx_mtime: StatxTimestamp {
+                tv_sec: st.st_mtime,
+                tv_nsec: st.st_mtime_nsec.max(0) as u32,
+                _reserved: 0,
+            },
+            stx_rdev_major: ((st.st_rdev >> 8) & 0xff) as u32,
+            stx_rdev_minor: (st.st_rdev & 0xff) as u32,
+            stx_dev_major: ((st.st_dev >> 8) & 0xff) as u32,
+            stx_dev_minor: (st.st_dev & 0xff) as u32,
+            ..Statx::default()
+        };
+        uaccess::write_user_val(statxbuf, stx)?;
+        Ok(0)
+    }
+
+    fn sys_mkdirat(&mut self, dirfd: i32, pathname: usize, mode: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let path = self.resolve_at(dirfd, pathname)?;
+        let vfs = self.vfs.as_ref().ok_or(Errno::EROFS)?;
+        if vfs.lstat(&path).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        vfs.mkdir(&path, (mode & 0o7777) & !self.umask)
+            .map_err(vfs_to_errno)?;
+        Ok(0)
+    }
+
+    fn sys_unlinkat(&mut self, dirfd: i32, pathname: usize, flags: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if (flags & !AT_REMOVEDIR) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let path = self.resolve_at(dirfd, pathname)?;
+        let vfs = self.vfs.as_ref().ok_or(Errno::EROFS)?;
+        if (flags & AT_REMOVEDIR) != 0 {
+            vfs.rmdir(&path).map_err(vfs_to_errno)?;
+        } else {
+            vfs.unlink(&path).map_err(vfs_to_errno)?;
+        }
+        Ok(0)
+    }
+
+    fn sys_renameat2(
+        &mut self,
+        olddirfd: i32,
+        oldpath: usize,
+        newdirfd: i32,
+        newpath: usize,
+        flags: u32,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if (flags & !RENAME_NOREPLACE) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let old = self.resolve_at(olddirfd, oldpath)?;
+        let new = self.resolve_at(newdirfd, newpath)?;
+        let vfs = self.vfs.as_ref().ok_or(Errno::EROFS)?;
+        if (flags & RENAME_NOREPLACE) != 0 && vfs.lstat(&new).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        vfs.rename(&old, &new).map_err(vfs_to_errno)?;
+        Ok(0)
+    }
+
+    fn sys_symlinkat(
+        &mut self,
+        target: usize,
+        newdirfd: i32,
+        linkpath: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let tgt = self.read_cstr(target, 256)?;
+        if tgt.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        let link = self.resolve_at(newdirfd, linkpath)?;
+        let vfs = self.vfs.as_ref().ok_or(Errno::EROFS)?;
+        vfs.symlink(&tgt, &link).map_err(vfs_to_errno)?;
+        Ok(0)
+    }
+
+    fn sys_linkat(
+        &mut self,
+        olddirfd: i32,
+        oldpath: usize,
+        newdirfd: i32,
+        newpath: usize,
+        _flags: i32,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let old = self.resolve_at(olddirfd, oldpath)?;
+        let new = self.resolve_at(newdirfd, newpath)?;
+        let vfs = self.vfs.as_ref().ok_or(Errno::EROFS)?;
+        vfs.link(&old, &new).map_err(vfs_to_errno)?;
+        Ok(0)
+    }
+
+    fn sys_mknodat(
+        &mut self,
+        dirfd: i32,
+        pathname: usize,
+        mode: u32,
+        dev: u64,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let path = self.resolve_at(dirfd, pathname)?;
+        let kind = match mode & S_IFMT {
+            0 | S_IFREG => NodeKind::Regular,
+            S_IFIFO => NodeKind::Fifo,
+            S_IFCHR => NodeKind::CharDevice,
+            S_IFBLK => NodeKind::BlockDevice,
+            S_IFSOCK => NodeKind::Socket,
+            S_IFDIR => NodeKind::Directory,
+            _ => return Err(Errno::EINVAL),
+        };
+        let vfs = self.vfs.as_ref().ok_or(Errno::EROFS)?;
+        vfs.mknod(&path, kind, (mode & 0o7777) & !self.umask, dev)
+            .map_err(vfs_to_errno)?;
+        Ok(0)
+    }
+
+    fn sys_truncate(&mut self, path: usize, length: isize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if length < 0 {
+            return Err(Errno::EINVAL);
+        }
+        let p = self.resolve_at(AT_FDCWD, path)?;
+        let vfs = self.vfs.as_ref().ok_or(Errno::EROFS)?;
+        vfs.truncate(&p, length as u64).map_err(vfs_to_errno)?;
+        Ok(0)
+    }
+
+    fn sys_fchmod(&mut self, fd: i32, mode: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let path = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+            Some(FdEntry { kind: FdKind::VfsFile { path, .. }, .. }) => path.clone(),
+            Some(FdEntry { kind: FdKind::Ext4File { .. }, .. }) => return Err(Errno::EROFS),
+            Some(_) => return Ok(0),
+            None => return Err(Errno::EBADF),
+        };
+        let vfs = self.vfs.as_ref().ok_or(Errno::EROFS)?;
+        vfs.chmod(&path, mode & 0o7777).map_err(vfs_to_errno)?;
+        Ok(0)
+    }
+
+    fn sys_fchmodat(
+        &mut self,
+        dirfd: i32,
+        pathname: usize,
+        mode: u32,
+        _flags: i32,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let path = self.resolve_at(dirfd, pathname)?;
+        let vfs = self.vfs.as_ref().ok_or(Errno::EROFS)?;
+        vfs.chmod(&path, mode & 0o7777).map_err(vfs_to_errno)?;
+        Ok(0)
+    }
+
+    fn sys_fchown(&mut self, fd: i32, owner: u32, group: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let path = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+            Some(FdEntry { kind: FdKind::VfsFile { path, .. }, .. }) => path.clone(),
+            Some(FdEntry { kind: FdKind::Ext4File { .. }, .. }) => return Err(Errno::EROFS),
+            Some(_) => return Ok(0),
+            None => return Err(Errno::EBADF),
+        };
+        let uid = (owner != u32::MAX).then_some(owner);
+        let gid = (group != u32::MAX).then_some(group);
+        let vfs = self.vfs.as_ref().ok_or(Errno::EROFS)?;
+        vfs.chown(&path, uid, gid).map_err(vfs_to_errno)?;
+        Ok(0)
+    }
+
+    fn sys_fchownat(
+        &mut self,
+        dirfd: i32,
+        pathname: usize,
+        owner: u32,
+        group: u32,
+        flags: i32,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if (flags & AT_EMPTY_PATH) != 0 && pathname != 0 {
+            let p = self.read_cstr(pathname, 256)?;
+            if p.is_empty() {
+                return self.sys_fchown(dirfd, owner, group);
+            }
+        }
+        let path = self.resolve_at(dirfd, pathname)?;
+        let uid = (owner != u32::MAX).then_some(owner);
+        let gid = (group != u32::MAX).then_some(group);
+        let vfs = self.vfs.as_ref().ok_or(Errno::EROFS)?;
+        if (flags & AT_SYMLINK_NOFOLLOW) != 0 {
+            vfs.lchown(&path, uid, gid).map_err(vfs_to_errno)?;
+        } else {
+            vfs.chown(&path, uid, gid).map_err(vfs_to_errno)?;
+        }
+        Ok(0)
+    }
+
+    fn sys_utimensat(
+        &mut self,
+        dirfd: i32,
+        pathname: usize,
+        times: usize,
+        flags: i32,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let path = if pathname == 0 {
+            match self.fds.get(dirfd as usize).and_then(Option::as_ref) {
+                Some(FdEntry { kind: FdKind::VfsFile { path, .. }, .. }) => path.clone(),
+                Some(_) => return Ok(0),
+                None => return Err(Errno::EBADF),
+            }
+        } else {
+            let _ = flags;
+            self.resolve_at(dirfd, pathname)?
+        };
+        let now_ns = timer::uptime_ns();
+        let now = (now_ns / 1_000_000_000, now_ns % 1_000_000_000);
+        let (atime, mtime) = if times == 0 {
+            (Some(now), Some(now))
+        } else {
+            let ts: [Timespec; 2] = uaccess::read_user_val(times)?;
+            let parse_one = |t: Timespec| -> Result<Option<(u64, u64)>, Errno> {
+                if t.tv_nsec == UTIME_OMIT {
+                    Ok(None)
+                } else if t.tv_nsec == UTIME_NOW {
+                    Ok(Some(now))
+                } else if t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1_000_000_000 {
+                    Err(Errno::EINVAL)
+                } else {
+                    Ok(Some((t.tv_sec as u64, t.tv_nsec as u64)))
+                }
+            };
+            (parse_one(ts[0])?, parse_one(ts[1])?)
+        };
+        let vfs = self.vfs.as_ref().ok_or(Errno::EROFS)?;
+        vfs.utimes(&path, atime, mtime).map_err(vfs_to_errno)?;
+        Ok(0)
+    }
+
+    fn sys_statfs(&mut self, path: usize, buf: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if buf == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let p = self.resolve_at(AT_FDCWD, path)?;
+        let vfs = self.vfs.as_ref().ok_or(Errno::ENOENT)?;
+        let sf = vfs.statfs(&p).map_err(vfs_to_errno)?;
+        let out = StatFs {
+            f_type: sf.fs_type,
+            f_bsize: sf.block_size,
+            f_blocks: sf.blocks,
+            f_bfree: sf.bfree,
+            f_bavail: sf.bavail,
+            f_files: sf.files,
+            f_ffree: sf.ffree,
+            f_fsid: [0, 0],
+            f_namelen: sf.namelen,
+            f_frsize: sf.block_size,
+            f_flags: sf.flags,
+            f_spare: [0; 4],
+        };
+        uaccess::write_user_val(buf, out)?;
+        Ok(0)
+    }
+
+    fn sys_fstatfs(&mut self, fd: i32, buf: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if buf == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let path = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+            Some(FdEntry { kind: FdKind::VfsFile { path, .. }, .. }) => path.clone(),
+            Some(_) => String::from("/"),
+            None => return Err(Errno::EBADF),
+        };
+        let vfs = self.vfs.as_ref().ok_or(Errno::ENOENT)?;
+        let sf = vfs.statfs(&path).map_err(vfs_to_errno)?;
+        let out = StatFs {
+            f_type: sf.fs_type,
+            f_bsize: sf.block_size,
+            f_blocks: sf.blocks,
+            f_bfree: sf.bfree,
+            f_bavail: sf.bavail,
+            f_files: sf.files,
+            f_ffree: sf.ffree,
+            f_fsid: [0, 0],
+            f_namelen: sf.namelen,
+            f_frsize: sf.block_size,
+            f_flags: sf.flags,
+            f_spare: [0; 4],
+        };
+        uaccess::write_user_val(buf, out)?;
+        Ok(0)
+    }
+
+    fn sys_syslog(&mut self, ty: i32, _bufp: usize, _len: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if ty == 10 {
+            return Ok(16 * 1024);
+        }
+        Ok(0)
+    }
+
+    fn sys_adjtimex(&mut self, buf: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if buf == 0 {
+            return Err(Errno::EFAULT);
+        }
+        uaccess::validate_user_range(buf, 208, true)?;
+        Ok(0)
+    }
+
+    fn sys_ioprio_set(&mut self, _which: i32, _who: i32, _ioprio: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        Ok(0)
+    }
+
+    fn sys_ioprio_get(&mut self, _which: i32, _who: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        Ok(0)
+    }
+
+    fn sys_sync(&mut self) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        Ok(0)
+    }
+
+    fn sys_fsync(&mut self, fd: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if fd < 0 || self.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+            return Err(Errno::EBADF);
+        }
+        Ok(0)
+    }
+
+    fn sys_fdatasync(&mut self, fd: i32) -> Result<usize, Errno> {
+        self.sys_fsync(fd)
+    }
+
+    fn sys_syncfs(&mut self, fd: i32) -> Result<usize, Errno> {
+        self.sys_fsync(fd)
+    }
+
+    fn sys_close_range(&mut self, first: u32, last: u32, flags: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if first > last {
+            return Err(Errno::EINVAL);
+        }
+        let cloexec_only = (flags & 4) != 0; // CLOSE_RANGE_CLOEXEC
+        let start = first as usize;
+        let end = (last as usize).min(self.fds.len().saturating_sub(1));
+        if start <= end {
+            for fd in start..=end {
+                if cloexec_only {
+                    if let Some(Some(entry)) = self.fds.get_mut(fd) {
+                        entry.fd_flags |= FD_CLOEXEC;
+                    }
+                } else if let Some(entry) = self.fds.get_mut(fd).and_then(Option::take) {
+                    self.drop_fd_kind(entry.kind);
+                }
+            }
+        }
+        Ok(0)
+    }
+
+    fn sys_fadvise64(&mut self, fd: i32, _offset: isize, _len: isize, _advice: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if fd < 0 || self.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+            return Err(Errno::EBADF);
+        }
+        Ok(0)
+    }
+
+    fn sys_readahead(&mut self, fd: i32, _offset: isize, _count: usize) -> Result<usize, Errno> {
+        self.sys_fadvise64(fd, 0, 0, 0)
+    }
+
+    fn sys_setxattr(&mut self, path: usize, name: usize, _value: usize, _size: usize, _flags: i32, _follow: bool) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let _ = self.resolve_at(AT_FDCWD, path)?;
+        let _ = self.read_cstr(name, 255)?;
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    fn sys_fsetxattr(&mut self, fd: i32, name: usize, _value: usize, _size: usize, _flags: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if fd < 0 || self.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+            return Err(Errno::EBADF);
+        }
+        let _ = self.read_cstr(name, 255)?;
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    fn sys_getxattr(&mut self, path: usize, name: usize, _value: usize, _size: usize, _follow: bool) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let p = self.resolve_at(AT_FDCWD, path)?;
+        let _ = self.read_cstr(name, 255)?;
+        self.ensure_path_exists(&p)?;
+        Err(Errno::ENODATA)
+    }
+
+    fn sys_fgetxattr(&mut self, fd: i32, name: usize, _value: usize, _size: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if fd < 0 || self.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+            return Err(Errno::EBADF);
+        }
+        let _ = self.read_cstr(name, 255)?;
+        Err(Errno::ENODATA)
+    }
+
+    fn sys_listxattr(&mut self, path: usize, _list: usize, _size: usize, _follow: bool) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let p = self.resolve_at(AT_FDCWD, path)?;
+        self.ensure_path_exists(&p)?;
+        Ok(0)
+    }
+
+    fn sys_flistxattr(&mut self, fd: i32, _list: usize, _size: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if fd < 0 || self.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+            return Err(Errno::EBADF);
+        }
+        Ok(0)
+    }
+
+    fn sys_removexattr(&mut self, path: usize, name: usize, _follow: bool) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let p = self.resolve_at(AT_FDCWD, path)?;
+        let _ = self.read_cstr(name, 255)?;
+        self.ensure_path_exists(&p)?;
+        Err(Errno::ENODATA)
+    }
+
+    fn sys_fremovexattr(&mut self, fd: i32, name: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if fd < 0 || self.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+            return Err(Errno::EBADF);
+        }
+        let _ = self.read_cstr(name, 255)?;
+        Err(Errno::ENODATA)
+    }
+
+    fn sys_capset(&mut self, hdrp: usize, datap: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if hdrp == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let hdr: CapUserHeader = uaccess::read_user_val(hdrp)?;
+        if hdr.version != LINUX_CAPABILITY_VERSION_3 {
+            return Err(Errno::EINVAL);
+        }
+        if datap == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let _data: [CapUserData; 2] = uaccess::read_user_val(datap)?;
+        Ok(0)
+    }
+
+    fn sys_umask(&mut self, mask: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let prev = self.umask;
+        self.umask = mask & 0o777;
+        Ok(prev as usize)
+    }
+
+    fn sys_personality(&mut self, persona: u64) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let prev = self.personality;
+        if persona != u64::from(u32::MAX) && persona != u64::MAX {
+            self.personality = persona as u32;
+        }
+        Ok(prev as usize)
+    }
+
+    fn sys_clock_settime(&mut self, clockid: i32, tp: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if self.euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        if clockid != CLOCK_REALTIME {
+            return Err(Errno::EINVAL);
+        }
+        let ts: Timespec = uaccess::read_user_val(tp)?;
+        if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+            return Err(Errno::EINVAL);
+        }
+        Ok(0)
+    }
+
+    fn sys_clock_nanosleep(
+        &mut self,
+        clockid: i32,
+        flags: i32,
+        req: usize,
+        rem: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if !matches!(
+            clockid,
+            CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME
+        ) {
+            return Err(Errno::EINVAL);
+        }
+        let ts: Timespec = uaccess::read_user_val(req)?;
+        if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+            return Err(Errno::EINVAL);
+        }
+        let req_ns = (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64);
+        let delay_ns = if (flags & TIMER_ABSTIME) != 0 {
+            req_ns.saturating_sub(timer::uptime_ns())
+        } else {
+            req_ns
+        };
+        if delay_ns > 0 {
+            timer::delay_us(delay_ns / 1_000);
+        }
+        if rem != 0 && (flags & TIMER_ABSTIME) == 0 {
+            uaccess::write_user_val(rem, Timespec { tv_sec: 0, tv_nsec: 0 })?;
+        }
+        Ok(0)
+    }
+
+    fn sys_gettimeofday(&mut self, tv: usize, tz: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if tv != 0 {
+            let ns = timer::uptime_ns();
+            uaccess::write_user_val(
+                tv,
+                Timeval {
+                    tv_sec: (ns / 1_000_000_000) as i64,
+                    tv_usec: ((ns % 1_000_000_000) / 1_000) as i64,
+                },
+            )?;
+        }
+        if tz != 0 {
+            uaccess::write_user_val(tz, [0i32; 2])?;
+        }
+        Ok(0)
+    }
+
+    fn sys_getitimer(&mut self, which: i32, curr_value: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if !(0..3).contains(&which) {
+            return Err(Errno::EINVAL);
+        }
+        if curr_value == 0 {
+            return Err(Errno::EFAULT);
+        }
+        uaccess::write_user_val(curr_value, self.posix.itimers[which as usize])?;
+        Ok(0)
+    }
+
+    fn sys_setitimer(
+        &mut self,
+        which: i32,
+        new_value: usize,
+        old_value: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if !(0..3).contains(&which) {
+            return Err(Errno::EINVAL);
+        }
+        let idx = which as usize;
+        if old_value != 0 {
+            uaccess::write_user_val(old_value, self.posix.itimers[idx])?;
+        }
+        if new_value != 0 {
+            let v: ItimerVal = uaccess::read_user_val(new_value)?;
+            if v.it_value.tv_usec < 0
+                || v.it_value.tv_usec >= 1_000_000
+                || v.it_interval.tv_usec < 0
+                || v.it_interval.tv_usec >= 1_000_000
+            {
+                return Err(Errno::EINVAL);
+            }
+            self.posix.itimers[idx] = v;
+        }
+        Ok(0)
+    }
+
+    fn sys_times(&mut self, buf: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let ticks = (timer::uptime_ms() / 10) as i64;
+        if buf != 0 {
+            uaccess::write_user_val(
+                buf,
+                Tms {
+                    tms_utime: ticks,
+                    tms_stime: 0,
+                    tms_cutime: 0,
+                    tms_cstime: 0,
+                },
+            )?;
+        }
+        Ok(ticks as usize)
+    }
+
+    fn sys_getrusage(&mut self, who: i32, usage: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if !matches!(who, -1..=1) {
+            return Err(Errno::EINVAL);
+        }
+        if usage == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let ns = timer::uptime_ns();
+        let ru = Rusage {
+            ru_utime: Timeval {
+                tv_sec: (ns / 1_000_000_000) as i64,
+                tv_usec: ((ns % 1_000_000_000) / 1_000) as i64,
+            },
+            ..Rusage::default()
+        };
+        uaccess::write_user_val(usage, ru)?;
+        Ok(0)
+    }
+
+    fn sys_getpriority(&mut self, which: i32, _who: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if !matches!(which, PRIO_PROCESS | PRIO_PGRP | PRIO_USER) {
+            return Err(Errno::EINVAL);
+        }
+        // Linux syscall returns (20 - nice) in [1..=40].
+        Ok((20 - self.posix.nice).clamp(1, 40) as usize)
+    }
+
+    fn sys_setpriority(&mut self, which: i32, _who: i32, prio: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if !matches!(which, PRIO_PROCESS | PRIO_PGRP | PRIO_USER) {
+            return Err(Errno::EINVAL);
+        }
+        self.posix.nice = prio.clamp(-20, 19);
+        Ok(0)
+    }
+
+    fn sys_setpgid(&mut self, pid: i32, pgid: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if pid != 0 && pid as u64 != self.pid {
+            return Err(Errno::ESRCH);
+        }
+        if pgid < 0 {
+            return Err(Errno::EINVAL);
+        }
+        self.posix.pgid = if pgid == 0 { self.pid } else { pgid as u64 };
+        Ok(0)
+    }
+
+    fn sys_getpgid(&mut self, pid: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if pid != 0 && pid as u64 != self.pid {
+            return Err(Errno::ESRCH);
+        }
+        Ok(self.posix.pgid as usize)
+    }
+
+    fn sys_getsid(&mut self, pid: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if pid != 0 && pid as u64 != self.pid {
+            return Err(Errno::ESRCH);
+        }
+        Ok(self.posix.sid as usize)
+    }
+
+    fn sys_setsid(&mut self) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        self.posix.pgid = self.pid;
+        self.posix.sid = self.pid;
+        self.posix.tty_pgid = self.pid;
+        Ok(self.pid as usize)
+    }
+
+    fn sys_getgroups(&mut self, size: i32, list: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let n = self.posix.groups.len();
+        if size == 0 {
+            return Ok(n);
+        }
+        if size < 0 || (size as usize) < n {
+            return Err(Errno::EINVAL);
+        }
+        if n > 0 {
+            if list == 0 {
+                return Err(Errno::EFAULT);
+            }
+            for (i, &gid) in self.posix.groups.iter().enumerate() {
+                let dst = list
+                    .checked_add(i.checked_mul(size_of::<u32>()).ok_or(Errno::EFAULT)?)
+                    .ok_or(Errno::EFAULT)?;
+                uaccess::write_user_val(dst, gid)?;
+            }
+        }
+        Ok(n)
+    }
+
+    fn sys_setgroups(&mut self, size: i32, list: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if self.euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        if !(0..=64).contains(&size) {
+            return Err(Errno::EINVAL);
+        }
+        let n = size as usize;
+        if n > 0 && list == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let mut next = Vec::with_capacity(n);
+        for i in 0..n {
+            let src = list
+                .checked_add(i.checked_mul(size_of::<u32>()).ok_or(Errno::EFAULT)?)
+                .ok_or(Errno::EFAULT)?;
+            next.push(uaccess::read_user_val::<u32>(src)?);
+        }
+        self.posix.groups = next;
+        Ok(0)
+    }
+
+    fn sys_setuid(&mut self, uid: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if self.euid == 0 {
+            self.uid = uid;
+            self.euid = uid;
+            self.posix.suid = uid;
+            self.posix.fsuid = uid;
+            Ok(0)
+        } else if uid == self.uid || uid == self.posix.suid {
+            self.euid = uid;
+            self.posix.fsuid = uid;
+            Ok(0)
+        } else {
+            Err(Errno::EPERM)
+        }
+    }
+
+    fn sys_setgid(&mut self, gid: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if self.euid == 0 {
+            self.gid = gid;
+            self.egid = gid;
+            self.posix.sgid = gid;
+            self.posix.fsgid = gid;
+            Ok(0)
+        } else if gid == self.gid || gid == self.posix.sgid {
+            self.egid = gid;
+            self.posix.fsgid = gid;
+            Ok(0)
+        } else {
+            Err(Errno::EPERM)
+        }
+    }
+
+    fn sys_setreuid(&mut self, ruid: u32, euid: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if ruid != u32::MAX {
+            self.uid = ruid;
+        }
+        if euid != u32::MAX {
+            self.euid = euid;
+            self.posix.fsuid = euid;
+        }
+        Ok(0)
+    }
+
+    fn sys_setregid(&mut self, rgid: u32, egid: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if rgid != u32::MAX {
+            self.gid = rgid;
+        }
+        if egid != u32::MAX {
+            self.egid = egid;
+            self.posix.fsgid = egid;
+        }
+        Ok(0)
+    }
+
+    fn sys_setresuid(&mut self, ruid: u32, euid: u32, suid: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if ruid != u32::MAX {
+            self.uid = ruid;
+        }
+        if euid != u32::MAX {
+            self.euid = euid;
+            self.posix.fsuid = euid;
+        }
+        if suid != u32::MAX {
+            self.posix.suid = suid;
+        }
+        Ok(0)
+    }
+
+    fn sys_getresuid(&mut self, ruid: usize, euid: usize, suid: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if ruid != 0 {
+            uaccess::write_user_val(ruid, self.uid)?;
+        }
+        if euid != 0 {
+            uaccess::write_user_val(euid, self.euid)?;
+        }
+        if suid != 0 {
+            uaccess::write_user_val(suid, self.posix.suid)?;
+        }
+        Ok(0)
+    }
+
+    fn sys_setresgid(&mut self, rgid: u32, egid: u32, sgid: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if rgid != u32::MAX {
+            self.gid = rgid;
+        }
+        if egid != u32::MAX {
+            self.egid = egid;
+            self.posix.fsgid = egid;
+        }
+        if sgid != u32::MAX {
+            self.posix.sgid = sgid;
+        }
+        Ok(0)
+    }
+
+    fn sys_getresgid(&mut self, rgid: usize, egid: usize, sgid: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if rgid != 0 {
+            uaccess::write_user_val(rgid, self.gid)?;
+        }
+        if egid != 0 {
+            uaccess::write_user_val(egid, self.egid)?;
+        }
+        if sgid != 0 {
+            uaccess::write_user_val(sgid, self.posix.sgid)?;
+        }
+        Ok(0)
+    }
+
+    fn sys_setfsuid(&mut self, fsuid: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let prev = self.posix.fsuid;
+        if self.euid == 0 || fsuid == self.uid || fsuid == self.euid || fsuid == self.posix.suid {
+            self.posix.fsuid = fsuid;
+        }
+        Ok(prev as usize)
+    }
+
+    fn sys_setfsgid(&mut self, fsgid: u32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let prev = self.posix.fsgid;
+        if self.euid == 0 || fsgid == self.gid || fsgid == self.egid || fsgid == self.posix.sgid {
+            self.posix.fsgid = fsgid;
+        }
+        Ok(prev as usize)
+    }
+
+    fn sys_sethostname(&mut self, name: usize, len: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if self.euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        if len > 64 {
+            return Err(Errno::EINVAL);
+        }
+        let mut buf = [0u8; 64];
+        uaccess::copy_from_user(name, &mut buf[..len])?;
+        let s = core::str::from_utf8(&buf[..len]).map_err(|_| Errno::EINVAL)?;
+        self.posix.hostname.clear();
+        self.posix.hostname.push_str(s);
+        Ok(0)
+    }
+
+    fn sys_setdomainname(&mut self, name: usize, len: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if self.euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        if len > 64 {
+            return Err(Errno::EINVAL);
+        }
+        let mut buf = [0u8; 64];
+        uaccess::copy_from_user(name, &mut buf[..len])?;
+        let s = core::str::from_utf8(&buf[..len]).map_err(|_| Errno::EINVAL)?;
+        self.posix.domainname.clear();
+        self.posix.domainname.push_str(s);
+        Ok(0)
+    }
+
+    fn sys_getcpu(&mut self, cpu: usize, node: usize, _tcache: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if cpu != 0 {
+            uaccess::write_user_val(cpu, 0u32)?;
+        }
+        if node != 0 {
+            uaccess::write_user_val(node, 0u32)?;
+        }
+        Ok(0)
+    }
+
+    fn sys_sysinfo(&mut self, info: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if info == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let ps = PMM.lock().stats();
+        let used = ps.reserved_bytes.saturating_add(ps.allocated_frames.saturating_mul(PAGE_SIZE as u64));
+        let freeram = ps.total_ram_bytes.saturating_sub(used);
+        let si = Sysinfo {
+            uptime: (timer::uptime_ns() / 1_000_000_000) as i64,
+            loads: [0; 3],
+            totalram: ps.total_ram_bytes,
+            freeram,
+            sharedram: 0,
+            bufferram: 0,
+            totalswap: 0,
+            freeswap: 0,
+            procs: 1,
+            pad: 0,
+            __pad2: 0,
+            totalhigh: 0,
+            freehigh: 0,
+            mem_unit: 1,
+            _f: [0; 4],
+        };
+        uaccess::write_user_val(info, si)?;
+        Ok(0)
+    }
+
+    fn sys_rt_sigpending(&mut self, set: usize, sigsetsize: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if sigsetsize != 8 {
+            return Err(Errno::EINVAL);
+        }
+        if set == 0 {
+            return Err(Errno::EFAULT);
+        }
+        uaccess::write_user_val(set, self.posix.sig_pending & self.posix.sig_mask)?;
+        Ok(0)
+    }
+
+    fn sys_rt_sigsuspend(&mut self, mask: usize, sigsetsize: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if sigsetsize != 8 {
+            return Err(Errno::EINVAL);
+        }
+        let _new_mask: u64 = uaccess::read_user_val(mask)?;
+        Err(Errno::EINTR)
+    }
+
+    fn sys_rt_sigtimedwait(
+        &mut self,
+        set: usize,
+        _info: usize,
+        _timeout: usize,
+        sigsetsize: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if sigsetsize != 8 {
+            return Err(Errno::EINVAL);
+        }
+        let _wait_set: u64 = uaccess::read_user_val(set)?;
+        Err(Errno::EAGAIN)
+    }
+
+    fn sys_tkill(&mut self, tid: i32, sig: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if !(0..=64).contains(&sig) {
+            return Err(Errno::EINVAL);
+        }
+        if tid != 0 && tid as u64 != self.tid {
+            return Err(Errno::ESRCH);
+        }
+        if sig > 0 {
+            self.posix.sig_pending |= 1u64 << ((sig - 1) as u32);
+        }
+        Ok(0)
+    }
+
+    fn sys_mremap(
+        &mut self,
+        old_addr: usize,
+        old_size: usize,
+        new_size: usize,
+        flags: u32,
+        _new_addr: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if (old_addr & (PAGE_SIZE - 1)) != 0 || new_size == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let old_aligned = align_up_u64(old_size as u64, PAGE_SIZE as u64);
+        let new_aligned = align_up_u64(new_size as u64, PAGE_SIZE as u64);
+        if new_aligned <= old_aligned {
+            return Ok(old_addr);
+        }
+        if (flags & MREMAP_MAYMOVE) == 0 {
+            return Err(Errno::ENOMEM);
+        }
+        let new_va = self.sys_mmap(
+            0,
+            new_size,
+            MmapProt::READ | MmapProt::WRITE,
+            MmapFlags::PRIVATE | MmapFlags::ANONYMOUS,
+            -1,
+            0,
+        )?;
+        let copy_len = old_size.min(new_size);
+        if copy_len > 0 {
+            let mut chunk = [0u8; 256];
+            let mut off = 0usize;
+            while off < copy_len {
+                let take = (copy_len - off).min(chunk.len());
+                uaccess::copy_from_user(old_addr + off, &mut chunk[..take])?;
+                uaccess::copy_to_user(new_va + off, &chunk[..take])?;
+                off += take;
+            }
+        }
+        let _ = self.sys_munmap(old_addr, old_size);
+        Ok(new_va)
+    }
+
+    fn sys_msync(&mut self, addr: usize, _length: usize, _flags: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if (addr & (PAGE_SIZE - 1)) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        Ok(0)
+    }
+
+    fn sys_mlock(&mut self, _addr: usize, _len: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        Ok(0)
+    }
+
+    fn sys_munlock(&mut self, _addr: usize, _len: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        Ok(0)
+    }
+
+    fn sys_mlockall(&mut self, _flags: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        Ok(0)
+    }
+
+    fn sys_munlockall(&mut self) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        Ok(0)
     }
 
     fn sys_exit(&mut self, status: i32) -> Result<usize, Errno> {
@@ -2487,5 +4863,727 @@ impl SyscallHandler for KernelSyscallRuntime {
             unsafe { usermode::exit_user_mode(status) };
         }
         Ok(0)
+    }
+}
+
+impl KernelSyscallRuntime {
+    fn write_sockaddr_un(&self, addr: usize, addrlen: usize, path: Option<&[u8]>) -> Result<(), Errno> {
+        let cur_len: u32 = uaccess::read_user_val(addrlen)?;
+        let mut raw = [0u8; 110];
+        raw[0..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
+        let total = if let Some(p) = path {
+            let n = p.len().min(MAX_UNIX_PATH);
+            raw[2..2 + n].copy_from_slice(&p[..n]);
+            if !p.is_empty() && p[0] != 0 && n < MAX_UNIX_PATH {
+                2 + n + 1
+            } else {
+                2 + n
+            }
+        } else {
+            2
+        };
+        let copy_n = (cur_len as usize).min(total);
+        uaccess::copy_to_user(addr, &raw[..copy_n])?;
+        uaccess::write_user_val(addrlen, total as u32)?;
+        Ok(())
+    }
+
+    fn write_sockaddr_inet(&self, addr: usize, addrlen: usize, ia: InetAddr) -> Result<(), Errno> {
+        let cur_len: u32 = uaccess::read_user_val(addrlen)?;
+        let mut raw = [0u8; 28];
+        let total = ia.write_sockaddr(&mut raw);
+        let copy_n = (cur_len as usize).min(total);
+        uaccess::copy_to_user(addr, &raw[..copy_n])?;
+        uaccess::write_user_val(addrlen, total as u32)?;
+        Ok(())
+    }
+
+    fn socket_ioctl(&mut self, cmd: u32, arg: usize) -> Result<usize, Errno> {
+        if cmd == SIOCGIFCONF {
+            if arg == 0 {
+                return Err(Errno::EFAULT);
+            }
+            let mut ifc = [0u8; 16];
+            uaccess::copy_from_user(arg, &mut ifc)?;
+            let buf_len = i32::from_ne_bytes([ifc[0], ifc[1], ifc[2], ifc[3]]);
+            let buf_ptr = u64::from_ne_bytes([ifc[8], ifc[9], ifc[10], ifc[11], ifc[12], ifc[13], ifc[14], ifc[15]]) as usize;
+            if buf_ptr == 0 || buf_len < 40 {
+                ifc[0..4].copy_from_slice(&40i32.to_ne_bytes());
+                uaccess::copy_to_user(arg, &ifc)?;
+                return Ok(0);
+            }
+            let mut ifreq = [0u8; 40];
+            loopback::fill_ifreq_lo_addr(&mut ifreq).map_err(net_to_errno)?;
+            uaccess::copy_to_user(buf_ptr, &ifreq)?;
+            ifc[0..4].copy_from_slice(&40i32.to_ne_bytes());
+            uaccess::copy_to_user(arg, &ifc)?;
+            return Ok(0);
+        }
+        if arg == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let mut ifreq = [0u8; 40];
+        uaccess::copy_from_user(arg, &mut ifreq)?;
+        loopback::handle_ifreq_ioctl(cmd, &mut ifreq).map_err(net_to_errno)?;
+        uaccess::copy_to_user(arg, &ifreq)?;
+        Ok(0)
+    }
+
+    fn stat_fd_kernel(&mut self, fd: i32) -> Result<AbiStat, Errno> {
+        if fd < 0 {
+            return Err(Errno::EBADF);
+        }
+        let slot = self.fds.get(fd as usize).and_then(|s| s.as_ref());
+        let Some(entry) = slot else {
+            return Err(Errno::EBADF);
+        };
+        let mut st = AbiStat {
+            st_nlink: 1,
+            st_blksize: 4096,
+            ..AbiStat::default()
+        };
+        match &entry.kind {
+            FdKind::Stdin | FdKind::Stdout | FdKind::Stderr => {
+                if let Some(vst) = self.vfs.as_ref().and_then(|v| v.stat("/dev/console").ok()) {
+                    st.st_ino = vst.ino;
+                    st.st_mode = 0o020_000 | (vst.mode & 0o7777);
+                    st.st_rdev = vst.rdev;
+                } else {
+                    st.st_ino = (fd + 1) as u64;
+                    st.st_mode = 0o020_666;
+                    st.st_rdev = 0x0501;
+                }
+            }
+            FdKind::Epoll { .. } => {
+                st.st_ino = 1000 + fd as u64;
+                st.st_mode = 0o010_600;
+            }
+            FdKind::PipeRead { id } | FdKind::PipeWrite { id } => {
+                st.st_ino = 2000 + *id as u64;
+                st.st_mode = 0o010_600;
+            }
+            FdKind::Memfd { id, .. } => {
+                st.st_ino = 3000 + *id as u64;
+                st.st_mode = 0o100_600;
+                st.st_size = self.memfds.size(*id)? as i64;
+            }
+            FdKind::UnixSock { id } => {
+                st.st_ino = 4000 + *id as u64;
+                st.st_mode = 0o140_777;
+            }
+            FdKind::NetlinkSock { id } => {
+                st.st_ino = 4100 + *id as u64;
+                st.st_mode = 0o140_777;
+            }
+            FdKind::InetSock { id } => {
+                st.st_ino = 4200 + *id as u64;
+                st.st_mode = 0o140_777;
+            }
+            FdKind::EventFd { id } => {
+                st.st_ino = 4300 + *id as u64;
+                st.st_mode = 0o010_600;
+            }
+            FdKind::Binder { domain, .. } => {
+                st.st_ino = 5000 + Self::binder_index(*domain) as u64;
+                st.st_mode = 0o020_666;
+            }
+            FdKind::Ashmem { id, .. } => {
+                st.st_ino = 6000 + *id as u64;
+                st.st_mode = 0o020_666;
+                st.st_size = self.ashmem.get(*id).ok_or(Errno::EBADF)?.region.size() as i64;
+            }
+            FdKind::SelinuxNode { name, .. } => {
+                st.st_ino = 7000 + fd as u64;
+                st.st_mode = 0o100_644;
+                st.st_size = self.selinux_node_size(name).ok_or(Errno::ENOENT)? as i64;
+            }
+            FdKind::Ext4File { path, .. } => {
+                let file_path = path.clone();
+                let size = self
+                    .ro_fs
+                    .as_mut()
+                    .and_then(|fs| fs.stat_size(&file_path))
+                    .ok_or(Errno::ENOENT)?;
+                st.st_ino = 8000 + fd as u64;
+                st.st_mode = 0o100_644;
+                st.st_size = size as i64;
+            }
+            FdKind::VfsFile { path, .. } => {
+                let vfs = self.vfs.as_ref().ok_or(Errno::ENOENT)?;
+                let vst = vfs.stat(path).map_err(vfs_to_errno)?;
+                let ftype = match vst.kind {
+                    NodeKind::Regular => 0o100_000,
+                    NodeKind::Directory => 0o040_000,
+                    NodeKind::CharDevice => 0o020_000,
+                    NodeKind::BlockDevice => 0o060_000,
+                    NodeKind::Symlink => 0o120_000,
+                    NodeKind::Fifo => 0o010_000,
+                    NodeKind::Socket => 0o140_000,
+                };
+                st.st_ino = vst.ino;
+                st.st_mode = ftype | (vst.mode & 0o7777);
+                st.st_nlink = vst.nlink.max(1);
+                st.st_uid = vst.uid;
+                st.st_gid = vst.gid;
+                st.st_rdev = vst.rdev;
+                st.st_size = vst.size as i64;
+                st.st_blocks = vst.size.div_ceil(512) as i64;
+                st.st_atime = vst.atime_sec as i64;
+                st.st_atime_nsec = vst.atime_nsec as i64;
+                st.st_mtime = vst.mtime_sec as i64;
+                st.st_mtime_nsec = vst.mtime_nsec as i64;
+                st.st_ctime = vst.ctime_sec as i64;
+                st.st_ctime_nsec = vst.ctime_nsec as i64;
+            }
+        }
+        Ok(st)
+    }
+
+    fn stat_path_kernel(&mut self, dirfd: i32, pathname: usize, flags: i32) -> Result<AbiStat, Errno> {
+        let path = self.resolve_at(dirfd, pathname)?;
+        let mut st = AbiStat {
+            st_nlink: 1,
+            st_blksize: 4096,
+            ..AbiStat::default()
+        };
+        if let Some(domain) = Self::parse_binder_domain(&path) {
+            st.st_ino = 5000 + Self::binder_index(domain) as u64;
+            st.st_mode = 0o020_666;
+            return Ok(st);
+        }
+        if path == "/dev/ashmem" {
+            st.st_ino = 6000;
+            st.st_mode = 0o020_666;
+            return Ok(st);
+        }
+        if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
+            let size = self.selinux_node_size(node).ok_or(Errno::ENOENT)?;
+            st.st_ino = 7000;
+            st.st_mode = 0o100_644;
+            st.st_size = size as i64;
+            return Ok(st);
+        }
+        if let Some(ref vfs) = self.vfs {
+            let vst_res = if (flags & AT_SYMLINK_NOFOLLOW) != 0 {
+                vfs.lstat(&path)
+            } else {
+                vfs.stat(&path)
+            };
+            if let Ok(vst) = vst_res {
+                let ftype = match vst.kind {
+                    NodeKind::Regular => 0o100_000,
+                    NodeKind::Directory => 0o040_000,
+                    NodeKind::CharDevice => 0o020_000,
+                    NodeKind::BlockDevice => 0o060_000,
+                    NodeKind::Symlink => 0o120_000,
+                    NodeKind::Fifo => 0o010_000,
+                    NodeKind::Socket => 0o140_000,
+                };
+                st.st_ino = vst.ino;
+                st.st_mode = ftype | (vst.mode & 0o7777);
+                st.st_nlink = vst.nlink.max(1);
+                st.st_uid = vst.uid;
+                st.st_gid = vst.gid;
+                st.st_rdev = vst.rdev;
+                st.st_size = vst.size as i64;
+                st.st_blocks = vst.size.div_ceil(512) as i64;
+                st.st_atime = vst.atime_sec as i64;
+                st.st_atime_nsec = vst.atime_nsec as i64;
+                st.st_mtime = vst.mtime_sec as i64;
+                st.st_mtime_nsec = vst.mtime_nsec as i64;
+                st.st_ctime = vst.ctime_sec as i64;
+                st.st_ctime_nsec = vst.ctime_nsec as i64;
+                return Ok(st);
+            }
+        }
+        if let Some(ref mut backend) = self.ro_fs {
+            if let Some(size) = backend.stat_size(&path) {
+                st.st_ino = 8000;
+                st.st_mode = 0o100_644;
+                st.st_size = size as i64;
+                st.st_blocks = size.div_ceil(512) as i64;
+                return Ok(st);
+            }
+        }
+        Err(Errno::ENOENT)
+    }
+
+    fn ensure_path_exists(&mut self, path: &str) -> Result<(), Errno> {
+        if Self::parse_binder_domain(path).is_some() || path == "/dev/ashmem" {
+            return Ok(());
+        }
+        if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
+            return if is_known_selinux_node(node) {
+                Ok(())
+            } else {
+                Err(Errno::ENOENT)
+            };
+        }
+        if let Some(ref vfs) = self.vfs {
+            if vfs.stat(path).is_ok() {
+                return Ok(());
+            }
+        }
+        if let Some(ref mut backend) = self.ro_fs {
+            if backend.stat_size(path).is_some() {
+                return Ok(());
+            }
+        }
+        Err(Errno::ENOENT)
+    }
+
+    fn stdin_has_byte(&mut self) -> bool {
+        if self.posix.stdin_peek.is_some() {
+            return true;
+        }
+        if let Some(b) = console::read_byte() {
+            self.posix.stdin_peek = Some(b);
+            return true;
+        }
+        false
+    }
+
+    fn stdin_next_byte(&mut self) -> Option<u8> {
+        self.posix.stdin_peek.take().or_else(console::read_byte)
+    }
+
+    fn fd_is_tty_in(&self, fd: i32) -> bool {
+        match self.fds.get(fd as usize).and_then(Option::as_ref).map(|e| &e.kind) {
+            Some(FdKind::Stdin) => true,
+            Some(FdKind::VfsFile { path, .. }) => path == "/dev/tty" || path == "/dev/console",
+            _ => false,
+        }
+    }
+
+    fn fd_poll_events(&mut self, fd: i32, requested: i16) -> i16 {
+        let Some(kind) = self.fds.get(fd as usize).and_then(Option::as_ref).map(|e| e.kind.clone()) else {
+            return POLLNVAL;
+        };
+        let mut rev: i16 = 0;
+        match &kind {
+            FdKind::Stdin => {
+                if (requested & POLLIN) != 0 && (!self.serial_shell || self.stdin_has_byte()) {
+                    rev |= POLLIN;
+                }
+            }
+            FdKind::VfsFile { path, .. } if path == "/dev/tty" || path == "/dev/console" => {
+                if (requested & POLLIN) != 0 && (!self.serial_shell || self.stdin_has_byte()) {
+                    rev |= POLLIN;
+                }
+                if (requested & POLLOUT) != 0 {
+                    rev |= POLLOUT;
+                }
+            }
+            FdKind::Stdout | FdKind::Stderr => {
+                if (requested & POLLOUT) != 0 {
+                    rev |= POLLOUT;
+                }
+            }
+            FdKind::PipeRead { id } => {
+                if (requested & POLLIN) != 0 && self.pipes.readable(*id) {
+                    rev |= POLLIN;
+                }
+                if self.pipes.has_eof(*id) {
+                    rev |= POLLHUP;
+                }
+            }
+            FdKind::PipeWrite { id } => {
+                if (requested & POLLOUT) != 0 && self.pipes.writable(*id) {
+                    rev |= POLLOUT;
+                }
+                if self.pipes.is_broken(*id) {
+                    rev |= POLLERR;
+                }
+            }
+            FdKind::EventFd { id } => {
+                if let Some(Some(ev)) = self.posix.eventfds.get(*id) {
+                    if (requested & POLLIN) != 0 && ev.counter > 0 {
+                        rev |= POLLIN;
+                    }
+                    if (requested & POLLOUT) != 0 && ev.counter < u64::MAX - 1 {
+                        rev |= POLLOUT;
+                    }
+                }
+            }
+            FdKind::UnixSock { id } => {
+                if let Ok((r, w, hup)) = self.unix_socks.poll_ready(*id) {
+                    if r && (requested & POLLIN) != 0 {
+                        rev |= POLLIN;
+                    }
+                    if w && (requested & POLLOUT) != 0 {
+                        rev |= POLLOUT;
+                    }
+                    if hup {
+                        rev |= POLLHUP;
+                    }
+                }
+            }
+            FdKind::NetlinkSock { id } => {
+                if let Ok((r, w, hup)) = self.netlink_socks.poll_ready(*id) {
+                    if r && (requested & POLLIN) != 0 {
+                        rev |= POLLIN;
+                    }
+                    if w && (requested & POLLOUT) != 0 {
+                        rev |= POLLOUT;
+                    }
+                    if hup {
+                        rev |= POLLHUP;
+                    }
+                }
+            }
+            FdKind::InetSock { id } => {
+                if let Ok((r, w, hup)) = self.inet_socks.poll_ready(*id) {
+                    if r && (requested & POLLIN) != 0 {
+                        rev |= POLLIN;
+                    }
+                    if w && (requested & POLLOUT) != 0 {
+                        rev |= POLLOUT;
+                    }
+                    if hup {
+                        rev |= POLLHUP;
+                    }
+                }
+            }
+            FdKind::VfsFile { .. }
+            | FdKind::Memfd { .. }
+            | FdKind::Ext4File { .. }
+            | FdKind::Ashmem { .. }
+            | FdKind::SelinuxNode { .. } => {
+                rev |= requested & (POLLIN | POLLOUT);
+            }
+            FdKind::Epoll { .. } | FdKind::Binder { .. } => {}
+        }
+        rev
+    }
+
+    fn fd_bytes_available(&mut self, fd: i32) -> Option<usize> {
+        let entry = self.fds.get(fd as usize).and_then(Option::as_ref)?;
+        match &entry.kind {
+            FdKind::Memfd { id, offset } => {
+                let sz = self.memfds.size(*id).ok()?;
+                Some(sz.saturating_sub(*offset))
+            }
+            FdKind::VfsFile { path, offset } => {
+                let sz = self.vfs.as_ref()?.stat(path).ok()?.size;
+                Some(sz.saturating_sub(*offset) as usize)
+            }
+            FdKind::Ext4File { path, offset } => {
+                let p = path.clone();
+                let off = *offset;
+                let sz = self.ro_fs.as_mut()?.stat_size(&p)?;
+                Some(sz.saturating_sub(off) as usize)
+            }
+            FdKind::PipeRead { id } => Some(self.pipes.bytes_available(*id)),
+            FdKind::UnixSock { id } => self.unix_socks.bytes_available(*id).ok(),
+            FdKind::NetlinkSock { id } => self.netlink_socks.bytes_available(*id).ok(),
+            FdKind::InetSock { id } => self.inet_socks.bytes_available(*id).ok(),
+            FdKind::EventFd { id } => {
+                let _ = self.posix.eventfds.get(*id).and_then(Option::as_ref)?;
+                Some(size_of::<u64>())
+            }
+            _ => None,
+        }
+    }
+
+    fn tty_ioctl(&mut self, fd: i32, cmd: u32, arg: usize) -> Result<usize, Errno> {
+        match cmd {
+            TCGETS => {
+                if arg == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                uaccess::write_user_val(arg, self.posix.termios)?;
+                Ok(0)
+            }
+            TCSETS | TCSETSW | TCSETSF => {
+                if arg == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                self.posix.termios = uaccess::read_user_val(arg)?;
+                Ok(0)
+            }
+            TCGETS2 => {
+                if arg == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                uaccess::write_user_val(
+                    arg,
+                    KernelTermios2 {
+                        base: self.posix.termios,
+                        c_ispeed: 115_200,
+                        c_ospeed: 115_200,
+                    },
+                )?;
+                Ok(0)
+            }
+            TCSETS2 => {
+                if arg == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                let t2: KernelTermios2 = uaccess::read_user_val(arg)?;
+                self.posix.termios = t2.base;
+                Ok(0)
+            }
+            TIOCGWINSZ => {
+                if arg == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                uaccess::write_user_val(arg, self.posix.winsize)?;
+                Ok(0)
+            }
+            TIOCSWINSZ => {
+                if arg == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                self.posix.winsize = uaccess::read_user_val(arg)?;
+                Ok(0)
+            }
+            TIOCGPGRP => {
+                if arg == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                uaccess::write_user_val(arg, self.posix.tty_pgid as i32)?;
+                Ok(0)
+            }
+            TIOCSPGRP => {
+                if arg == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                let pgid: i32 = uaccess::read_user_val(arg)?;
+                if pgid < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                self.posix.tty_pgid = pgid as u64;
+                Ok(0)
+            }
+            TIOCGSID => {
+                if arg == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                uaccess::write_user_val(arg, self.posix.sid as i32)?;
+                Ok(0)
+            }
+            TIOCSCTTY | TIOCNOTTY | TCFLSH | TCSBRK | TCXONC => Ok(0),
+            FIOCLEX => {
+                if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
+                    entry.fd_flags |= FD_CLOEXEC;
+                }
+                Ok(0)
+            }
+            FIONCLEX => {
+                if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
+                    entry.fd_flags &= !FD_CLOEXEC;
+                }
+                Ok(0)
+            }
+            FIONBIO => {
+                if arg == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                let on: i32 = uaccess::read_user_val(arg)?;
+                if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
+                    if on != 0 {
+                        entry.status_flags |= O_NONBLOCK;
+                    } else {
+                        entry.status_flags &= !O_NONBLOCK;
+                    }
+                }
+                Ok(0)
+            }
+            FIONREAD => {
+                if arg == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                let avail = i32::from(self.stdin_has_byte());
+                uaccess::write_user_val(arg, avail)?;
+                Ok(0)
+            }
+            _ => Err(Errno::ENOTTY),
+        }
+    }
+
+    fn copy_between_fds(
+        &mut self,
+        in_fd: i32,
+        off_in_ptr: usize,
+        out_fd: i32,
+        off_out_ptr: usize,
+        count: usize,
+    ) -> Result<usize, Errno> {
+        if in_fd < 0 || out_fd < 0 {
+            return Err(Errno::EBADF);
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let mut in_off = if off_in_ptr != 0 {
+            let v: i64 = uaccess::read_user_val(off_in_ptr)?;
+            if v < 0 {
+                return Err(Errno::EINVAL);
+            }
+            Some(v as isize)
+        } else {
+            None
+        };
+        let mut out_off = if off_out_ptr != 0 {
+            let v: i64 = uaccess::read_user_val(off_out_ptr)?;
+            if v < 0 {
+                return Err(Errno::EINVAL);
+            }
+            Some(v as isize)
+        } else {
+            None
+        };
+        let mut buf = [0u8; 256];
+        let mut total = 0usize;
+        while total < count {
+            let take = (count - total).min(buf.len());
+            let r_res = if let Some(off) = in_off {
+                let mut saved = buf;
+                let n = self.read_kernel_at(in_fd, off as u64, &mut saved[..take]);
+                buf = saved;
+                n
+            } else {
+                self.read_kernel_seq(in_fd, &mut buf[..take])
+            };
+            let n = match r_res {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
+            };
+            let w_res = if let Some(off) = out_off {
+                self.write_kernel_at(out_fd, off as u64, &buf[..n])
+            } else {
+                self.write_kernel_seq(out_fd, &buf[..n])
+            };
+            let written = match w_res {
+                Ok(w) => w,
+                Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
+            };
+            if let Some(ref mut off) = in_off {
+                *off = off.saturating_add(written as isize);
+            }
+            if let Some(ref mut off) = out_off {
+                *off = off.saturating_add(written as isize);
+            }
+            total += written;
+            if written < n || n < take {
+                break;
+            }
+        }
+        if let Some(off) = in_off {
+            uaccess::write_user_val(off_in_ptr, off as i64)?;
+        }
+        if let Some(off) = out_off {
+            uaccess::write_user_val(off_out_ptr, off as i64)?;
+        }
+        Ok(total)
+    }
+
+    fn read_kernel_at(&mut self, fd: i32, off: u64, out: &mut [u8]) -> Result<usize, Errno> {
+        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        match kind {
+            FdKind::VfsFile { path, .. } => {
+                self.vfs.as_ref().ok_or(Errno::ENOSYS)?.read(&path, off, out).map_err(vfs_to_errno)
+            }
+            FdKind::Memfd { id, .. } => self.memfds.read(id, off as usize, out),
+            FdKind::Ext4File { path, .. } => {
+                self.ro_fs.as_mut().ok_or(Errno::ENOENT)?.read_at(&path, off, out)
+            }
+            FdKind::PipeRead { .. } | FdKind::PipeWrite { .. } | FdKind::UnixSock { .. } => {
+                Err(Errno::ESPIPE)
+            }
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    fn read_kernel_seq(&mut self, fd: i32, out: &mut [u8]) -> Result<usize, Errno> {
+        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        match kind {
+            FdKind::PipeRead { id } => self.pipes.read(id, out),
+            FdKind::UnixSock { id } => self.unix_socks.recv(id, out),
+            FdKind::VfsFile { path, offset } => {
+                let n = self.vfs.as_ref().ok_or(Errno::ENOSYS)?.read(&path, offset, out).map_err(vfs_to_errno)?;
+                if let Some(Some(FdEntry { kind: FdKind::VfsFile { offset: o, .. }, .. })) = self.fds.get_mut(fd as usize) {
+                    *o = o.saturating_add(n as u64);
+                }
+                Ok(n)
+            }
+            FdKind::Memfd { id, offset } => {
+                let n = self.memfds.read(id, offset, out)?;
+                if let Some(Some(FdEntry { kind: FdKind::Memfd { offset: o, .. }, .. })) = self.fds.get_mut(fd as usize) {
+                    *o = o.saturating_add(n);
+                }
+                Ok(n)
+            }
+            FdKind::Ext4File { path, offset } => {
+                let n = self.ro_fs.as_mut().ok_or(Errno::ENOENT)?.read_at(&path, offset, out)?;
+                if let Some(Some(FdEntry { kind: FdKind::Ext4File { offset: o, .. }, .. })) = self.fds.get_mut(fd as usize) {
+                    *o = o.saturating_add(n as u64);
+                }
+                Ok(n)
+            }
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    fn write_kernel_at(&mut self, fd: i32, off: u64, data: &[u8]) -> Result<usize, Errno> {
+        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        match kind {
+            FdKind::VfsFile { path, .. } => {
+                self.vfs.as_ref().ok_or(Errno::ENOSYS)?.write(&path, off, data).map_err(vfs_to_errno)
+            }
+            FdKind::Memfd { id, .. } => self.memfds.write(id, off as usize, data),
+            FdKind::Ext4File { .. } => Err(Errno::EROFS),
+            FdKind::PipeRead { .. } | FdKind::PipeWrite { .. } | FdKind::UnixSock { .. } => {
+                Err(Errno::ESPIPE)
+            }
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    fn write_kernel_seq(&mut self, fd: i32, data: &[u8]) -> Result<usize, Errno> {
+        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        match kind {
+            FdKind::Stdout | FdKind::Stderr => {
+                if let Ok(s) = core::str::from_utf8(data) {
+                    console::write_str(s);
+                } else {
+                    for &b in data {
+                        console::write_byte(b);
+                    }
+                }
+                Ok(data.len())
+            }
+            FdKind::PipeWrite { id } => self.pipes.write(id, data),
+            FdKind::UnixSock { id } => self.unix_socks.send(id, data),
+            FdKind::VfsFile { path, offset } => {
+                let n = self.vfs.as_ref().ok_or(Errno::ENOSYS)?.write(&path, offset, data).map_err(vfs_to_errno)?;
+                if let Some(Some(FdEntry { kind: FdKind::VfsFile { offset: o, .. }, .. })) = self.fds.get_mut(fd as usize) {
+                    *o = o.saturating_add(n as u64);
+                }
+                Ok(n)
+            }
+            FdKind::Memfd { id, offset } => {
+                let n = self.memfds.write(id, offset, data)?;
+                if let Some(Some(FdEntry { kind: FdKind::Memfd { offset: o, .. }, .. })) = self.fds.get_mut(fd as usize) {
+                    *o = o.saturating_add(n);
+                }
+                Ok(n)
+            }
+            FdKind::Ext4File { .. } => Err(Errno::EROFS),
+            _ => Err(Errno::EINVAL),
+        }
     }
 }

@@ -7,6 +7,7 @@ struct PipeEntry {
     ring: ByteRing,
     readers: usize,
     writers: usize,
+    queued: usize,
 }
 
 /// Bounded in-kernel pipe table backing `SYS_PIPE2`.
@@ -38,6 +39,7 @@ impl PipeTable {
                     ring: ByteRing::new(PIPE_BUF_CAP),
                     readers: 1,
                     writers: 1,
+                    queued: 0,
                 });
                 return Ok(i);
             }
@@ -100,7 +102,9 @@ impl PipeTable {
                 Err(Errno::EAGAIN)
             };
         }
-        Ok(p.ring.read(out))
+        let n = p.ring.read(out);
+        p.queued = p.queued.saturating_sub(n);
+        Ok(n)
     }
 
     /// Writes bytes into pipe `id`, returning `EPIPE` with no readers or `EAGAIN` when full.
@@ -108,18 +112,60 @@ impl PipeTable {
         let Some(Some(p)) = self.slots.get_mut(id) else {
             return Err(Errno::EBADF);
         };
-        if p.readers == 0 {
-            return Err(Errno::EPIPE);
-        }
         if data.is_empty() {
             return Ok(0);
+        }
+        if p.readers == 0 {
+            return Err(Errno::EPIPE);
         }
         if p.ring.is_full() {
             return Err(Errno::EAGAIN);
         }
         let n = p.ring.write(data);
-        let _ = p.ring.cap();
+        p.queued = p.queued.saturating_add(n);
         Ok(n)
+    }
+
+    /// Returns the number of unread bytes currently buffered in pipe `id` (for `FIONREAD`).
+    pub fn bytes_available(&self, id: usize) -> usize {
+        match self.slots.get(id) {
+            Some(Some(p)) => p.queued,
+            _ => 0,
+        }
+    }
+
+    /// Returns the number of free bytes available for writing in pipe `id`.
+    pub fn bytes_free(&self, id: usize) -> usize {
+        match self.slots.get(id) {
+            Some(Some(p)) => p.ring.cap().saturating_sub(p.queued),
+            _ => 0,
+        }
+    }
+
+    /// Returns the number of open read-end descriptors for pipe `id`.
+    pub fn reader_count(&self, id: usize) -> usize {
+        match self.slots.get(id) {
+            Some(Some(p)) => p.readers,
+            _ => 0,
+        }
+    }
+
+    /// Returns the number of open write-end descriptors for pipe `id`.
+    pub fn writer_count(&self, id: usize) -> usize {
+        match self.slots.get(id) {
+            Some(Some(p)) => p.writers,
+            _ => 0,
+        }
+    }
+
+    /// Returns `true` if all write ends of pipe `id` have been closed (`POLLHUP` on read end).
+    pub fn has_eof(&self, id: usize) -> bool {
+        matches!(self.slots.get(id), Some(Some(p)) if p.writers == 0)
+    }
+
+    /// Returns `true` if all read ends of pipe `id` have been closed (`POLLERR` on write end).
+    pub fn is_broken(&self, id: usize) -> bool {
+        matches!(self.slots.get(id), Some(Some(p)) if p.readers == 0)
     }
 
     /// Returns `true` if pipe `id` has unread data or has reached EOF (zero writers).

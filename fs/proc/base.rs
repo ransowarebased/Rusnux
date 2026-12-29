@@ -1,5 +1,5 @@
 //! Virtual `/proc` filesystem (`ProcFs`) exposing standard Linux/Android
-//! introspection entries required by bionic and MIUI services.
+//! introspection entries required by bionic, BusyBox, and MIUI services.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -8,10 +8,13 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use rusnux_arch_aarch64::smp::{self, CpuCluster};
+use rusnux_arch_aarch64::{timer, IrqSafeSpinLock};
+use rusnux_net::loopback::{PROC_NET_ARP, PROC_NET_DEV, PROC_NET_IF_INET6, PROC_NET_ROUTE};
 
-use super::{read_slice_at, DirEntry, Filesystem, NodeKind, Stat, VfsError};
+use super::{read_slice_at, DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
 use crate::mm::pmm::PMM;
-use rusnux_arch_aarch64::IrqSafeSpinLock;
+
+const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 
 struct Process {
     pid: u64,
@@ -76,26 +79,54 @@ fn task_file(path: &str) -> Option<(Stat, String)> {
     let parent = p.parent;
     let name = &p.name;
     let state = if pid == current.pid { 'R' } else { 'S' };
-    let ino = 1000 + pid * 8;
-    let (off,data)=match key {
-        ""=>return Some((Stat::new(ino,NodeKind::Directory,0o555,0,0),String::new())),
-        "stat"=>{
-            // Linux fields 4..52. Report zero for counters that are not collected yet.
-            let mut fields=[0u64;49];
-            fields[0]=parent;
-            fields[1]=1;
-            fields[2]=1;
-            fields[14]=20;
-            fields[16]=1;
-            let mut line=format!("{pid} ({name}) {state}");
-            for value in fields {let _=write!(line," {value}");}
-            line.push('\n');
-            (1,line)
+    let ino = 1000 + pid * 16;
+    if let Some(fd_str) = key.strip_prefix("fd/") {
+        if let Ok(fd_num @ 0..=2) = fd_str.parse::<u64>() {
+            return Some((
+                Stat::new(ino + 10 + fd_num, NodeKind::Symlink, 0o777, 0, 12),
+                "/dev/console".to_string(),
+            ));
         }
-        "status"=>(2,format!("Name:\t{name}\nState:\t{state}\nPid:\t{pid}\nPPid:\t{parent}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n")),
-        "cmdline"=>(3,p.cmdline.clone()),
-        "comm"=>(4,format!("{name}\n")),
-        _=>return None,
+        return None;
+    }
+    let (off, data) = match key {
+        "" => return Some((Stat::new(ino, NodeKind::Directory, 0o555, 0, 0), String::new())),
+        "fd" => {
+            return Some((
+                Stat::new(ino + 8, NodeKind::Directory, 0o555, 0, 0),
+                String::new(),
+            ));
+        }
+        "stat" => {
+            // Linux fields 4..52. Report zero for counters that are not collected yet.
+            let mut fields = [0u64; 49];
+            fields[0] = parent; // ppid
+            fields[1] = 1; // pgrp
+            fields[2] = 1; // session
+            fields[14] = 20; // priority
+            fields[16] = 1; // num_threads
+            let mut line = format!("{pid} ({name}) {state}");
+            for value in fields {
+                let _ = write!(line, " {value}");
+            }
+            line.push('\n');
+            (1, line)
+        }
+        "status" => (
+            2,
+            format!(
+                "Name:\t{name}\nState:\t{state}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{parent}\nThreads:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmPeak:\t       0 kB\nVmSize:\t       0 kB\nVmRSS:\t       0 kB\n"
+            ),
+        ),
+        "cmdline" => (3, p.cmdline.clone()),
+        "comm" => (4, format!("{name}\n")),
+        "cwd" => {
+            return Some((
+                Stat::new(ino + 5, NodeKind::Symlink, 0o777, 0, 1),
+                "/".to_string(),
+            ));
+        }
+        _ => return None,
     };
     Some((
         Stat::new(ino + off, NodeKind::Regular, 0o444, 0, data.len() as u64),
@@ -103,13 +134,24 @@ fn task_file(path: &str) -> Option<(Stat, String)> {
     ))
 }
 
+fn proc_sys_value(key: &str) -> Option<(u64, &'static str)> {
+    match key {
+        "kernel/ostype" => Some((200, "Linux\n")),
+        "kernel/osrelease" => Some((201, "5.15.0-rusnux\n")),
+        "kernel/version" => Some((202, "#1 SMP Rusnux\n")),
+        "kernel/hostname" => Some((203, "rusnux\n")),
+        "kernel/domainname" => Some((204, "(none)\n")),
+        "kernel/pid_max" => Some((205, "32768\n")),
+        "kernel/threads-max" => Some((206, "1024\n")),
+        _ => None,
+    }
+}
+
 /// Virtual `/proc` filesystem providing:
-/// - `/proc/version`
-/// - `/proc/cpuinfo`
-/// - `/proc/meminfo`
-/// - `/proc/cmdline`
-/// - `/proc/mounts`
-/// - `/proc/self/maps`
+/// - `/proc/version`, `/proc/cmdline`, `/proc/mounts`, `/proc/filesystems`
+/// - `/proc/cpuinfo`, `/proc/meminfo`, `/proc/uptime`, `/proc/loadavg`, `/proc/stat`
+/// - `/proc/sys/kernel/*`
+/// - `/proc/self/*` and `/proc/<pid>/*`
 pub struct ProcFs {
     cmdline: String,
     mounts: String,
@@ -122,7 +164,7 @@ impl ProcFs {
     pub fn new() -> Self {
         Self {
             cmdline: String::new(),
-            mounts: "proc /proc proc rw,nosuid,nodev 0 0\ndevtmpfs /dev devtmpfs rw 0 0\nsysfs /sys sysfs rw 0 0\n".to_string(),
+            mounts: "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\ndevtmpfs /dev devtmpfs rw 0 0\nsysfs /sys sysfs rw 0 0\n".to_string(),
             self_maps: String::new(),
             version: "Rusnux 0.1.0 (aarch64-unknown-none)\n".to_string(),
         }
@@ -147,16 +189,41 @@ impl ProcFs {
     }
 
     fn render(&self, rel_path: &str) -> Result<String, VfsError> {
-        if let Some((_, content)) = task_file(rel_path.trim_matches('/')) {
+        let clean = rel_path.trim_matches('/');
+        if let Some((_, content)) = task_file(clean) {
             return Ok(content);
         }
-        match rel_path.trim_matches('/') {
+        if let Some(key) = clean.strip_prefix("sys/") {
+            if let Some((_, val)) = proc_sys_value(key) {
+                return Ok(val.to_string());
+            }
+        }
+        if let Some((dir, key @ ("maps" | "smaps"))) = clean.split_once('/') {
+            if dir == "self" || dir.parse::<u64>().is_ok() {
+                return Ok(if key == "smaps" {
+                    render_smaps(&self.self_maps, dir)
+                } else {
+                    render_maps(&self.self_maps, dir)
+                });
+            }
+        }
+        match clean {
             "version" => Ok(self.version.clone()),
             "cmdline" => Ok(self.cmdline.clone()),
             "mounts" => Ok(self.mounts.clone()),
-            "self/maps" => Ok(self.self_maps.clone()),
+            "filesystems" => Ok(render_filesystems()),
+            "diskstats" => Ok(String::new()),
+            "partitions" => Ok("major minor  #blocks  name\n\n".to_string()),
+            "net/dev" => Ok(PROC_NET_DEV.to_string()),
+            "net/route" => Ok(PROC_NET_ROUTE.to_string()),
+            "net/arp" => Ok(PROC_NET_ARP.to_string()),
+            "net/if_inet6" => Ok(PROC_NET_IF_INET6.to_string()),
+            "self/maps" => Ok(render_maps(&self.self_maps, "self")),
             "cpuinfo" => Ok(render_cpuinfo()),
             "meminfo" => Ok(render_meminfo()),
+            "uptime" => Ok(render_uptime()),
+            "loadavg" => Ok(render_loadavg()),
+            "stat" => Ok(render_stat()),
             _ => Err(VfsError::NotFound),
         }
     }
@@ -166,6 +233,86 @@ impl Default for ProcFs {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn render_filesystems() -> String {
+    "nodev\trootfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tsysfs\n\text4\n\tf2fs\n"
+        .to_string()
+}
+
+fn render_maps(override_maps: &str, dir: &str) -> String {
+    if !override_maps.is_empty() {
+        return override_maps.to_string();
+    }
+    let list = PROCESSES.lock();
+    let proc_entry = if dir == "self" {
+        list.last()
+    } else {
+        dir.parse::<u64>()
+            .ok()
+            .and_then(|id| list.iter().find(|p| p.pid == id))
+    };
+    let path = proc_entry
+        .and_then(|p| p.cmdline.split('\0').next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("[anon]");
+    format!("00400000-00500000 r-xp 00000000 00:00 0          {path}\n")
+}
+
+fn render_smaps(override_maps: &str, dir: &str) -> String {
+    let header = render_maps(override_maps, dir);
+    let mut out = String::new();
+    for line in header.lines() {
+        let _ = write!(
+            out,
+            "{line}\n\
+             Size:               1024 kB\n\
+             KernelPageSize:        4 kB\n\
+             MMUPageSize:           4 kB\n\
+             Rss:                1024 kB\n\
+             Pss:                1024 kB\n\
+             Shared_Clean:          0 kB\n\
+             Shared_Dirty:          0 kB\n\
+             Private_Clean:      1024 kB\n\
+             Private_Dirty:         0 kB\n\
+             Referenced:         1024 kB\n\
+             Anonymous:             0 kB\n\
+             Swap:                  0 kB\n"
+        );
+    }
+    out
+}
+
+fn render_uptime() -> String {
+    let us = timer::uptime_us();
+    let secs = us / 1_000_000;
+    let centis = (us % 1_000_000) / 10_000;
+    format!("{secs}.{centis:02} {secs}.{centis:02}\n")
+}
+
+fn render_loadavg() -> String {
+    let list = PROCESSES.lock();
+    let count = list.len().max(1);
+    let last_pid = list.last().map(|p| p.pid).unwrap_or(1);
+    format!("0.00 0.00 0.00 1/{count} {last_pid}\n")
+}
+
+fn render_stat() -> String {
+    let mut out = String::new();
+    let ticks = (timer::uptime_us() / 10_000).max(1);
+    let _ = writeln!(out, "cpu  0 0 0 {ticks} 0 0 0 0 0 0");
+    let online = smp::online_cpu_count().clamp(1, smp::MAX_CPUS);
+    for idx in 0..online {
+        let _ = writeln!(out, "cpu{idx} 0 0 0 {ticks} 0 0 0 0 0 0");
+    }
+    let count = PROCESSES.lock().len().max(1);
+    let _ = writeln!(out, "intr 0");
+    let _ = writeln!(out, "ctxt 0");
+    let _ = writeln!(out, "btime 0");
+    let _ = writeln!(out, "processes {count}");
+    let _ = writeln!(out, "procs_running 1");
+    let _ = writeln!(out, "procs_blocked 0");
+    out
 }
 
 fn render_cpuinfo() -> String {
@@ -183,7 +330,7 @@ fn render_cpuinfo() -> String {
         let part = (midr >> 4) & 0xfff;
         let _ = writeln!(
             out,
-            "processor\t: {idx}\nCPU implementer\t: 0x{impl_id:02x}\nCPU part\t: 0x{part:03x}\nHardware\t: Rusnux ({cluster})\n"
+            "processor\t: {idx}\nBogoMIPS\t: 38.40\nFeatures\t: fp asimd\nCPU implementer\t: 0x{impl_id:02x}\nCPU architecture: 8\nCPU part\t: 0x{part:03x}\nHardware\t: Rusnux ({cluster})\n"
         );
     }
     out
@@ -196,7 +343,20 @@ fn render_meminfo() -> String {
     let used_kb = (stats.allocated_frames * 4096) / 1024;
     let free_kb = total_kb.saturating_sub(reserved_kb).saturating_sub(used_kb);
     format!(
-        "MemTotal:       {total_kb:8} kB\nMemFree:        {free_kb:8} kB\nMemAvailable:   {free_kb:8} kB\nReserved:       {reserved_kb:8} kB\n"
+        "MemTotal:       {total_kb:8} kB\n\
+         MemFree:        {free_kb:8} kB\n\
+         MemAvailable:   {free_kb:8} kB\n\
+         Buffers:               0 kB\n\
+         Cached:                0 kB\n\
+         SwapCached:            0 kB\n\
+         SwapTotal:             0 kB\n\
+         SwapFree:              0 kB\n\
+         Dirty:                 0 kB\n\
+         Writeback:             0 kB\n\
+         Shmem:                 0 kB\n\
+         SReclaimable:          0 kB\n\
+         SUnreclaim:            0 kB\n\
+         Reserved:       {reserved_kb:8} kB\n"
     )
 }
 
@@ -206,12 +366,57 @@ impl Filesystem for ProcFs {
     }
 
     fn lookup(&self, rel_path: &str) -> Result<Stat, VfsError> {
-        if let Some((st, _)) = task_file(rel_path.trim_matches('/')) {
+        let clean = rel_path.trim_matches('/');
+        if let Some((st, _)) = task_file(clean) {
             return Ok(st);
         }
-        match rel_path.trim_matches('/') {
+        if let Some(key) = clean.strip_prefix("sys/") {
+            if let Some((ino, val)) = proc_sys_value(key) {
+                return Ok(Stat::new(ino, NodeKind::Regular, 0o444, 0, val.len() as u64));
+            }
+            if key == "kernel" {
+                return Ok(Stat::new(199, NodeKind::Directory, 0o555, 0, 0));
+            }
+        }
+        if let Some((dir, key @ ("maps" | "smaps"))) = clean.split_once('/') {
+            let off = if key == "smaps" { 7 } else { 6 };
+            if dir == "self" {
+                let ino = if key == "smaps" { 26 } else { 15 };
+                return Ok(Stat::new(
+                    ino,
+                    NodeKind::Regular,
+                    0o444,
+                    0,
+                    if key == "smaps" {
+                        0
+                    } else {
+                        self.self_maps.len() as u64
+                    },
+                ));
+            }
+            if let Ok(pid) = dir.parse::<u64>() {
+                if task_file(dir).is_some() {
+                    return Ok(Stat::new(
+                        1000 + pid * 16 + off,
+                        NodeKind::Regular,
+                        0o444,
+                        0,
+                        0,
+                    ));
+                }
+            }
+        }
+        match clean {
             "" => Ok(Stat::new(1, NodeKind::Directory, 0o555, 0, 0)),
             "self" => Ok(Stat::new(2, NodeKind::Directory, 0o555, 0, 0)),
+            "sys" => Ok(Stat::new(3, NodeKind::Directory, 0o555, 0, 0)),
+            "net" => Ok(Stat::new(4, NodeKind::Directory, 0o555, 0, 0)),
+            "net/dev" => Ok(Stat::new(20, NodeKind::Regular, 0o444, 0, 0)),
+            "net/route" => Ok(Stat::new(21, NodeKind::Regular, 0o444, 0, 0)),
+            "net/arp" => Ok(Stat::new(22, NodeKind::Regular, 0o444, 0, 0)),
+            "net/if_inet6" => Ok(Stat::new(23, NodeKind::Regular, 0o444, 0, 0)),
+            "diskstats" => Ok(Stat::new(24, NodeKind::Regular, 0o444, 0, 0)),
+            "partitions" => Ok(Stat::new(25, NodeKind::Regular, 0o444, 0, 0)),
             "version" => Ok(Stat::new(
                 10,
                 NodeKind::Regular,
@@ -242,8 +447,22 @@ impl Filesystem for ProcFs {
                 0,
                 self.self_maps.len() as u64,
             )),
+            "uptime" => Ok(Stat::new(16, NodeKind::Regular, 0o444, 0, 0)),
+            "loadavg" => Ok(Stat::new(17, NodeKind::Regular, 0o444, 0, 0)),
+            "stat" => Ok(Stat::new(18, NodeKind::Regular, 0o444, 0, 0)),
+            "filesystems" => Ok(Stat::new(19, NodeKind::Regular, 0o444, 0, 0)),
             _ => Err(VfsError::NotFound),
         }
+    }
+
+    fn readlink(&self, rel_path: &str) -> Result<String, VfsError> {
+        let clean = rel_path.trim_matches('/');
+        if let Some((st, target)) = task_file(clean) {
+            if st.kind == NodeKind::Symlink {
+                return Ok(target);
+            }
+        }
+        Err(VfsError::InvalidArg)
     }
 
     fn read(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
@@ -289,21 +508,116 @@ impl Filesystem for ProcFs {
                         name: "mounts".to_string(),
                     },
                     DirEntry {
+                        ino: 16,
+                        kind: NodeKind::Regular,
+                        name: "uptime".to_string(),
+                    },
+                    DirEntry {
+                        ino: 17,
+                        kind: NodeKind::Regular,
+                        name: "loadavg".to_string(),
+                    },
+                    DirEntry {
+                        ino: 18,
+                        kind: NodeKind::Regular,
+                        name: "stat".to_string(),
+                    },
+                    DirEntry {
+                        ino: 19,
+                        kind: NodeKind::Regular,
+                        name: "filesystems".to_string(),
+                    },
+                    DirEntry {
+                        ino: 24,
+                        kind: NodeKind::Regular,
+                        name: "diskstats".to_string(),
+                    },
+                    DirEntry {
+                        ino: 25,
+                        kind: NodeKind::Regular,
+                        name: "partitions".to_string(),
+                    },
+                    DirEntry {
                         ino: 2,
                         kind: NodeKind::Directory,
                         name: "self".to_string(),
                     },
+                    DirEntry {
+                        ino: 3,
+                        kind: NodeKind::Directory,
+                        name: "sys".to_string(),
+                    },
+                    DirEntry {
+                        ino: 4,
+                        kind: NodeKind::Directory,
+                        name: "net".to_string(),
+                    },
                 ];
                 entries.extend(PROCESSES.lock().iter().map(|p| DirEntry {
-                    ino: 1000 + p.pid * 8,
+                    ino: 1000 + p.pid * 16,
                     kind: NodeKind::Directory,
                     name: p.pid.to_string(),
                 }));
                 Ok(entries)
             }
+            "net" => Ok(vec![
+                DirEntry {
+                    ino: 20,
+                    kind: NodeKind::Regular,
+                    name: "dev".to_string(),
+                },
+                DirEntry {
+                    ino: 21,
+                    kind: NodeKind::Regular,
+                    name: "route".to_string(),
+                },
+                DirEntry {
+                    ino: 22,
+                    kind: NodeKind::Regular,
+                    name: "arp".to_string(),
+                },
+                DirEntry {
+                    ino: 23,
+                    kind: NodeKind::Regular,
+                    name: "if_inet6".to_string(),
+                },
+            ]),
+            "sys" => Ok(vec![DirEntry {
+                ino: 199,
+                kind: NodeKind::Directory,
+                name: "kernel".to_string(),
+            }]),
+            "sys/kernel" => Ok(vec![
+                ("ostype", 200),
+                ("osrelease", 201),
+                ("version", 202),
+                ("hostname", 203),
+                ("domainname", 204),
+                ("pid_max", 205),
+                ("threads-max", 206),
+            ]
+            .into_iter()
+            .map(|(name, ino)| DirEntry {
+                ino,
+                kind: NodeKind::Regular,
+                name: name.to_string(),
+            })
+            .collect()),
+            dir if dir.ends_with("/fd")
+                && task_file(dir).is_some_and(|(st, _)| st.kind == NodeKind::Directory) =>
+            {
+                let base = task_file(dir).map(|(st, _)| st.ino).unwrap_or(1000);
+                Ok((0..3)
+                    .map(|fd| DirEntry {
+                        ino: base + 2 + fd,
+                        kind: NodeKind::Symlink,
+                        name: fd.to_string(),
+                    })
+                    .collect())
+            }
             dir if task_file(dir).is_some_and(|(st, _)| st.kind == NodeKind::Directory) => {
                 let mut entries = Vec::new();
-                for key in ["stat", "cmdline", "status", "comm", "maps"] {
+                for key in ["stat", "cmdline", "status", "comm", "maps", "smaps", "cwd", "fd"] {
                     if let Ok(st) = self.lookup(&format!("{dir}/{key}")) {
                         entries.push(DirEntry {
                             ino: st.ino,
@@ -321,5 +635,23 @@ impl Filesystem for ProcFs {
             }]),
             _ => Err(VfsError::NotADirectory),
         }
+    }
+
+    fn statfs(&self) -> Result<VfsStatFs, VfsError> {
+        Ok(VfsStatFs {
+            fs_type: PROC_SUPER_MAGIC,
+            block_size: 4096,
+            blocks: 0,
+            bfree: 0,
+            bavail: 0,
+            files: 0,
+            ffree: 0,
+            namelen: 255,
+            flags: 0,
+        })
+    }
+
+    fn mount_opts(&self) -> &'static str {
+        "rw,nosuid,nodev,noexec,relatime"
     }
 }

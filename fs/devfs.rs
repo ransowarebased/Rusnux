@@ -1,14 +1,18 @@
 //! In-memory `/dev` filesystem (`DevFs`) supporting dynamic device node
-//! registration and real core character devices (`/dev/null`, `/dev/zero`,
-//! `/dev/urandom`, `/dev/kmsg`, `/dev/diag`).
+//! registration, standard character devices (`/dev/null`, `/dev/zero`,
+//! `/dev/full`, `/dev/urandom`, `/dev/random`, `/dev/tty`, `/dev/console`,
+//! `/dev/ptmx`, `/dev/kmsg`, `/dev/diag`), and stdio symlinks
+//! (`/dev/stdin`, `/dev/stdout`, `/dev/stderr`).
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{read_slice_at, DirEntry, FileOps, Filesystem, NodeKind, Stat, VfsError};
+use super::{read_slice_at, DirEntry, FileOps, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
 use crate::log_info;
+
+const TMPFS_MAGIC: i64 = 0x0102_1994;
 
 /// Default no-op device node placeholder used until a real driver binds.
 pub struct StubDeviceOps {
@@ -77,12 +81,33 @@ impl FileOps for ZeroOps {
     }
 }
 
-/// `/dev/urandom` implementation backed by [`crate::rng`] (RFC 8439 ChaCha20).
-struct UrandomOps {
+/// `/dev/full` implementation: reads return zeros, writes fail with `NoSpace` (`ENOSPC`).
+struct FullOps {
     ino: u64,
 }
 
-impl FileOps for UrandomOps {
+impl FileOps for FullOps {
+    fn read(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        buf.fill(0);
+        Ok(buf.len())
+    }
+
+    fn write(&self, _offset: u64, _buf: &[u8]) -> Result<usize, VfsError> {
+        Err(VfsError::NoSpace)
+    }
+
+    fn stat(&self) -> Result<Stat, VfsError> {
+        Ok(Stat::new(self.ino, NodeKind::CharDevice, 0o666, 0x0107, 0))
+    }
+}
+
+/// `/dev/urandom` and `/dev/random` implementation backed by [`crate::rng`].
+struct RandomOps {
+    ino: u64,
+    rdev: u64,
+}
+
+impl FileOps for RandomOps {
     fn read(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         crate::rng::fill_random(buf);
         Ok(buf.len())
@@ -94,7 +119,56 @@ impl FileOps for UrandomOps {
     }
 
     fn stat(&self) -> Result<Stat, VfsError> {
-        Ok(Stat::new(self.ino, NodeKind::CharDevice, 0o666, 0x0109, 0))
+        Ok(Stat::new(
+            self.ino,
+            NodeKind::CharDevice,
+            0o666,
+            self.rdev,
+            0,
+        ))
+    }
+}
+
+/// `/dev/tty` and `/dev/console` backed by [`crate::console`].
+struct ConsoleOps {
+    ino: u64,
+    mode: u32,
+    rdev: u64,
+}
+
+impl FileOps for ConsoleOps {
+    fn read(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let mut n = 0;
+        while n < buf.len() {
+            match crate::console::read_byte() {
+                Some(b) => {
+                    buf[n] = b;
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        Ok(n)
+    }
+
+    fn write(&self, _offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
+        for &b in buf {
+            if b == b'\n' {
+                crate::console::write_byte(b'\r');
+            }
+            crate::console::write_byte(b);
+        }
+        Ok(buf.len())
+    }
+
+    fn stat(&self) -> Result<Stat, VfsError> {
+        Ok(Stat::new(
+            self.ino,
+            NodeKind::CharDevice,
+            self.mode,
+            self.rdev,
+            0,
+        ))
     }
 }
 
@@ -164,9 +238,52 @@ impl FileOps for DiagStubOps {
     }
 }
 
+/// `/dev/ptmx` clean stub so PTY-probing tools fail gracefully instead of `ENOENT`.
+struct PtmxStubOps {
+    ino: u64,
+}
+
+impl FileOps for PtmxStubOps {
+    fn read(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, VfsError> {
+        Ok(0)
+    }
+
+    fn write(&self, _offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
+        Ok(buf.len())
+    }
+
+    fn ioctl(&self, _cmd: u32, _arg: usize) -> Result<isize, VfsError> {
+        Err(VfsError::NotSupported)
+    }
+
+    fn stat(&self) -> Result<Stat, VfsError> {
+        Ok(Stat::new(self.ino, NodeKind::CharDevice, 0o666, 0x0502, 0))
+    }
+}
+
+enum DevEntry {
+    Device(Box<dyn FileOps>),
+    Symlink { ino: u64, target: &'static str },
+}
+
+impl DevEntry {
+    fn stat(&self) -> Result<Stat, VfsError> {
+        match self {
+            Self::Device(ops) => ops.stat(),
+            Self::Symlink { ino, target } => Ok(Stat::new(
+                *ino,
+                NodeKind::Symlink,
+                0o777,
+                0,
+                target.len() as u64,
+            )),
+        }
+    }
+}
+
 struct DevNode {
     name: String,
-    ops: Box<dyn FileOps>,
+    entry: DevEntry,
 }
 
 /// In-memory device node registry mounted at `/dev`.
@@ -190,6 +307,15 @@ impl DevFs {
         ino
     }
 
+    fn insert_entry(&mut self, name: &str, entry: DevEntry) {
+        let clean = name.trim_start_matches('/').to_string();
+        if let Some(existing) = self.nodes.iter_mut().find(|n| n.name == clean) {
+            existing.entry = entry;
+        } else {
+            self.nodes.push(DevNode { name: clean, entry });
+        }
+    }
+
     /// Registers a named device node (e.g. `"binder"` → `/dev/binder`).
     pub fn register_device(
         &mut self,
@@ -206,28 +332,58 @@ impl DevFs {
 
     /// Registers a device node backed by a custom [`FileOps`] driver.
     pub fn register_with_ops(&mut self, name: &str, ops: Box<dyn FileOps>) {
-        let clean = name.trim_start_matches('/').to_string();
-        if let Some(existing) = self.nodes.iter_mut().find(|n| n.name == clean) {
-            existing.ops = ops;
-        } else {
-            self.nodes.push(DevNode { name: clean, ops });
-        }
+        self.insert_entry(name, DevEntry::Device(ops));
     }
 
-    /// Registers the real core generic character devices:
-    /// `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/kmsg`, `/dev/diag`.
+    /// Registers a symbolic link under `/dev` (e.g. `"stdin"` → `"/proc/self/fd/0"`).
+    pub fn register_symlink(&mut self, name: &str, target: &'static str) -> u64 {
+        let ino = self.alloc_ino();
+        self.insert_entry(name, DevEntry::Symlink { ino, target });
+        ino
+    }
+
+    /// Registers the real core generic character devices and stdio symlinks:
+    /// `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/urandom`, `/dev/random`,
+    /// `/dev/tty`, `/dev/console`, `/dev/ptmx`, `/dev/kmsg`, `/dev/diag`,
+    /// `/dev/stdin`, `/dev/stdout`, `/dev/stderr`.
     pub fn register_core_nodes(&mut self) {
         let ino = self.alloc_ino();
         self.register_with_ops("null", Box::new(NullOps { ino }));
         let ino = self.alloc_ino();
         self.register_with_ops("zero", Box::new(ZeroOps { ino }));
         let ino = self.alloc_ino();
-        self.register_with_ops("urandom", Box::new(UrandomOps { ino }));
+        self.register_with_ops("full", Box::new(FullOps { ino }));
+        let ino = self.alloc_ino();
+        self.register_with_ops("urandom", Box::new(RandomOps { ino, rdev: 0x0109 }));
+        let ino = self.alloc_ino();
+        self.register_with_ops("random", Box::new(RandomOps { ino, rdev: 0x0108 }));
+        let ino = self.alloc_ino();
+        self.register_with_ops(
+            "tty",
+            Box::new(ConsoleOps {
+                ino,
+                mode: 0o666,
+                rdev: 0x0500,
+            }),
+        );
+        let ino = self.alloc_ino();
+        self.register_with_ops(
+            "console",
+            Box::new(ConsoleOps {
+                ino,
+                mode: 0o600,
+                rdev: 0x0501,
+            }),
+        );
+        let ino = self.alloc_ino();
+        self.register_with_ops("ptmx", Box::new(PtmxStubOps { ino }));
         let ino = self.alloc_ino();
         self.register_with_ops("kmsg", Box::new(KmsgOps { ino }));
         let ino = self.alloc_ino();
         self.register_with_ops("diag", Box::new(DiagStubOps { ino }));
-        self.register_device("console", NodeKind::CharDevice, 0o600, 0x0501);
+        self.register_symlink("stdin", "/proc/self/fd/0");
+        self.register_symlink("stdout", "/proc/self/fd/1");
+        self.register_symlink("stderr", "/proc/self/fd/2");
     }
 
     /// Populates core generic Linux + Android/MIUI `/dev` nodes.
@@ -271,19 +427,39 @@ impl Filesystem for DevFs {
         if clean.is_empty() {
             return Ok(Stat::new(1, NodeKind::Directory, 0o755, 0, 0));
         }
-        self.find(clean)?.ops.stat()
+        self.find(clean)?.entry.stat()
+    }
+
+    fn llookup(&self, rel_path: &str) -> Result<Stat, VfsError> {
+        self.lookup(rel_path)
     }
 
     fn read(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        self.find(rel_path)?.ops.read(offset, buf)
+        match &self.find(rel_path)?.entry {
+            DevEntry::Device(ops) => ops.read(offset, buf),
+            DevEntry::Symlink { .. } => Err(VfsError::InvalidArg),
+        }
     }
 
     fn write(&self, rel_path: &str, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
-        self.find(rel_path)?.ops.write(offset, buf)
+        match &self.find(rel_path)?.entry {
+            DevEntry::Device(ops) => ops.write(offset, buf),
+            DevEntry::Symlink { .. } => Err(VfsError::InvalidArg),
+        }
     }
 
     fn ioctl(&self, rel_path: &str, cmd: u32, arg: usize) -> Result<isize, VfsError> {
-        self.find(rel_path)?.ops.ioctl(cmd, arg)
+        match &self.find(rel_path)?.entry {
+            DevEntry::Device(ops) => ops.ioctl(cmd, arg),
+            DevEntry::Symlink { .. } => Err(VfsError::NotSupported),
+        }
+    }
+
+    fn readlink(&self, rel_path: &str) -> Result<String, VfsError> {
+        match &self.find(rel_path)?.entry {
+            DevEntry::Symlink { target, .. } => Ok((*target).to_string()),
+            DevEntry::Device(_) => Err(VfsError::InvalidArg),
+        }
     }
 
     fn readdir(&self, rel_path: &str) -> Result<Vec<DirEntry>, VfsError> {
@@ -292,7 +468,7 @@ impl Filesystem for DevFs {
         }
         let mut out = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
-            let st = node.ops.stat()?;
+            let st = node.entry.stat()?;
             out.push(DirEntry {
                 ino: st.ino,
                 kind: st.kind,
@@ -300,5 +476,19 @@ impl Filesystem for DevFs {
             });
         }
         Ok(out)
+    }
+
+    fn statfs(&self) -> Result<VfsStatFs, VfsError> {
+        Ok(VfsStatFs {
+            fs_type: TMPFS_MAGIC,
+            block_size: 4096,
+            blocks: 0,
+            bfree: 0,
+            bavail: 0,
+            files: 0,
+            ffree: 0,
+            namelen: 255,
+            flags: 0,
+        })
     }
 }
