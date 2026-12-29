@@ -3,7 +3,7 @@
 //! Provides zero-dependency, zero-`unsafe` implementations of:
 //! - A bounded classic BPF `seccomp` virtual machine ([`seccomp`]) matching
 //!   the AArch64 `seccomp_data` and `sock_filter` ABIs.
-//! - An Android 11 `/sys/fs/selinux` compatibility layer and binary `policydb`
+//! - A Linux `/sys/fs/selinux` compatibility layer and binary `policydb`
 //!   header loader ([`selinux`]).
 
 #![no_std]

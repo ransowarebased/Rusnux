@@ -6,8 +6,8 @@ use super::{
 use crate::mm::pmm::PMM;
 use core::mem::size_of;
 use rusnux_arch_aarch64::mmu::PAGE_SIZE;
-use rusnux_arch_aarch64::timer;
-use rusnux_linux_compat::dispatch::write_default_utsname;
+use rusnux_arch_aarch64::{timer, IrqSafeSpinLock};
+use rusnux_linux_compat::dispatch::{write_default_utsname, DEFAULT_COMPAT_RELEASE};
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{Rlimit, Sysinfo, Timeval, UtsName};
@@ -161,10 +161,24 @@ pub(super) fn sys_prlimit64(
     Ok(0)
 }
 
+static COMPAT_RELEASE: IrqSafeSpinLock<Option<&'static str>> = IrqSafeSpinLock::new(None);
+
+/// Overrides the `utsname.release` string reported by `uname(2)` for a
+/// platform or userspace compatibility profile (for example `"4.14.190-rusnux-0.1"`).
+pub fn set_compat_release(release: &'static str) {
+    *COMPAT_RELEASE.lock() = Some(release);
+}
+
+/// Returns the active `utsname.release` string reported by `uname(2)`.
+pub fn compat_release() -> &'static str {
+    COMPAT_RELEASE.lock().unwrap_or(DEFAULT_COMPAT_RELEASE)
+}
+
 pub(super) fn sys_uname(rt: &mut KernelSyscallRuntime, buf: usize) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     let mut uts = UtsName::default();
     write_default_utsname(&mut uts);
+    UtsName::copy_field(&mut uts.release, compat_release());
     UtsName::copy_field(&mut uts.nodename, &rt.posix.hostname);
     UtsName::copy_field(&mut uts.domainname, &rt.posix.domainname);
     rt.write_user_utsname(buf, &uts)?;

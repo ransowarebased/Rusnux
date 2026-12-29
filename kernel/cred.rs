@@ -1,4 +1,4 @@
-/// POSIX and Android task credentials, Linux capability masks, and SELinux SID.
+/// POSIX task credentials, Linux capability masks, and SELinux SID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Creds {
     /// Real user ID.

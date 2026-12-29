@@ -47,7 +47,7 @@ const INO_CHAIN_LINK: u32 = 12;
 const INO_LOOP_A: u32 = 13;
 const INO_LOOP_B: u32 = 14;
 
-const BUILD_PROP_TAIL: &[u8] = b"ro.product.device=ginkgo\nro.build.rusnux=1\n";
+const BUILD_PROP_TAIL: &[u8] = b"ro.product.device=rusnux-test\nro.build.rusnux=1\n";
 const FAST_LINK_TARGET: &[u8] = b"/system/build.prop";
 const REL_LINK_TARGET: &[u8] = b"../system/build.prop";
 const DIR_LINK_TARGET: &[u8] = b"../system";

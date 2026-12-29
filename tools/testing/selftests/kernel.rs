@@ -243,7 +243,8 @@ fn test_fdt_parser(dtb_ptr: Option<usize>) -> SelfTestResult {
 fn test_vfs_devfs_procfs() -> SelfTestResult {
     let mut vfs = Vfs::new();
     let mut dev = DevFs::new();
-    dev.register_default_miui_nodes();
+    dev.register_core_nodes();
+    dev.register_android_ipc_nodes();
     let proc = ProcFs::new();
     let mut sys = SysFs::new();
     sys.set_attr("kernel/name", "rusnux\n");
@@ -254,8 +255,12 @@ fn test_vfs_devfs_procfs() -> SelfTestResult {
     {
         return SelfTestResult::fail("vfs", "mount failed");
     }
-    if vfs.stat("/dev/binder").is_err() || vfs.stat("/dev/ashmem").is_err() {
-        return SelfTestResult::fail("vfs", "missing core devfs nodes");
+    if vfs.stat("/dev/null").is_err()
+        || vfs.stat("/dev/binderfs").is_err()
+        || vfs.stat("/dev/binderfs/binder").is_err()
+        || vfs.stat("/dev/ashmem").is_err()
+    {
+        return SelfTestResult::fail("vfs", "missing devfs nodes");
     }
     let mut buf = [0u8; 64];
     match vfs.read("/proc/version", 0, &mut buf) {
@@ -436,13 +441,5 @@ fn test_devfs_core_char_devices() -> SelfTestResult {
         return SelfTestResult::fail("devfs-char", "/dev/kmsg EOF mismatch");
     }
 
-    // /dev/diag: read EOF, write ok, ioctl returns NotSupported
-    if vfs.read("/dev/diag", 0, &mut buf) != Ok(0)
-        || vfs.write("/dev/diag", 0, b"x") != Ok(1)
-        || vfs.ioctl("/dev/diag", 0x1234, 0) != Err(crate::vfs::VfsError::NotSupported)
-    {
-        return SelfTestResult::fail("devfs-char", "/dev/diag stub mismatch");
-    }
-
-    SelfTestResult::pass("devfs-char", "null/zero/urandom/kmsg/diag ok")
+    SelfTestResult::pass("devfs-char", "null/zero/urandom/kmsg ok")
 }

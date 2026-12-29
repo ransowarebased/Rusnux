@@ -1,4 +1,4 @@
-//! Task representation, Android/Linux credentials, and round-robin scheduler.
+//! Task representation, POSIX credentials, and round-robin scheduler.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;

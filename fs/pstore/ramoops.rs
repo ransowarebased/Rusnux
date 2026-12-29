@@ -1,8 +1,8 @@
 //! Persistent circular console buffer compatible with `pstore`/`ramoops`.
 //!
 //! The header uses signature `0x4347_4244` (`"DBGC"`)
-//! matching the `persistent_ram_buffer` wire layout so warm-reboot dumps from stock
-//! Android/recovery or `fastboot` memory reads can inspect early boot logs directly.
+//! matching the `persistent_ram_buffer` wire layout so warm-reboot dumps from
+//! bootloaders, recovery environments, or memory reads can inspect early boot logs directly.
 
 use core::ptr::{read_volatile, write_volatile};
 

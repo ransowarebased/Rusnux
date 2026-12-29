@@ -1,6 +1,6 @@
 //! Android Binder / HwBinder / VndBinder ABI constants, structs, and multi-process `no_std` IPC engine.
 //!
-//! Targets Android 11 / Linux 4.14 binder protocol version 8 (`binderfs`).
+//! Targets Linux binder protocol version 8 (`binderfs`).
 //! Pure software, zero external crates, zero Linux code, zero SoC-specific constants.
 
 #[path = "../../include/uapi/linux/android/binder.rs"]

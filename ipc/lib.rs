@@ -1,5 +1,5 @@
 #![no_std]
-//! Pure-software Android/MIUI IPC & shared-memory subsystem (`rusnux-ipc`):
+//! Pure-software IPC & shared-memory subsystem (`rusnux-ipc`):
 //! - Binder / HwBinder / VndBinder (`binderfs`)
 //! - `ashmem` (`/dev/ashmem`)
 //! - Shared ioctl encoding helpers

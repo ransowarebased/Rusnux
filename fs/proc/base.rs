@@ -1,5 +1,5 @@
-//! Virtual `/proc` filesystem (`ProcFs`) exposing standard Linux/Android
-//! introspection entries required by bionic, BusyBox, and MIUI services.
+//! Virtual `/proc` filesystem (`ProcFs`) exposing standard Linux
+//! introspection entries required by POSIX userspace tools and libc runtimes.
 
 use alloc::format;
 use alloc::string::{String, ToString};

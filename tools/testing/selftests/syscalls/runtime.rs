@@ -26,7 +26,7 @@ use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{IoVec, MmapFlags, MmapProt, Rlimit, Stat as AbiStat, Timespec};
 use rusnux_security::seccomp::{SockFilter, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO};
 
-/// Self-test verifying Android 11 runtime syscall primitives (< 4 KiB stack):
+/// Self-test verifying runtime syscall primitives (< 4 KiB stack):
 /// `pipe2` R/W + `EAGAIN` + `EPIPE`, `dup3`, `fcntl`, `memfd_create` + `ftruncate` + `lseek`,
 /// `socketpair` bidirectional echo, `bind`/`listen`/`connect`/`accept4`, `getrandom`,
 /// `prctl` (`PR_SET_NAME`/`PR_GET_NAME`/`PR_SET_NO_NEW_PRIVS`/`PR_SET_VMA`), and `brk`.
@@ -251,11 +251,13 @@ pub fn selftest_runtime_phase2() -> bool {
     use rusnux_security::seccomp::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W};
     use rusnux_security::selinux::SELINUX_STATUS_LEN;
 
+    const BUILD_PROP_FIXTURE: &[u8] = b"ro.product.device=rusnux-test\n";
+
     struct MockRoFs;
     impl ReadOnlyFsBackend for MockRoFs {
         fn stat_size(&mut self, path: &str) -> Option<u64> {
             if path == "/system/build.prop" {
-                Some(b"ro.product.device=ginkgo\n".len() as u64)
+                Some(BUILD_PROP_FIXTURE.len() as u64)
             } else {
                 None
             }
@@ -265,13 +267,12 @@ pub fn selftest_runtime_phase2() -> bool {
             if path != "/system/build.prop" {
                 return Err(Errno::ENOENT);
             }
-            let data = b"ro.product.device=ginkgo\n";
             let off = offset as usize;
-            if off >= data.len() {
+            if off >= BUILD_PROP_FIXTURE.len() {
                 return Ok(0);
             }
-            let n = out.len().min(data.len() - off);
-            out[..n].copy_from_slice(&data[off..off + n]);
+            let n = out.len().min(BUILD_PROP_FIXTURE.len() - off);
+            out[..n].copy_from_slice(&BUILD_PROP_FIXTURE[off..off + n]);
             Ok(n)
         }
     }
@@ -468,21 +469,22 @@ pub fn selftest_runtime_phase2() -> bool {
         Err(_) => return false,
     };
     let mut bp_stat = AbiStat::default();
+    let expected_len = BUILD_PROP_FIXTURE.len();
     if rt.sys_fstat(bpfd, core::ptr::from_mut(&mut bp_stat) as usize) != Ok(0)
-        || bp_stat.st_size != 25
+        || bp_stat.st_size != expected_len as i64
     {
         return false;
     }
     let mut bp_buf = [0u8; 32];
-    if rt.sys_read(bpfd, bp_buf.as_mut_ptr() as usize, bp_buf.len()) != Ok(25)
-        || &bp_buf[..25] != b"ro.product.device=ginkgo\n"
+    if rt.sys_read(bpfd, bp_buf.as_mut_ptr() as usize, bp_buf.len()) != Ok(expected_len)
+        || &bp_buf[..expected_len] != BUILD_PROP_FIXTURE
     {
         return false;
     }
     if rt.sys_write(bpfd, bp_buf.as_ptr() as usize, 1) != Err(Errno::EROFS) {
         return false;
     }
-    if rt.sys_lseek(bpfd, 0, SEEK_END) != Ok(25) {
+    if rt.sys_lseek(bpfd, 0, SEEK_END) != Ok(expected_len) {
         return false;
     }
     let _ = rt.sys_close(bpfd);

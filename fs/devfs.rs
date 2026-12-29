@@ -1,7 +1,7 @@
 //! In-memory `/dev` filesystem (`DevFs`) supporting dynamic device node
 //! registration, standard character devices (`/dev/null`, `/dev/zero`,
 //! `/dev/full`, `/dev/urandom`, `/dev/random`, `/dev/tty`, `/dev/console`,
-//! `/dev/ptmx`, `/dev/kmsg`, `/dev/diag`), and stdio symlinks
+//! `/dev/ptmx`, `/dev/kmsg`), and stdio symlinks
 //! (`/dev/stdin`, `/dev/stdout`, `/dev/stderr`).
 
 use alloc::boxed::Box;
@@ -207,37 +207,6 @@ impl FileOps for KmsgOps {
     }
 }
 
-/// `/dev/diag` clean stub so vendor diagnostic daemons degrade gracefully.
-struct DiagStubOps {
-    ino: u64,
-}
-
-impl FileOps for DiagStubOps {
-    fn open(&self, _flags: super::OpenFlags) -> Result<(), VfsError> {
-        Ok(())
-    }
-
-    fn close(&self) -> Result<(), VfsError> {
-        Ok(())
-    }
-
-    fn read(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, VfsError> {
-        Ok(0)
-    }
-
-    fn write(&self, _offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
-        Ok(buf.len())
-    }
-
-    fn ioctl(&self, _cmd: u32, _arg: usize) -> Result<isize, VfsError> {
-        Err(VfsError::NotSupported)
-    }
-
-    fn stat(&self) -> Result<Stat, VfsError> {
-        Ok(Stat::new(self.ino, NodeKind::CharDevice, 0o660, 0x0a0b, 0))
-    }
-}
-
 /// `/dev/ptmx` clean stub so PTY-probing tools fail gracefully instead of `ENOENT`.
 struct PtmxStubOps {
     ino: u64,
@@ -344,7 +313,7 @@ impl DevFs {
 
     /// Registers the real core generic character devices and stdio symlinks:
     /// `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/urandom`, `/dev/random`,
-    /// `/dev/tty`, `/dev/console`, `/dev/ptmx`, `/dev/kmsg`, `/dev/diag`,
+    /// `/dev/tty`, `/dev/console`, `/dev/ptmx`, `/dev/kmsg`,
     /// `/dev/stdin`, `/dev/stdout`, `/dev/stderr`.
     pub fn register_core_nodes(&mut self) {
         let ino = self.alloc_ino();
@@ -379,22 +348,24 @@ impl DevFs {
         self.register_with_ops("ptmx", Box::new(PtmxStubOps { ino }));
         let ino = self.alloc_ino();
         self.register_with_ops("kmsg", Box::new(KmsgOps { ino }));
-        let ino = self.alloc_ino();
-        self.register_with_ops("diag", Box::new(DiagStubOps { ino }));
         self.register_symlink("stdin", "/proc/self/fd/0");
         self.register_symlink("stdout", "/proc/self/fd/1");
         self.register_symlink("stderr", "/proc/self/fd/2");
     }
 
-    /// Populates core generic Linux + Android/MIUI `/dev` nodes.
-    /// Vendor/SoC-specific nodes should be registered by the active board/driver layer.
-    pub fn register_default_miui_nodes(&mut self) {
-        self.register_core_nodes();
-        self.register_device("binder", NodeKind::CharDevice, 0o666, 0x0a01);
-        self.register_device("hwbinder", NodeKind::CharDevice, 0o666, 0x0a02);
-        self.register_device("vndbinder", NodeKind::CharDevice, 0o666, 0x0a03);
+    /// Registers optional Android IPC character devices under `/dev/binderfs/*`
+    /// and `/dev/ashmem`.
+    ///
+    /// Legacy `/dev/{binder,hwbinder,vndbinder}` symlinks and node ownership/mode
+    /// policy belong in userspace (`init.rc` / `ueventd.rc`) via
+    /// [`Self::register_symlink`] or symlink creation after mounting `binderfs`.
+    /// Vendor nodes (such as `/dev/diag` or `/dev/ion`) must be registered by
+    /// their respective drivers when enabled.
+    pub fn register_android_ipc_nodes(&mut self) {
+        self.register_device("binderfs/binder", NodeKind::CharDevice, 0o666, 0x0a01);
+        self.register_device("binderfs/hwbinder", NodeKind::CharDevice, 0o666, 0x0a02);
+        self.register_device("binderfs/vndbinder", NodeKind::CharDevice, 0o666, 0x0a03);
         self.register_device("ashmem", NodeKind::CharDevice, 0o666, 0x0a04);
-        self.register_device("ion", NodeKind::CharDevice, 0o664, 0x0a05);
     }
 
     /// Returns the number of registered device nodes.
@@ -408,6 +379,12 @@ impl DevFs {
             .iter()
             .find(|n| n.name == clean)
             .ok_or(VfsError::NotFound)
+    }
+
+    fn has_dir(&self, dir: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.name.starts_with(dir) && n.name.as_bytes().get(dir.len()) == Some(&b'/'))
     }
 }
 
@@ -427,7 +404,13 @@ impl Filesystem for DevFs {
         if clean.is_empty() {
             return Ok(Stat::new(1, NodeKind::Directory, 0o755, 0, 0));
         }
-        self.find(clean)?.entry.stat()
+        if let Some(node) = self.nodes.iter().find(|n| n.name == clean) {
+            return node.entry.stat();
+        }
+        if self.has_dir(clean) {
+            return Ok(Stat::new(0x1_0000, NodeKind::Directory, 0o755, 0, 0));
+        }
+        Err(VfsError::NotFound)
     }
 
     fn llookup(&self, rel_path: &str) -> Result<Stat, VfsError> {
@@ -463,17 +446,39 @@ impl Filesystem for DevFs {
     }
 
     fn readdir(&self, rel_path: &str) -> Result<Vec<DirEntry>, VfsError> {
-        if !rel_path.trim_matches('/').is_empty() {
+        let clean = rel_path.trim_matches('/');
+        if !clean.is_empty() && !self.has_dir(clean) {
             return Err(VfsError::NotADirectory);
         }
-        let mut out = Vec::with_capacity(self.nodes.len());
+        let mut out = Vec::new();
         for node in &self.nodes {
-            let st = node.entry.stat()?;
-            out.push(DirEntry {
-                ino: st.ino,
-                kind: st.kind,
-                name: node.name.clone(),
-            });
+            let rest = if clean.is_empty() {
+                node.name.as_str()
+            } else if let Some(after) = node
+                .name
+                .strip_prefix(clean)
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                after
+            } else {
+                continue;
+            };
+            if let Some((dir, _)) = rest.split_once('/') {
+                if !out.iter().any(|e: &DirEntry| e.name == dir) {
+                    out.push(DirEntry {
+                        ino: 0x1_0000,
+                        kind: NodeKind::Directory,
+                        name: dir.to_string(),
+                    });
+                }
+            } else {
+                let st = node.entry.stat()?;
+                out.push(DirEntry {
+                    ino: st.ino,
+                    kind: st.kind,
+                    name: rest.to_string(),
+                });
+            }
         }
         Ok(out)
     }

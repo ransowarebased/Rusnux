@@ -971,6 +971,55 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
     }
 }
 
+/// Summary returned by [`probe_ext4_paths`] after mounting and inspecting root inode `2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Ext4PathsSummary {
+    /// Filesystem logical block size in bytes.
+    pub block_size: u32,
+    /// Total number of inodes declared in the superblock.
+    pub inode_count: u32,
+    /// Total number of blocks declared in the superblock.
+    pub block_count: u64,
+    /// Number of live directory entries found in `/`.
+    pub dir_entry_count: usize,
+    /// Number of requested probe paths that resolved successfully.
+    pub matched_count: usize,
+}
+
+/// Strictly read-only ext4 root inspection helper over any [`BlockDevice`].
+///
+/// Validates the superblock, reads BGDT + root inode `2`, calls `log_entry(name, inode, file_type)`
+/// for every live directory entry in `/`, and invokes `on_match(path, found)` for each entry in
+/// `check_paths`.
+pub fn probe_ext4_paths(
+    dev: &mut dyn BlockDevice,
+    check_paths: &[&str],
+    mut log_entry: impl FnMut(&str, u32, u8),
+    mut on_match: impl FnMut(&str, bool),
+) -> Result<Ext4PathsSummary, StorageError> {
+    let mut vol = Ext4Volume::mount(dev, 0)?;
+    let sb = *vol.superblock();
+    let dir_entry_count = vol.list_dir(EXT4_ROOT_INO, |entry| {
+        log_entry(entry.name_str(), entry.inode, entry.file_type);
+    })?;
+    let mut matched_count = 0usize;
+    for &path in check_paths {
+        let found = vol.lookup_path(path).is_ok();
+        if found {
+            matched_count += 1;
+        }
+        on_match(path, found);
+    }
+
+    Ok(Ext4PathsSummary {
+        block_size: sb.block_size,
+        inode_count: sb.inodes_count,
+        block_count: sb.blocks_count,
+        dir_entry_count,
+        matched_count,
+    })
+}
+
 /// Summary returned by [`probe_ext4_root`] after mounting and inspecting root inode `2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Ext4RootSummary {
@@ -988,29 +1037,37 @@ pub struct Ext4RootSummary {
     pub has_build_prop: bool,
 }
 
-/// Strictly read-only ext4 root inspection helper over any [`BlockDevice`].
+/// Compatibility wrapper around [`probe_ext4_paths`] checking Android root paths.
 ///
-/// Validates the superblock, reads BGDT + root inode `2`, calls `log_entry(name, inode, file_type)`
-/// for every live directory entry in `/`, and probes for `/system/bin/init` and
-/// `/system/build.prop` (or `/build.prop`).
+/// Prefer [`probe_ext4_paths`] for new callers so generic filesystem code stays
+/// independent of userspace layout conventions.
 pub fn probe_ext4_root(
     dev: &mut dyn BlockDevice,
-    mut log_entry: impl FnMut(&str, u32, u8),
+    log_entry: impl FnMut(&str, u32, u8),
 ) -> Result<Ext4RootSummary, StorageError> {
-    let mut vol = Ext4Volume::mount(dev, 0)?;
-    let sb = *vol.superblock();
-    let dir_entry_count = vol.list_dir(EXT4_ROOT_INO, |entry| {
-        log_entry(entry.name_str(), entry.inode, entry.file_type);
-    })?;
-    let has_system_bin_init = vol.lookup_path("/system/bin/init").is_ok();
-    let has_build_prop =
-        vol.lookup_path("/system/build.prop").is_ok() || vol.lookup_path("/build.prop").is_ok();
+    let mut has_system_bin_init = false;
+    let mut has_build_prop = false;
+    let summary = probe_ext4_paths(
+        dev,
+        &["/system/bin/init", "/system/build.prop", "/build.prop"],
+        log_entry,
+        |path, found| {
+            if !found {
+                return;
+            }
+            match path {
+                "/system/bin/init" => has_system_bin_init = true,
+                "/system/build.prop" | "/build.prop" => has_build_prop = true,
+                _ => {}
+            }
+        },
+    )?;
 
     Ok(Ext4RootSummary {
-        block_size: sb.block_size,
-        inode_count: sb.inodes_count,
-        block_count: sb.blocks_count,
-        dir_entry_count,
+        block_size: summary.block_size,
+        inode_count: summary.inode_count,
+        block_count: summary.block_count,
+        dir_entry_count: summary.dir_entry_count,
         has_system_bin_init,
         has_build_prop,
     })

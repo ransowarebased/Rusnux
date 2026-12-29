@@ -413,7 +413,7 @@ fn scan_gpt_into<D: BlockDevice + ?Sized>(
     Ok((header, summary))
 }
 
-/// Fixed-capacity GPT table (`MAX` = 128 covers standard Android/ginkgo eMMC layouts).
+/// Fixed-capacity GPT table (`MAX` = 128 covers standard UEFI/eMMC layouts).
 pub struct GptTable<const MAX: usize = 128> {
     /// Verified primary GPT header read from LBA 1.
     pub header: GptHeader,

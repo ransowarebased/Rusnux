@@ -16,7 +16,7 @@ pub trait ReadOnlyFsBackend {
 /// Read-only [`ReadOnlyFsBackend`] adapter owning a [`BlockDevice`] formatted as `ext4`.
 ///
 /// Works identically over `RomBlockDevice` (QEMU/selftests) and `PartitionView`
-/// backed by SDHCI (real `ginkgo` hardware). Checks `inode.is_file()` before
+/// backed by a hardware block driver (e.g. SDHCI). Checks `inode.is_file()` before
 /// reading so symlinks are never misread as inline data blocks.
 pub struct Ext4RoBackend<D: BlockDevice> {
     dev: D,

@@ -3,13 +3,30 @@ use crate::vfs::{DevFs, ProcFs, SysFs, Vfs, VfsError};
 use alloc::boxed::Box;
 use rusnux_linux_compat::errno::Errno;
 
-/// Constructs a default [`Vfs`] pre-mounted with `/dev` (including Android/MIUI
-/// nodes such as `/dev/binder`, `/dev/ashmem`, `/dev/ion`, `/dev/kgsl-3d0`,
-/// `/dev/qseecom`), `/proc`, and `/sys`.
+/// Constructs a default generic [`Vfs`] pre-mounted with core Unix/Linux
+/// `/dev` nodes (`devtmpfs`), `/proc`, and `/sys`.
+///
+/// Optional subsystems (such as Android IPC `/dev/binderfs/*` and `/dev/ashmem`)
+/// and vendor device nodes are registered separately by the active driver or
+/// boot profile (see [`init_vfs_mounts_with_android_ipc`]).
 pub fn init_vfs_mounts() -> Vfs {
-    let mut vfs = Vfs::new();
     let mut dev = DevFs::new();
-    dev.register_default_miui_nodes();
+    dev.register_core_nodes();
+    mount_default_vfs(dev)
+}
+
+/// Constructs a [`Vfs`] pre-mounted with core generic `/dev` nodes plus
+/// optional Android IPC nodes (`/dev/binderfs/{binder,hwbinder,vndbinder}` and
+/// `/dev/ashmem`), `/proc`, and `/sys`.
+pub fn init_vfs_mounts_with_android_ipc() -> Vfs {
+    let mut dev = DevFs::new();
+    dev.register_core_nodes();
+    dev.register_android_ipc_nodes();
+    mount_default_vfs(dev)
+}
+
+fn mount_default_vfs(dev: DevFs) -> Vfs {
+    let mut vfs = Vfs::new();
     let proc_fs = ProcFs::new();
     let mut sys = SysFs::new();
     sys.set_attr("kernel/name", "rusnux\n");

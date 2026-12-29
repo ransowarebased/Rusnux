@@ -1,5 +1,5 @@
 //! Pure-Rust ELF64 AArch64 parser, validator, and auxiliary vector (`auxv`)
-//! builder for loading Android `init` and `/system/bin/linker64`.
+//! builder for loading static and dynamic AArch64 userspace executables.
 
 use alloc::vec::Vec;
 

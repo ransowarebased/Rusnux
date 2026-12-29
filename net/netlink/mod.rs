@@ -1,6 +1,6 @@
 //! Linux `AF_NETLINK` message header & attribute builder/parser (`no_std`).
 //!
-//! Used by Android `netd`, `ueventd`, `wpa_supplicant`, and BusyBox `ip`.
+//! Used by network managers, device managers, wireless daemons, and CLI tools.
 
 pub mod route;
 

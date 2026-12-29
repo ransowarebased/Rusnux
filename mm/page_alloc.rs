@@ -1,9 +1,10 @@
 //! Physical frame allocator (4 KiB granule) with `reserved-memory` exclusion.
 //!
-//! Tracks usable RAM spans and firmware/device reserved regions (e.g. Qualcomm
-//! `hyp_region`, `smem`, `modem_region`, `qseecom_region`, `cont_splash_region`,
-//! `ramoops`, and the kernel image itself). Does **not** dereference managed
-//! physical frames so it stays safe even before full RAM mapping or in self-tests.
+//! Tracks usable RAM spans and firmware/device reserved regions declared in
+//! the platform device tree (e.g. hypervisor, shared memory, modem, TEE,
+//! splash framebuffer, `ramoops`, and the kernel image itself). Does **not**
+//! dereference managed physical frames so it stays safe even before full RAM
+//! mapping or in self-tests.
 
 use rusnux_arch_aarch64::IrqSafeSpinLock;
 

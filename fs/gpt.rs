@@ -4,7 +4,7 @@ use crate::{BlockDevice, StorageError};
 pub use rusnux_block::gpt::*;
 
 /// Hardware-free self-test verifying `scan_gpt_partitions`, `PartitionView` bounds
-/// and read-only enforcement, CRC32 tamper rejection, and `probe_ext4_root` over a
+/// and read-only enforcement, CRC32 tamper rejection, and `probe_ext4_paths` over a
 /// GPT-sliced ext4 partition.
 pub fn selftest_partition_view() -> bool {
     if !test_gpt_and_view_bounds() {
@@ -214,7 +214,7 @@ pub fn with_ext4_test_disk(check: impl FnOnce(&mut dyn BlockDevice) -> bool) -> 
 }
 
 fn test_probe_ext4_over_partition_view() -> bool {
-    use crate::ext4::{probe_ext4_root, EXT4_FT_DIR};
+    use crate::ext4::{probe_ext4_paths, EXT4_FT_DIR};
     with_ext4_test_disk(|dev| {
         let mut parts = [GptEntry::default(); 1];
         let Ok(n) = scan_gpt_partitions(dev, &mut parts) else {
@@ -228,11 +228,24 @@ fn test_probe_ext4_over_partition_view() -> bool {
         };
 
         let mut saw_system = false;
-        let Ok(root) = probe_ext4_root(&mut view, |name, ino, ft| {
-            if name == "system" && ino == 3 && ft == EXT4_FT_DIR {
-                saw_system = true;
-            }
-        }) else {
+        let mut has_init = false;
+        let mut has_prop = false;
+        let Ok(root) = probe_ext4_paths(
+            &mut view,
+            &["/system/bin/init", "/system/build.prop"],
+            |name, ino, ft| {
+                if name == "system" && ino == 3 && ft == EXT4_FT_DIR {
+                    saw_system = true;
+                }
+            },
+            |path, found| {
+                if path == "/system/bin/init" {
+                    has_init = found;
+                } else if path == "/system/build.prop" {
+                    has_prop = found;
+                }
+            },
+        ) else {
             return false;
         };
 
@@ -241,8 +254,9 @@ fn test_probe_ext4_over_partition_view() -> bool {
             && root.inode_count == 8
             && root.block_count == 8
             && root.dir_entry_count == 3
-            && root.has_system_bin_init
-            && root.has_build_prop
+            && root.matched_count == 2
+            && has_init
+            && has_prop
     })
 }
 

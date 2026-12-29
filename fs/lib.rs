@@ -17,9 +17,10 @@ pub mod sha256;
 pub mod verity;
 
 pub use ext4::{
-    probe_ext4_root, BlockMapping, Ext4DirEntry, Ext4Extent, Ext4ExtentHeader, Ext4ExtentIdx,
-    Ext4GroupDesc, Ext4Inode, Ext4Reader, Ext4RootSummary, Ext4Superblock, Ext4Volume,
-    EXT4_EXTENTS_FL, EXT4_EXTENT_MAGIC, EXT4_ROOT_INO, EXT4_SUPER_MAGIC,
+    probe_ext4_paths, probe_ext4_root, BlockMapping, Ext4DirEntry, Ext4Extent, Ext4ExtentHeader,
+    Ext4ExtentIdx, Ext4GroupDesc, Ext4Inode, Ext4PathsSummary, Ext4Reader, Ext4RootSummary,
+    Ext4Superblock, Ext4Volume, EXT4_EXTENTS_FL, EXT4_EXTENT_MAGIC, EXT4_ROOT_INO,
+    EXT4_SUPER_MAGIC,
 };
 pub use ext4_selftest::selftest_ext4;
 pub use f2fs::{F2fsProbe, F2fsSuperblock, F2FS_FEATURE_ENCRYPT, F2FS_SUPER_MAGIC};

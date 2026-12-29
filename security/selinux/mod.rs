@@ -1,4 +1,4 @@
-//! Clean-room Android 11 SELinux (`/sys/fs/selinux`) compatibility layer.
+//! Clean-room Linux SELinux (`/sys/fs/selinux`) compatibility layer.
 //!
 //! Provides `#![no_std]`, `#![forbid(unsafe_code)]` structures and handlers for:
 //! - Kernel status page ABI (`SelinuxStatus`: `version`, `sequence`, `enforcing`,
@@ -21,7 +21,7 @@ pub const SELINUX_POLICYDB_STRING: &[u8] = b"SE Linux";
 pub const POLICYDB_VERSION_MIN: u32 = 15;
 /// Maximum supported binary `policydb` format version.
 pub const POLICYDB_VERSION_MAX: u32 = 33;
-/// Default reported policy version before a policy is loaded (Android 11).
+/// Default reported policy version before a policy is loaded.
 pub const DEFAULT_POLICYVERS: u32 = 30;
 /// `config` flag indicating Multi-Level Security (MLS) is enabled.
 pub const POLICYDB_CONFIG_MLS: u32 = 1 << 0;
@@ -201,10 +201,10 @@ impl HandleUnknown {
 /// Summary metadata decoded from a binary SELinux `policydb` header or full blob.
 ///
 /// Stores only fixed-size header fields (zero heap allocation, safe for early
-/// boot and multi-MiB policies such as Android 11 `precompiled_sepolicy`).
+/// boot and multi-MiB policies such as `precompiled_sepolicy`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicydbSummary {
-    /// Policy format version (`15..=33`; Android 11 uses `30`).
+    /// Policy format version (`15..=33`).
     pub version: u32,
     /// Raw policy `config` bitfield.
     pub flags: u32,
@@ -411,7 +411,7 @@ fn parse_bool_input(data: &[u8]) -> Result<u8, SelinuxError> {
     }
 }
 
-/// Clean-room Android 11 `/sys/fs/selinux` state machine.
+/// Clean-room Linux `/sys/fs/selinux` state machine.
 #[derive(Clone, Copy, Debug)]
 pub struct SelinuxState {
     mode: SelinuxMode,
@@ -437,7 +437,7 @@ impl Default for SelinuxState {
 }
 
 impl SelinuxState {
-    /// Default Permissive Android 11-compatible SELinux state.
+    /// Default Permissive SELinux state.
     pub const fn new() -> Self {
         Self {
             mode: SelinuxMode::Permissive,
@@ -537,7 +537,7 @@ impl SelinuxState {
         Ok(info)
     }
 
-    /// Validate and load a binary SELinux `policydb` (such as Android 11
+    /// Validate and load a binary SELinux `policydb` (such as
     /// `precompiled_sepolicy`) from `bytes`, returning its [`PolicydbSummary`].
     ///
     /// Stores only fixed-size header metadata inside [`SelinuxState`] and never
@@ -811,11 +811,11 @@ pub fn selftest_selinux() -> bool {
     state.write_node("validatetrans", b"ok") == Ok(2)
 }
 
-/// Phase 2 self-test covering Android 11 binary `policydb` (`precompiled_sepolicy`)
+/// Phase 2 self-test covering binary SELinux `policydb`
 /// summary parsing, `handle_unknown` decoding, truncation rejection, and
 /// zero-copy metadata loading via [`SelinuxState::load_policydb_from_bytes`].
 pub fn selftest_selinux_phase2() -> bool {
-    // 1. Android 11 header: version=30, MLS=1, handle_unknown=allow, sym_num=8, ocon_num=7.
+    // 1. Sample header: version=30, MLS=1, handle_unknown=allow, sym_num=8, ocon_num=7.
     let mut a11_allow = [0u8; 48];
     let hdr_allow = make_test_policy(
         DEFAULT_POLICYVERS,
