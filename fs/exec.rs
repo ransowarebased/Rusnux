@@ -142,18 +142,36 @@ pub unsafe fn prepare_init(
     envp: &[&str],
 ) -> Result<InitImage, Errno> {
     let path = *argv.first().ok_or(Errno::EINVAL)?;
+    let mut exec_bytes: Cow<'_, [u8]> = Cow::Borrowed(bytes);
+    let mut exec_argv: Vec<String> = argv.iter().map(|s| String::from(*s)).collect();
+    for _ in 0..4 {
+        let Some((interp, opt)) = parse_shebang(&exec_bytes)? else {
+            break;
+        };
+        let next_bytes = vfs.static_executable(&interp).ok_or(Errno::ENOENT)?;
+        let mut next_argv = Vec::with_capacity(exec_argv.len() + 2);
+        next_argv.push(interp);
+        if let Some(arg) = opt {
+            next_argv.push(arg);
+        }
+        next_argv.extend(exec_argv);
+        exec_bytes = Cow::Borrowed(next_bytes);
+        exec_argv = next_argv;
+    }
+    let exec_argv_refs: Vec<&str> = exec_argv.iter().map(|s| s.as_str()).collect();
+    let exec_path = *exec_argv_refs.first().ok_or(Errno::EINVAL)?;
     let mut memory = Space::allocate(&layout)?;
-    let loaded = memory.load(&layout, bytes, path, argv, envp)?;
+    let loaded = memory.load(&layout, &exec_bytes, exec_path, &exec_argv_refs, envp)?;
     let sched_id = {
         let mut lock = RUNTIME.lock();
         let rt = lock.as_mut().ok_or(Errno::EIO)?;
         rt.attach_vfs(vfs);
         rt.unwind_on_exit = true;
-        memory.install(rt, path, &loaded);
+        memory.install(rt, exec_path, &loaded);
         memory.activate()?;
         rt.scheduler.set_timeslice(EL0_TIMESLICE_TICKS);
         let id = rt.scheduler.spawn(
-            path,
+            exec_path,
             loaded.image.entry as usize,
             loaded.image.stack_top as usize,
         );
@@ -161,7 +179,8 @@ pub unsafe fn prepare_init(
         id
     };
 
-    procfs::publish_process(1, 0, argv);
+    procfs::publish_process(1, 0, &exec_argv_refs);
+    let _ = path;
     Ok(InitImage {
         layout,
         memory,

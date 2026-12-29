@@ -1,4 +1,4 @@
-//! Boot the embedded syscall test using statically allocated backing pages.
+//! Boot an EL0 ELF64 image loaded from initramfs using statically allocated backing pages.
 
 use crate::memory::{map_user_page_cb, ROOT_PT_PA};
 use crate::{platform, watchdog};
@@ -17,8 +17,6 @@ use super::RUNTIME;
 // ===========================================================================
 // Static page-table & EL0 backing pools (used on QEMU virt EL0 verification)
 // ===========================================================================
-
-const INIT_SMOKE_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init_smoke.elf"));
 
 const PT_POOL_COUNT: usize = 32;
 const USER_PAGE_POOL_PAGES: usize = 64;
@@ -86,7 +84,7 @@ fn alloc_user_backing_page() -> Option<usize> {
     Some(ptr as usize)
 }
 
-pub(super) fn run_el0_init_smoke(gic: Option<watchdog::Gic>) -> bool {
+pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<watchdog::Gic>) -> bool {
     let mut alloc = StaticPtAlloc;
     let Some(root_ptr) = alloc.alloc_table() else {
         log_warn!("el0", "failed to allocate root page table");
@@ -123,7 +121,7 @@ pub(super) fn run_el0_init_smoke(gic: Option<watchdog::Gic>) -> bool {
     // `USER_BACKING`, which are directly reachable pre-MMU during early boot.
     let loaded = match unsafe {
         runtime::load_elf_user_image_with_backing(
-            INIT_SMOKE_ELF,
+            elf_bytes,
             &mut pt,
             DEFAULT_USER_STACK_TOP,
             DEFAULT_USER_STACK_PAGES,
@@ -194,7 +192,7 @@ pub(super) fn run_el0_init_smoke(gic: Option<watchdog::Gic>) -> bool {
         }
     }
 
-    log_info!("el0", "dropping to EL0t -> init-smoke...");
+    log_info!("el0", "dropping to EL0t -> initramfs EL0 probe...");
     // SAFETY: Running at EL1 with MMU enabled, `RUNTIME` initialized with `unwind_on_exit`,
     // and valid user-accessible ELF code and stack mapped at `loaded.entry` / `loaded.stack_top`.
     let exit_code = unsafe { usermode::enter_user_mode(loaded.entry, loaded.stack_top, 0) };

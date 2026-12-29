@@ -50,12 +50,20 @@ mod watchdog;
 
 fn run_init_process(
     fs: initramfs::RamFs,
+    args: &str,
     trace: bool,
     preempt_gic: Option<watchdog::Gic>,
     timer_ppis: Option<(u32, u32)>,
 ) -> Result<i32, Errno> {
-    let path = "/bin/sh";
-    let bytes = fs.executable(path).ok_or(Errno::ENOENT)?;
+    let rdinit = boot_arg(args, "rdinit");
+    let candidates: &[&str] = match rdinit.as_slice() {
+        [] => &["/init", "/sbin/init", "/etc/init", "/bin/init", "/bin/sh"],
+        explicit => explicit,
+    };
+    let (path, bytes) = candidates
+        .iter()
+        .find_map(|candidate| fs.executable(candidate).map(|b| (*candidate, b)))
+        .ok_or(Errno::ENOENT)?;
 
     let ram = platform::info().ram_window.ok_or(Errno::ENOMEM)?;
     let mut mmio = alloc::vec::Vec::new();
@@ -66,8 +74,8 @@ fn run_init_process(
             rusnux_kernel_core::UserLayout { ram, mmio },
             initramfs::mount(fs)?,
             bytes,
-            &[path, "-i"],
-            &["PATH=/bin", "HOME=/", "TERM=dumb", "PS1=rusnux# "],
+            &[path],
+            &["PATH=/sbin:/bin", "HOME=/"],
         )?
     };
     let preempt_enabled = match (preempt_gic, timer_ppis) {
@@ -81,7 +89,7 @@ fn run_init_process(
     let (entry, stack_top) = init.start(trace, preempt_enabled);
     log_info!(
         "init",
-        "exec {} -i ({} bytes, EL0, preempt={})",
+        "exec {} ({} bytes, EL0, preempt={})",
         path,
         bytes.len(),
         preempt_enabled
@@ -372,46 +380,57 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
             // SAFETY: The firmware range is inside identity RAM, excluded from PMM and
             // disjoint from the running Image and DTB. The archive is never mutated.
             let data = unsafe { core::slice::from_raw_parts(r.base as *const u8, r.size as usize) };
-            let preempt_gic = match machine {
-                platform::Machine::Virt { dist, cpu, v3, .. } => {
-                    // SAFETY: Same DT-validated windows used by platform::init_irq().
-                    unsafe {
-                        if v3 {
-                            Some(watchdog::Gic::V3(rusnux_arch_aarch64::GicV3::new(
-                                dist, cpu,
-                            )))
-                        } else {
-                            Some(watchdog::Gic::V2(rusnux_arch_aarch64::GicV2::new(
-                                dist, cpu,
-                            )))
+            if option("rusnux.el0-probe=1") || heartbeat_test.is_some() {
+                let gic = match machine {
+                    platform::Machine::Virt { dist, cpu, v3, .. } if v3 => {
+                        // SAFETY: Same DT-validated windows used by platform::init_irq().
+                        Some(watchdog::Gic::V3(unsafe {
+                            rusnux_arch_aarch64::GicV3::new(dist, cpu)
+                        }))
+                    }
+                    _ => None,
+                };
+                let probe_res = initramfs::RamFs::parse(data).and_then(|fs| {
+                    let path = boot_arg(args, "rdinit").unwrap_or("/init");
+                    fs.executable(path)
+                        .map(|bytes| init_smoke::run_el0_init_smoke(bytes, gic))
+                });
+                Some(probe_res.unwrap_or(false))
+            } else {
+                let preempt_gic = match machine {
+                    platform::Machine::Virt { dist, cpu, v3, .. } => {
+                        // SAFETY: Same DT-validated windows used by platform::init_irq().
+                        unsafe {
+                            if v3 {
+                                Some(watchdog::Gic::V3(rusnux_arch_aarch64::GicV3::new(
+                                    dist, cpu,
+                                )))
+                            } else {
+                                Some(watchdog::Gic::V2(rusnux_arch_aarch64::GicV2::new(
+                                    dist, cpu,
+                                )))
+                            }
                         }
                     }
-                }
-                _ => None,
-            };
-            let rc = initramfs::RamFs::parse(data)
-                .ok_or(rusnux_linux_compat::errno::Errno::EINVAL)
-                .and_then(|fs| {
-                    run_init_process(
-                        fs,
-                        option("rusnux.trace=1"),
-                        preempt_gic,
-                        platform::timer_ppis(),
-                    )
-                });
-            log_info!("init", "shell exit={:?}", rc);
-            Some(rc == Ok(0))
+                    _ => None,
+                };
+                let rc = initramfs::RamFs::parse(data)
+                    .ok_or(rusnux_linux_compat::errno::Errno::EINVAL)
+                    .and_then(|fs| {
+                        run_init_process(
+                            fs,
+                            args,
+                            option("rusnux.trace=1"),
+                            preempt_gic,
+                            platform::timer_ppis(),
+                        )
+                    });
+                log_info!("init", "shell exit={:?}", rc);
+                Some(rc == Ok(0))
+            }
         } else {
-            let gic = match machine {
-                platform::Machine::Virt { dist, cpu, v3, .. } if v3 => {
-                    // SAFETY: Same DT-validated windows used by platform::init_irq().
-                    Some(watchdog::Gic::V3(unsafe {
-                        rusnux_arch_aarch64::GicV3::new(dist, cpu)
-                    }))
-                }
-                _ => None,
-            };
-            Some(init_smoke::run_el0_init_smoke(gic))
+            log_info!("init", "no initramfs supplied; skipping EL0 init");
+            None
         }
     } else {
         let el0_test = option("rusnux.el0-test=1");

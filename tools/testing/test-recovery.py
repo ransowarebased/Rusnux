@@ -8,7 +8,7 @@ import tempfile
 import time
 
 
-def run(qemu, image, cpus, mode, *, healthy=0, panic=None):
+def run(qemu, image, cpus, mode, *, healthy=0, panic=None, initrd=None):
     with tempfile.TemporaryDirectory() as folder:
         serial = Path(folder) / "serial.log"
         command = [
@@ -17,6 +17,8 @@ def run(qemu, image, cpus, mode, *, healthy=0, panic=None):
             "-monitor", "none", "-qmp", "stdio", "-no-reboot", "-kernel", image,
             "-append", f"rusnux.{mode}",
         ]
+        if initrd and healthy:
+            command.extend(["-initrd", str(initrd)])
         start = time.monotonic()
         result = subprocess.run(command, input='{"execute":"qmp_capabilities"}\n',
                                 capture_output=True, text=True, timeout=healthy + 10, check=True)
@@ -48,13 +50,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qemu")
     parser.add_argument("image")
+    parser.add_argument("--initrd", default=None, help="Userspace init-smoke initramfs for heartbeat EL0 test")
     parser.add_argument("--long", action="store_true", help="Keep heartbeats going past 30 seconds")
     args = parser.parse_args()
     if args.long:
-        run(args.qemu, args.image, 2, "heartbeat-test=1", healthy=32)
+        run(args.qemu, args.image, 2, "heartbeat-test=1", healthy=32, initrd=args.initrd)
     else:
         run(args.qemu, args.image, 1, "reset-test=1")
         run(args.qemu, args.image, 2, "reset-test=1")
-        run(args.qemu, args.image, 2, "heartbeat-test=short", healthy=4)
+        run(args.qemu, args.image, 2, "heartbeat-test=short", healthy=4, initrd=args.initrd)
         run(args.qemu, args.image, 1, "panic-test=1", panic="injected kernel panic")
         run(args.qemu, args.image, 1, "fault-test=1", panic="fatal synchronous kernel exception")

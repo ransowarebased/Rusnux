@@ -1,25 +1,10 @@
-//! Build the fallback EL0 self-test and link a single relocatable ARM64 image.
+//! Link a single relocatable ARM64 kernel image.
 
 use std::env;
 use std::path::PathBuf;
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    {
-        let test = manifest_dir.join("../tools/testing/selftests/init-smoke");
-        for file in ["build.ps1", "init.S", "init.ld"] {
-            println!("cargo:rerun-if-changed={}", test.join(file).display());
-        }
-        let status = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(test.join("build.ps1"))
-            .arg("-OutputDir")
-            .arg(env::var_os("OUT_DIR").unwrap())
-            .status()
-            .expect("could not start the init-smoke build");
-        assert!(status.success(), "init-smoke build failed");
-    }
-
     let linker_script = manifest_dir.join("../arch/arm64/kernel/vmlinux.lds");
     println!("cargo:rerun-if-changed={}", linker_script.display());
     println!("cargo:rustc-link-arg=-T{}", linker_script.display());

@@ -18,9 +18,19 @@ $Qemu = if ($env:QEMU_SYSTEM_AARCH64) {
 }
 $Image = Join-Path $RepoRoot "out\rusnux.Image"
 $LogOut = Join-Path $RepoRoot "out\qemu-boot.log"
+$RusnuxOsRoot = Join-Path (Split-Path -Parent $RepoRoot) "Rusnux OS"
+$SmokeInitrd = Join-Path $RusnuxOsRoot "out\init-smoke.cpio"
+$SmokePacker = Join-Path $RusnuxOsRoot "scripts\pack-init-smoke.py"
 
 if (-not (Test-Path $Image)) {
     throw "Image not found: $Image. Run .\scripts\build.ps1 first."
+}
+if (-not (Test-Path $SmokePacker)) {
+    throw "Rusnux OS init-smoke packer not found: $SmokePacker"
+}
+& python $SmokePacker
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to build Rusnux OS init-smoke initramfs."
 }
 
 $GicVersions = if ($GicVersion -eq "both") { @("2", "3") } else { @($GicVersion) }
@@ -35,7 +45,9 @@ foreach ($Ver in $GicVersions) {
         "-m", $Memory,
         "-nographic",
         "-no-reboot",
-        "-kernel", $Image
+        "-kernel", $Image,
+        "-initrd", $SmokeInitrd,
+        "-append", "rusnux.el0-probe=1"
     )
 
     $ProcInfo = New-Object System.Diagnostics.ProcessStartInfo
@@ -104,7 +116,7 @@ foreach ($Ver in $GicVersions) {
 }
 
 if ($GicVersions -contains "3") {
-    & python (Join-Path $PSScriptRoot "test-recovery.py") $Qemu $Image
+    & python (Join-Path $PSScriptRoot "test-recovery.py") $Qemu $Image --initrd $SmokeInitrd
     if ($LASTEXITCODE -ne 0) { throw "Independent reset regression failed." }
 }
 

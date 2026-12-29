@@ -83,6 +83,16 @@ def pack(binary):
     for name in (".", "bin", "proc", "dev", "sys", "etc", "tmp", "var", "run"):
         add(name, 0o40755)
     add("bin/busybox", 0o100755, binary)
+    add(
+        "init",
+        0o100755,
+        b"#!/bin/sh\n"
+        b"export PATH=/bin:/sbin\n"
+        b"export HOME=/\n"
+        b"export TERM=dumb\n"
+        b"export PS1='rusnux# '\n"
+        b"exec /bin/sh -i\n",
+    )
     for app in applet_list():
         add("bin/" + app, 0o120777, b"busybox")
     add("etc/passwd", 0o100644, b"root:x:0:0:root:/:/bin/sh\n")
