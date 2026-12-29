@@ -15,7 +15,7 @@ pub struct GpioKeyDesc {
     pub name: &'static str,
     /// Evdev key code emitted on state transitions.
     pub code: KeyCode,
-    /// TLMM GPIO or PMIC PON key ID (TODO(re): verify on SM6125).
+    /// Platform GPIO or PMIC PON key ID.
     pub gpio: Option<u16>,
     /// `true` when a logic-low signal indicates the button is pressed.
     pub active_low: bool,
@@ -23,44 +23,9 @@ pub struct GpioKeyDesc {
     pub debounce_ms: u16,
     /// Whether this key can wake the device from suspend.
     pub wakeup: bool,
-    /// Whether this key is routed via PMIC power-on (PON) instead of a TLMM GPIO.
+    /// Whether this key is routed via PMIC power-on (PON) instead of a GPIO line.
     pub via_pmic_pon: bool,
 }
-
-/// Physical buttons on Redmi Note 8 (`ginkgo`), verified from stock DTB #8,
-/// DTBO #14, and `stock_boot/Image`:
-/// - `volume_up`: PM6125 (`sid=0`) SPMI GPIO5 (`ppid=0x0C4`, `STATUS=0x10` bit 0, active-low)
-/// - `volume_down`: PM6125 (`sid=0`) PON (`ppid=0x008`, `INT_RT_STS=0x10` bit 1, `RESIN_N`)
-/// - `power`: PM6125 (`sid=0`) PON (`ppid=0x008`, `INT_RT_STS=0x10` bit 0, `KPDPWR_N`)
-pub const GINKGO_GPIO_KEYS: [GpioKeyDesc; 3] = [
-    GpioKeyDesc {
-        name: "volume_up",
-        code: KeyCode::VolumeUp,
-        gpio: Some(5),
-        active_low: true,
-        debounce_ms: 15,
-        wakeup: true,
-        via_pmic_pon: false,
-    },
-    GpioKeyDesc {
-        name: "volume_down",
-        code: KeyCode::VolumeDown,
-        gpio: Some(0x0801),
-        active_low: false,
-        debounce_ms: 15,
-        wakeup: true,
-        via_pmic_pon: true,
-    },
-    GpioKeyDesc {
-        name: "power",
-        code: KeyCode::Power,
-        gpio: Some(0x0800),
-        active_low: false,
-        debounce_ms: 15,
-        wakeup: true,
-        via_pmic_pon: true,
-    },
-];
 
 /// Debounced runtime state tracked for a single key descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -161,16 +126,39 @@ impl<const N: usize> GpioKeys<N> {
     }
 }
 
-impl GpioKeys<3> {
-    /// Creates a scanner configured with [`GINKGO_GPIO_KEYS`].
-    pub const fn ginkgo_default() -> Self {
-        Self::new(GINKGO_GPIO_KEYS)
-    }
-}
-
 /// Pure in-memory self-test verifying debounce filtering, press/release transitions,
 /// and `EV_KEY` + `SYN_REPORT` event ordering.
 pub fn selftest_gpio_keys() -> bool {
+    const TEST_KEYS: [GpioKeyDesc; 3] = [
+        GpioKeyDesc {
+            name: "vol_up",
+            code: KeyCode::VolumeUp,
+            gpio: Some(1),
+            active_low: true,
+            debounce_ms: 15,
+            wakeup: true,
+            via_pmic_pon: false,
+        },
+        GpioKeyDesc {
+            name: "vol_down",
+            code: KeyCode::VolumeDown,
+            gpio: Some(2),
+            active_low: false,
+            debounce_ms: 15,
+            wakeup: true,
+            via_pmic_pon: true,
+        },
+        GpioKeyDesc {
+            name: "power",
+            code: KeyCode::Power,
+            gpio: Some(3),
+            active_low: false,
+            debounce_ms: 15,
+            wakeup: true,
+            via_pmic_pon: true,
+        },
+    ];
+
     struct MockSource([bool; 3]);
     impl KeySource for MockSource {
         fn is_pressed(&self, key_index: usize) -> bool {
@@ -178,7 +166,7 @@ pub fn selftest_gpio_keys() -> bool {
         }
     }
 
-    let mut keys = GpioKeys::ginkgo_default();
+    let mut keys = GpioKeys::new(TEST_KEYS);
     let mut q: InputEventQueue<16> = InputEventQueue::new();
 
     // Too soon (< 15 ms debounce from t=0) -> ignored.

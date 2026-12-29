@@ -6,7 +6,7 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use crate::{ConsoleDriver, ConsoleError};
+use rusnux_drv_console::{ConsoleDriver, ConsoleError};
 
 /// Little-endian `"DBGC"` persistent RAM buffer signature.
 pub const RAMOOPS_CONSOLE_SIG: u32 = 0x4347_4244;

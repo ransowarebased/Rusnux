@@ -41,60 +41,6 @@ pub struct TouchDescriptor {
     pub uses_spi: bool,
 }
 
-/// Known touch IC variants shipped on Redmi Note 8 (`ginkgo`) panels.
-// TODO(re): verify on SM6125 — confirm exact I2C/SPI bus, addresses, and IRQ/reset GPIOs
-// from stock_boot/dtb and dtbo_idx=14.
-pub const GINKGO_TOUCH_VARIANTS: [TouchDescriptor; 4] = [
-    TouchDescriptor {
-        variant: TouchVariant::GoodixGt9886,
-        name: "goodix-gt9886",
-        compatible: "goodix,gt9886",
-        i2c_addr: 0x5D,
-        max_x: 1080,
-        max_y: 2340,
-        max_contacts: 10,
-        irq_gpio: None,
-        reset_gpio: None,
-        uses_spi: false,
-    },
-    TouchDescriptor {
-        variant: TouchVariant::GoodixGt9xx,
-        name: "goodix-gt9xx",
-        compatible: "goodix,gt9xx",
-        i2c_addr: 0x14,
-        max_x: 1080,
-        max_y: 2340,
-        max_contacts: 10,
-        irq_gpio: None,
-        reset_gpio: None,
-        uses_spi: false,
-    },
-    TouchDescriptor {
-        variant: TouchVariant::NovatekNt36xxx,
-        name: "novatek-nt36xxx",
-        compatible: "novatek,NVT-ts",
-        i2c_addr: 0x62,
-        max_x: 1080,
-        max_y: 2340,
-        max_contacts: 10,
-        irq_gpio: None,
-        reset_gpio: None,
-        uses_spi: true,
-    },
-    TouchDescriptor {
-        variant: TouchVariant::FocalTechFt8xxx,
-        name: "focaltech-ft8xxx",
-        compatible: "focaltech,fts",
-        i2c_addr: 0x38,
-        max_x: 1080,
-        max_y: 2340,
-        max_contacts: 10,
-        irq_gpio: None,
-        reset_gpio: None,
-        uses_spi: false,
-    },
-];
-
 /// Decoded single multi-touch contact record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TouchPoint {

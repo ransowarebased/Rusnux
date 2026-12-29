@@ -10,6 +10,8 @@ pub mod ext4_selftest;
 #[path = "f2fs/super.rs"]
 pub mod f2fs;
 pub mod gpt;
+#[path = "pstore/ramoops.rs"]
+pub mod ramoops;
 pub use rusnux_block::{ramdisk, BlockDevice, StorageError};
 #[path = "../lib/crypto/sha256.rs"]
 pub mod sha256;
@@ -29,6 +31,7 @@ pub use gpt::{
     GptEntry, GptHeader, GptSummary, GptTable, PartitionView, GPT_SIGNATURE,
 };
 pub use ramdisk::{RamBlockDevice, RomBlockDevice};
+pub use ramoops::{RamoopsConsole, RamoopsHeader, RAMOOPS_CONSOLE_SIG};
 pub use sha256::{digest_eq, sha256_pair, Sha256, SHA256_BLOCK_SIZE, SHA256_DIGEST_SIZE};
 pub use verity::{
     read_verity_superblock, selftest_verity, VerityDevice, VeritySuperblock, VerityTreeLayout,

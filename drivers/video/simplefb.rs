@@ -1,13 +1,8 @@
-//! Continuous splash / linear framebuffer driver (`cont_splash_region@5c000000`).
+//! Generic linear framebuffer driver.
 
 use core::ptr::{read_volatile, write_volatile};
 
 use crate::{Color, Framebuffer, PixelFormat};
-
-/// Redmi Note 8 (`ginkgo`) IPS LCD panel width in pixels.
-pub const GINKGO_WIDTH: usize = 1080;
-/// Redmi Note 8 (`ginkgo`) IPS LCD panel height in pixels.
-pub const GINKGO_HEIGHT: usize = 2340;
 
 /// Linear framebuffer backing address, geometry, stride, and pixel format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,20 +35,6 @@ impl FbInfo {
             stride_bytes,
             format,
         }
-    }
-
-    /// Returns the provisional continuous-splash descriptor for Redmi Note 8 (`ginkgo`).
-    ///
-    /// Board callers should prefer [`Self::from_params`] with DT/board-supplied geometry.
-    pub const fn ginkgo_splash(base: usize) -> Self {
-        Self::from_params(
-            base,
-            GINKGO_WIDTH,
-            GINKGO_HEIGHT,
-            // TODO(re): verify on SM6125 — confirm ABL uses XRGB8888/ARGB8888 (vs RGB888/BGR).
-            GINKGO_WIDTH * 4,
-            PixelFormat::Xrgb8888,
-        )
     }
 
     /// Returns the total framebuffer footprint in bytes (`stride_bytes * height`).

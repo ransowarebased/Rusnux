@@ -1,19 +1,13 @@
 #![no_std]
 //! Generic serial console trait and UART backends.
-//!
-//! NOTE(wave2): `ramoops` is temporarily re-exported from `fs/pstore/ramoops.rs`
-//! until board callers migrate to a dedicated pstore crate.
 
 pub mod pl011;
 pub mod qcom_geni;
-#[path = "../../../fs/pstore/ramoops.rs"]
-pub mod ramoops;
 
 use core::fmt;
 
 pub use pl011::{Pl011Uart, QEMU_VIRT_PL011_BASE};
 pub use qcom_geni::{GeniUartConfig, QcomGeniUart};
-pub use ramoops::{RamoopsConsole, RamoopsHeader, RAMOOPS_CONSOLE_SIG};
 
 /// Error codes returned by polled serial and console drivers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

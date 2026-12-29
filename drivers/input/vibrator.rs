@@ -44,19 +44,9 @@ pub struct VibratorDesc {
     pub max_duration_ms: u32,
     /// Default drive intensity (`0..=255`).
     pub default_amplitude: u8,
-    /// SPMI peripheral address or I2C address (TODO(re): verify on SM6125).
+    /// SPMI peripheral address or I2C address.
     pub bus_addr: u16,
 }
-
-/// Default placeholder vibrator descriptor for Redmi Note 8 (`ginkgo`).
-// TODO(re): verify on SM6125 — confirm whether ginkgo uses PMI632 haptics or Awinic I2C.
-pub const GINKGO_VIBRATOR_DEFAULT: VibratorDesc = VibratorDesc {
-    name: "qti-haptics",
-    backend: VibratorBackend::PmicQtiHaptics,
-    max_duration_ms: 15_000,
-    default_amplitude: 0x80,
-    bus_addr: 0xC000,
-};
 
 /// High-level haptic / vibrator control interface.
 pub trait Vibrator {
@@ -275,6 +265,14 @@ impl<B: VibratorHw> Vibrator for SoftwareVibrator<B> {
 
 /// Pure in-memory self-test verifying timed vibration, clamping, auto-stop, and double-click.
 pub fn selftest_vibrator() -> bool {
+    const TEST_VIB: VibratorDesc = VibratorDesc {
+        name: "test-haptics",
+        backend: VibratorBackend::PmicQtiHaptics,
+        max_duration_ms: 15_000,
+        default_amplitude: 0x80,
+        bus_addr: 0xC000,
+    };
+
     struct MockHw {
         on: bool,
         intensity: u8,
@@ -298,7 +296,7 @@ pub fn selftest_vibrator() -> bool {
             intensity: 0,
             inited: false,
         },
-        GINKGO_VIBRATOR_DEFAULT,
+        TEST_VIB,
     );
     if vib.init().is_err() || !vib.backend().inited || vib.is_active() {
         return false;
@@ -309,7 +307,7 @@ pub fn selftest_vibrator() -> bool {
         return false;
     }
     if !vib.is_active()
-        || vib.remaining_ms() != GINKGO_VIBRATOR_DEFAULT.max_duration_ms
+        || vib.remaining_ms() != TEST_VIB.max_duration_ms
         || vib.backend().intensity != 200
     {
         return false;

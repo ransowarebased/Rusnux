@@ -12,7 +12,7 @@ pub mod vibrator;
 pub use evdev::{
     AbsCode, InputEvent, InputEventQueue, InputEventType, KeyCode, SynCode,
 };
-pub use gpio_keys::{selftest_gpio_keys, GpioKeyDesc, GpioKeyState, GpioKeys, KeySource, GINKGO_GPIO_KEYS};
+pub use gpio_keys::{selftest_gpio_keys, GpioKeyDesc, GpioKeyState, GpioKeys, KeySource};
 pub use sensors::{
     selftest_sensors, AccelConfig, AccelSampleMg, Accelerometer, AmbientLightSensor,
     GenericAccelI2c, GenericProxAlsI2c, I2cRegOps, LuxReading, ProxAlsConfig, ProximitySensor,
@@ -21,11 +21,11 @@ pub use sensors::{
 pub use touch::{
     emit_mt_events, parse_focaltech_ft8xxx_frame, parse_goodix_gt9xx_frame,
     parse_novatek_nvt_frame, selftest_touch, TouchController, TouchDescriptor, TouchPoint,
-    TouchState, TouchVariant, GINKGO_TOUCH_VARIANTS,
+    TouchState, TouchVariant,
 };
 pub use vibrator::{
     selftest_vibrator, HapticEffect, SoftwareVibrator, Vibrator, VibratorBackend, VibratorDesc,
-    VibratorHw, GINKGO_VIBRATOR_DEFAULT,
+    VibratorHw,
 };
 
 /// Errors returned by input, touchscreen, sensor, and vibrator drivers.

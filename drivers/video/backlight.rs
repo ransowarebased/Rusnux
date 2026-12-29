@@ -42,23 +42,6 @@ pub struct WledProfile {
     pub brightness_msb_offset: u8,
 }
 
-impl WledProfile {
-    /// Placeholder PMI632 WLED profile for SM6125 (`ginkgo`).
-    // TODO(re): verify on SM6125 — confirm PMI632 WLED SID, sink base address,
-    // and register offsets from stock_boot/dtb and pmi632-wled driver.
-    pub const fn pmi632_stub() -> Self {
-        Self {
-            name: "pmi632-wled",
-            sid: 3,
-            sink_base_addr: 0xD800,
-            max_brightness: 4095,
-            mod_en_offset: 0x46,
-            brightness_lsb_offset: 0x4E,
-            brightness_msb_offset: 0x4F,
-        }
-    }
-}
-
 /// Generic brightness controller supporting clamping, blank/unblank save-restore,
 /// percentage conversion, and `/sys/class/backlight/*` attribute formatting.
 pub struct Backlight<B: BacklightBackend> {
@@ -197,7 +180,15 @@ pub fn selftest_backlight() -> bool {
         }
     }
 
-    let profile = WledProfile::pmi632_stub();
+    let profile = WledProfile {
+        name: "test-wled",
+        sid: 0,
+        sink_base_addr: 0xD800,
+        max_brightness: 4095,
+        mod_en_offset: 0x46,
+        brightness_lsb_offset: 0x4E,
+        brightness_msb_offset: 0x4F,
+    };
     let mut bl = Backlight::new(
         MockBl {
             raw: 0,

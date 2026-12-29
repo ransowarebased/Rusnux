@@ -20,7 +20,7 @@ pub use alsa::{
     SNDRV_PCM_IOCTL_SW_PARAMS, SNDRV_PCM_IOCTL_WRITEI_FRAMES,
 };
 pub use apr::{AprError, AprHeader, APR_HDR_SIZE};
-pub use codecs::{AudioCodecDesc, GINKGO_AUDIO_CODECS};
+pub use codecs::{AudioCodecDesc, CodecBus};
 pub use dlkm_stubs::{
     selftest_dlkm_stubs, AdspLoaderDlkm, AdspLoaderError, AdspLoaderState, PinState,
     PinctrlWcdDlkm, StubCodecDlkm, WcdPin,

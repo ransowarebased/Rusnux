@@ -18,10 +18,7 @@ pub use mdss_sde::{
     DisplayController, DsiPanelTiming, MdssSde, SdeCtlDesc, SdeError, SdeMixerDesc,
     SdePipeFormat, SdePlaneDesc, SM6125_MDSS_BASE_PLACEHOLDER,
 };
-pub use simplefb::{
-    FbInfo, SimpleFb, GINKGO_HEIGHT,
-    GINKGO_WIDTH,
-};
+pub use simplefb::{FbInfo, SimpleFb};
 
 /// Pixel encoding format of a linear framebuffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
