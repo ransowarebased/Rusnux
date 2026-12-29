@@ -1,6 +1,6 @@
 What:        /dev/binderfs
 Date:        December 2026
-Contact:     drivers/android/binder.rs (subsystem: drivers/ipc)
+Contact:     drivers/android/binder/ (subsystem: drivers/ipc)
 Description: Directory mount point (S_IFDIR), typical mode 0755, root:root.
              Mount point for the Android `binderfs` pseudo-filesystem, which
              provides dynamically allocated Binder IPC nodes such as
@@ -10,12 +10,42 @@ Description: Directory mount point (S_IFDIR), typical mode 0755, root:root.
              Userspace policy (e.g. `init.rc` / `ueventd.rc` and SELinux) is
              responsible for mounting `binderfs`, assigning device-specific
              owners/modes/labels, and creating compatibility symlinks.
+
+             Key UAPI ioctl and write-read commands:
+               - `BC_TRANSACTION_SG` / `BC_REPLY_SG`
+                 `_IOW('c', 17/18, struct binder_transaction_data_sg)`
+                 (`BinderTransactionDataSg`, 72 bytes). Submits a scatter-gather
+                 transaction or reply inside `BINDER_WRITE_READ` with an extra
+                 `buffers_size` reservation for `BINDER_TYPE_PTR` payloads.
+                 (Upstream Linux UAPI defines `BC_TRANSACTION_SG`/`BC_REPLY_SG`
+                 commands rather than a standalone `BINDER_TRANSACTION_SG` ioctl.)
+               - `BINDER_FREEZE`
+                 `_IOW('b', 14, struct binder_freeze_info)`
+                 (`BinderFreezeInfo`, 12 bytes: `pid`, `enable`, `timeout_ms`).
+                 Freezes or unfreezes incoming Binder transactions for `pid`;
+                 synchronous calls to a frozen process fail with `BR_FROZEN_REPLY`
+                 while one-way calls are queued and flagged via `async_recv`.
+               - `BINDER_GET_FROZEN_INFO`
+                 `_IOWR('b', 15, struct binder_frozen_status_info)`
+                 (`BinderFrozenStatusInfo`, 12 bytes: `pid`, `sync_recv`,
+                 `async_recv`). Reports whether a frozen process received
+                 synchronous or asynchronous transactions.
+               - `BINDER_CTL_ADD`
+                 `_IOWR('b', 1, struct binderfs_device)`
+                 (`BinderfsDevice`, 258 bytes: `name[BINDERFS_MAX_NAME + 1]`
+                 with `BINDERFS_MAX_NAME = 255`, output `major`, `minor`).
+                 Dynamically allocates a new Binder device node inside `binderfs`
+                 via the `binder-control` interface.
+
+             All three ioctls (`BINDER_FREEZE`, `BINDER_GET_FROZEN_INFO`, and
+             `BINDER_CTL_ADD`) are dispatched in `fs/ioctl.rs` and backed by
+             `drivers/android/binder/` and `drivers/android/binder_file.rs`.
 Users:       Android init, servicemanager, hwservicemanager, vndservicemanager,
              Treble HALs, framework services.
 
 What:        /dev/binder, /dev/hwbinder, /dev/vndbinder
 Date:        December 2026
-Contact:     drivers/android/binder.rs (subsystem: drivers/ipc)
+Contact:     drivers/android/binder/ (subsystem: drivers/ipc)
 Description: Compatibility symbolic links (S_IFLNK) created by userspace
              pointing to `/dev/binderfs/binder`, `/dev/binderfs/hwbinder`, and
              `/dev/binderfs/vndbinder` respectively.

@@ -75,10 +75,12 @@ DTB at runtime. Pass `-Board qemu-virt`, `-Board sm6125-ginkgo`, or `-Board all`
 only if you need legacy board-named alias copies of the same binary.
 
 The `init` crate exposes Cargo features (`mach-qemu-virt`,
-`board-sm6125-ginkgo`, `qcom-drivers`, `android-compat`), all enabled by
-default for the unified multiplatform image. Building the kernel requires no
-phone or Android firmware. Board packaging (`-PackBootImg`) requires external
-device files; see the [SM6125/ginkgo bring-up notes](Documentation/boards/sm6125-ginkgo/ginkgo-ram-boot.md).
+`board-sm6125-ginkgo`, `qcom-drivers`, `android-compat`, `input-drivers`), all
+enabled by default for the unified multiplatform image. The Binder IPC engine
+lives in the modular pure-Rust `no_std` tree under `drivers/android/binder/`.
+Building the kernel requires no phone or Android firmware. Board packaging
+(`-PackBootImg`) requires external device files; see the
+[SM6125/ginkgo bring-up notes](Documentation/boards/sm6125-ginkgo/ginkgo-ram-boot.md).
 
 ## Explore the code
 
