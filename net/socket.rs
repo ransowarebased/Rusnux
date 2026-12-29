@@ -1,3 +1,6 @@
+use super::af_unix::{
+    cmsg_align, CmsgHdr, MSG_CMSG_CLOEXEC, MSG_CTRUNC, SCM_MAX_FD, SCM_RIGHTS, SOL_SOCKET,
+};
 use super::file::FdKind;
 use super::{
     uaccess, KernelSyscallRuntime, AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, FD_CLOEXEC,
@@ -648,6 +651,12 @@ pub(super) fn sys_sendmsg(
     let msg_iovlen = u64::from_ne_bytes([
         hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
     ]) as usize;
+    let msg_control = u64::from_ne_bytes([
+        hdr[32], hdr[33], hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39],
+    ]) as usize;
+    let msg_controllen = u64::from_ne_bytes([
+        hdr[40], hdr[41], hdr[42], hdr[43], hdr[44], hdr[45], hdr[46], hdr[47],
+    ]) as usize;
     let mut combined = Vec::new();
     for i in 0..msg_iovlen.min(64) {
         let addr = msg_iov
@@ -663,12 +672,42 @@ pub(super) fn sys_sendmsg(
     }
     match kind {
         FdKind::UnixSock { id } => {
+            let mut attached_fds = Vec::new();
+            if msg_control != 0 && msg_controllen >= size_of::<CmsgHdr>() {
+                if let Err(e) =
+                    parse_scm_rights(rt, msg_control, msg_controllen, &mut attached_fds)
+                {
+                    for fd_kind in attached_fds {
+                        rt.drop_fd_kind(fd_kind);
+                    }
+                    return Err(e);
+                }
+            }
             let dest = if msg_name != 0 && msg_namelen >= 3 {
-                Some(rt.read_sockaddr_un_path(msg_name, msg_namelen)?)
+                match rt.read_sockaddr_un_path(msg_name, msg_namelen) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        for fd_kind in attached_fds {
+                            rt.drop_fd_kind(fd_kind);
+                        }
+                        return Err(e);
+                    }
+                }
             } else {
                 None
             };
-            rt.unix_socks.sendto(id, &combined, dest.as_deref(), flags)
+            let res = rt.unix_socks.sendto_with_fds(
+                id,
+                &combined,
+                dest.as_deref(),
+                flags,
+                &mut attached_fds,
+            );
+            // Drop any duplicated references if enqueue failed.
+            for fd_kind in attached_fds {
+                rt.drop_fd_kind(fd_kind);
+            }
+            res
         }
         FdKind::NetlinkSock { id } => rt.netlink_socks.send(id, &combined).map_err(net_to_errno),
         FdKind::InetSock { id } => {
@@ -686,6 +725,138 @@ pub(super) fn sys_sendmsg(
         }
         _ => Err(Errno::ENOTSOCK),
     }
+}
+
+fn parse_scm_rights(
+    rt: &mut KernelSyscallRuntime,
+    msg_control: usize,
+    msg_controllen: usize,
+    out_fds: &mut Vec<FdKind>,
+) -> Result<(), Errno> {
+    if msg_controllen > 4096 {
+        return Err(Errno::EINVAL);
+    }
+    let hdr_sz = size_of::<CmsgHdr>();
+    let mut offset = 0usize;
+    while offset.checked_add(hdr_sz).is_some_and(|e| e <= msg_controllen) {
+        let cmsg_addr = msg_control.checked_add(offset).ok_or(Errno::EFAULT)?;
+        let cmsg: CmsgHdr = uaccess::read_user_val(cmsg_addr)?;
+        if cmsg.cmsg_len < hdr_sz
+            || offset
+                .checked_add(cmsg.cmsg_len)
+                .is_none_or(|e| e > msg_controllen)
+        {
+            return Err(Errno::EINVAL);
+        }
+        if cmsg.cmsg_level == SOL_SOCKET && cmsg.cmsg_type == SCM_RIGHTS {
+            let payload_len = cmsg.cmsg_len - hdr_sz;
+            if payload_len % size_of::<i32>() != 0 {
+                return Err(Errno::EINVAL);
+            }
+            let fd_count = payload_len / size_of::<i32>();
+            if out_fds.len().saturating_add(fd_count) > SCM_MAX_FD {
+                return Err(Errno::EINVAL);
+            }
+            let payload_addr = cmsg_addr.checked_add(hdr_sz).ok_or(Errno::EFAULT)?;
+            for k in 0..fd_count {
+                let fd_ptr = payload_addr
+                    .checked_add(k * size_of::<i32>())
+                    .ok_or(Errno::EFAULT)?;
+                let fd_num: i32 = uaccess::read_user_val(fd_ptr)?;
+                let duped = rt.dup_fd_kind(fd_num)?;
+                out_fds.push(duped);
+            }
+        }
+        let step = cmsg_align(cmsg.cmsg_len);
+        if step == 0 {
+            break;
+        }
+        offset = match offset.checked_add(step) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    Ok(())
+}
+
+fn encode_scm_rights(
+    rt: &mut KernelSyscallRuntime,
+    msg_control: usize,
+    msg_controllen: usize,
+    rx_fds: Vec<FdKind>,
+    cloexec: bool,
+    out_flags: &mut i32,
+) -> Result<usize, Errno> {
+    if rx_fds.is_empty() {
+        return Ok(0);
+    }
+    let hdr_sz = size_of::<CmsgHdr>();
+    if msg_control == 0 || msg_controllen < hdr_sz {
+        *out_flags |= MSG_CTRUNC;
+        for fd_kind in rx_fds {
+            rt.drop_fd_kind(fd_kind);
+        }
+        return Ok(0);
+    }
+    let max_fit = (msg_controllen - hdr_sz) / size_of::<i32>();
+    let deliver_count = rx_fds.len().min(max_fit);
+    if deliver_count == 0 {
+        *out_flags |= MSG_CTRUNC;
+        for fd_kind in rx_fds {
+            rt.drop_fd_kind(fd_kind);
+        }
+        return Ok(0);
+    }
+    if deliver_count < rx_fds.len() {
+        *out_flags |= MSG_CTRUNC;
+    }
+
+    let mut installed = Vec::with_capacity(deliver_count);
+    let mut iter = rx_fds.into_iter();
+    for _ in 0..deliver_count {
+        let Some(fd_kind) = iter.next() else {
+            break;
+        };
+        match rt.install_transferred_fd(fd_kind, cloexec) {
+            Ok(fd) => installed.push(fd),
+            Err(_) => {
+                *out_flags |= MSG_CTRUNC;
+                break;
+            }
+        }
+    }
+    for leftover in iter {
+        rt.drop_fd_kind(leftover);
+    }
+    if installed.is_empty() {
+        return Ok(0);
+    }
+
+    let payload_len = installed.len() * size_of::<i32>();
+    let cmsg_len = hdr_sz + payload_len;
+    let aligned_len = cmsg_align(cmsg_len).min(msg_controllen);
+    let mut buf = alloc::vec![0u8; aligned_len];
+    let cmsg_hdr = CmsgHdr {
+        cmsg_len,
+        cmsg_level: SOL_SOCKET,
+        cmsg_type: SCM_RIGHTS,
+    };
+    buf[0..8].copy_from_slice(&cmsg_hdr.cmsg_len.to_ne_bytes());
+    buf[8..12].copy_from_slice(&cmsg_hdr.cmsg_level.to_ne_bytes());
+    buf[12..16].copy_from_slice(&cmsg_hdr.cmsg_type.to_ne_bytes());
+    for (idx, fd) in installed.iter().enumerate() {
+        let off = hdr_sz + idx * size_of::<i32>();
+        buf[off..off + 4].copy_from_slice(&fd.to_ne_bytes());
+    }
+    if let Err(e) = uaccess::copy_to_user(msg_control, &buf) {
+        for fd in installed {
+            if let Some(entry) = rt.fds.get_mut(fd as usize).and_then(Option::take) {
+                rt.drop_fd_kind(entry.kind);
+            }
+        }
+        return Err(e);
+    }
+    Ok(aligned_len)
 }
 
 pub(super) fn sys_recvmsg(
@@ -714,23 +885,51 @@ pub(super) fn sys_recvmsg(
     let msg_iovlen = u64::from_ne_bytes([
         hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
     ]) as usize;
-    if msg_iovlen == 0 {
-        hdr[40..52].fill(0);
-        uaccess::copy_to_user(msg, &hdr)?;
-        return Ok(0);
-    }
-    let vec: IoVec = uaccess::read_user_val(msg_iov)?;
-    if vec.iov_base == 0 && vec.iov_len > 0 {
-        return Err(Errno::EFAULT);
-    }
+    let msg_control = u64::from_ne_bytes([
+        hdr[32], hdr[33], hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39],
+    ]) as usize;
+    let msg_controllen = u64::from_ne_bytes([
+        hdr[40], hdr[41], hdr[42], hdr[43], hdr[44], hdr[45], hdr[46], hdr[47],
+    ]) as usize;
+    let (iov_base, iov_len) = if msg_iovlen == 0 {
+        if !matches!(kind, FdKind::UnixSock { .. }) {
+            hdr[40..52].fill(0);
+            uaccess::copy_to_user(msg, &hdr)?;
+            return Ok(0);
+        }
+        (0usize, 0usize)
+    } else {
+        let vec: IoVec = uaccess::read_user_val(msg_iov)?;
+        if vec.iov_base == 0 && vec.iov_len > 0 {
+            return Err(Errno::EFAULT);
+        }
+        (vec.iov_base, vec.iov_len)
+    };
     let mut out_flags: i32 = 0;
+    let mut written_controllen: usize = 0;
     let n = match kind {
         FdKind::UnixSock { id } => {
-            let mut tmp = alloc::vec![0u8; vec.iov_len.min(8192)];
-            let (n, peer) = rt.unix_socks.recvfrom(id, &mut tmp, flags)?;
+            let mut tmp = alloc::vec![0u8; iov_len.min(8192)];
+            let (n, peer, rx_fds) = rt.unix_socks.recvfrom_with_fds(id, &mut tmp, flags)?;
             let copy_n = n.min(tmp.len());
             if copy_n > 0 {
-                uaccess::copy_to_user(vec.iov_base, &tmp[..copy_n])?;
+                if let Err(e) = uaccess::copy_to_user(iov_base, &tmp[..copy_n]) {
+                    for fd_kind in rx_fds {
+                        rt.drop_fd_kind(fd_kind);
+                    }
+                    return Err(e);
+                }
+            }
+            if !rx_fds.is_empty() {
+                let cloexec = (flags & MSG_CMSG_CLOEXEC) != 0;
+                written_controllen = encode_scm_rights(
+                    rt,
+                    msg_control,
+                    msg_controllen,
+                    rx_fds,
+                    cloexec,
+                    &mut out_flags,
+                )?;
             }
             if msg_name != 0 {
                 let mut raw = [0u8; 110];
@@ -753,16 +952,16 @@ pub(super) fn sys_recvmsg(
             n
         }
         FdKind::NetlinkSock { id } => {
-            let mut tmp = alloc::vec![0u8; vec.iov_len.min(8192)];
+            let mut tmp = alloc::vec![0u8; iov_len.min(8192)];
             let (n, pid, groups) = rt
                 .netlink_socks
                 .recv(id, &mut tmp, flags)
                 .map_err(net_to_errno)?;
             let copy_n = n.min(tmp.len());
             if copy_n > 0 {
-                uaccess::copy_to_user(vec.iov_base, &tmp[..copy_n])?;
+                uaccess::copy_to_user(iov_base, &tmp[..copy_n])?;
             }
-            if n > vec.iov_len {
+            if n > iov_len {
                 out_flags |= 0x20; // MSG_TRUNC
             }
             if msg_name != 0 {
@@ -777,14 +976,14 @@ pub(super) fn sys_recvmsg(
             n
         }
         FdKind::InetSock { id } => {
-            let mut tmp = alloc::vec![0u8; vec.iov_len.min(8192)];
+            let mut tmp = alloc::vec![0u8; iov_len.min(8192)];
             let (n, peer) = rt
                 .inet_socks
                 .recvfrom(id, &mut tmp, flags)
                 .map_err(net_to_errno)?;
             let copy_n = n.min(tmp.len());
             if copy_n > 0 {
-                uaccess::copy_to_user(vec.iov_base, &tmp[..copy_n])?;
+                uaccess::copy_to_user(iov_base, &tmp[..copy_n])?;
             }
             if msg_name != 0 {
                 if let Some(ia) = peer {
@@ -800,7 +999,7 @@ pub(super) fn sys_recvmsg(
         _ => return Err(Errno::ENOTSOCK),
     };
     hdr[8..12].copy_from_slice(&msg_namelen.to_ne_bytes());
-    hdr[40..48].fill(0); // msg_controllen = 0
+    hdr[40..48].copy_from_slice(&(written_controllen as u64).to_ne_bytes());
     hdr[48..52].copy_from_slice(&out_flags.to_ne_bytes());
     uaccess::copy_to_user(msg, &hdr)?;
     Ok(n)

@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use rusnux_linux_compat::errno::Errno;
 
+use super::file::FdKind;
 use super::{ByteRing, MAX_ACCEPT_QUEUE, MAX_UNIX_PATH, MAX_UNIX_SOCKS, UNIX_BUF_CAP};
 
 const AF_UNIX: i32 = 1;
@@ -16,7 +17,34 @@ const MSG_TRUNC: i32 = 0x20;
 const MSG_DONTWAIT: i32 = 0x40;
 const MSG_NOSIGNAL: i32 = 0x4000;
 
-const SOL_SOCKET: i32 = 1;
+/// Control message truncation flag returned in `msghdr::msg_flags`.
+pub(crate) const MSG_CTRUNC: i32 = 0x08;
+/// Mark file descriptors received via `SCM_RIGHTS` as `FD_CLOEXEC`.
+pub(crate) const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
+
+/// Socket-level option / control-message level (`SOL_SOCKET`).
+pub(crate) const SOL_SOCKET: i32 = 1;
+/// Ancillary control message type carrying file descriptors (`SCM_RIGHTS`).
+pub(crate) const SCM_RIGHTS: i32 = 1;
+/// Maximum number of file descriptors accepted in a single `SCM_RIGHTS` message.
+pub(crate) const SCM_MAX_FD: usize = 16;
+/// Byte alignment for AArch64 `struct cmsghdr` records.
+pub(crate) const CMSG_ALIGN: usize = 8;
+
+/// ABI-exact AArch64 `struct cmsghdr` (16 bytes, 8-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CmsgHdr {
+    pub(crate) cmsg_len: usize,
+    pub(crate) cmsg_level: i32,
+    pub(crate) cmsg_type: i32,
+}
+
+/// Rounds a control-message length up to [`CMSG_ALIGN`] bytes.
+pub(crate) const fn cmsg_align(len: usize) -> usize {
+    len.saturating_add(CMSG_ALIGN - 1) & !(CMSG_ALIGN - 1)
+}
+
 const SO_REUSEADDR: i32 = 2;
 const SO_TYPE: i32 = 3;
 const SO_ERROR: i32 = 4;
@@ -31,9 +59,13 @@ const SO_DOMAIN: i32 = 39;
 const MAX_DGRAM_QUEUE: usize = 8;
 const MAX_UNIX_DGRAM: usize = 4096;
 
+/// Return tuple of [`UnixSocketTable::recvfrom_with_fds`]: `(bytes, peer_path, fds)`.
+pub(crate) type UnixRecvWithFds = Result<(usize, Option<Vec<u8>>, Vec<FdKind>), Errno>;
+
 struct UnixDgram {
     src: Option<Vec<u8>>,
     data: Vec<u8>,
+    fds: Vec<FdKind>,
 }
 
 enum UnixSockState {
@@ -49,6 +81,7 @@ enum UnixSockState {
         peer: Option<usize>,
         rx: ByteRing,
         rx_len: usize,
+        rx_fds: Vec<Vec<FdKind>>,
     },
     Dgram {
         path: Option<Vec<u8>>,
@@ -158,6 +191,7 @@ impl UnixSocketTable {
                         peer: None,
                         rx: ByteRing::new(UNIX_BUF_CAP),
                         rx_len: 0,
+                        rx_fds: Vec::new(),
                     },
                 )?;
                 let b = match self.alloc_slot(
@@ -166,6 +200,7 @@ impl UnixSocketTable {
                         peer: Some(a),
                         rx: ByteRing::new(UNIX_BUF_CAP),
                         rx_len: 0,
+                        rx_fds: Vec::new(),
                     },
                 ) {
                     Ok(idx) => idx,
@@ -239,53 +274,70 @@ impl UnixSocketTable {
 
     /// Drops one reference to socket `id`, detaching its peer and freeing the slot at zero refs.
     pub fn close(&mut self, id: usize) {
-        let mut peer_to_detach: Option<usize> = None;
-        let mut pending: Vec<usize> = Vec::new();
-        let drop_slot = if let Some(Some(s)) = self.slots.get_mut(id) {
-            s.refs = s.refs.saturating_sub(1);
-            if s.refs == 0 {
-                match &mut s.state {
-                    UnixSockState::Connected { peer, .. } => {
-                        peer_to_detach = *peer;
+        let _ = self.close_take_fds(id);
+    }
+
+    /// Drops one reference to socket `id`, returning any unreceived ancillary [`FdKind`]s
+    /// so the caller can drop their underlying kernel references cleanly.
+    pub(crate) fn close_take_fds(&mut self, id: usize) -> Vec<FdKind> {
+        let mut drained = Vec::new();
+        let mut work = alloc::vec![id];
+        while let Some(cur_id) = work.pop() {
+            let mut peer_to_detach: Option<usize> = None;
+            let mut pending: Vec<usize> = Vec::new();
+            let drop_slot = if let Some(Some(s)) = self.slots.get_mut(cur_id) {
+                s.refs = s.refs.saturating_sub(1);
+                if s.refs == 0 {
+                    match &mut s.state {
+                        UnixSockState::Connected { peer, rx_fds, .. } => {
+                            peer_to_detach = *peer;
+                            for batch in rx_fds.drain(..) {
+                                drained.extend(batch);
+                            }
+                        }
+                        UnixSockState::Dgram {
+                            peer_slot, queue, ..
+                        } => {
+                            peer_to_detach = *peer_slot;
+                            for mut dg in queue.drain(..) {
+                                drained.append(&mut dg.fds);
+                            }
+                        }
+                        UnixSockState::Listening { accept_queue, .. } => {
+                            pending = core::mem::take(accept_queue);
+                        }
+                        UnixSockState::Unbound | UnixSockState::Bound { .. } => {}
                     }
-                    UnixSockState::Dgram { peer_slot, .. } => {
-                        peer_to_detach = *peer_slot;
-                    }
-                    UnixSockState::Listening { accept_queue, .. } => {
-                        pending = core::mem::take(accept_queue);
-                    }
-                    UnixSockState::Unbound | UnixSockState::Bound { .. } => {}
+                    true
+                } else {
+                    false
                 }
-                true
             } else {
                 false
-            }
-        } else {
-            false
-        };
-        if drop_slot {
-            self.slots[id] = None;
-            if let Some(pid) = peer_to_detach {
-                if let Some(Some(entry)) = self.slots.get_mut(pid) {
-                    match &mut entry.state {
-                        UnixSockState::Connected { peer, .. } => {
-                            if *peer == Some(id) {
-                                *peer = None;
+            };
+            if drop_slot {
+                self.slots[cur_id] = None;
+                if let Some(pid) = peer_to_detach {
+                    if let Some(Some(entry)) = self.slots.get_mut(pid) {
+                        match &mut entry.state {
+                            UnixSockState::Connected { peer, .. } => {
+                                if *peer == Some(cur_id) {
+                                    *peer = None;
+                                }
                             }
-                        }
-                        UnixSockState::Dgram { peer_slot, .. } => {
-                            if *peer_slot == Some(id) {
-                                *peer_slot = None;
+                            UnixSockState::Dgram { peer_slot, .. } => {
+                                if *peer_slot == Some(cur_id) {
+                                    *peer_slot = None;
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
-            }
-            for child in pending {
-                self.close(child);
+                work.extend(pending);
             }
         }
+        drained
     }
 
     /// Binds an unbound socket to a filesystem or abstract-namespace path.
@@ -432,6 +484,7 @@ impl UnixSocketTable {
                 peer: Some(client_id),
                 rx: ByteRing::new(UNIX_BUF_CAP),
                 rx_len: 0,
+                rx_fds: Vec::new(),
             },
         )?;
         if let Some(Some(srv)) = self.slots.get_mut(server_id) {
@@ -444,6 +497,7 @@ impl UnixSocketTable {
                 peer: Some(server_id),
                 rx: ByteRing::new(UNIX_BUF_CAP),
                 rx_len: 0,
+                rx_fds: Vec::new(),
             };
         }
         if let Some(Some(UnixSockEntry {
@@ -496,7 +550,25 @@ impl UnixSocketTable {
 
     /// Writes bytes on a connected socket with `MSG_NOSIGNAL` / `MSG_DONTWAIT` awareness.
     pub fn send_flags(&mut self, id: usize, data: &[u8], flags: i32) -> Result<usize, Errno> {
+        let mut no_fds = Vec::new();
+        self.send_flags_with_fds(id, data, flags, &mut no_fds)
+    }
+
+    /// Writes bytes and optional `SCM_RIGHTS` file descriptors on a connected socket.
+    ///
+    /// `fds` is only drained when the message is successfully enqueued; on error the caller
+    /// retains ownership and must drop the duplicated references.
+    pub(crate) fn send_flags_with_fds(
+        &mut self,
+        id: usize,
+        data: &[u8],
+        flags: i32,
+        fds: &mut Vec<FdKind>,
+    ) -> Result<usize, Errno> {
         let _ = (flags & (MSG_NOSIGNAL | MSG_DONTWAIT)) != 0;
+        if fds.len() > SCM_MAX_FD {
+            return Err(Errno::EINVAL);
+        }
         let sock_type = self
             .slots
             .get(id)
@@ -504,7 +576,7 @@ impl UnixSocketTable {
             .map(|e| e.sock_type)
             .ok_or(Errno::EBADF)?;
         if sock_type == SOCK_DGRAM {
-            return self.sendto(id, data, None, flags);
+            return self.sendto_with_fds(id, data, None, flags, fds);
         }
         let (peer_id, shut_wr) = match self.slots.get(id) {
             Some(Some(UnixSockEntry {
@@ -520,13 +592,19 @@ impl UnixSocketTable {
         }
         let pid = peer_id.ok_or(Errno::EPIPE)?;
         let Some(Some(UnixSockEntry {
-            state: UnixSockState::Connected { rx, rx_len, .. },
+            state:
+                UnixSockState::Connected {
+                    rx, rx_len, rx_fds, ..
+                },
             ..
         })) = self.slots.get_mut(pid)
         else {
             return Err(Errno::EPIPE);
         };
         if data.is_empty() {
+            if !fds.is_empty() {
+                rx_fds.push(core::mem::take(fds));
+            }
             return Ok(0);
         }
         if rx.is_full() {
@@ -534,6 +612,9 @@ impl UnixSocketTable {
         }
         let n = rx.write(data);
         *rx_len = rx_len.saturating_add(n);
+        if !fds.is_empty() {
+            rx_fds.push(core::mem::take(fds));
+        }
         Ok(n)
     }
 
@@ -545,6 +626,25 @@ impl UnixSocketTable {
         dest: Option<&[u8]>,
         flags: i32,
     ) -> Result<usize, Errno> {
+        let mut no_fds = Vec::new();
+        self.sendto_with_fds(id, data, dest, flags, &mut no_fds)
+    }
+
+    /// Sends bytes and optional `SCM_RIGHTS` file descriptors on `SOCK_STREAM` or `SOCK_DGRAM`.
+    ///
+    /// `fds` is only drained when the message is successfully enqueued; on error the caller
+    /// retains ownership and must drop the duplicated references.
+    pub(crate) fn sendto_with_fds(
+        &mut self,
+        id: usize,
+        data: &[u8],
+        dest: Option<&[u8]>,
+        flags: i32,
+        fds: &mut Vec<FdKind>,
+    ) -> Result<usize, Errno> {
+        if fds.len() > SCM_MAX_FD {
+            return Err(Errno::EINVAL);
+        }
         let (sock_type, shut_wr, src_path, peer_slot, peer_path) = match self.slots.get(id) {
             Some(Some(e)) => {
                 let (ps, pp) = match &e.state {
@@ -560,7 +660,7 @@ impl UnixSocketTable {
             _ => return Err(Errno::EBADF),
         };
         if sock_type == SOCK_STREAM {
-            return self.send_flags(id, data, flags);
+            return self.send_flags_with_fds(id, data, flags, fds);
         }
         if shut_wr {
             return Err(Errno::EPIPE);
@@ -615,6 +715,7 @@ impl UnixSocketTable {
         queue.push(UnixDgram {
             src: src_path,
             data: data.to_vec(),
+            fds: core::mem::take(fds),
         });
         Ok(data.len())
     }
@@ -636,6 +737,17 @@ impl UnixSocketTable {
         out: &mut [u8],
         flags: i32,
     ) -> Result<(usize, Option<Vec<u8>>), Errno> {
+        let (n, src, _) = self.recvfrom_with_fds(id, out, flags)?;
+        Ok((n, src))
+    }
+
+    /// Receives bytes, optional sender path, and any queued `SCM_RIGHTS` file descriptors.
+    pub(crate) fn recvfrom_with_fds(
+        &mut self,
+        id: usize,
+        out: &mut [u8],
+        flags: i32,
+    ) -> UnixRecvWithFds {
         let peek = (flags & MSG_PEEK) != 0;
         let trunc = (flags & MSG_TRUNC) != 0;
         let _ = (flags & MSG_DONTWAIT) != 0;
@@ -651,7 +763,7 @@ impl UnixSocketTable {
             _ => return Err(Errno::EBADF),
         };
         if shut_rd {
-            return Ok((0, None));
+            return Ok((0, None, Vec::new()));
         }
         let peer_shut_wr = peer_slot
             .and_then(|pid| self.slots.get(pid))
@@ -672,22 +784,38 @@ impl UnixSocketTable {
             let copy_len = full_len.min(out.len());
             out[..copy_len].copy_from_slice(&dg.data[..copy_len]);
             let src = dg.src.clone();
-            if !peek {
-                queue.remove(0);
-            }
-            return Ok((if trunc { full_len } else { copy_len }, src));
+            let fds = if !peek {
+                queue.remove(0).fds
+            } else {
+                Vec::new()
+            };
+            return Ok((if trunc { full_len } else { copy_len }, src, fds));
         }
 
         let peer_path = entry.peer_path.clone();
-        let UnixSockState::Connected { peer, rx, rx_len } = &mut entry.state else {
+        let UnixSockState::Connected {
+            peer,
+            rx,
+            rx_len,
+            rx_fds,
+        } = &mut entry.state
+        else {
             return Err(Errno::ENOTCONN);
         };
         if out.is_empty() {
-            return Ok((0, peer_path));
+            let fds = if !peek && !rx_fds.is_empty() {
+                rx_fds.remove(0)
+            } else {
+                Vec::new()
+            };
+            return Ok((0, peer_path, fds));
         }
         if rx.is_empty() {
+            if !peek && !rx_fds.is_empty() {
+                return Ok((0, peer_path, rx_fds.remove(0)));
+            }
             return if peer.is_none() || peer_shut_wr {
-                Ok((0, peer_path)) // EOF
+                Ok((0, peer_path, Vec::new())) // EOF
             } else {
                 Err(Errno::EAGAIN)
             };
@@ -698,11 +826,16 @@ impl UnixSocketTable {
             let _ = rx.write(&snapshot[..got]);
             let n = got.min(out.len());
             out[..n].copy_from_slice(&snapshot[..n]);
-            Ok((n, peer_path))
+            Ok((n, peer_path, Vec::new()))
         } else {
             let n = rx.read(out);
             *rx_len = rx_len.saturating_sub(n);
-            Ok((n, peer_path))
+            let fds = if !rx_fds.is_empty() {
+                rx_fds.remove(0)
+            } else {
+                Vec::new()
+            };
+            Ok((n, peer_path, fds))
         }
     }
 
@@ -831,7 +964,12 @@ impl UnixSocketTable {
             UnixSockState::Listening { accept_queue, .. } => {
                 Ok((!accept_queue.is_empty(), false, false))
             }
-            UnixSockState::Connected { peer, rx_len, .. } => {
+            UnixSockState::Connected {
+                peer,
+                rx_len,
+                rx_fds,
+                ..
+            } => {
                 let peer_entry = peer
                     .and_then(|pid| self.slots.get(pid))
                     .and_then(|s| s.as_ref());
@@ -843,7 +981,11 @@ impl UnixSocketTable {
                     }) => rx.is_full(),
                     _ => true,
                 };
-                let readable = *rx_len > 0 || peer.is_none() || peer_shut_wr || entry.shut_rd;
+                let readable = *rx_len > 0
+                    || !rx_fds.is_empty()
+                    || peer.is_none()
+                    || peer_shut_wr
+                    || entry.shut_rd;
                 let writable = peer.is_some() && !entry.shut_wr && !peer_full;
                 let hangup = peer.is_none() || (entry.shut_rd && entry.shut_wr);
                 Ok((readable, writable, hangup))
