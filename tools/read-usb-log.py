@@ -8,7 +8,7 @@ and automatically falls back to pure-stdlib Win32 serial I/O via ``ctypes``
 
 Usage:
     python tools/read-usb-log.py --port COM5
-    python tools/read-usb-log.py --port COM5 --baud 115200 --out-log out/ginkgo-usb-boot.log --timeout-secs 25
+    python tools/read-usb-log.py --port COM5 --baud 115200 --out-log out/usb-boot.log --timeout-secs 25
     python tools/read-usb-log.py --self-test
 """
 from __future__ import annotations
@@ -637,7 +637,7 @@ def main() -> int:
     )
     ap.add_argument("--port", help="COM port (e.g. COM5) or /dev/ttyACM0")
     ap.add_argument("--baud", type=int, default=115200)
-    ap.add_argument("--out-log", default="out/ginkgo-usb-boot.log")
+    ap.add_argument("--out-log", default="out/usb-boot.log")
     ap.add_argument(
         "--timeout-secs",
         type=float,

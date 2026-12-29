@@ -1,6 +1,6 @@
 param(
-    [ValidateSet("qemu-virt", "sm6125-ginkgo", "all")]
-    [string]$Board = "all",
+    [ValidateSet("", "generic", "qemu-virt", "sm6125-ginkgo", "all")]
+    [string]$Board = "",
     [switch]$Release,
     [switch]$PackBootImg,
     [switch]$Android,

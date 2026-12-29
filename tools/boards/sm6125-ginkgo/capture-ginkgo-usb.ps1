@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     Captures live USB serial console logs emitted by Rusnux after a RAM-only
-    `fastboot boot` via `tools/boot-ginkgo-ram.ps1 -Execute`.
+    `fastboot boot` via `tools/boards/sm6125-ginkgo/boot-ginkgo-ram.ps1 -Execute`.
     This script NEVER runs `fastboot flash` and NEVER modifies eMMC.
 
     Modes:
@@ -12,7 +12,7 @@
                 and lists existing COM ports without touching the device.
       -Execute: Snapshots COM ports, ensures device is in fastboot (via
                 `adb reboot bootloader` if currently in Android), invokes
-                `tools/boot-ginkgo-ram.ps1 -Execute` (strictly `fastboot boot`),
+                `tools/boards/sm6125-ginkgo/boot-ginkgo-ram.ps1 -Execute` (strictly `fastboot boot`),
                 polls every 100ms (up to 45s, or `-WaitSeconds`) for a new COMx port
                 or VID_1D6B&PID_0104 / Rusnux USB device, diffs all USB\* PnP
                 events, and immediately streams output via `tools/read-usb-log.py`.
@@ -21,10 +21,10 @@
                 from `/proc/uptime`.
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File tools/capture-ginkgo-usb.ps1 -DryRun
+    powershell -ExecutionPolicy Bypass -File tools/boards/sm6125-ginkgo/capture-ginkgo-usb.ps1 -DryRun
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File tools/capture-ginkgo-usb.ps1 -Execute
+    powershell -ExecutionPolicy Bypass -File tools/boards/sm6125-ginkgo/capture-ginkgo-usb.ps1 -Execute
 #>
 [CmdletBinding()]
 param(
@@ -50,9 +50,9 @@ if ($DryRun -and $Execute) {
 
 $DoExecute = $Execute.IsPresent -and (-not $DryRun.IsPresent)
 
-$RepoRoot     = Split-Path -Parent $PSScriptRoot
+$RepoRoot     = Resolve-Path (Join-Path $PSScriptRoot "..\..\..")
 $BootScript   = Join-Path $PSScriptRoot "boot-ginkgo-ram.ps1"
-$ReaderScript = Join-Path $PSScriptRoot "read-usb-log.py"
+$ReaderScript = Join-Path $RepoRoot "tools\read-usb-log.py"
 
 if ([string]::IsNullOrWhiteSpace($BootImg)) {
     $BootImg = Join-Path $RepoRoot "out\rusnux-ginkgo-boot.img"

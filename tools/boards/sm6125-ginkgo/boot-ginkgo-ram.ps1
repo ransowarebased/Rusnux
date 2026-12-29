@@ -12,11 +12,11 @@
     fastboot mode and you are ready to run a temporary RAM-only boot test.
 
 .EXAMPLE
-    .\tools\boot-ginkgo-ram.ps1
+    .\tools\boards\sm6125-ginkgo\boot-ginkgo-ram.ps1
     Validates the boot image without touching fastboot (default dry-run).
 
 .EXAMPLE
-    .\tools\boot-ginkgo-ram.ps1 -Execute
+    .\tools\boards\sm6125-ginkgo\boot-ginkgo-ram.ps1 -Execute
     Validates the boot image, checks connected fastboot devices, and executes
     `fastboot boot out/rusnux-ginkgo-boot.img`.
 #>
@@ -30,7 +30,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = Split-Path -Parent $PSScriptRoot
+$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..\..")
 if ([string]::IsNullOrWhiteSpace($BootImg)) {
     $BootImg = Join-Path $RepoRoot "out\rusnux-ginkgo-boot.img"
 }

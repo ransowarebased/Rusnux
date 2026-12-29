@@ -1,6 +1,6 @@
 param(
-    [ValidateSet("qemu-virt", "sm6125-ginkgo", "all")]
-    [string]$Board = "all",
+    [ValidateSet("", "generic", "qemu-virt", "sm6125-ginkgo", "all")]
+    [string]$Board = "",
     [switch]$Release,
     [switch]$PackBootImg,
     [switch]$Android,
@@ -86,12 +86,21 @@ function Build-Kernel {
     Write-Host ("  Image: {0} ({1} bytes, text_offset=0x{2:x}, image_size=0x{3:x}, flags=0x{4:x})" -f $ImgOut, $Bytes.Length, $TextOffset, $ImageSize, $Flags)
     & $ReadElf -S $ElfOut | Select-Object -First 18
 
-    # Older launchers expect these paths. Both are copies of the same Image.
-    foreach ($aliasName in @("qemu-virt", "sm6125-ginkgo")) {
-        Copy-Item -Force $ImgOut (Join-Path $OutDir "rusnux-$aliasName.Image")
-        Copy-Item -Force $ElfOut (Join-Path $OutDir "rusnux-$aliasName.elf")
+    # Default builds emit only generic out/rusnux.{Image,elf}.
+    # Emit board-specific alias copies only when explicitly requested via -Board.
+    if ($Board -eq "all") {
+        foreach ($aliasName in @("qemu-virt", "sm6125-ginkgo")) {
+            Copy-Item -Force $ImgOut (Join-Path $OutDir "rusnux-$aliasName.Image")
+            Copy-Item -Force $ElfOut (Join-Path $OutDir "rusnux-$aliasName.elf")
+        }
+    } elseif ($Board -eq "qemu-virt" -or $Board -eq "sm6125-ginkgo") {
+        Copy-Item -Force $ImgOut (Join-Path $OutDir "rusnux-$Board.Image")
+        Copy-Item -Force $ElfOut (Join-Path $OutDir "rusnux-$Board.elf")
     }
     if ($PackBootImg) {
+        if ($Board -eq "qemu-virt") {
+            throw "-PackBootImg is board packaging for sm6125-ginkgo and cannot be used with -Board qemu-virt."
+        }
         if ((Test-Path $MkBootImg) -and (Test-Path $StockDtb)) {
             $GzOut = Join-Path $OutDir "rusnux-sm6125-ginkgo.Image.gz"
             $BootOut = Join-Path $OutDir "rusnux-ginkgo-boot.img"
@@ -107,7 +116,7 @@ function Build-Kernel {
             } elseif ($RecoveryTest) {
                 $Cmdline = "$Cmdline rusnux.$TestName-test=1"
             }
-            Write-Host "  Packing RAM-test Android boot.img (stock V12.5.2.0 header match, never auto-flashed)..." -ForegroundColor Yellow
+            Write-Host "  Packing RAM-test Android boot.img (sm6125-ginkgo board packaging, never auto-flashed)..." -ForegroundColor Yellow
             Write-Host "  Cmdline: $Cmdline" -ForegroundColor Cyan
             & python $MkBootImg `
                 --kernel $GzOut `
@@ -127,7 +136,7 @@ function Build-Kernel {
             if ($LASTEXITCODE -ne 0) {
                 throw "mkbootimg.py failed"
             }
-            Write-Host ("  Boot:  {0} ({1} bytes) -- validate with .\tools\boot-ginkgo-ram.ps1 -DryRun -BootImg '{0}'" -f $BootOut, (Get-Item $BootOut).Length)
+            Write-Host ("  Boot:  {0} ({1} bytes) -- validate with .\tools\boards\sm6125-ginkgo\boot-ginkgo-ram.ps1 -DryRun -BootImg '{0}'" -f $BootOut, (Get-Item $BootOut).Length)
         } else {
             throw "mkbootimg.py or stock DTB not found. No new boot image was packed."
         }
