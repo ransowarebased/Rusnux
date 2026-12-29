@@ -67,8 +67,10 @@ impl PipeTable {
 
     /// Drops one reader reference and reclaims the slot when both counts reach zero.
     pub fn close_reader(&mut self, id: usize) {
+        let mut wake_writers = false;
         let drop_slot = if let Some(Some(p)) = self.slots.get_mut(id) {
             p.readers = p.readers.saturating_sub(1);
+            wake_writers = p.readers == 0;
             p.readers == 0 && p.writers == 0
         } else {
             false
@@ -76,18 +78,26 @@ impl PipeTable {
         if drop_slot {
             self.slots[id] = None;
         }
+        if wake_writers {
+            let _ = crate::task::wake_pipe_waiters(id, true);
+        }
     }
 
     /// Drops one writer reference and reclaims the slot when both counts reach zero.
     pub fn close_writer(&mut self, id: usize) {
+        let mut wake_readers = false;
         let drop_slot = if let Some(Some(p)) = self.slots.get_mut(id) {
             p.writers = p.writers.saturating_sub(1);
+            wake_readers = p.writers == 0;
             p.readers == 0 && p.writers == 0
         } else {
             false
         };
         if drop_slot {
             self.slots[id] = None;
+        }
+        if wake_readers {
+            let _ = crate::task::wake_pipe_waiters(id, false);
         }
     }
 
@@ -108,6 +118,9 @@ impl PipeTable {
         }
         let n = p.ring.read(out);
         p.queued = p.queued.saturating_sub(n);
+        if n > 0 {
+            let _ = crate::task::wake_pipe_waiters(id, true);
+        }
         Ok(n)
     }
 
@@ -127,6 +140,9 @@ impl PipeTable {
         }
         let n = p.ring.write(data);
         p.queued = p.queued.saturating_add(n);
+        if n > 0 {
+            let _ = crate::task::wake_pipe_waiters(id, false);
+        }
         Ok(n)
     }
 

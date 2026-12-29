@@ -3,10 +3,175 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use rusnux_arch_aarch64::sync::IrqSafeSpinLock;
 use rusnux_arch_aarch64::TaskContext;
 
 use crate::mm::vmm::AddressSpace;
 pub use crate::runtime::{Creds, Task, TaskId, TaskState};
+
+/// Reason a task is blocked or sleeping on a kernel wait condition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WaitReason {
+    /// Not waiting on any event.
+    #[default]
+    None,
+    /// Waiting on a futex word matching `(key, bitset)`.
+    Futex {
+        /// Private `(pid << 48 | uaddr)` or shared physical-address futex key.
+        key: u64,
+        /// Bitset mask requested by `FUTEX_WAIT_BITSET`.
+        bitset: u32,
+    },
+    /// Waiting for readiness on an epoll instance descriptor.
+    Epoll {
+        /// File descriptor number of the epoll instance.
+        epfd: i32,
+    },
+    /// Waiting for readiness in `ppoll`/`pselect6`.
+    Poll,
+    /// Waiting for a child process to exit (`wait4`).
+    WaitChild {
+        /// Target PID (`-1` for any child, `>0` for specific child, `0` for same pgrp).
+        target_pid: i32,
+    },
+    /// Sleeping until a monotonic timer deadline (`nanosleep`).
+    Sleep,
+    /// Waiting for an incoming Binder transaction/reply/death notification.
+    Binder {
+        /// Binder instance ID (`0=binder`, `1=hwbinder`, `2=vndbinder`, `3..=15` dynamic).
+        instance_id: u32,
+    },
+    /// Waiting for pipe readability or writability.
+    Pipe {
+        /// Pipe table slot ID.
+        id: usize,
+        /// `true` when waiting for write space, `false` for read data.
+        write: bool,
+    },
+}
+
+/// Request posted by a syscall when the current EL0 task should block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitRequest {
+    /// Kernel event the task is waiting for.
+    pub reason: WaitReason,
+    /// Optional monotonic wakeup deadline in nanoseconds.
+    pub deadline_ns: Option<u64>,
+}
+
+/// Hook invoked to wake up to `limit` tasks blocked on a matching [`WaitReason`].
+pub type WakeHookFn = fn(reason: WaitReason, limit: usize) -> usize;
+/// Hook invoked to wake a specific task/thread by [`TaskId`].
+pub type WakeTidHookFn = fn(tid: TaskId) -> bool;
+/// Hook queried to check whether another runnable task exists besides `current`.
+pub type RunnableHookFn = fn(current: TaskId) -> bool;
+
+struct WaitMailbox {
+    pending_block: Option<WaitRequest>,
+    wake_hook: Option<WakeHookFn>,
+    wake_tid_hook: Option<WakeTidHookFn>,
+    runnable_hook: Option<RunnableHookFn>,
+}
+
+static WAIT_MAILBOX: IrqSafeSpinLock<WaitMailbox> = IrqSafeSpinLock::new(WaitMailbox {
+    pending_block: None,
+    wake_hook: None,
+    wake_tid_hook: None,
+    runnable_hook: None,
+});
+
+/// Records a pending block request for the EL0 trap boundary to honor.
+pub fn request_block(req: WaitRequest) {
+    WAIT_MAILBOX.lock().pending_block = Some(req);
+}
+
+/// Takes and clears the pending block request, if one was posted by a syscall.
+pub fn take_pending_block() -> Option<WaitRequest> {
+    WAIT_MAILBOX.lock().pending_block.take()
+}
+
+/// Clears any stale pending block request.
+pub fn clear_pending_block() {
+    WAIT_MAILBOX.lock().pending_block = None;
+}
+
+/// Registers the hook used to wake tasks blocked on a [`WaitReason`].
+pub fn register_wake_hook(hook: WakeHookFn) {
+    WAIT_MAILBOX.lock().wake_hook = Some(hook);
+}
+
+/// Registers the hook used to wake a specific task/thread by [`TaskId`].
+pub fn register_wake_tid_hook(hook: WakeTidHookFn) {
+    WAIT_MAILBOX.lock().wake_tid_hook = Some(hook);
+}
+
+/// Registers the hook queried to test whether another runnable task exists.
+pub fn register_runnable_hook(hook: RunnableHookFn) {
+    WAIT_MAILBOX.lock().runnable_hook = Some(hook);
+}
+
+/// Returns `true` if the registered EL0 runner hook reports another runnable task.
+pub fn has_other_runnable_task(current: TaskId) -> bool {
+    let hook = WAIT_MAILBOX.lock().runnable_hook;
+    hook.is_some_and(|f| f(current))
+}
+
+/// Invokes the registered wake hook outside `WAIT_MAILBOX`'s lock.
+pub fn wake_by_hook(reason: WaitReason, limit: usize) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let hook = WAIT_MAILBOX.lock().wake_hook;
+    hook.map_or(0, |f| f(reason, limit))
+}
+
+/// Invokes the registered TID wake hook outside `WAIT_MAILBOX`'s lock.
+pub fn wake_tid(tid: TaskId) -> bool {
+    if tid == 0 {
+        return false;
+    }
+    let hook = WAIT_MAILBOX.lock().wake_tid_hook;
+    hook.is_some_and(|f| f(tid))
+}
+
+/// Wakes up to `limit` tasks blocked on a futex matching `(key, bitset)`.
+pub fn wake_futex_waiters(key: u64, bitset: u32, limit: usize) -> usize {
+    if limit == 0 || bitset == 0 {
+        return 0;
+    }
+    wake_by_hook(WaitReason::Futex { key, bitset }, limit)
+}
+
+/// Wakes a Binder waiter by exact `tid` when known, falling back to `instance_id`.
+pub fn wake_binder_waiters(instance_id: u32, tid: TaskId) -> usize {
+    if tid != 0 && wake_tid(tid) {
+        return 1;
+    }
+    wake_by_hook(WaitReason::Binder { instance_id }, 1)
+}
+
+/// Wakes any parent task blocked in `wait4` waiting on `child_pid` (or any child).
+pub fn wake_child_exit(ppid: u64, child_pid: u64) -> usize {
+    let mut woken = 0usize;
+    if ppid != 0 && wake_tid(ppid) {
+        woken += 1;
+    }
+    if child_pid != 0 {
+        woken += wake_by_hook(
+            WaitReason::WaitChild {
+                target_pid: child_pid as i32,
+            },
+            usize::MAX,
+        );
+    }
+    woken += wake_by_hook(WaitReason::WaitChild { target_pid: -1 }, usize::MAX);
+    woken
+}
+
+/// Wakes tasks blocked on pipe `id` for readability (`write = false`) or writability (`write = true`).
+pub fn wake_pipe_waiters(id: usize, write: bool) -> usize {
+    wake_by_hook(WaitReason::Pipe { id, write }, usize::MAX)
+}
 
 impl Task {
     /// Constructs a new `Ready` task with root credentials and an empty VA39 address space.
@@ -37,6 +202,9 @@ impl Task {
             kernel_stack_top,
             user_stack_top: 0,
             is_kernel_thread,
+            wait_reason: WaitReason::None,
+            wakeup_deadline_ns: None,
+            need_resched: false,
         }
     }
 
@@ -170,6 +338,7 @@ impl Scheduler {
                 if t.state == TaskState::Running {
                     t.state = TaskState::Ready;
                     t.timeslice_left = self.default_slice;
+                    t.need_resched = false;
                     self.run_queue.push_back(pid);
                 }
             }
@@ -180,6 +349,7 @@ impl Scheduler {
                 if t.state == TaskState::Ready {
                     t.state = TaskState::Running;
                     t.timeslice_left = self.default_slice;
+                    t.need_resched = false;
                     self.current_id = Some(next_id);
                     self.need_resched = false;
                     return Some(next_id);
@@ -196,20 +366,122 @@ impl Scheduler {
     pub fn block_current(&mut self) {
         if let Some(t) = self.current_mut() {
             t.state = TaskState::Blocked;
+            t.wait_reason = WaitReason::None;
+            t.wakeup_deadline_ns = None;
+            t.need_resched = true;
             self.need_resched = true;
         }
     }
 
+    /// Marks task `id` as `Blocked` (or `Sleeping` for [`WaitReason::Sleep`]) with
+    /// an explicit [`WaitReason`] and optional monotonic deadline.
+    pub fn block_task_with(
+        &mut self,
+        id: TaskId,
+        reason: WaitReason,
+        deadline_ns: Option<u64>,
+    ) -> bool {
+        let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if t.state == TaskState::Zombie {
+            return false;
+        }
+        t.state = if matches!(reason, WaitReason::Sleep) {
+            TaskState::Sleeping
+        } else {
+            TaskState::Blocked
+        };
+        t.wait_reason = reason;
+        t.wakeup_deadline_ns = deadline_ns;
+        t.need_resched = true;
+        self.run_queue.retain(|&q| q != id);
+        if self.current_id == Some(id) {
+            self.need_resched = true;
+        }
+        true
+    }
+
     /// Moves a `Blocked` or `Sleeping` task back to the run queue.
     pub fn wake(&mut self, id: TaskId) -> bool {
+        self.wake_by_id(id)
+    }
+
+    /// Moves a `Blocked` or `Sleeping` task back to the run queue, clearing wait metadata.
+    pub fn wake_by_id(&mut self, id: TaskId) -> bool {
         if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
             if matches!(t.state, TaskState::Blocked | TaskState::Sleeping) {
                 t.state = TaskState::Ready;
-                self.run_queue.push_back(id);
+                t.wait_reason = WaitReason::None;
+                t.wakeup_deadline_ns = None;
+                if !self.run_queue.contains(&id) {
+                    self.run_queue.push_back(id);
+                }
                 return true;
             }
         }
         false
+    }
+
+    /// Wakes every `Blocked` or `Sleeping` task matching `pred` and returns the count woken.
+    pub fn wake_matching<F: FnMut(&Task) -> bool>(&mut self, mut pred: F) -> usize {
+        let mut woken = 0usize;
+        for t in &mut self.tasks {
+            if matches!(t.state, TaskState::Blocked | TaskState::Sleeping) && pred(t) {
+                t.state = TaskState::Ready;
+                t.wait_reason = WaitReason::None;
+                t.wakeup_deadline_ns = None;
+                if !self.run_queue.contains(&t.id) {
+                    self.run_queue.push_back(t.id);
+                }
+                woken += 1;
+            }
+        }
+        woken
+    }
+
+    /// Wakes every `Blocked` or `Sleeping` task whose `wakeup_deadline_ns <= now_ns`.
+    pub fn wake_expired(&mut self, now_ns: u64) -> usize {
+        self.wake_matching(|t| t.wakeup_deadline_ns.is_some_and(|dl| now_ns >= dl))
+    }
+
+    /// Returns `true` if any task other than `current` is `Ready` or `Running`.
+    pub fn has_runnable_other(&self, current: TaskId) -> bool {
+        self.tasks
+            .iter()
+            .any(|t| t.id != current && matches!(t.state, TaskState::Ready | TaskState::Running))
+    }
+
+    /// Marks task `id` as needing reschedule on its next trap boundary.
+    pub fn set_need_resched(&mut self, id: TaskId) {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.need_resched = true;
+        }
+        if self.current_id == Some(id) {
+            self.need_resched = true;
+        }
+    }
+
+    /// Clears and returns task `id`'s `need_resched` flag.
+    pub fn take_need_resched(&mut self, id: TaskId) -> bool {
+        let was_set = if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            core::mem::replace(&mut t.need_resched, false)
+        } else {
+            false
+        };
+        if self.current_id == Some(id) {
+            let global = core::mem::replace(&mut self.need_resched, false);
+            return was_set || global;
+        }
+        was_set
+    }
+
+    /// Returns the number of tasks currently in `Ready` or `Running` state.
+    pub fn running_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| matches!(t.state, TaskState::Ready | TaskState::Running))
+            .count()
     }
 
     /// Marks the current task as `Zombie` with `exit_code`.

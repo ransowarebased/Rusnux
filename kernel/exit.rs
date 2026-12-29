@@ -1,6 +1,14 @@
-use super::{uaccess, KernelSyscallRuntime};
+use super::{itimer, signal, task, uaccess, KernelSyscallRuntime};
 use rusnux_arch_aarch64::usermode;
 use rusnux_linux_compat::errno::Errno;
+
+fn on_process_exit(rt: &mut KernelSyscallRuntime, status: i32) {
+    rt.exit_status = Some(status);
+    crate::runtime::binder_unregister_pid_all(rt.pid as i32);
+    signal::clear_sigactions_on_exit(rt.pid);
+    itimer::clear_itimers_on_exit(rt.pid);
+    let _ = task::wake_child_exit(rt.ppid, rt.pid);
+}
 
 pub(super) fn sys_wait4(
     rt: &mut KernelSyscallRuntime,
@@ -24,7 +32,7 @@ pub(super) fn sys_wait4(
 }
 
 pub(super) fn sys_exit(rt: &mut KernelSyscallRuntime, status: i32) -> Result<usize, Errno> {
-    rt.exit_status = Some(status);
+    on_process_exit(rt, status);
     if rt.unwind_on_exit && usermode::is_user_mode_active() {
         // SAFETY: `is_user_mode_active()` is true, indicating an active
         // `enter_user_mode` frame on this CPU to unwind back into EL1.
@@ -34,7 +42,7 @@ pub(super) fn sys_exit(rt: &mut KernelSyscallRuntime, status: i32) -> Result<usi
 }
 
 pub(super) fn sys_exit_group(rt: &mut KernelSyscallRuntime, status: i32) -> Result<usize, Errno> {
-    rt.exit_status = Some(status);
+    on_process_exit(rt, status);
     if rt.unwind_on_exit && usermode::is_user_mode_active() {
         // SAFETY: `is_user_mode_active()` is true, indicating an active
         // `enter_user_mode` frame on this CPU to unwind back into EL1.

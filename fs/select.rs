@@ -1,5 +1,5 @@
 use super::file::FdKind;
-use super::{uaccess, KernelSyscallRuntime, POLLERR, POLLHUP};
+use super::{signal, task, uaccess, KernelSyscallRuntime, POLLERR, POLLHUP};
 use core::mem::size_of;
 use rusnux_arch_aarch64::{timer, usermode};
 use rusnux_linux_compat::errno::Errno;
@@ -61,6 +61,9 @@ pub(super) fn sys_ppoll(
         None
     };
     let wait_enabled = rt.serial_shell && usermode::is_user_mode_active();
+    let other_runnable =
+        rt.scheduler.has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid);
+    let mut interrupted = false;
     let ready = loop {
         let mut ready = 0usize;
         let mut watches_stdin = false;
@@ -82,14 +85,29 @@ pub(super) fn sys_ppoll(
             }
             uaccess::write_user_val(addr, pfd)?;
         }
-        if ready > 0 || !wait_enabled {
+        if ready > 0 {
             break ready;
         }
         if let Some(deadline) = deadline_ns {
             if timer::uptime_ns() >= deadline {
                 break ready;
             }
-        } else if !watches_stdin {
+        }
+        if signal::has_unmasked_pending(rt) {
+            interrupted = true;
+            break 0;
+        }
+        if rt.unwind_on_exit && other_runnable && (deadline_ns.is_some() || watches_stdin) {
+            task::request_block(task::WaitRequest {
+                reason: task::WaitReason::Poll,
+                deadline_ns,
+            });
+            break 0;
+        }
+        if !wait_enabled {
+            break ready;
+        }
+        if deadline_ns.is_none() && !watches_stdin {
             // Avoid single-core infinite spin when no console input fd is being polled.
             break ready;
         }
@@ -100,6 +118,9 @@ pub(super) fn sys_ppoll(
     };
     if let Some(prev) = saved_mask {
         rt.posix.sig_mask = prev;
+    }
+    if interrupted {
+        return Err(Errno::EINTR);
     }
     Ok(ready)
 }
@@ -166,12 +187,27 @@ pub(super) fn sys_pselect6(
         if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
             return Err(Errno::EINVAL);
         }
-        let us = (ts.tv_sec as u64)
-            .saturating_mul(1_000_000)
-            .saturating_add((ts.tv_nsec as u64) / 1_000)
-            .min(50_000);
-        if us > 0 {
-            timer::delay_us(us);
+        let dur_ns = (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64);
+        if dur_ns > 0 {
+            if signal::has_unmasked_pending(rt) {
+                return Err(Errno::EINTR);
+            }
+            if rt.unwind_on_exit
+                && (rt.scheduler.has_runnable_other(rt.tid)
+                    || task::has_other_runnable_task(rt.tid))
+            {
+                task::request_block(task::WaitRequest {
+                    reason: task::WaitReason::Poll,
+                    deadline_ns: Some(timer::uptime_ns().saturating_add(dur_ns)),
+                });
+            } else {
+                let us = (dur_ns / 1_000).min(50_000);
+                if us > 0 {
+                    timer::delay_us(us);
+                }
+            }
         }
     }
     Ok(ready)

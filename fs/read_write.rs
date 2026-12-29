@@ -4,8 +4,8 @@ use super::mmap::{copy_from_phys_page, copy_to_phys_page, zero_phys_page};
 use super::namespace::vfs_to_errno;
 use super::selinuxfs::selinux_to_errno;
 use super::{
-    uaccess, KernelSyscallRuntime, ECHO, ICANON, ICRNL, MAX_ASHMEM_BACKING_SIZE, O_APPEND,
-    SEEK_CUR, SEEK_END, SEEK_SET,
+    signal, task, uaccess, KernelSyscallRuntime, ECHO, ICANON, ICRNL, MAX_ASHMEM_BACKING_SIZE,
+    O_APPEND, O_NONBLOCK, SEEK_CUR, SEEK_END, SEEK_SET,
 };
 use crate::console;
 use crate::mm::pmm::pmm_alloc_frame_reclaim;
@@ -18,6 +18,33 @@ use rusnux_linux_compat::types::IoVec;
 use rusnux_security::selinux::POLICYDB_EXT_HEADER_LEN;
 
 const MAX_SELINUX_NODE_WRITE: usize = 256;
+
+fn wake_pipe_sched(rt: &mut KernelSyscallRuntime, id: usize, write: bool) {
+    let _ = rt.scheduler.wake_matching(
+        |t| matches!(t.wait_reason, task::WaitReason::Pipe { id: wid, write: ww } if wid == id && ww == write),
+    );
+}
+
+fn maybe_block_pipe(rt: &mut KernelSyscallRuntime, fd: i32, id: usize, write: bool) -> Errno {
+    let nonblock = rt
+        .fds
+        .get(fd as usize)
+        .and_then(Option::as_ref)
+        .is_some_and(|e| (e.status_flags & O_NONBLOCK) != 0);
+    if nonblock || !rt.unwind_on_exit {
+        return Errno::EAGAIN;
+    }
+    if signal::has_unmasked_pending(rt) {
+        return Errno::EINTR;
+    }
+    let reason = task::WaitReason::Pipe { id, write };
+    let _ = rt.scheduler.block_task_with(rt.tid, reason, None);
+    task::request_block(task::WaitRequest {
+        reason,
+        deadline_ns: None,
+    });
+    Errno::EAGAIN
+}
 
 pub(super) fn sys_write(
     rt: &mut KernelSyscallRuntime,
@@ -155,7 +182,13 @@ pub(super) fn sys_write(
                 }
                 Ok(n)
             }
-            FdKind::PipeWrite { id } => rt.pipes.write(*id, chunk),
+            FdKind::PipeWrite { id } => {
+                let n = rt.pipes.write(*id, chunk)?;
+                if n > 0 {
+                    wake_pipe_sched(rt, *id, false);
+                }
+                Ok(n)
+            }
             FdKind::Memfd { id, .. } => {
                 let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
                     Some(FdEntry {
@@ -221,7 +254,15 @@ pub(super) fn sys_write(
                 }
             }
             Err(e) => {
-                return if total > 0 { Ok(total) } else { Err(e) };
+                if total > 0 {
+                    return Ok(total);
+                }
+                if e == Errno::EAGAIN {
+                    if let FdKind::PipeWrite { id } = kind {
+                        return Err(maybe_block_pipe(rt, fd, id, true));
+                    }
+                }
+                return Err(e);
             }
         }
     }
@@ -417,7 +458,13 @@ pub(super) fn sys_read(
                 }
                 Ok(n)
             }
-            FdKind::PipeRead { id } => rt.pipes.read(*id, chunk),
+            FdKind::PipeRead { id } => {
+                let n = rt.pipes.read(*id, chunk)?;
+                if n > 0 {
+                    wake_pipe_sched(rt, *id, true);
+                }
+                Ok(n)
+            }
             FdKind::Memfd { id, .. } => {
                 let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
                     Some(FdEntry {
@@ -490,7 +537,15 @@ pub(super) fn sys_read(
                 }
             }
             Err(e) => {
-                return if total > 0 { Ok(total) } else { Err(e) };
+                if total > 0 {
+                    return Ok(total);
+                }
+                if e == Errno::EAGAIN {
+                    if let FdKind::PipeRead { id } = kind {
+                        return Err(maybe_block_pipe(rt, fd, id, false));
+                    }
+                }
+                return Err(e);
             }
         }
     }
@@ -980,7 +1035,24 @@ impl KernelSyscallRuntime {
             let n = match r_res {
                 Ok(0) => break,
                 Ok(n) => n,
-                Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
+                Err(e) => {
+                    if total > 0 {
+                        return Ok(total);
+                    }
+                    if e == Errno::EAGAIN {
+                        let pipe_id = match self.fds.get(in_fd as usize).and_then(Option::as_ref) {
+                            Some(FdEntry {
+                                kind: FdKind::PipeRead { id },
+                                ..
+                            }) => Some(*id),
+                            _ => None,
+                        };
+                        if let Some(pipe_id) = pipe_id {
+                            return Err(maybe_block_pipe(self, in_fd, pipe_id, false));
+                        }
+                    }
+                    return Err(e);
+                }
             };
             let w_res = if let Some(off) = out_off {
                 self.write_kernel_at(out_fd, off as u64, &buf[..n])
@@ -1047,7 +1119,13 @@ impl KernelSyscallRuntime {
             None => return Err(Errno::EBADF),
         };
         match kind {
-            FdKind::PipeRead { id } => self.pipes.read(id, out),
+            FdKind::PipeRead { id } => {
+                let n = self.pipes.read(id, out)?;
+                if n > 0 {
+                    wake_pipe_sched(self, id, true);
+                }
+                Ok(n)
+            }
             FdKind::UnixSock { id } => self.unix_socks.recv(id, out),
             FdKind::VfsFile { path, offset } => {
                 let n = self
@@ -1137,7 +1215,13 @@ impl KernelSyscallRuntime {
                 }
                 Ok(data.len())
             }
-            FdKind::PipeWrite { id } => self.pipes.write(id, data),
+            FdKind::PipeWrite { id } => {
+                let n = self.pipes.write(id, data)?;
+                if n > 0 {
+                    wake_pipe_sched(self, id, false);
+                }
+                Ok(n)
+            }
             FdKind::UnixSock { id } => self.unix_socks.send(id, data),
             FdKind::VfsFile { path, offset } => {
                 let n = self
