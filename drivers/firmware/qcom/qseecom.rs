@@ -358,18 +358,20 @@ pub fn selftest_qseecom_scm() -> bool {
     use core::cell::Cell;
 
     use crate::scm::{
-        probe_scm_readonly, scm_args, scm_call_id, scm_fn_id, ScmArgType, ScmClient, SmcCall,
-        SmcFn, SmcResult, OWNER_SIP, SCM_INFO_IS_CALL_AVAIL, SCM_PIL_PAS_AUTH_AND_RESET,
+        probe_scm_readonly, scm_args, scm_call_id, scm_fn_id, scm_std_fn_id, ScmArgType, ScmClient,
+        SmcCall, SmcFn, SmcResult, OWNER_SIP, SCM_INFO_IS_CALL_AVAIL, SCM_PIL_PAS_AUTH_AND_RESET,
         SCM_PIL_PAS_INIT_IMAGE, SCM_PIL_PAS_IS_SUPPORTED, SCM_PIL_PAS_MEM_SETUP,
         SCM_PIL_PAS_SHUTDOWN, SCM_SVC_INFO, SCM_SVC_PIL, SM6125_PAS_ID_A610_ZAP,
         SM6125_PAS_ID_ADSP, SM6125_PAS_ID_CDSP, SM6125_PAS_ID_IPA_FWS, SM6125_PAS_ID_MODEM,
         SM6125_PAS_ID_VENUS,
     };
 
-    // Verify SMCCC vs raw SCM call ID encoding.
+    // Verify SMCCC std-call (0x4200_xxxx), fast-call (0xC200_xxxx), and raw SCM call ID encoding.
     if scm_call_id(OWNER_SIP, SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL) != 0x0200_0601
+        || scm_std_fn_id(OWNER_SIP, SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL, true) != 0x4200_0601
         || scm_fn_id(OWNER_SIP, SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL, true) != 0xC200_0601
         || scm_call_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_IS_SUPPORTED) != 0x0200_0207
+        || scm_std_fn_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_IS_SUPPORTED, true) != 0x4200_0207
         || scm_fn_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_IS_SUPPORTED, true) != 0xC200_0207
     {
         return false;
@@ -380,7 +382,7 @@ pub fn selftest_qseecom_scm() -> bool {
         return false;
     }
 
-    // Mock SmcFn enforcing zero mutating PAS calls and checking unflagged args[0] call IDs.
+    // Mock SmcFn enforcing zero mutating PAS calls, std-call bit 31 = 0, and unflagged args[0].
     struct MockScm {
         mutating_called: Cell<bool>,
         bad_arg_id: Cell<bool>,
@@ -388,8 +390,8 @@ pub fn selftest_qseecom_scm() -> bool {
     }
     impl SmcFn for MockScm {
         fn invoke(&self, call: SmcCall) -> SmcResult {
-            let fn_info = scm_fn_id(OWNER_SIP, SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL, true);
-            let fn_pas_sup = scm_fn_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_IS_SUPPORTED, true);
+            let fn_info = scm_std_fn_id(OWNER_SIP, SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL, true);
+            let fn_pas_sup = scm_std_fn_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_IS_SUPPORTED, true);
             if call.fn_id == fn_info {
                 if (call.args[0] & 0xC000_0000) != 0 {
                     self.bad_arg_id.set(true);
@@ -418,6 +420,7 @@ pub fn selftest_qseecom_scm() -> bool {
                 SmcResult {
                     a0: 0,
                     a1: u64::from(sup),
+                    a2: 0x55,
                     ..SmcResult::default()
                 }
             } else {
@@ -457,8 +460,29 @@ pub fn selftest_qseecom_scm() -> bool {
         || rep.pas_probed_count != 6
         || rep.pas_supported_count != 3
         || rep.pas_supported_mask != expected_mask
+        || rep.last_pas_ret0 != 0
+        || rep.last_pas_ret1 != 1
+        || rep.last_pas_ret2 != 0x55
         || rep.errors != 0
     {
+        return false;
+    }
+
+    // Verify fast-call SMC64 probe uses `0xC200_0601` / `0x4200_0601` as in `__qcom_scm_init`.
+    struct Smc64Check;
+    impl SmcFn for Smc64Check {
+        fn invoke(&self, call: SmcCall) -> SmcResult {
+            let ok = call.fn_id == 0xC200_0601
+                && call.arg_info == 1
+                && call.args[0] == 0x4200_0601;
+            SmcResult {
+                a0: 0,
+                a1: u64::from(ok),
+                ..SmcResult::default()
+            }
+        }
+    }
+    if ScmClient::new(Smc64Check).is_smc64_supported() != Ok(true) {
         return false;
     }
 

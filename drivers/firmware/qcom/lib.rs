@@ -23,8 +23,8 @@ pub use qseecom::{
     QseecomSendCmdReq, QSEECOM_REGION_BASE, QSEECOM_REGION_DEFAULT_SIZE, QSEECOM_REGION_NO_MAP,
 };
 pub use scm::{
-    probe_scm_readonly, scm_args, scm_call_id, scm_fn_id, ScmArgType, ScmClient, ScmError,
-    ScmProbeReport, SmcCall, SmcFn, SmcResult, SM6125_PAS_IDS, SM6125_PAS_ID_A610_ZAP,
+    probe_scm_readonly, scm_args, scm_call_id, scm_fn_id, scm_std_fn_id, ScmArgType, ScmClient,
+    ScmError, ScmProbeReport, SmcCall, SmcFn, SmcResult, SM6125_PAS_IDS, SM6125_PAS_ID_A610_ZAP,
     SM6125_PAS_ID_ADSP, SM6125_PAS_ID_CDSP, SM6125_PAS_ID_IPA_FWS, SM6125_PAS_ID_MODEM,
     SM6125_PAS_ID_VENUS,
 };

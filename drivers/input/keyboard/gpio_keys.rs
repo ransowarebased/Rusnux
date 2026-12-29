@@ -27,13 +27,16 @@ pub struct GpioKeyDesc {
     pub via_pmic_pon: bool,
 }
 
-/// Physical buttons on Redmi Note 8 (`ginkgo`).
-// TODO(re): verify on SM6125 — confirm exact GPIO/SPMI PON sources from stock_boot/dtb.
+/// Physical buttons on Redmi Note 8 (`ginkgo`), verified from stock DTB #8,
+/// DTBO #14, and `stock_boot/Image`:
+/// - `volume_up`: PM6125 (`sid=0`) SPMI GPIO5 (`ppid=0x0C4`, `STATUS=0x10` bit 0, active-low)
+/// - `volume_down`: PM6125 (`sid=0`) PON (`ppid=0x008`, `INT_RT_STS=0x10` bit 1, `RESIN_N`)
+/// - `power`: PM6125 (`sid=0`) PON (`ppid=0x008`, `INT_RT_STS=0x10` bit 0, `KPDPWR_N`)
 pub const GINKGO_GPIO_KEYS: [GpioKeyDesc; 3] = [
     GpioKeyDesc {
         name: "volume_up",
         code: KeyCode::VolumeUp,
-        gpio: None,
+        gpio: Some(5),
         active_low: true,
         debounce_ms: 15,
         wakeup: true,
@@ -42,8 +45,8 @@ pub const GINKGO_GPIO_KEYS: [GpioKeyDesc; 3] = [
     GpioKeyDesc {
         name: "volume_down",
         code: KeyCode::VolumeDown,
-        gpio: None,
-        active_low: true,
+        gpio: Some(0x0801),
+        active_low: false,
         debounce_ms: 15,
         wakeup: true,
         via_pmic_pon: true,
@@ -51,8 +54,8 @@ pub const GINKGO_GPIO_KEYS: [GpioKeyDesc; 3] = [
     GpioKeyDesc {
         name: "power",
         code: KeyCode::Power,
-        gpio: None,
-        active_low: true,
+        gpio: Some(0x0800),
+        active_low: false,
         debounce_ms: 15,
         wakeup: true,
         via_pmic_pon: true,

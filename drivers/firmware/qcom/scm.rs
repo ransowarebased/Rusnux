@@ -123,11 +123,24 @@ pub const fn scm_call_id(owner: u32, svc: u32, cmd: u32) -> u32 {
     ((owner & SMCCC_OWNER_MASK) << SMCCC_OWNER_SHIFT) | ((svc & 0xff) << 8) | (cmd & 0xff)
 }
 
-/// Encodes an SMCCC function ID for Qualcomm SIP calls.
+/// Encodes a standard/yielding SMCCC function ID (`ARM_SMCCC_STD_CALL`, bit 31 = 0).
+///
+/// Verified in stock `stock_boot/Image` `qcom_scm_call` (`0xffffff8008c1ef18..30`):
+/// `bfi x0, x8, #30, #34` sets bit 30 (`SMCCC_SMC_64`) and leaves bit 31 (`SMCCC_FAST_CALL`)
+/// clear, producing `0x4200_xxxx` for SMC64 (`0x0200_xxxx` for SMC32).
+#[inline]
+pub const fn scm_std_fn_id(owner: u32, svc: u32, cmd: u32, is_64: bool) -> u32 {
+    let smc64 = if is_64 { SMCCC_SMC_64 } else { 0 };
+    smc64 | scm_call_id(owner, svc, cmd)
+}
+
+/// Encodes a fast SMCCC function ID (`ARM_SMCCC_FAST_CALL`, bit 31 = 1) for Qualcomm SIP calls.
+///
+/// Note: stock `qcom_scm_call` uses [`scm_std_fn_id`] (`0x4200_xxxx`) for standard SCM/PAS calls,
+/// while `__qcom_scm_init` uses `0xC200_0601` (fast call) to probe SMC64 support.
 #[inline]
 pub const fn scm_fn_id(owner: u32, svc: u32, cmd: u32, is_64: bool) -> u32 {
-    let smc64 = if is_64 { SMCCC_SMC_64 } else { 0 };
-    SMCCC_FAST_CALL | smc64 | scm_call_id(owner, svc, cmd)
+    SMCCC_FAST_CALL | scm_std_fn_id(owner, svc, cmd, is_64)
 }
 
 /// Encodes a Qualcomm SCM `arginfo` descriptor for up to 10 arguments.
@@ -196,7 +209,10 @@ impl<F: SmcFn> ScmClient<F> {
         Self { smc }
     }
 
-    /// Issues a raw SiP SMC64 call and translates firmware return status into a [`Result`].
+    /// Issues a raw SiP standard SMC64 call (`0x4200_xxxx`) and translates firmware return status.
+    ///
+    /// Matches stock `stock_boot/Image` `qcom_scm_call` (`0xffffff8008c1ef18..30`), which leaves
+    /// SMCCC bit 31 (`SMCCC_FAST_CALL`) clear and sets bit 30 (`SMCCC_SMC_64`).
     pub fn call_raw(
         &self,
         svc: u32,
@@ -204,7 +220,7 @@ impl<F: SmcFn> ScmClient<F> {
         arg_info: u32,
         args: [u64; 5],
     ) -> Result<SmcResult, ScmError> {
-        let fn_id = scm_fn_id(OWNER_SIP, svc, cmd, true);
+        let fn_id = scm_std_fn_id(OWNER_SIP, svc, cmd, true);
         let res = self.smc.invoke(SmcCall {
             fn_id,
             arg_info,
@@ -220,10 +236,36 @@ impl<F: SmcFn> ScmClient<F> {
         }
     }
 
+    /// Queries the SMCCC fast-call (`0xC200_0601`) probe used by stock `__qcom_scm_init`
+    /// (`0xffffff8008c1f228..60`) to verify whether SMC64 standard SCM calls (`0x4200_xxxx`)
+    /// are supported by TrustZone.
+    pub fn is_smc64_supported(&self) -> Result<bool, ScmError> {
+        let fn_id = scm_fn_id(OWNER_SIP, SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL, true);
+        let target = u64::from(scm_std_fn_id(
+            OWNER_SIP,
+            SCM_SVC_INFO,
+            SCM_INFO_IS_CALL_AVAIL,
+            true,
+        ));
+        let res = self.smc.invoke(SmcCall {
+            fn_id,
+            arg_info: scm_args(&[ScmArgType::Val]),
+            args: [target, 0, 0, 0, 0],
+        });
+        let status = res.a0 as i64;
+        if status == 0 {
+            Ok(res.a1 != 0)
+        } else if status == 1 {
+            Err(ScmError::Interrupted)
+        } else {
+            Err(ScmError::Failed(status))
+        }
+    }
+
     /// Queries whether the SiP call `(svc, cmd)` is implemented by firmware.
     ///
-    /// Passes the unflagged `0x0200_xxxx` call ID in `args[0]`, matching stock
-    /// `__qcom_scm_is_call_available` (`0xffffff8008c1ee08..14`).
+    /// Passes the unflagged `0x0200_xxxx` call ID in `args[0]` via standard SMC64 (`0x4200_0601`),
+    /// matching stock `__qcom_scm_is_call_available` (`0xffffff8008c1ee08..14`).
     pub fn is_call_available(&self, svc: u32, cmd: u32) -> Result<bool, ScmError> {
         let target_call_id = u64::from(scm_call_id(OWNER_SIP, svc, cmd));
         let info = scm_args(&[ScmArgType::Val]);
@@ -233,19 +275,35 @@ impl<F: SmcFn> ScmClient<F> {
             info,
             [target_call_id, 0, 0, 0, 0],
         )?;
-        Ok(res.a1 != 0)
+        Ok((res.a1 as u32) != 0)
+    }
+
+    /// Queries `SCM_PIL_PAS_IS_SUPPORTED` and returns the raw `(status_x0, ret1_x1, ret2_x2)`
+    /// registers from TrustZone without failing on non-zero `status_x0`.
+    pub fn pas_supported_raw(&self, peripheral_id: u32) -> Result<(i64, u64, u64), ScmError> {
+        let fn_id = scm_std_fn_id(OWNER_SIP, SCM_SVC_PIL, SCM_PIL_PAS_IS_SUPPORTED, true);
+        let info = scm_args(&[ScmArgType::Val]);
+        let res = self.smc.invoke(SmcCall {
+            fn_id,
+            arg_info: info,
+            args: [u64::from(peripheral_id), 0, 0, 0, 0],
+        });
+        Ok((res.a0 as i64, res.a1, res.a2))
     }
 
     /// Queries whether PAS authentication is supported for `peripheral_id`.
+    ///
+    /// Matches stock `__qcom_scm_pas_supported` (`0xffffff8008c1f2b0..32c`):
+    /// returns `true` iff `x0 == 0 && x1 != 0`.
     pub fn pas_is_supported(&self, peripheral_id: u32) -> Result<bool, ScmError> {
-        let info = scm_args(&[ScmArgType::Val]);
-        let res = self.call_raw(
-            SCM_SVC_PIL,
-            SCM_PIL_PAS_IS_SUPPORTED,
-            info,
-            [u64::from(peripheral_id), 0, 0, 0, 0],
-        )?;
-        Ok(res.a1 != 0)
+        let (status, ret1, _ret2) = self.pas_supported_raw(peripheral_id)?;
+        if status == 0 {
+            Ok(ret1 != 0)
+        } else if status == 1 {
+            Err(ScmError::Interrupted)
+        } else {
+            Err(ScmError::Failed(status))
+        }
     }
 
     /// Submits firmware metadata at physical address `metadata_phys` for PAS initialization.
@@ -323,6 +381,12 @@ pub struct ScmProbeReport {
     pub pas_supported_count: u8,
     /// Bitmask of supported PAS IDs (bit `id` set for each supported ID in [`SM6125_PAS_IDS`]).
     pub pas_supported_mask: u32,
+    /// Raw `x0` status returned by the last `PAS_IS_SUPPORTED` call (diagnostic).
+    pub last_pas_ret0: i64,
+    /// Raw `x1` value returned by the last `PAS_IS_SUPPORTED` call (diagnostic).
+    pub last_pas_ret1: u64,
+    /// Raw `x2` value returned by the last `PAS_IS_SUPPORTED` call (diagnostic).
+    pub last_pas_ret2: u64,
     /// Number of SMC queries that returned an error status.
     pub errors: u8,
     /// Most recent error returned during probing, if any.
@@ -358,14 +422,26 @@ pub fn probe_scm_readonly<F: SmcFn>(scm: &ScmClient<F>) -> ScmProbeReport {
     if report.pas_supported_call_avail {
         for &pas_id in &SM6125_PAS_IDS {
             report.pas_probed_count = report.pas_probed_count.saturating_add(1);
-            match scm.pas_is_supported(pas_id) {
-                Ok(true) => {
-                    report.pas_supported_count = report.pas_supported_count.saturating_add(1);
-                    if pas_id < 32 {
-                        report.pas_supported_mask |= 1u32 << pas_id;
+            match scm.pas_supported_raw(pas_id) {
+                Ok((status, ret1, ret2)) => {
+                    report.last_pas_ret0 = status;
+                    report.last_pas_ret1 = ret1;
+                    report.last_pas_ret2 = ret2;
+                    if status == 0 {
+                        if ret1 != 0 {
+                            report.pas_supported_count = report.pas_supported_count.saturating_add(1);
+                            if pas_id < 32 {
+                                report.pas_supported_mask |= 1u32 << pas_id;
+                            }
+                        }
+                    } else if status == 1 {
+                        report.errors = report.errors.saturating_add(1);
+                        report.last_error = Some(ScmError::Interrupted);
+                    } else {
+                        report.errors = report.errors.saturating_add(1);
+                        report.last_error = Some(ScmError::Failed(status));
                     }
                 }
-                Ok(false) => {}
                 Err(err) => {
                     report.errors = report.errors.saturating_add(1);
                     report.last_error = Some(err);
