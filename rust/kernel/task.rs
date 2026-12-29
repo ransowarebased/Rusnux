@@ -1,6 +1,6 @@
 //! Shared process state and module wiring for Linux AArch64 syscalls.
 //!
-//! The ABI adapter lives in `compat/syscalls.rs`. Subsystems share private
+//! The ABI adapter lives in `arch/arm64/kernel/sys.rs`. Subsystems share private
 //! state through this module without introducing reverse crate dependencies.
 
 use self::ashmem_file::AshmemRuntimeTable;
@@ -26,121 +26,123 @@ use rusnux_net::netlink::NetlinkSocketTable;
 use rusnux_security::seccomp::SeccompFilterStack;
 use rusnux_security::selinux::SelinuxState;
 
-#[path = "../arch/arm64/include/asm/uaccess.rs"]
+#[path = "../../arch/arm64/include/asm/uaccess.rs"]
 mod uaccess;
-#[path = "../block/ioprio.rs"]
+#[path = "../../block/ioprio.rs"]
 mod ioprio;
-#[path = "../drivers/android/ashmem_file.rs"]
+#[path = "../../drivers/android/ashmem_file.rs"]
 mod ashmem_file;
-#[path = "../drivers/android/binder_file.rs"]
+#[path = "../../drivers/android/binder_file.rs"]
 mod binder_file;
-#[path = "../drivers/char/getrandom.rs"]
+#[path = "../../drivers/char/getrandom.rs"]
 mod getrandom;
-#[path = "../drivers/tty/tty_io.rs"]
+#[path = "../../drivers/tty/tty_io.rs"]
 mod tty_io;
-#[path = "../fs/dcache.rs"]
+#[path = "../../fs/dcache.rs"]
 mod dcache;
-#[path = "../fs/elf_load.rs"]
+#[path = "../../fs/elf_load.rs"]
 mod elf_load;
-#[path = "../fs/eventfd.rs"]
+#[path = "../../fs/eventfd.rs"]
 mod eventfd;
-#[path = "../fs/eventpoll.rs"]
+#[path = "../../fs/eventpoll.rs"]
 mod eventpoll;
-#[path = "../fs/exec.rs"]
+#[path = "../../fs/exec.rs"]
 mod exec;
-#[path = "../fs/ext4/file.rs"]
+#[path = "../../fs/ext4/file.rs"]
 mod ext4_file;
-#[path = "../fs/fcntl.rs"]
+#[path = "../../fs/fcntl.rs"]
 mod fcntl;
-#[path = "../fs/file.rs"]
+#[path = "../../fs/file.rs"]
 mod file;
-#[path = "../fs/ioctl.rs"]
+#[path = "../../fs/ioctl.rs"]
 mod ioctl;
-#[path = "../fs/locks.rs"]
+#[path = "../../fs/locks.rs"]
 mod locks;
-#[path = "../fs/namei.rs"]
+#[path = "../../fs/namei.rs"]
 mod namei;
-#[path = "../fs/namespace.rs"]
+#[path = "../../fs/namespace.rs"]
 mod namespace;
-#[path = "../fs/open.rs"]
+#[path = "../../fs/open.rs"]
 mod open;
-#[path = "../fs/pipe.rs"]
+#[path = "../../fs/pipe.rs"]
 mod pipe;
-#[path = "../fs/read_write.rs"]
+#[path = "../../fs/read_write.rs"]
 mod read_write;
-#[path = "../fs/readdir.rs"]
+#[path = "../../fs/readdir.rs"]
 mod readdir;
-#[path = "../fs/select.rs"]
+#[path = "../../fs/select.rs"]
 mod select;
-#[path = "../fs/stat.rs"]
+#[path = "../../fs/stat.rs"]
 mod stat;
-#[path = "../fs/statfs.rs"]
+#[path = "../../fs/statfs.rs"]
 mod statfs;
-#[path = "../fs/sync.rs"]
+#[path = "../../fs/sync.rs"]
 mod sync;
-#[path = "../fs/utimes.rs"]
+#[path = "../../fs/utimes.rs"]
 mod utimes;
-#[path = "../fs/xattr.rs"]
+#[path = "../../fs/xattr.rs"]
 mod xattr;
-#[path = "capability.rs"]
+#[path = "../../kernel/capability.rs"]
 mod capability;
-#[path = "compat/selftest.rs"]
+#[path = "../../tools/testing/selftests/syscalls/runtime.rs"]
 mod selftest;
-#[path = "compat/syscalls.rs"]
+#[path = "../../arch/arm64/kernel/sys.rs"]
 mod syscalls;
-#[path = "exec_domain.rs"]
+#[path = "../../kernel/entry/syscall-common.rs"]
+mod entry;
+#[path = "../../kernel/exec_domain.rs"]
 mod exec_domain;
-#[path = "exit.rs"]
+#[path = "../../kernel/exit.rs"]
 mod exit;
-#[path = "fork.rs"]
+#[path = "../../kernel/fork.rs"]
 mod fork;
-#[path = "futex.rs"]
+#[path = "../../kernel/futex.rs"]
 mod futex;
-#[path = "groups.rs"]
+#[path = "../../kernel/groups.rs"]
 mod groups;
-#[path = "printk/syslog.rs"]
+#[path = "../../kernel/printk/syslog.rs"]
 mod syslog;
-#[path = "sched/syscalls.rs"]
+#[path = "../../kernel/sched/syscalls.rs"]
 mod sched;
-#[path = "seccomp.rs"]
+#[path = "../../kernel/seccomp.rs"]
 mod seccomp;
-#[path = "signal.rs"]
+#[path = "../../kernel/signal.rs"]
 mod signal;
-#[path = "sys.rs"]
+#[path = "../../kernel/sys.rs"]
 mod sys;
-#[path = "time/hrtimer.rs"]
+#[path = "../../kernel/time/hrtimer.rs"]
 mod hrtimer;
-#[path = "time/itimer.rs"]
+#[path = "../../kernel/time/itimer.rs"]
 mod itimer;
-#[path = "time/posix_timers.rs"]
+#[path = "../../kernel/time/posix-timers.rs"]
 mod posix_timers;
-#[path = "time/time.rs"]
+#[path = "../../kernel/time/time.rs"]
 mod time;
-#[path = "trace/trace_syscalls.rs"]
+#[path = "../../kernel/trace/trace_syscalls.rs"]
 mod trace;
-#[path = "../mm/fadvise.rs"]
+#[path = "../../mm/fadvise.rs"]
 mod fadvise;
-#[path = "../mm/madvise.rs"]
+#[path = "../../mm/madvise.rs"]
 mod madvise;
-#[path = "../mm/mlock.rs"]
+#[path = "../../mm/mlock.rs"]
 mod mlock;
-#[path = "../mm/mmap_syscalls.rs"]
+#[path = "../../mm/mmap_syscalls.rs"]
 mod mmap;
-#[path = "../mm/mprotect.rs"]
+#[path = "../../mm/mprotect.rs"]
 mod mprotect;
-#[path = "../mm/mremap.rs"]
+#[path = "../../mm/mremap.rs"]
 mod mremap;
-#[path = "../mm/msync.rs"]
+#[path = "../../mm/msync.rs"]
 mod msync;
-#[path = "../mm/readahead.rs"]
+#[path = "../../mm/readahead.rs"]
 mod readahead;
-#[path = "../mm/shmem.rs"]
+#[path = "../../mm/shmem.rs"]
 mod shmem;
-#[path = "../net/socket.rs"]
+#[path = "../../net/socket.rs"]
 mod socket;
-#[path = "../net/unix/af_unix.rs"]
+#[path = "../../net/unix/af_unix.rs"]
 mod af_unix;
-#[path = "../security/selinux/selinuxfs.rs"]
+#[path = "../../security/selinux/selinuxfs.rs"]
 mod selinuxfs;
 
 pub use af_unix::UnixSocketTable;

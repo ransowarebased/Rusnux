@@ -11,13 +11,13 @@ default = []
 global-alloc = ["rusnux-mm/global-alloc"]
 
 [dependencies]
-rusnux-mm = { path = "../mm" }
-rusnux-arch-aarch64 = { path = "../arch/arm64", default-features = false }
-rusnux-linux-compat = { path = "compat" }
-rusnux-ipc = { path = "../ipc", features = ["alloc"] }
-rusnux-security = { path = "../security" }
-rusnux-fs = { path = "../fs" }
-rusnux-net = { path = "../net" }
+rusnux-mm = { path = "../../mm" }
+rusnux-arch-aarch64 = { path = "../../arch/arm64", default-features = false }
+rusnux-linux-compat = { path = "../uapi" }
+rusnux-ipc = { path = "../../ipc", features = ["alloc"] }
+rusnux-security = { path = "../../security" }
+rusnux-fs = { path = "../../fs" }
+rusnux-net = { path = "../../net" }
 
 [lib]
 path = "lib.rs"

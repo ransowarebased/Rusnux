@@ -1,19 +1,14 @@
 //! Typed binding between the Linux ABI and the subsystem implementations.
 //!
-//! The dispatcher owns register decoding and default ENOSYS handlers. Keep
-//! entry policy and fallback handling here, and individual calls in their
-//! owning modules. Each binding forwards the named arguments in order.
+//! The dispatcher owns register decoding and default ENOSYS handlers. Shared
+//! entry policy lives in `kernel/entry/syscall-common.rs`. Each binding forwards
+//! the named arguments in order.
 
-use super::{uaccess, KernelSyscallRuntime, SECCOMP_MODE_DISABLED};
-use rusnux_arch_aarch64::usermode;
-use rusnux_linux_compat::dispatch::SyscallHandler;
+use super::{uaccess, KernelSyscallRuntime};
+use rusnux_linux_compat::dispatch::{SyscallHandler, SyscallTraceEvent};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::syscall_nr::{SYS_FTRUNCATE, SYS_PERSONALITY, SYS_UMASK};
 use rusnux_linux_compat::types::UtsName;
-use rusnux_security::seccomp::{
-    seccomp_ret_action, seccomp_ret_data, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_LOG,
-    SECCOMP_RET_TRACE, SECCOMP_RET_TRAP, SECCOMP_RET_USER_NOTIF,
-};
 
 macro_rules! forward {
     ($($module:ident::$name:ident($($arg:ident: $ty:ty),* $(,)?);)*) => {
@@ -27,43 +22,12 @@ macro_rules! forward {
 }
 
 impl SyscallHandler for KernelSyscallRuntime {
-    fn on_syscall_enter(&mut self, event: rusnux_linux_compat::dispatch::SyscallTraceEvent) {
-        self.syscall_count = self.syscall_count.saturating_add(1);
-        self.seccomp_blocked = None;
-        if self.seccomp_mode != SECCOMP_MODE_DISABLED {
-            let verdict = self.evaluate_seccomp(event.nr, event.args);
-            match seccomp_ret_action(verdict) {
-                SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => {}
-                SECCOMP_RET_ERRNO => {
-                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
-                    let code = seccomp_ret_data(verdict) as i32;
-                    self.seccomp_blocked = Some(Errno::from_code(code).unwrap_or(Errno::EPERM));
-                }
-                SECCOMP_RET_TRAP => {
-                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
-                    self.seccomp_blocked = Some(Errno::EPERM);
-                }
-                SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF => {
-                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
-                    self.seccomp_blocked = Some(Errno::ENOSYS);
-                }
-                _ => {
-                    // Covers SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, and fail-closed errors.
-                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
-                    self.exit_status = Some(128 + 31);
-                    self.seccomp_blocked = Some(Errno::EPERM);
-                    if self.unwind_on_exit && usermode::is_user_mode_active() {
-                        // SAFETY: `is_user_mode_active()` is true, so an active
-                        // `enter_user_mode` frame exists on this CPU to unwind.
-                        unsafe { usermode::exit_user_mode(128 + 31) };
-                    }
-                }
-            }
-        }
+    fn on_syscall_enter(&mut self, event: SyscallTraceEvent) {
+        self.enter_syscall(event);
     }
 
-    fn on_syscall_exit(&mut self, _event: rusnux_linux_compat::dispatch::SyscallTraceEvent) {
-        self.seccomp_blocked = None;
+    fn on_syscall_exit(&mut self, event: SyscallTraceEvent) {
+        self.leave_syscall(event);
     }
 
     fn write_user_utsname(&mut self, user_ptr: usize, uts: &UtsName) -> Result<(), Errno> {

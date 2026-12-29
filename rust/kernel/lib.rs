@@ -9,22 +9,26 @@
 
 extern crate alloc;
 
+#[path = "../../include/linux/console.rs"]
 pub mod console;
+#[path = "../../kernel/cred.rs"]
 mod cred;
-#[path = "../fs/binfmt_elf.rs"]
+#[path = "../../fs/binfmt_elf.rs"]
 pub mod elf;
-#[path = "../drivers/of/fdt.rs"]
+#[path = "../../drivers/of/fdt.rs"]
 pub mod fdt;
-#[path = "printk/printk.rs"]
+#[path = "../../kernel/printk/printk.rs"]
 pub mod log;
 pub use rusnux_mm as mm;
-#[path = "../drivers/char/random.rs"]
+#[path = "../../drivers/char/random.rs"]
 pub mod rng;
+#[path = "task.rs"]
 pub mod runtime;
+#[path = "../../tools/testing/selftests/kernel.rs"]
 pub mod selftest;
-#[path = "sched/core.rs"]
+#[path = "../../kernel/sched/core.rs"]
 pub mod task;
-#[path = "../fs/vfs.rs"]
+#[path = "../../fs/vfs.rs"]
 pub mod vfs;
 
 pub use rusnux_arch_aarch64 as arch;

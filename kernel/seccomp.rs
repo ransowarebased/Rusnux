@@ -5,7 +5,6 @@ use super::{
 };
 use alloc::boxed::Box;
 use core::mem::size_of;
-use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::syscall_nr::{
     SYS_EXIT, SYS_EXIT_GROUP, SYS_READ, SYS_RT_SIGRETURN, SYS_WRITE,
@@ -77,17 +76,6 @@ fn seccomp_to_errno(err: SeccompError) -> Errno {
 }
 
 impl KernelSyscallRuntime {
-    /// Apply normal syscall entry policy before replacing the exception frame.
-    pub fn check_process_call(&mut self, nr: usize, args: [usize; 6]) -> Result<(), Errno> {
-        self.on_syscall_enter(rusnux_linux_compat::dispatch::SyscallTraceEvent {
-            nr,
-            name: rusnux_linux_compat::syscall_nr::syscall_name(nr),
-            args,
-            ret: None,
-        });
-        self.seccomp_guard()
-    }
-
     /// Returns the active `seccomp` mode (`0` disabled, `1` strict, `2` filter).
     pub const fn seccomp_mode(&self) -> u32 {
         self.seccomp_mode

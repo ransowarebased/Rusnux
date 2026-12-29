@@ -13,11 +13,11 @@ bench = false
 
 [dependencies]
 rusnux-arch-aarch64 = { path = "../arch/arm64" }
-rusnux-kernel-core = { path = "../kernel", features = ["global-alloc"] }
+rusnux-kernel-core = { path = "../rust/kernel", features = ["global-alloc"] }
 rusnux-fs = { path = "../fs" }
 rusnux-ipc = { path = "../ipc" }
 rusnux-security = { path = "../security" }
-rusnux-linux-compat = { path = "../kernel/compat" }
+rusnux-linux-compat = { path = "../rust/uapi" }
 rusnux-drv-console = { path = "../drivers/tty/serial" }
 rusnux-drv-display = { path = "../drivers/video" }
 rusnux-drv-storage = { path = "../drivers/mmc" }

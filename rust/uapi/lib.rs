@@ -9,9 +9,13 @@
 
 #![no_std]
 
+#[path = "../../arch/arm64/kernel/syscall.rs"]
 pub mod dispatch;
+#[path = "../../include/linux/syscalls.rs"]
+mod syscalls;
 #[path = "../../include/uapi/asm-generic/errno.rs"]
 pub mod errno;
+#[path = "../../drivers/android/miui_contracts.rs"]
 pub mod miui_contracts;
 #[path = "../../arch/arm64/include/uapi/asm/unistd.rs"]
 pub mod syscall_nr;

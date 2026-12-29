@@ -40,7 +40,7 @@ mod memory;
 mod paging;
 #[path = "../arch/arm64/kernel/process.rs"]
 mod process;
-#[path = "../kernel/compat/android_boot.rs"]
+#[path = "android_boot.rs"]
 mod profile;
 #[path = "../arch/arm64/kernel/recovery.rs"]
 mod recovery;
