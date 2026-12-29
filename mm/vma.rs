@@ -122,6 +122,8 @@ pub struct VmArea {
     pub offset: u64,
     /// Backing `ashmem` runtime slot ID when `kind == VmKind::SharedMem`.
     pub ashmem_id: Option<usize>,
+    /// Backing Binder instance ID when `kind == VmKind::Binder`.
+    pub binder_id: Option<u32>,
     /// Allowed protection bitmask captured at `mmap` time for `ashmem` enforcement.
     pub prot_mask: u32,
     /// UTF-8 label buffer displayed in `/proc/<pid>/maps`.
@@ -144,6 +146,7 @@ impl VmArea {
             kind,
             offset: 0,
             ashmem_id: None,
+            binder_id: None,
             prot_mask: 0,
             name,
             name_len: n,

@@ -1,5 +1,5 @@
 use super::KernelSyscallRuntime;
-use crate::mm::vmm::VmProt;
+use crate::mm::vmm::{VmKind, VmProt};
 use rusnux_arch_aarch64::mmu::PAGE_SIZE;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::MmapProt;
@@ -30,6 +30,11 @@ pub(super) fn sys_mprotect(
     }
 
     if let Some(area) = rt.vmm.find(addr as u64) {
+        if area.kind == VmKind::Binder
+            && (mprot.contains(MmapProt::WRITE) || mprot.contains(MmapProt::EXEC))
+        {
+            return Err(Errno::EACCES);
+        }
         if area.ashmem_id.is_some() {
             // ACK rule: mprotect must never widen permissions past the ashmem
             // region's `prot_mask` or the `MAY_*` ceiling captured at `mmap`.
