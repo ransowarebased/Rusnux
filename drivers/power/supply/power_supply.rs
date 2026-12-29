@@ -1,5 +1,5 @@
-//! Generic battery / charger (`power_supply`) interface matching Android `healthd`
-//! and `/sys/class/power_supply/{battery,usb}/*` sysfs conventions.
+//! Generic battery / charger (`power_supply`) interface matching Linux
+//! `/sys/class/power_supply/{battery,usb}/*` sysfs conventions.
 
 use core::fmt::Write;
 
@@ -81,7 +81,7 @@ pub struct BatterySnapshot {
 }
 
 impl BatterySnapshot {
-    /// Format Android `healthd`/uevent key-value lines into `buf`.
+    /// Format `power_supply` uevent key-value lines into `buf`.
     pub fn format_sysfs_uevent<'a>(&self, buf: &'a mut [u8]) -> Option<&'a str> {
         let mut w = SliceWriter { buf, pos: 0 };
         write!(

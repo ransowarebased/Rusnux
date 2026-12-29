@@ -4,12 +4,10 @@
 //! - `fastrpc`: `/dev/adsprpc-smd` & `/dev/adsprpc-smd-secure` ABI & handle table
 //! - `apr`: Qualcomm APR packet header codec
 //! - `codecs`: Audio codec descriptor table
-//! - `dlkm_stubs`: Pure-software codec/pinctrl/loader state machines
 
 pub mod alsa;
 pub mod apr;
 pub mod codecs;
-pub mod dlkm_stubs;
 pub mod fastrpc;
 pub use rusnux_ipc::ioctl;
 
@@ -21,10 +19,6 @@ pub use alsa::{
 };
 pub use apr::{AprError, AprHeader, APR_HDR_SIZE};
 pub use codecs::{AudioCodecDesc, CodecBus};
-pub use dlkm_stubs::{
-    selftest_dlkm_stubs, AdspLoaderDlkm, AdspLoaderError, AdspLoaderState, PinState,
-    PinctrlWcdDlkm, StubCodecDlkm, WcdPin,
-};
 pub use fastrpc::{
     FastRpcHandleTable, FastRpcInvoke, FastRpcInvokeArgs, FastRpcMmap, CDSP_REGION_BASE,
     PIL_ADSP_REGION_BASE,

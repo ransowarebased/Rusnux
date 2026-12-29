@@ -8,34 +8,6 @@ pub const WLAN_MSA_REGION_BASE: u64 = 0x5330_0000;
 /// Verified WLAN MSA reserved-memory size in bytes (`2 MiB`) from DTB #8.
 pub const WLAN_MSA_REGION_SIZE: u64 = 0x0020_0000;
 
-/// Subset of `nl80211_commands` required for Android `wpa_supplicant` / Wi-Fi HAL bring-up.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Nl80211Cmd {
-    /// Unspecified command placeholder (`NL80211_CMD_UNSPEC`).
-    Unspec = 0,
-    /// Query wireless device capabilities (`NL80211_CMD_GET_WIPHY`).
-    GetWiphy = 1,
-    /// Query a network interface's attributes (`NL80211_CMD_GET_INTERFACE`).
-    GetInterface = 5,
-    /// Modify a network interface's attributes (`NL80211_CMD_SET_INTERFACE`).
-    SetInterface = 6,
-    /// Create a new virtual wireless interface (`NL80211_CMD_NEW_INTERFACE`).
-    NewInterface = 7,
-    /// Remove a virtual wireless interface (`NL80211_CMD_DEL_INTERFACE`).
-    DelInterface = 8,
-    /// Trigger an active or passive scan (`NL80211_CMD_TRIGGER_SCAN`).
-    TriggerScan = 33,
-    /// Deliver scan results to userspace (`NL80211_CMD_NEW_SCAN_RESULTS`).
-    NewScanResults = 34,
-    /// Associate with a BSS (`NL80211_CMD_CONNECT`).
-    Connect = 46,
-    /// Disassociate from the current BSS (`NL80211_CMD_DISCONNECT`).
-    Disconnect = 48,
-    /// Query station link statistics (`NL80211_CMD_GET_STATION`).
-    GetStation = 17,
-}
-
 /// Lifecycle state of the `qca_cld3` WLAN driver scaffold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WlanState {

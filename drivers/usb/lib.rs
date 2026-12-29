@@ -8,7 +8,7 @@
 //! - `dwc3/`: Synopsys DesignWare DWC3 core (`regs`, `trb`, `ep0`, `selftest`)
 //! - `glue/`: SoC-specific controller wrappers (`qcom_qscratch`, future `exynos`, etc.)
 //! - `phy/`:  USB PHY drivers (`qusb2`)
-//! - `gadget/`: USB gadget protocols (`cdc` CDC-ACM descriptors, `dbg_proto` `"LKDB"`)
+//! - `gadget/`: USB gadget protocols (`cdc` CDC-ACM descriptors)
 
 pub mod dwc3;
 pub mod gadget;
@@ -16,7 +16,7 @@ pub mod glue;
 pub mod phy;
 
 // Compatibility re-exports so existing callers (`rusnux_drv_usb::*`) work unchanged.
-pub use gadget::{cdc, dbg_proto};
+pub use gadget::cdc;
 pub use phy::qusb2;
 
 pub use dwc3::{
@@ -25,9 +25,8 @@ pub use dwc3::{
 };
 pub use gadget::{
     build_config_desc, encode_string_desc, encode_string_desc_with_serial, CdcAcmState,
-    DbgFrameHeader, DbgFrameType, UsbDeviceDesc, UsbSetupPacket, DBG_MAGIC, DEFAULT_LINE_CODING,
-    RUSNUX_USB_PID, RUSNUX_USB_VID, USB_CONFIG_DESC_LEN, USB_CONFIG_DESC_TEMPLATE,
-    USB_DEVICE_DESC_BYTES, USB_DEVICE_DESC_LEN,
+    UsbDeviceDesc, UsbSetupPacket, DEFAULT_LINE_CODING, RUSNUX_USB_PID, RUSNUX_USB_VID,
+    USB_CONFIG_DESC_LEN, USB_CONFIG_DESC_TEMPLATE, USB_DEVICE_DESC_BYTES, USB_DEVICE_DESC_LEN,
 };
 pub use glue::{QscratchOps, QscratchProfile, SM6125_QSCRATCH_OPS};
 pub use phy::{init_qusb2_phy, Qusb2PhyProfile, SM6125_QUSB2_INIT_SEQ};

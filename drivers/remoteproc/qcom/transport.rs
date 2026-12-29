@@ -1,4 +1,4 @@
-//! GLINK channel & SMD packet framing descriptors and RIL bridge trait.
+//! GLINK channel and SMD packet framing descriptors.
 
 /// Lifecycle state of a Qualcomm GLINK logical channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,29 +81,4 @@ impl SmdPacketHeader {
             reserved: [0; 4],
         }
     }
-}
-
-/// Errors reported by [`RilBridge`] frame exchange operations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RilError {
-    /// Modem subsystem is not booted or has crashed.
-    SubsystemOffline,
-    /// Underlying transport channel is closed.
-    ChannelClosed,
-    /// Caller buffer is too small to hold the received frame.
-    BufferTooSmall,
-    /// No frame is currently available without blocking.
-    WouldBlock,
-    /// Transport or QMI framing error occurred.
-    ProtocolError,
-}
-
-/// Bridge trait connecting modem QMI/GLINK transport to Android RIL userspace.
-pub trait RilBridge {
-    /// Returns `true` if the modem subsystem is online and ready for QMI traffic.
-    fn is_modem_ready(&self) -> bool;
-    /// Sends a raw QMI `frame` addressed to `service_id`.
-    fn send_qmi_frame(&mut self, service_id: u8, frame: &[u8]) -> Result<(), RilError>;
-    /// Receives the next available QMI frame into `out`, returning `(service_id, bytes_written)`.
-    fn recv_qmi_frame(&mut self, out: &mut [u8]) -> Result<(u8, usize), RilError>;
 }

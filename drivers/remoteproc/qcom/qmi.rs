@@ -1,4 +1,4 @@
-//! Qualcomm `QMUX` / `QMI` header encoder & decoder for modem/RIL IPC.
+//! Qualcomm `QMUX` / `QMI` kernel-side wire header encoder & decoder.
 
 /// QMUX interface type byte identifying QMI traffic.
 pub const QMUX_IF_TYPE_QMI: u8 = 0x01;

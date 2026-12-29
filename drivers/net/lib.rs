@@ -11,6 +11,4 @@ pub mod ipa;
 pub mod wlan;
 
 pub use ipa::{GsiChannelDesc, GsiChannelState, IpaHwDesc, IPA_GSI_REGION_BASE, IPS_FW_REGION_BASE};
-pub use wlan::{
-    Nl80211Cmd, WlanFwLoadDesc, WlanQcaCld3, WlanState, WLAN_MSA_REGION_BASE,
-};
+pub use wlan::{WlanFwLoadDesc, WlanQcaCld3, WlanState, WLAN_MSA_REGION_BASE};
