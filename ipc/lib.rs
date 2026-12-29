@@ -6,7 +6,7 @@
 
 #[path = "../drivers/android/ashmem.rs"]
 pub mod ashmem;
-#[path = "../drivers/android/binder.rs"]
+#[path = "../drivers/android/binder/mod.rs"]
 pub mod binder;
 pub mod ioctl;
 
@@ -14,7 +14,10 @@ pub use ashmem::{
     selftest_ashmem, AshmemError, AshmemIoctlArg, AshmemPin, AshmemRegion, AshmemTable,
 };
 pub use binder::{
-    selftest_binder, BinderContext, BinderDomain, BinderError, BinderNode, BinderProcState,
-    BinderRef, BinderReturnEvent, BinderTransaction, BinderTransactionData, BinderVersion,
-    BinderWriteRead, FlatBinderObject, RingBuf, BINDER_CURRENT_PROTOCOL_VERSION,
+    format_context_summary, selftest_binder, Allocation, BinderContext, BinderDomain, BinderError,
+    BinderNode, BinderProcState, BinderRef, BinderReturnEvent, BinderStats, BinderThread,
+    BinderTransaction, BinderTransactionData, BinderTransactionDataSg, BinderTransactionStack,
+    BinderVersion, BinderWriteRead, BinderfsDevice, BinderfsTable, DeathNotification,
+    DeferredCloseEntry, DeferredCloseQueue, FlatBinderObject, FreeRange, FreezeState, LooperState,
+    PageRangeTracker, RangeAlloc, RefTable, RingBuf, TxnStackEntry, BINDER_CURRENT_PROTOCOL_VERSION,
 };

@@ -7,5 +7,5 @@ pub mod ion;
 
 pub use ion::{
     DmaBufSync, IonAllocationData, IonError, IonFdData, IonHandleData, IonHeapData,
-    IonHeapDescriptor, IonHeapProfile, IonHeapQuery, IonHeapType, SM6125_ION_HEAPS,
+    IonHeapDescriptor, IonHeapProfile, IonHeapQuery, IonHeapType,
 };
