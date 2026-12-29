@@ -174,31 +174,31 @@ pub fn with_ext4_test_disk(check: impl FnOnce(&mut dyn BlockDevice) -> bool) -> 
         rec_len
     };
 
-    // Inode 2: `/`, inode 3: `/system`, inode 4: `/system/bin`, inode 5: `/system/bin/init`, inode 6: `/system/build.prop`.
+    // Inode 2: `/`, inode 3: `/rootfs`, inode 4: `/rootfs/bin`, inode 5: `/rootfs/bin/init`, inode 6: `/rootfs/config.txt`.
     write_ino(fs, EXT4_ROOT_INO, S_IFDIR | 0o755, FS_BS as u32, 4);
     write_ino(fs, 3, S_IFDIR | 0o755, FS_BS as u32, 5);
     write_ino(fs, 4, S_IFDIR | 0o755, FS_BS as u32, 6);
     write_ino(fs, 5, S_IFREG | 0o755, 0, 7);
     write_ino(fs, 6, S_IFREG | 0o644, 0, 7);
 
-    // Block 4: `/` -> `.`, `..`, `system`.
+    // Block 4: `/` -> `.`, `..`, `rootfs`.
     {
         let blk = &mut fs[4 * FS_BS..5 * FS_BS];
         let mut off = 0;
         off += put_de(blk, off, EXT4_ROOT_INO, EXT4_FT_DIR, b".", false);
         off += put_de(blk, off, EXT4_ROOT_INO, EXT4_FT_DIR, b"..", false);
-        let _ = put_de(blk, off, 3, EXT4_FT_DIR, b"system", true);
+        let _ = put_de(blk, off, 3, EXT4_FT_DIR, b"rootfs", true);
     }
-    // Block 5: `/system` -> `.`, `..`, `bin`, `build.prop`.
+    // Block 5: `/rootfs` -> `.`, `..`, `bin`, `config.txt`.
     {
         let blk = &mut fs[5 * FS_BS..6 * FS_BS];
         let mut off = 0;
         off += put_de(blk, off, 3, EXT4_FT_DIR, b".", false);
         off += put_de(blk, off, EXT4_ROOT_INO, EXT4_FT_DIR, b"..", false);
         off += put_de(blk, off, 4, EXT4_FT_DIR, b"bin", false);
-        let _ = put_de(blk, off, 6, EXT4_FT_REG_FILE, b"build.prop", true);
+        let _ = put_de(blk, off, 6, EXT4_FT_REG_FILE, b"config.txt", true);
     }
-    // Block 6: `/system/bin` -> `.`, `..`, `init`.
+    // Block 6: `/rootfs/bin` -> `.`, `..`, `init`.
     {
         let blk = &mut fs[6 * FS_BS..7 * FS_BS];
         let mut off = 0;
@@ -227,36 +227,36 @@ fn test_probe_ext4_over_partition_view() -> bool {
             return false;
         };
 
-        let mut saw_system = false;
+        let mut saw_rootfs = false;
         let mut has_init = false;
-        let mut has_prop = false;
+        let mut has_cfg = false;
         let Ok(root) = probe_ext4_paths(
             &mut view,
-            &["/system/bin/init", "/system/build.prop"],
+            &["/rootfs/bin/init", "/rootfs/config.txt"],
             |name, ino, ft| {
-                if name == "system" && ino == 3 && ft == EXT4_FT_DIR {
-                    saw_system = true;
+                if name == "rootfs" && ino == 3 && ft == EXT4_FT_DIR {
+                    saw_rootfs = true;
                 }
             },
             |path, found| {
-                if path == "/system/bin/init" {
+                if path == "/rootfs/bin/init" {
                     has_init = found;
-                } else if path == "/system/build.prop" {
-                    has_prop = found;
+                } else if path == "/rootfs/config.txt" {
+                    has_cfg = found;
                 }
             },
         ) else {
             return false;
         };
 
-        saw_system
+        saw_rootfs
             && root.block_size == 1024
             && root.inode_count == 8
             && root.block_count == 8
             && root.dir_entry_count == 3
             && root.matched_count == 2
             && has_init
-            && has_prop
+            && has_cfg
     })
 }
 

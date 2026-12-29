@@ -556,22 +556,23 @@ impl SelinuxState {
         Ok(summary)
     }
 
-    /// Evaluate an SELinux access decision.
+    /// Evaluate a kernel SELinux Access Vector Cache (AVC) decision using integer SIDs.
     ///
-    /// Always returns `Ok(())` in [`SelinuxMode::Permissive`] while counting
-    /// denials for non-trivial unprivileged cross-domain requests. In
+    /// Mirrors upstream Linux `avc_has_perm(ssid, tsid, tclass, requested)` — string
+    /// context parsing belongs in `/sys/fs/selinux/access` or userspace `libselinux`,
+    /// never in the core permission check. Always returns `Ok(())` in
+    /// [`SelinuxMode::Permissive`] while counting denials; in
     /// [`SelinuxMode::Enforcing`], denied requests return
     /// [`SelinuxError::AccessDenied`].
-    pub fn check_access(
+    pub fn avc_has_perm(
         &mut self,
-        sctx: &str,
-        tctx: &str,
-        _tclass: &str,
-        _perm: &str,
+        ssid: u32,
+        tsid: u32,
+        _tclass: u16,
+        _requested: u32,
     ) -> Result<(), SelinuxError> {
-        let allowed = sctx == tctx
-            || sctx.starts_with("u:r:kernel:")
-            || sctx.starts_with("u:r:init:");
+        const SECINITSID_KERNEL: u32 = 1;
+        let allowed = ssid == tsid || ssid == SECINITSID_KERNEL;
         if allowed {
             return Ok(());
         }
@@ -598,7 +599,7 @@ impl SelinuxState {
 
     fn read_context(&self, out: &mut [u8]) -> Result<usize, SelinuxError> {
         if self.last_context_len == 0 {
-            return copy_bytes(b"u:r:init:s0\0", out);
+            return copy_bytes(b"\0", out);
         }
         let needed = self.last_context_len + 1;
         if out.len() < needed {
@@ -766,11 +767,9 @@ pub fn selftest_selinux() -> bool {
         return false;
     }
 
-    // 6. Access check semantics (Enforcing denies unprivileged cross-domain,
-    //    Permissive allows while still counting denials).
-    if state.check_access("u:r:untrusted_app:s0", "u:object_r:system_data_file:s0", "file", "write")
-        != Err(SelinuxError::AccessDenied)
-    {
+    // 6. Access check semantics using integer SIDs (Enforcing denies cross-SID,
+    //    Permissive allows while still counting denials; kernel SID=1 allowed).
+    if state.avc_has_perm(100, 200, 1, 2) != Err(SelinuxError::AccessDenied) {
         return false;
     }
     if state.denial_count() != 1 {
@@ -779,17 +778,16 @@ pub fn selftest_selinux() -> bool {
     if state.enforce_write(0).is_err() {
         return false;
     }
-    if state.check_access("u:r:untrusted_app:s0", "u:object_r:system_data_file:s0", "file", "write")
-        != Ok(())
-    {
+    if state.avc_has_perm(100, 200, 1, 2) != Ok(()) {
         return false;
     }
     if state.denial_count() != 2 {
         return false;
     }
-    if state.check_access("u:r:init:s0", "u:object_r:system_data_file:s0", "file", "read")
-        != Ok(())
-    {
+    if state.avc_has_perm(1, 200, 1, 1) != Ok(()) {
+        return false;
+    }
+    if state.avc_has_perm(200, 200, 1, 1) != Ok(()) {
         return false;
     }
     if state.denial_count() != 2 {
@@ -797,10 +795,13 @@ pub fn selftest_selinux() -> bool {
     }
 
     // 7. Remaining `/sys/fs/selinux` nodes round-trip cleanly.
-    if state.write_node("context", b"u:r:shell:s0\0").is_err() {
+    let test_ctx = b"sys_u:sys_r:test_t:s0\0";
+    if state.write_node("context", test_ctx).is_err() {
         return false;
     }
-    if state.read_node("context", &mut buf) != Ok(13) || &buf[..13] != b"u:r:shell:s0\0" {
+    if state.read_node("context", &mut buf) != Ok(test_ctx.len())
+        || &buf[..test_ctx.len()] != test_ctx
+    {
         return false;
     }
     for ro in ["access", "create", "member", "relabel", "user"] {

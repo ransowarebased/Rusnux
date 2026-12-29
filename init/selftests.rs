@@ -188,7 +188,7 @@ fn selftest_boot_root() -> bool {
     use crate::do_mounts::{prepare_namespace, root_label};
     use rusnux_fs::{Ext4Volume, PartitionView};
 
-    let args = "root=PARTLABEL=old root=PARTLABEL=system init=/system/bin/init -- root=PARTLABEL=ignored";
+    let args = "root=PARTLABEL=old root=PARTLABEL=system init=/rootfs/bin/init -- root=PARTLABEL=ignored";
     let Some(label) = root_label(args) else {
         return false;
     };

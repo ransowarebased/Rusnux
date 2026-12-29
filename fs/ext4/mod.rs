@@ -1020,59 +1020,6 @@ pub fn probe_ext4_paths(
     })
 }
 
-/// Summary returned by [`probe_ext4_root`] after mounting and inspecting root inode `2`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Ext4RootSummary {
-    /// Filesystem logical block size in bytes.
-    pub block_size: u32,
-    /// Total number of inodes declared in the superblock.
-    pub inode_count: u32,
-    /// Total number of blocks declared in the superblock.
-    pub block_count: u64,
-    /// Number of live directory entries found in `/`.
-    pub dir_entry_count: usize,
-    /// `true` if `/system/bin/init` resolved successfully.
-    pub has_system_bin_init: bool,
-    /// `true` if `/system/build.prop` or `/build.prop` resolved successfully.
-    pub has_build_prop: bool,
-}
-
-/// Compatibility wrapper around [`probe_ext4_paths`] checking Android root paths.
-///
-/// Prefer [`probe_ext4_paths`] for new callers so generic filesystem code stays
-/// independent of userspace layout conventions.
-pub fn probe_ext4_root(
-    dev: &mut dyn BlockDevice,
-    log_entry: impl FnMut(&str, u32, u8),
-) -> Result<Ext4RootSummary, StorageError> {
-    let mut has_system_bin_init = false;
-    let mut has_build_prop = false;
-    let summary = probe_ext4_paths(
-        dev,
-        &["/system/bin/init", "/system/build.prop", "/build.prop"],
-        log_entry,
-        |path, found| {
-            if !found {
-                return;
-            }
-            match path {
-                "/system/bin/init" => has_system_bin_init = true,
-                "/system/build.prop" | "/build.prop" => has_build_prop = true,
-                _ => {}
-            }
-        },
-    )?;
-
-    Ok(Ext4RootSummary {
-        block_size: summary.block_size,
-        inode_count: summary.inode_count,
-        block_count: summary.block_count,
-        dir_entry_count: summary.dir_entry_count,
-        has_system_bin_init,
-        has_build_prop,
-    })
-}
-
 fn read_fs_block<D: BlockDevice + ?Sized>(
     dev: &mut D,
     start_lba: u64,

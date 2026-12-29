@@ -47,15 +47,15 @@ const INO_CHAIN_LINK: u32 = 12;
 const INO_LOOP_A: u32 = 13;
 const INO_LOOP_B: u32 = 14;
 
-const BUILD_PROP_TAIL: &[u8] = b"ro.product.device=rusnux-test\nro.build.rusnux=1\n";
-const FAST_LINK_TARGET: &[u8] = b"/system/build.prop";
-const REL_LINK_TARGET: &[u8] = b"../system/build.prop";
-const DIR_LINK_TARGET: &[u8] = b"../system";
+const BUILD_PROP_TAIL: &[u8] = b"name=rusnux-test\nversion=0.1\n";
+const FAST_LINK_TARGET: &[u8] = b"/rootfs/config.txt";
+const REL_LINK_TARGET: &[u8] = b"../rootfs/config.txt";
+const DIR_LINK_TARGET: &[u8] = b"../rootfs";
 const CHAIN_LINK_TARGET: &[u8] = b"link";
 const LOOP_A_TARGET: &[u8] = b"loop_b";
 const LOOP_B_TARGET: &[u8] = b"loop_a";
 const LONG_LINK_TARGET: &[u8] =
-    b"/system/vendor/etc/permissions/android.hardware.rusnux.xml.target";
+    b"/etc/config.d/rusnux/features/example.service.configuration.target";
 const TREE_DATA_PREFIX: &[u8] = b"EXTENT_DEPTH1_OK";
 const LEGACY_DATA: &[u8] = b"LEGACY_DIRECT_OK";
 
@@ -86,13 +86,13 @@ pub fn selftest_ext4() -> Result<(), &'static str> {
         return Err("ext4: bg_inode_table mismatch");
     }
 
-    // 3. Verify list_dir(2) finds "system" and "etc", skips deleted inode==0 entry.
+    // 3. Verify list_dir(2) finds "rootfs" and "etc", skips deleted inode==0 entry.
     let mut found_system = false;
     let mut found_etc = false;
     let mut found_deleted = false;
     let count = vol
         .list_dir(EXT4_ROOT_INO, |e| match e.name_str() {
-            "system" if e.inode == INO_SYSTEM && e.is_dir() => found_system = true,
+            "rootfs" if e.inode == INO_SYSTEM && e.is_dir() => found_system = true,
             "etc" if e.inode == INO_ETC && e.is_dir() => found_etc = true,
             "deleted" => found_deleted = true,
             _ => {}
@@ -104,13 +104,13 @@ pub fn selftest_ext4() -> Result<(), &'static str> {
 
     // 4. Verify lookup_path handles leading and repeated slashes.
     let bp_ino = vol
-        .lookup_path("/system/build.prop")
-        .map_err(|_| "ext4: lookup_path(/system/build.prop) failed")?;
+        .lookup_path("/rootfs/config.txt")
+        .map_err(|_| "ext4: lookup_path(/rootfs/config.txt) failed")?;
     if bp_ino != INO_BUILD_PROP {
-        return Err("ext4: build.prop inode mismatch");
+        return Err("ext4: config.txt inode mismatch");
     }
     let bp_ino2 = vol
-        .lookup_path("///system///build.prop")
+        .lookup_path("///rootfs///config.txt")
         .map_err(|_| "ext4: lookup_path repeated slashes failed")?;
     if bp_ino2 != INO_BUILD_PROP {
         return Err("ext4: repeated-slash lookup mismatch");
@@ -120,19 +120,19 @@ pub fn selftest_ext4() -> Result<(), &'static str> {
     let expected_len = BS + BUILD_PROP_TAIL.len();
     let mut full = [0u8; BS + 64];
     let n = vol
-        .read_file_by_path("/system/build.prop", 0, &mut full)
-        .map_err(|_| "ext4: read build.prop failed")?;
+        .read_file_by_path("/rootfs/config.txt", 0, &mut full)
+        .map_err(|_| "ext4: read config.txt failed")?;
     if n != expected_len {
-        return Err("ext4: build.prop read length mismatch");
+        return Err("ext4: config.txt read length mismatch");
     }
     if full[0] != b'#' || full[1023] != b'Z' || &full[BS..expected_len] != BUILD_PROP_TAIL {
-        return Err("ext4: build.prop content mismatch");
+        return Err("ext4: config.txt content mismatch");
     }
 
     // Partial read straddling the 1024-byte block boundary (offset 1020, len 20).
     let mut partial = [0u8; 20];
     let pn = vol
-        .read_file_by_path("/system/build.prop", 1020, &mut partial)
+        .read_file_by_path("/rootfs/config.txt", 1020, &mut partial)
         .map_err(|_| "ext4: partial read failed")?;
     if pn != 20 || partial != full[1020..1040] {
         return Err("ext4: partial-offset read mismatch");
@@ -140,7 +140,7 @@ pub fn selftest_ext4() -> Result<(), &'static str> {
 
     // Reading at EOF returns 0.
     let eof_n = vol
-        .read_file_by_path("/system/build.prop", expected_len as u64, &mut partial)
+        .read_file_by_path("/rootfs/config.txt", expected_len as u64, &mut partial)
         .map_err(|_| "ext4: EOF read failed")?;
     if eof_n != 0 {
         return Err("ext4: EOF read expected 0");
@@ -149,14 +149,14 @@ pub fn selftest_ext4() -> Result<(), &'static str> {
     // 6. Verify depth-1 extent tree + uninitialized extent reads as zeroes.
     let mut tree_buf = [0xFFu8; 32];
     let tn = vol
-        .read_file_by_path("/system/tree.bin", 0, &mut tree_buf[..TREE_DATA_PREFIX.len()])
+        .read_file_by_path("/rootfs/tree.bin", 0, &mut tree_buf[..TREE_DATA_PREFIX.len()])
         .map_err(|_| "ext4: read tree.bin block 0 failed")?;
     if tn != TREE_DATA_PREFIX.len() || &tree_buf[..tn] != TREE_DATA_PREFIX {
         return Err("ext4: depth-1 extent data mismatch");
     }
     let mut uninit_buf = [0xEEu8; 16];
     let un = vol
-        .read_file_by_path("/system/tree.bin", BS as u64, &mut uninit_buf)
+        .read_file_by_path("/rootfs/tree.bin", BS as u64, &mut uninit_buf)
         .map_err(|_| "ext4: read tree.bin uninit extent failed")?;
     if un != uninit_buf.len() || uninit_buf.iter().any(|&b| b != 0) {
         return Err("ext4: uninitialized extent must read as zeroes");
@@ -165,14 +165,14 @@ pub fn selftest_ext4() -> Result<(), &'static str> {
     // 7. Verify legacy direct block mapping + sparse zero block.
     let mut leg_buf = [0xEEu8; 16];
     let ln = vol
-        .read_file_by_path("/system/legacy.txt", 0, &mut leg_buf)
+        .read_file_by_path("/rootfs/legacy.txt", 0, &mut leg_buf)
         .map_err(|_| "ext4: read legacy.txt block 0 failed")?;
     if ln != LEGACY_DATA.len() || leg_buf != LEGACY_DATA {
         return Err("ext4: legacy direct block mismatch");
     }
     let mut sparse_buf = [0xEEu8; 16];
     let sn = vol
-        .read_file_by_path("/system/legacy.txt", BS as u64, &mut sparse_buf)
+        .read_file_by_path("/rootfs/legacy.txt", BS as u64, &mut sparse_buf)
         .map_err(|_| "ext4: read legacy.txt sparse block failed")?;
     if sn != sparse_buf.len() || sparse_buf.iter().any(|&b| b != 0) {
         return Err("ext4: legacy sparse block must read as zeroes");
@@ -218,7 +218,7 @@ pub fn selftest_ext4_phase3() -> bool {
     };
 
     // 1. read_inode_range: partial within block 0, cross-block, EOF, empty out.
-    let Ok(bp_inode) = vol.stat_path("/system/build.prop") else {
+    let Ok(bp_inode) = vol.stat_path("/rootfs/config.txt") else {
         return false;
     };
     let mut buf = [0u8; 32];
@@ -242,7 +242,7 @@ pub fn selftest_ext4_phase3() -> bool {
     }
 
     // Sparse hole and uninitialized extent read directly via read_inode_range.
-    let Ok(legacy_inode) = vol.stat_path("/system/legacy.txt") else {
+    let Ok(legacy_inode) = vol.stat_path("/rootfs/legacy.txt") else {
         return false;
     };
     buf.fill(0xCC);
@@ -251,7 +251,7 @@ pub fn selftest_ext4_phase3() -> bool {
     {
         return false;
     }
-    let Ok(tree_inode) = vol.stat_path("/system/tree.bin") else {
+    let Ok(tree_inode) = vol.stat_path("/rootfs/tree.bin") else {
         return false;
     };
     buf.fill(0xDD);
@@ -263,13 +263,13 @@ pub fn selftest_ext4_phase3() -> bool {
 
     // 2. resolve_path_follow cases.
     let mut path_out = [0u8; 128];
-    let expect_bp = b"/system/build.prop";
+    let expect_bp = b"/rootfs/config.txt";
     for input in [
-        "/system/build.prop",
-        "/system/./../etc/../system/build.prop",
+        "/rootfs/config.txt",
+        "/rootfs/./../etc/../rootfs/config.txt",
         "/etc/link",
         "/etc/rellink",
-        "/etc/sysdir/build.prop",
+        "/etc/sysdir/config.txt",
         "/etc/chain",
     ] {
         match vol.resolve_path_follow(input, 8, &mut path_out) {
@@ -284,7 +284,7 @@ pub fn selftest_ext4_phase3() -> bool {
         _ => return false,
     }
 
-    // Hop limit: `/etc/chain` -> `link` -> `/system/build.prop` needs 2 hops.
+    // Hop limit: `/etc/chain` -> `link` -> `/rootfs/config.txt` needs 2 hops.
     if vol.resolve_path_follow("/etc/chain", 1, &mut path_out) != Err(StorageError::InvalidPath) {
         return false;
     }
@@ -299,7 +299,7 @@ pub fn selftest_ext4_phase3() -> bool {
 
     // BufferTooSmall and NotFound.
     let mut tiny = [0u8; 4];
-    if vol.resolve_path_follow("/system/build.prop", 8, &mut tiny)
+    if vol.resolve_path_follow("/rootfs/config.txt", 8, &mut tiny)
         != Err(StorageError::BufferTooSmall)
     {
         return false;
@@ -394,7 +394,7 @@ fn build_test_image(img: &mut [u8; IMG_SIZE]) {
         off += put_dirent(blk, off, EXT4_ROOT_INO, EXT4_FT_DIR, b".", false);
         off += put_dirent(blk, off, EXT4_ROOT_INO, EXT4_FT_DIR, b"..", false);
         off += put_dirent(blk, off, 0, EXT4_FT_REG_FILE, b"deleted", false); // Deleted slot!
-        off += put_dirent(blk, off, INO_SYSTEM, EXT4_FT_DIR, b"system", false);
+        off += put_dirent(blk, off, INO_SYSTEM, EXT4_FT_DIR, b"rootfs", false);
         let _ = put_dirent(blk, off, INO_ETC, EXT4_FT_DIR, b"etc", true);
     }
 
@@ -416,7 +416,7 @@ fn build_test_image(img: &mut [u8; IMG_SIZE]) {
         let mut off = 0;
         off += put_dirent(blk, off, INO_SYSTEM, EXT4_FT_DIR, b".", false);
         off += put_dirent(blk, off, EXT4_ROOT_INO, EXT4_FT_DIR, b"..", false);
-        off += put_dirent(blk, off, INO_BUILD_PROP, EXT4_FT_REG_FILE, b"build.prop", false);
+        off += put_dirent(blk, off, INO_BUILD_PROP, EXT4_FT_REG_FILE, b"config.txt", false);
         off += put_dirent(blk, off, INO_TREE_BIN, EXT4_FT_REG_FILE, b"tree.bin", false);
         let _ = put_dirent(blk, off, INO_LEGACY_TXT, EXT4_FT_REG_FILE, b"legacy.txt", true);
     }
@@ -448,7 +448,7 @@ fn build_test_image(img: &mut [u8; IMG_SIZE]) {
         let _ = put_dirent(blk, off, INO_LOOP_B, EXT4_FT_SYMLINK, b"loop_b", true);
     }
 
-    // `/system/build.prop` (inode 4): contiguous 2-block extent across blocks 10 and 11.
+    // `/rootfs/config.txt` (inode 4): contiguous 2-block extent across blocks 10 and 11.
     let bp_size = (BS + BUILD_PROP_TAIL.len()) as u32;
     write_inode_extent_leaf(
         img,
@@ -488,7 +488,7 @@ fn build_test_image(img: &mut [u8; IMG_SIZE]) {
         ino[0x28..0x28 + target.len()].copy_from_slice(target);
     }
 
-    // `/system/tree.bin` (inode 7): depth-1 extent tree with initialized block 0 and uninitialized block 1.
+    // `/rootfs/tree.bin` (inode 7): depth-1 extent tree with initialized block 0 and uninitialized block 1.
     {
         let ino = inode_slice(img, INO_TREE_BIN);
         put_u16(ino, 0x00, S_IFREG | 0o644);
@@ -544,7 +544,7 @@ fn build_test_image(img: &mut [u8; IMG_SIZE]) {
     img[BLK_LONGLINK * BS..BLK_LONGLINK * BS + LONG_LINK_TARGET.len()]
         .copy_from_slice(LONG_LINK_TARGET);
 
-    // `/system/legacy.txt` (inode 9): legacy direct block pointer (no EXT4_EXTENTS_FL) + sparse hole at block 1.
+    // `/rootfs/legacy.txt` (inode 9): legacy direct block pointer (no EXT4_EXTENTS_FL) + sparse hole at block 1.
     {
         let ino = inode_slice(img, INO_LEGACY_TXT);
         put_u16(ino, 0x00, S_IFREG | 0o644);
