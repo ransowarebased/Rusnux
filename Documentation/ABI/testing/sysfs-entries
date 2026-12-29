@@ -1,0 +1,51 @@
+What:        /sys/firmware/devicetree/base
+Date:        December 2026
+Contact:     fs/sysfs/, drivers/of/
+Description: Directory (0555). Exposes Device Tree node hierarchy discovered
+             from the bootloader FDT. Distributions may restrict raw property
+             contents from unprivileged domains while keeping directory names
+             traversable.
+Users:       init, ueventd, hardware discovery HALs.
+
+What:        /sys/fs/selinux
+Date:        December 2026
+Contact:     security/selinux/
+Description: Directory (0755). SELinux policy/status pseudo-filesystem mount
+             point.
+Users:       init, libselinux, zygote, security services.
+
+What:        /sys/bus/platform/drivers
+Date:        December 2026
+Contact:     fs/sysfs/
+Description: Directory (0755). Registry of bound platform drivers. The exact
+             set of drivers depends on the active SoC/board configuration.
+Users:       ueventd, init, vendor HALs.
+
+What:        /sys/devices/platform/soc
+Date:        December 2026
+Contact:     fs/sysfs/
+Description: Directory (0755). Hierarchy of SoC platform devices populated
+             from Device Tree. The exact child device list is SoC-specific.
+Users:       ueventd, init, vendor HALs.
+
+What:        /sys/kernel/tracing
+Date:        December 2026
+Contact:     fs/sysfs/, kernel/trace/
+Description: Directory (0755). Kernel tracing hierarchy (typically restricted
+             from unprivileged shell domains on production builds).
+Users:       perfetto, atrace, privileged diagnostic tools.
+
+What:        /sys/class/graphics/fb0
+Date:        December 2026
+Contact:     drivers/video/
+Description: Directory (0755). Framebuffer/display metadata for the primary
+             display output when registered.
+Users:       Display utilities, recovery UI.
+
+What:        /sys/class/power_supply
+Date:        December 2026
+Contact:     drivers/power/supply/
+Description: Directory (0755). Battery, charger, and USB power supply status
+             entries. Concrete supply nodes depend on the board's PMIC/fuel
+             gauge hardware.
+Users:       healthd/health HAL, battery services, init.

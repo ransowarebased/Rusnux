@@ -1,0 +1,41 @@
+Rusnux ABI Documentation
+========================
+
+This directory documents the stable and testing userspace ABI interfaces
+exposed by the Rusnux kernel, following the upstream Linux
+`Documentation/ABI/` convention.
+
+Hardware- and userspace-distribution-specific profiles (exact ownership,
+modes, SELinux domain rules, and SoC/board facts) live separately under
+`Documentation/boards/<board>/` rather than inside generic ABI files or
+kernel source code.
+
+Subdirectories
+--------------
+
+- `stable/`   — Core interfaces expected to remain stable across releases.
+- `testing/`  — Interfaces under active development or pending full
+                verification on real hardware and userspace stacks.
+
+Entry Format
+------------
+
+Each file contains one or more entries separated by blank lines with the
+following fields:
+
+    What:        Absolute path or interface identifier (e.g. /dev/null)
+    Date:        Month Year when the interface was recorded or last updated
+    Contact:     Subsystem identifier or maintainer channel
+    Description: Concise contract: node type, ioctl magic, semantics, and
+                 any generic userspace setup expectations (e.g. symlinks
+                 created by init/ueventd)
+    Users:       Primary userspace consumers
+
+Related Documentation
+---------------------
+
+- `Documentation/layout.md` — Source tree map, crate boundaries, and boot flow.
+- `Documentation/miui-compat-matrix.md` — Generic Linux/Android ABI status.
+- `Documentation/boards/sm6125-ginkgo/miui-v12.5.2-profile.md` — Example
+  device/distro profile capturing Redmi Note 8 (`ginkgo`) / MIUI V12.5.2.0
+  ownership, permissions, SELinux notes, and hardware details.

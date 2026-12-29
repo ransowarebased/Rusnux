@@ -13,7 +13,7 @@ pub struct UtsName {
     pub sysname: [u8; UTS_FIELD_LEN],
     /// Network node hostname (NUL-terminated).
     pub nodename: [u8; UTS_FIELD_LEN],
-    /// Kernel release string (NUL-terminated, e.g. `"4.14.190-rusnux-0.1"`).
+    /// Kernel release string (NUL-terminated, e.g. `"0.1.0-rusnux"`).
     pub release: [u8; UTS_FIELD_LEN],
     /// Kernel build version string (NUL-terminated).
     pub version: [u8; UTS_FIELD_LEN],

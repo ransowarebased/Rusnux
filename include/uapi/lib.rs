@@ -1,11 +1,10 @@
-//! Clean-room AArch64 Linux / Android 11 / MIUI syscall ABI compatibility layer.
+//! Clean-room AArch64 Linux syscall ABI compatibility layer.
 //!
 //! This crate is `#![no_std]` and has zero external crate dependencies. It
 //! defines standard AArch64 Linux (`asm-generic` / `arm64`) errno values,
 //! syscall numbers, `#[repr(C)]` ABI structures, ioctl encoding/decoding
-//! helpers, a trait-based syscall dispatcher with default `uname` and trace
-//! hooks, and the structured `/dev`, `/proc`, and `/sys` contract registry
-//! expected by Redmi Note 8 (`ginkgo`) MIUI `V12.5.2.0.RCOMIXM` userspace.
+//! helpers, and a trait-based syscall dispatcher with default `uname` and trace
+//! hooks.
 
 #![no_std]
 
@@ -15,8 +14,6 @@ pub mod dispatch;
 mod syscalls;
 #[path = "asm-generic/errno.rs"]
 pub mod errno;
-#[path = "../../drivers/android/miui_contracts.rs"]
-pub mod miui_contracts;
 #[path = "../../arch/arm64/include/uapi/asm/unistd.rs"]
 pub mod syscall_nr;
 #[path = "linux/types.rs"]

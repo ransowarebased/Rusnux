@@ -3,7 +3,7 @@ name = "rusnux-linux-compat"
 version = "0.1.0"
 edition = "2021"
 license = "MPL-2.0"
-description = "Clean-room AArch64 Linux/Android/MIUI syscall ABI compatibility layer for rusnux"
+description = "Clean-room AArch64 Linux syscall ABI compatibility layer for rusnux"
 
 [lib]
 path = "lib.rs"

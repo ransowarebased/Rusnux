@@ -7,9 +7,12 @@ use crate::types::UtsName;
 pub const DEFAULT_COMPAT_SYSNAME: &str = "Rusnux";
 /// Default `utsname.nodename` (hostname) reported by [`write_default_utsname`].
 pub const DEFAULT_COMPAT_NODENAME: &str = "rusnux";
-/// Reports a Linux-4.14-compatible ABI version string so bionic/MIUI version checks succeed,
-/// while unmistakably identifying `rusnux`.
-pub const DEFAULT_COMPAT_RELEASE: &str = "4.14.190-rusnux-0.1";
+/// Default `utsname.release` string reported by [`write_default_utsname`].
+///
+/// Generic builds report a neutral Rusnux release; platform/distro compatibility
+/// profiles may override the reported release at runtime via
+/// `kernel::runtime::set_compat_release` (for example `"4.14.190-rusnux-0.1"`).
+pub const DEFAULT_COMPAT_RELEASE: &str = "0.1.0-rusnux";
 /// Default `utsname.version` build banner reported by [`write_default_utsname`].
 pub const DEFAULT_COMPAT_VERSION: &str = "#1 SMP PREEMPT Rusnux AArch64";
 /// Default `utsname.machine` architecture string reported by [`write_default_utsname`].

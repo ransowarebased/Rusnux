@@ -1,0 +1,63 @@
+What:        /dev/kgsl-3d0
+Date:        December 2026
+Contact:     drivers/gpu/msm/ (subsystem: drivers/gpu)
+Description: Character special device (S_IFCHR), typical mode 0666.
+             Qualcomm Adreno KGSL 3D GPU command-submission and memory
+             management interface.
+             Primary ioctl magic (`_IOC_TYPE`): 0x09 (`KGSL_IOC_TYPE`).
+Users:       Qualcomm Adreno EGL/GLES/Vulkan userspace drivers, SurfaceFlinger.
+
+What:        /dev/qseecom
+Date:        December 2026
+Contact:     drivers/firmware/qcom/ (subsystem: drivers/trustzone)
+Description: Character special device (S_IFCHR), typical mode 0660.
+             Qualcomm Secure Execution Environment Communicator (QSEECOM) for
+             shared-buffer transport and Trusted Application (TA) messaging
+             with EL3 TrustZone.
+             Primary ioctl magic (`_IOC_TYPE`): 0x97 (`QSEECOM_IOC_MAGIC`).
+Users:       Keymaster, Gatekeeper, Widevine/DRM HALs, QSEE daemon.
+
+What:        /dev/smcinvoke
+Date:        December 2026
+Contact:     drivers/firmware/qcom/ (subsystem: drivers/trustzone)
+Description: Character special device (S_IFCHR), typical mode 0660.
+             Qualcomm SMC Invoke object-capability IPC bridge to TrustZone.
+             Primary ioctl magic (`_IOC_TYPE`): 0x98 (`SMCINVOKE_IOCTL_*`,
+             verified on SM6125 stock Image; exact commands per SoC/kernel).
+Users:       Keymaster, Gatekeeper, secure services using smcinvoke.
+
+What:        /dev/qce
+Date:        December 2026
+Contact:     drivers/firmware/qcom/ (subsystem: drivers/trustzone)
+Description: Character special device (S_IFCHR), typical mode 0660.
+             Qualcomm Crypto Engine (`qcedev`) character device used for
+             hardware-backed cryptographic operations (FBE / Keymaster /
+             inlinecrypt integration).
+             Primary ioctl magic (`_IOC_TYPE`): 0x87 (verified on SM6125 stock
+             Image).
+Users:       vold, Keymaster, cryptographic vendor services.
+
+What:        /dev/diag
+Date:        December 2026
+Contact:     vendor modem/diag driver (subsystem: drivers/modem)
+Description: Character special device (S_IFCHR), typical mode 0660.
+             Qualcomm diagnostic router interface. Not part of the generic
+             Rusnux core `devfs`; must be registered only by a vendor diag
+             driver when enabled.
+Users:       Qualcomm diagnostic daemons, modem/telemetry services.
+
+What:        /dev/adsprpc-smd
+Date:        December 2026
+Contact:     sound/soc/qcom/ (subsystem: drivers/audio)
+Description: Character special device (S_IFCHR), typical mode 0664.
+             Qualcomm FastRPC IPC bridge to ADSP/CDSP subsystems.
+             Primary ioctl magic (`_IOC_TYPE`): 'R' (0x52, `FASTRPC_IOCTL_*`).
+Users:       Audio, compute, and sensor DSP HALs/daemons.
+
+What:        /dev/adsprpc-smd-secure
+Date:        December 2026
+Contact:     sound/soc/qcom/ (subsystem: drivers/audio)
+Description: Character special device (S_IFCHR), typical mode 0644.
+             Secure-domain Qualcomm FastRPC IPC bridge to ADSP/CDSP.
+             Primary ioctl magic (`_IOC_TYPE`): 'R' (0x52, `FASTRPC_IOCTL_*`).
+Users:       DRM and secure-domain DSP services.

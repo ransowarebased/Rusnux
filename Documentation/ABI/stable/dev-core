@@ -1,0 +1,45 @@
+What:        /dev/null
+Date:        December 2026
+Contact:     kernel/vfs
+Description: Character special device (S_IFCHR), default mode 0666, root:root.
+             Discard sink for writes and immediate EOF source for reads.
+Users:       All POSIX and Linux userspace programs.
+
+What:        /dev/zero
+Date:        December 2026
+Contact:     kernel/vfs
+Description: Character special device (S_IFCHR), default mode 0666, root:root.
+             Supplies NUL (0x00) bytes on read and backs anonymous memory
+             mappings when mapped with mmap(2).
+Users:       All POSIX and Linux userspace programs, C runtimes.
+
+What:        /dev/urandom
+Date:        December 2026
+Contact:     kernel/vfs, drivers/char/random.rs
+Description: Character special device (S_IFCHR), default mode 0666, root:root.
+             Non-blocking CSPRNG byte stream.
+Users:       C libraries (bionic/musl), OpenSSL, BoringSSL, init.
+
+What:        /dev/kmsg
+Date:        December 2026
+Contact:     kernel/log
+Description: Character special device (S_IFCHR), typical mode 0620 (or 0600 on
+             hardened distributions). Exposes the structured kernel log ring
+             buffer for reading and userspace log injection.
+Users:       logd, systemd-journald, init, diagnostic tools.
+
+What:        /dev/console (and platform serial TTYs, e.g. /dev/ttyAMA0, /dev/ttyMSM0)
+Date:        December 2026
+Contact:     drivers/console
+Description: Character special device (S_IFCHR), TTY ioctl magic 'T' (0x54).
+             Primary serial console selected by the bootloader command line
+             (`console=...`) or Device Tree `chosen/stdout-path`.
+             Standard Linux character device ioctl magics for related generic
+             subsystems are:
+               - evdev (input events): 'E' (0x45)
+               - ALSA PCM audio:       'A' (0x41)
+               - ALSA control:         'U' (0x55)
+               - DRM:                  'd' (0x64)
+               - fbdev (legacy):       'F' (0x46)
+               - TTY / serial:         'T' (0x54)
+Users:       init, getty, shells, kernel early/runtime console consumers.

@@ -37,8 +37,9 @@ pub use crate::ext4_file::{Ext4RoBackend, ReadOnlyFsBackend};
 pub use crate::fcntl_flags::AT_FDCWD;
 pub use crate::fork::ParentState;
 pub use crate::mmap::UserPagePool;
-pub use crate::namespace::init_vfs_mounts;
+pub use crate::namespace::{init_vfs_mounts, init_vfs_mounts_with_android_ipc};
 pub use crate::pipe::PipeTable;
+pub use crate::sys::{compat_release, set_compat_release};
 pub use crate::syscall_tests::{
     selftest_runtime_android, selftest_runtime_phase2, selftest_runtime_phase3,
 };
@@ -175,7 +176,7 @@ pub struct KernelSyscallRuntime {
     pub scheduler: Scheduler,
     /// Optional mounted VFS used to resolve `openat`/`fstat`/`read`/`write`/`ioctl`.
     pub vfs: Option<Vfs>,
-    /// Android 11 `/sys/fs/selinux` policy and enforcement state.
+    /// Linux `/sys/fs/selinux` policy and enforcement state.
     pub selinux: SelinuxState,
     /// Total number of syscalls observed via `on_syscall_enter`.
     pub syscall_count: u64,
@@ -256,7 +257,7 @@ pub struct Task {
     pub state: TaskState,
     /// Scheduling priority (Linux-style default `120`).
     pub priority: u8,
-    /// POSIX/Android credentials, capabilities, and SELinux SID.
+    /// POSIX credentials, capabilities, and SELinux SID.
     pub creds: Creds,
     /// Saved callee-saved AArch64 context used during context switches.
     pub ctx: TaskContext,

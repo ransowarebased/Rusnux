@@ -1,0 +1,49 @@
+What:        /dev/binderfs
+Date:        December 2026
+Contact:     drivers/android/binder.rs (subsystem: drivers/ipc)
+Description: Directory mount point (S_IFDIR), typical mode 0755, root:root.
+             Mount point for the Android `binderfs` pseudo-filesystem, which
+             provides dynamically allocated Binder IPC nodes such as
+             `/dev/binderfs/binder`, `/dev/binderfs/hwbinder`, and
+             `/dev/binderfs/vndbinder`.
+             Primary ioctl magic (`_IOC_TYPE`): 'b' (0x62).
+             Userspace policy (e.g. `init.rc` / `ueventd.rc` and SELinux) is
+             responsible for mounting `binderfs`, assigning device-specific
+             owners/modes/labels, and creating compatibility symlinks.
+Users:       Android init, servicemanager, hwservicemanager, vndservicemanager,
+             Treble HALs, framework services.
+
+What:        /dev/binder, /dev/hwbinder, /dev/vndbinder
+Date:        December 2026
+Contact:     drivers/android/binder.rs (subsystem: drivers/ipc)
+Description: Compatibility symbolic links (S_IFLNK) created by userspace
+             pointing to `/dev/binderfs/binder`, `/dev/binderfs/hwbinder`, and
+             `/dev/binderfs/vndbinder` respectively.
+             Primary ioctl magic (`_IOC_TYPE`): 'b' (0x62).
+             Kernel code provides the `binderfs` nodes; creating these symlinks
+             under `/dev/` belongs to userspace (`init.rc` / `ueventd.rc`).
+             Roles:
+               - /dev/binder    : framework IPC
+               - /dev/hwbinder  : Treble HAL IPC
+               - /dev/vndbinder : vendor-to-vendor IPC
+Users:       Android framework, Treble HALs, vendor daemons.
+
+What:        /dev/ashmem
+Date:        December 2026
+Contact:     drivers/android/ashmem.rs (subsystem: drivers/ipc)
+Description: Character special device (S_IFCHR), default mode 0666, root:root.
+             Android anonymous shared memory allocator supporting pin/unpin/purge
+             semantics.
+             Primary ioctl magic (`_IOC_TYPE`): 0x77 (`__ASHMEMIOC`).
+Users:       Android framework, ART, media/graphics IPC consumers.
+
+What:        /dev/ion
+Date:        December 2026
+Contact:     drivers/dma-buf/ion.rs (subsystem: drivers/ipc)
+Description: Character special device (S_IFCHR), typical mode 0664.
+             Legacy Android ION buffer allocator exporting `dma-buf` file
+             descriptors for graphics, camera, media, and secure heaps.
+             Primary ioctl magic (`_IOC_TYPE`): 'I' (0x49).
+             Exact heap IDs and secure regions are SoC/DT-specific and should
+             be documented in the board profile under `Documentation/boards/`.
+Users:       SurfaceFlinger, gralloc HAL, camera/media HALs.

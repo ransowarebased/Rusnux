@@ -1,0 +1,74 @@
+What:        /proc/version
+Date:        December 2026
+Contact:     fs/proc/
+Description: Read-only (0444). Kernel release and version string.
+Users:       uname/diagnostic tools, C libraries, init.
+
+What:        /proc/cpuinfo
+Date:        December 2026
+Contact:     fs/proc/
+Description: Read-only (0444). CPU topology, implementer/part IDs, and ISA
+             feature flags reported dynamically from hardware/DT.
+Users:       C libraries (bionic/musl), runtimes, diagnostic tools.
+
+What:        /proc/meminfo
+Date:        December 2026
+Contact:     fs/proc/
+Description: Read-only (0444). System RAM totals and availability counters.
+Users:       Memory managers (e.g. lmkd), C libraries, diagnostic tools.
+
+What:        /proc/modules
+Date:        December 2026
+Contact:     fs/proc/
+Description: Read-only (0444). List of loaded kernel modules (addresses masked
+             to zero for unprivileged readers).
+Users:       Diagnostic tools, lsmod.
+
+What:        /proc/config.gz
+Date:        December 2026
+Contact:     fs/proc/
+Description: Read-only (0444). Optional gzip-compressed kernel build
+             configuration snapshot.
+Users:       Developer/compatibility tooling, cts/vts checks.
+
+What:        /proc/mounts
+Date:        December 2026
+Contact:     fs/proc/
+Description: Read-only (0444). Active mount table (typically a symlink to
+             `/proc/self/mounts`).
+Users:       init, mount/df, storage services.
+
+What:        /proc/cmdline
+Date:        December 2026
+Contact:     fs/proc/
+Description: Bootloader/kernel command line. Typical restricted mode 0440
+             (not readable by unprivileged shell domains on hardened Android
+             builds).
+Users:       init, privileged system services.
+
+What:        /proc/self/maps
+Date:        December 2026
+Contact:     fs/proc/
+Description: Read-only (0444, scoped to owning process). Process virtual memory
+             mappings (`start-end perms offset dev inode pathname`).
+Users:       bionic, ART, stack unwinders, debuggers.
+
+What:        /proc/self/status
+Date:        December 2026
+Contact:     fs/proc/
+Description: Read-only (0444, scoped to owning process). Process identity and
+             security state including UID, GID, CapEff, Seccomp, and
+             NoNewPrivs.
+Users:       init, ps, C libraries, security checkers.
+
+What:        /proc/sys/kernel/pid_max
+Date:        December 2026
+Contact:     fs/proc/
+Description: Mode 0644. Maximum PID allocation limit.
+Users:       init, system tuning scripts.
+
+What:        /proc/sys/kernel/perf_event_paranoid
+Date:        December 2026
+Contact:     fs/proc/
+Description: Mode 0644. Performance counter access restriction knob.
+Users:       init, profiling tools.
