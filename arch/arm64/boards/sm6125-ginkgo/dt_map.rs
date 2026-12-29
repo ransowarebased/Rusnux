@@ -151,6 +151,26 @@ pub const PSHOLD_BASE: usize = 0x0440_B000;
 /// Internal shared memory (IMEM) base address.
 pub const IMEM_BASE: usize = 0x0C12_5000;
 
+// --- Physical buttons (verified from DTB #8, DTBO #14, and stock Image) ---
+/// Verified SPMI PPID for PM6125 (`sid=0`) PON peripheral (`qcom,power-on@800`).
+pub const PM6125_PON_PPID: u16 = 0x0008;
+/// Verified `PON_INT_RT_STS` register offset (`qpnp_pon_input_dispatch` `@ 0xffffff8008a1512c`).
+pub const PM6125_PON_INT_RT_STS_OFF: u8 = 0x10;
+/// Verified `PON_INT_RT_STS` mask for `KPDPWR` (power button, `pon_type = 0`).
+pub const PM6125_PON_KPDPWR_MASK: u8 = 0x01;
+/// Verified `PON_INT_RT_STS` mask for `RESIN` (volume down, `pon_type = 1`).
+pub const PM6125_PON_RESIN_MASK: u8 = 0x02;
+/// Verified SPMI PPID for PM6125 (`sid=0`) GPIO5 (`pinctrl@c000` + `4 * 0x100` = `0xC400`, DTBO #14 `vol_up`).
+pub const PM6125_VOL_UP_GPIO_PPID: u16 = 0x00C4;
+/// Verified PMIC GPIO status register offset (`pmic_gpio_get` `@ 0xffffff800851a100`).
+pub const PM6125_GPIO_STATUS_OFF: u8 = 0x10;
+/// Verified PMIC GPIO status pin-level mask (active-low: `0` = pressed for `vol_up`).
+pub const PM6125_GPIO_STATUS_VAL_MASK: u8 = 0x01;
+/// Verified SM6125 SPMI Arbiter v5 `core` APID->PPID table offset and slot count.
+pub const SPMI_CORE_APID_MAP_OFF: usize = 0x0900;
+/// Maximum number of APID slots in the SM6125 SPMI `core` window (`(0x1100 - 0x0900) / 4`).
+pub const SPMI_MAX_APIDS: usize = 512;
+
 // --- Connectivity / USB / IPA ---
 /// DWC3 USB controller MMIO base address.
 pub const DWC3_USB_BASE: usize = 0x04E0_0000;

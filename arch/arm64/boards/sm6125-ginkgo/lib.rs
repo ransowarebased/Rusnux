@@ -8,7 +8,7 @@
 pub mod dt_map;
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use rusnux_arch_aarch64::gic::{GicV3, InterruptController};
 use rusnux_arch_aarch64::psci::{Conduit, PsciClient};
@@ -69,6 +69,133 @@ static USB_DBG: IrqSafeSpinLock<Dwc3Controller> = IrqSafeSpinLock::new(
     unsafe { Dwc3Controller::new(Dwc3Profile::sm6125()) },
 );
 static USB_DBG_READY: AtomicBool = AtomicBool::new(false);
+
+/// Sentinel meaning an SPMI APID slot has not been discovered yet.
+const APID_UNSET: u16 = u16::MAX;
+/// Discovered PM6125 PON (`sid=0`, `pid=0x08`) SPMI observer APID (lock-free).
+static PON_APID: AtomicU16 = AtomicU16::new(APID_UNSET);
+/// Discovered PM6125 GPIO5 (`sid=0`, `pid=0xC4`, `vol_up`) SPMI observer APID (lock-free).
+static VOL_UP_APID: AtomicU16 = AtomicU16::new(APID_UNSET);
+/// Bounded poll limit for lock-free SPMI observer reads inside IRQ / emergency paths.
+const SPMI_BTN_POLL_ITERS: u32 = 2_000;
+
+/// Snapshot of physical button states on Redmi Note 8 (`ginkgo`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ButtonSnapshot {
+    /// Volume Up key state (PM6125 GPIO5, active-low).
+    pub volume_up: bool,
+    /// Volume Down key state (PM6125 PON `RESIN_N`, `0x0810` bit 1).
+    pub volume_down: bool,
+    /// Power key state (PM6125 PON `KPDPWR_N`, `0x0810` bit 0).
+    pub power: bool,
+}
+
+impl ButtonSnapshot {
+    /// Returns `true` if any of `volume_up`, `volume_down`, or `power` is pressed.
+    #[inline]
+    pub const fn any_pressed(&self) -> bool {
+        self.volume_up || self.volume_down || self.power
+    }
+}
+
+/// Discovers the verified PM6125 PON (`ppid=0x0008`) and Volume Up GPIO5 (`ppid=0x00C4`)
+/// SPMI observer APIDs from `core + 0x0900 + apid * 4` (strictly read-only, lock-free).
+///
+/// Returns `(pon_apid, vol_up_apid)`.
+pub fn init_button_poll() -> (Option<u16>, Option<u16>) {
+    // First check core version >= 5 so we never scan v5 offsets on incompatible hardware.
+    // SAFETY: `SPMI_CORE_BASE` (`0x01C4_0000`, size `0x1100`) is verified in stock DTB #8
+    // and identity-mapped as Device-nGnRnE at EL1.
+    let ver = unsafe { sysregs::mmio_read32(dt_map::SPMI_CORE_BASE) };
+    if (ver >> 28) < 5 {
+        return (None, None);
+    }
+
+    let mut pon = None;
+    let mut vol_up = None;
+    for apid in 0..dt_map::SPMI_MAX_APIDS {
+        let addr = dt_map::SPMI_CORE_BASE + dt_map::SPMI_CORE_APID_MAP_OFF + apid * 4;
+        // SAFETY: `apid < 512` stays strictly inside `[0x01C4_0900, 0x01C4_1100)`.
+        let entry = unsafe { sysregs::mmio_read32(addr) };
+        if entry == 0 {
+            continue;
+        }
+        let ppid = ((entry >> 8) & 0x0FFF) as u16;
+        if ppid == dt_map::PM6125_PON_PPID && pon.is_none() {
+            pon = Some(apid as u16);
+        } else if ppid == dt_map::PM6125_VOL_UP_GPIO_PPID && vol_up.is_none() {
+            vol_up = Some(apid as u16);
+        }
+        if pon.is_some() && vol_up.is_some() {
+            break;
+        }
+    }
+
+    if let Some(a) = pon {
+        PON_APID.store(a, Ordering::Release);
+    }
+    if let Some(a) = vol_up {
+        VOL_UP_APID.store(a, Ordering::Release);
+    }
+    (pon, vol_up)
+}
+
+/// Strictly read-only, lock-free single-byte SPMI observer `EXT_READL` (EE 0).
+#[inline]
+fn spmi_observer_read_byte_lockfree(apid: u16, reg_off: u8) -> Option<u8> {
+    if usize::from(apid) >= dt_map::SPMI_MAX_APIDS {
+        return None;
+    }
+    // Verified v5 observer offset for EE 0: `obsrvr_base + apid * 0x80`.
+    let base = dt_map::SPMI_OBSRVR_BASE + (apid as usize) * 0x80;
+    // Verified `pmic_arb_fmt_cmd_v2`: EXT_READL (1 << 27) | (reg_off << 4) | (len - 1).
+    let cmd = (1u32 << 27) | (u32::from(reg_off) << 4);
+    // SAFETY: `base` lies within the verified SM6125 SPMI observer window
+    // (`0x03E0_0000`, size `0x10_0000`) mapped as Device-nGnRnE; writing `EXT_READL`
+    // triggers a read-only SPMI transaction on the peripheral register.
+    unsafe { sysregs::mmio_write32(base, cmd) };
+    for _ in 0..SPMI_BTN_POLL_ITERS {
+        // SAFETY: `base + 0x08` is the verified `PMIC_ARB_STATUS` register.
+        let st = unsafe { sysregs::mmio_read32(base + 0x08) };
+        if (st & 1) != 0 {
+            if (st & 0x0E) != 0 {
+                return None;
+            }
+            // SAFETY: `base + 0x18` is the verified `PMIC_ARB_RDATA0` register.
+            let word = unsafe { sysregs::mmio_read32(base + 0x18) };
+            return Some((word & 0xFF) as u8);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// Reads the current physical state of `volume_up`, `volume_down`, and `power` buttons.
+///
+/// Strictly read-only, zero-allocation, bounded, and lock-free (safe to call from
+/// `poll_usb_console` loops, `on_svc`, and the GICv3 virtual timer IRQ handler).
+pub fn read_buttons() -> ButtonSnapshot {
+    let mut snap = ButtonSnapshot::default();
+    let pon = PON_APID.load(Ordering::Acquire);
+    if pon != APID_UNSET {
+        if let Some(rt_sts) =
+            spmi_observer_read_byte_lockfree(pon, dt_map::PM6125_PON_INT_RT_STS_OFF)
+        {
+            snap.power = (rt_sts & dt_map::PM6125_PON_KPDPWR_MASK) != 0;
+            snap.volume_down = (rt_sts & dt_map::PM6125_PON_RESIN_MASK) != 0;
+        }
+    }
+    let vol_up = VOL_UP_APID.load(Ordering::Acquire);
+    if vol_up != APID_UNSET {
+        if let Some(sts) =
+            spmi_observer_read_byte_lockfree(vol_up, dt_map::PM6125_GPIO_STATUS_OFF)
+        {
+            // DTBO #14 `vol_up` is active-low (`GPIO_ACTIVE_LOW = 1`).
+            snap.volume_up = (sts & dt_map::PM6125_GPIO_STATUS_VAL_MASK) == 0;
+        }
+    }
+    snap
+}
 
 /// Returns the auto-reset countdown duration so the broken-Power-button device
 /// always returns cleanly back to stock MIUI after streaming USB logs.

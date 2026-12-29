@@ -16,6 +16,9 @@ use crate::sysregs;
 /// Default `SPSR_EL1` for entering EL0t (64-bit user mode) with interrupts masked
 /// (`DAIF = 0b1111`) for deterministic bring-up.
 pub const SPSR_EL0T_MASKED: u64 = 0x3c0;
+/// `SPSR_EL1` for entering EL0t with IRQ unmasked (`D=1, A=1, I=0, F=1`, `M=EL0t`)
+/// so EL1 timer/watchdog IRQs can preempt untrusted EL0 code.
+pub const SPSR_EL0T_IRQ_UNMASKED: u64 = 0x340;
 /// `SPSR_EL1` for entering EL0t with all interrupts unmasked.
 pub const SPSR_EL0T_UNMASKED: u64 = 0x0;
 
@@ -130,15 +133,20 @@ pub unsafe fn enter_user_mode(entry: u64, user_sp: u64, arg0: u64) -> i32 {
 /// Unwinds immediately back to the saved EL1 caller of [`enter_user_mode`],
 /// causing it to return `code`.
 ///
+/// Uses an atomic swap on `USER_ACTIVE` so calling `exit_user_mode` from an IRQ
+/// watchdog cannot re-enter unwind once another path has already exited.
+///
 /// # Safety
 /// Must only be called while an [`enter_user_mode`] invocation is active on
-/// the current CPU.
+/// the current CPU. When called from IRQ context, the caller **must**
+/// acknowledge the timer/source, call `gic.end_of_irq(intid)`, and release any
+/// kernel spinlocks (e.g. `RUNTIME` / `USB_DBG`) before calling this function
+/// so GICv3 active-priority state (`ICC_AP1R`) and locks are not stranded.
 pub unsafe fn exit_user_mode(code: i32) -> ! {
     LAST_EXIT_CODE.store(code, Ordering::Release);
-    if !USER_ACTIVE.load(Ordering::Acquire) {
+    if !USER_ACTIVE.swap(false, Ordering::AcqRel) {
         crate::boot::park_cpu();
     }
-    USER_ACTIVE.store(false, Ordering::Release);
     // SAFETY: The active transition saved the EL1 context on this CPU.
     unsafe { __rusnux_exit_user_asm(code) }
 }
@@ -161,8 +169,9 @@ global_asm!(
     "    mov x10, sp",
     "    str x10, [x9, #96]",
 
-    // Prepare EL0t architectural state.
+    // Prepare EL0t architectural state (clear tpidr_el0 so stale TLS pointers never leak).
     "    msr daifset, #0xf",
+    "    msr tpidr_el0, xzr",
     "    msr elr_el1, x0",
     "    msr sp_el0, x1",
     "    msr spsr_el1, x3",
