@@ -49,12 +49,15 @@ name = "rusnux-board-sm6125-ginkgo"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
+ "rusnux-drv-audio",
  "rusnux-drv-bus",
  "rusnux-drv-console",
  "rusnux-drv-display",
+ "rusnux-drv-input",
  "rusnux-drv-storage",
  "rusnux-drv-trustzone",
  "rusnux-drv-usb",
+ "rusnux-fs",
  "rusnux-kernel-core",
 ]
 
@@ -126,6 +129,7 @@ name = "rusnux-fs"
 version = "0.1.0"
 dependencies = [
  "rusnux-block",
+ "rusnux-drv-console",
 ]
 
 [[package]]

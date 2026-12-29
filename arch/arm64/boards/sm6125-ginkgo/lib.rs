@@ -6,6 +6,7 @@
 
 extern crate alloc;
 pub mod boot;
+pub mod peripherals;
 pub mod resources;
 
 use alloc::boxed::Box;
@@ -22,14 +23,15 @@ use rusnux_arch_aarch64::smp::{self, CpuCluster};
 use rusnux_arch_aarch64::sysregs::{self, MidrInfo};
 use rusnux_arch_aarch64::timer;
 use rusnux_arch_aarch64::IrqSafeSpinLock;
-use rusnux_drv_console::{ConsoleDriver, QcomGeniUart, RamoopsConsole, RamoopsHeader};
+use rusnux_drv_console::{ConsoleDriver, QcomGeniUart};
 use rusnux_drv_display::{
-    glyph_8x8, Color, DirtyBand, FbConsole, FbInfo, Framebuffer, SimpleFb, FONT_WIDTH,
+    glyph_8x8, Color, DirtyBand, FbConsole, Framebuffer, SimpleFb, FONT_WIDTH,
 };
 use rusnux_drv_usb::{
     init_qusb2_phy, DmaCacheOps, Dwc3Controller, Dwc3Diag, Dwc3Profile, QscratchProfile,
     Qusb2PhyProfile, UsbDeviceController,
 };
+use rusnux_fs::ramoops::{RamoopsConsole, RamoopsHeader};
 use rusnux_kernel_core::console;
 
 /// Qualcomm `MIDR_EL1` implementer code.
@@ -662,7 +664,7 @@ fn ginkgo_write_str(s: &str) {
 pub fn init_console(progress: fn()) {
     let hw = hardware();
     let display = hw.splash.and_then(|r| {
-        let info = FbInfo::ginkgo_splash(r.base as usize);
+        let info = peripherals::ginkgo_splash_info(r.base as usize);
         if info.size_bytes() as u64 > r.size {
             return None;
         }

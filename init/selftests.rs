@@ -1,8 +1,8 @@
 use rusnux_arch_aarch64::smp::selftest_smp_layout;
+#[cfg(all(feature = "qcom-drivers", feature = "board-sm6125-ginkgo"))]
+use rusnux_board_sm6125_ginkgo::peripherals::{GINKGO_AUDIO_CODECS, GINKGO_TOUCH_VARIANTS};
 #[cfg(feature = "qcom-drivers")]
 use rusnux_drv_audio::selftest_dlkm_stubs;
-#[cfg(all(feature = "qcom-drivers", feature = "board-sm6125-ginkgo"))]
-use rusnux_drv_audio::GINKGO_AUDIO_CODECS;
 use rusnux_drv_bus::{selftest_power_supply, selftest_rtc};
 #[cfg(feature = "qcom-drivers")]
 use rusnux_drv_bus::selftest_spmi;
@@ -11,8 +11,6 @@ use rusnux_drv_bus::SM6125_CLOCKS;
 use rusnux_drv_display::selftest_backlight;
 #[cfg(feature = "qcom-drivers")]
 use rusnux_drv_gpu::{AdrenoProfile, GmuStateMachine};
-#[cfg(all(feature = "qcom-drivers", feature = "board-sm6125-ginkgo"))]
-use rusnux_drv_input::GINKGO_TOUCH_VARIANTS;
 use rusnux_drv_input::{selftest_gpio_keys, selftest_sensors, selftest_touch, selftest_vibrator};
 #[cfg(feature = "board-sm6125-ginkgo")]
 use rusnux_drv_ipc::IonHeapProfile;

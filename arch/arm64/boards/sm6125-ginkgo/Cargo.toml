@@ -12,7 +12,10 @@ rusnux-arch-aarch64 = { path = "../.." }
 rusnux-kernel-core = { path = "../../../../kernel" }
 rusnux-drv-console = { path = "../../../../drivers/tty/serial" }
 rusnux-drv-display = { path = "../../../../drivers/video" }
+rusnux-drv-audio = { path = "../../../../sound/soc/qcom" }
+rusnux-drv-input = { path = "../../../../drivers/input" }
 rusnux-drv-usb = { path = "../../../../drivers/usb" }
+rusnux-fs = { path = "../../../../fs" }
 
 [lib]
 path = "lib.rs"
