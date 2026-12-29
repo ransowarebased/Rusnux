@@ -35,7 +35,7 @@ as a unified multiplatform image (default) or without vendor/board crates:
 | Block interface and GPT | [block](../block), [block/partitions/efi.rs](../block/partitions/efi.rs) |
 | MMC protocol and eMMC reads | [drivers/mmc/core](../drivers/mmc/core), [block.rs](../drivers/mmc/core/block.rs), [mmc.rs](../drivers/mmc/core/mmc.rs) |
 | SDHCI hardware and Qualcomm extensions | [sdhci.rs](../drivers/mmc/host/sdhci.rs), [sdhci-msm.rs](../drivers/mmc/host/sdhci-msm.rs) |
-| Filesystems and virtual nodes | [fs/vfs.rs](../fs/vfs.rs), [fs/proc](../fs/proc), [fs/sysfs](../fs/sysfs), [fs/ext4](../fs/ext4), [fs/f2fs](../fs/f2fs) |
+| Filesystems, pstore and virtual nodes | [fs/vfs.rs](../fs/vfs.rs), [fs/pstore/ramoops.rs](../fs/pstore/ramoops.rs), [fs/proc](../fs/proc), [fs/sysfs](../fs/sysfs), [fs/ext4](../fs/ext4), [fs/f2fs](../fs/f2fs) |
 | Android IPC, buffer sharing and Qualcomm audio | [drivers/android](../drivers/android), [drivers/dma-buf](../drivers/dma-buf), [sound/soc/qcom](../sound/soc/qcom) |
 | Vendor-isolated drivers | [drivers/gpu/msm](../drivers/gpu/msm), [drivers/iommu/arm/arm-smmu](../drivers/iommu/arm/arm-smmu), [drivers/video/msm](../drivers/video/msm), [drivers/remoteproc/qcom](../drivers/remoteproc/qcom), [drivers/net/ipa/qcom](../drivers/net/ipa/qcom), [drivers/net/wireless/qcom](../drivers/net/wireless/qcom) |
 | ABI contracts and board docs | [Documentation/ABI](ABI/README), [Documentation/boards/sm6125-ginkgo](boards/sm6125-ginkgo/ginkgo-dt-map.md) |
@@ -155,10 +155,20 @@ those relationships explicit.
   userspace, the kernel exposes `binderfs` nodes while userspace (`init.rc` /
   `ueventd.rc`) manages `/dev/{binder,hwbinder,vndbinder}` symlinks, ownership,
   and SELinux labels.
+- [fs/lib.rs](../fs/lib.rs) exports `rusnux_fs::ramoops`
+  ([fs/pstore/ramoops.rs](../fs/pstore/ramoops.rs)) directly; it is no longer
+  re-exported by [drivers/tty/serial/lib.rs](../drivers/tty/serial/lib.rs).
+  `rusnux-fs` depends on `rusnux-drv-console` for `ConsoleDriver` /
+  `ConsoleError` with no dependency cycle.
 - [drivers/bus/lib.rs](../drivers/bus/lib.rs) exports the clock, I2C, power,
-  RTC, SMEM and SPMI modules. Generic ABI interface definitions live in
+  RTC, SMEM and SPMI modules. Board-specific peripheral tables (splash
+  geometry, `gpio_keys`, touchscreen variants, vibrator default, PMI632 WLED
+  stub, and audio codec table) live in
+  [arch/arm64/boards/sm6125-ginkgo/peripherals.rs](../arch/arm64/boards/sm6125-ginkgo/peripherals.rs)
+  rather than in generic drivers (`drivers/video/`, `drivers/input/`,
+  `sound/soc/qcom/`). Generic ABI interface definitions live in
   [Documentation/ABI/](ABI/README); see the
-  [compatibility matrix](miui-compat-matrix.md) and
+  [compatibility matrix](android-compat-matrix.md) and
   [SM6125/ginkgo MIUI profile](boards/sm6125-ginkgo/miui-v12.5.2-profile.md)
   for current source paths and device-specific notes.
 

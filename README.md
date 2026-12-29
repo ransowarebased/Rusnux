@@ -65,7 +65,7 @@ See the [boot sequence](Documentation/layout.md#boot-sequence) for limits.
 
 The first two QEMU runs exercise the shell with GICv2 and GICv3. The last
 boots without an initramfs to run [init-smoke](tools/testing/selftests/init-smoke/init.S).
-Look for `BusyBox serial regression PASSED` and `[SELFTEST] ALL PASSED (10/10)`.
+Look for `BusyBox serial regression PASSED` and `[SELFTEST] ALL PASSED (11/11)`.
 
 ### Build outputs and feature flags
 
@@ -89,7 +89,7 @@ device files; see the [SM6125/ginkgo bring-up notes](Documentation/boards/sm6125
   [the runtime bindings](kernel/compat/syscalls.rs) to its
   [subsystem implementation](Documentation/layout.md#system-calls).
 - Browse the [source map](Documentation/layout.md), [ABI contracts](Documentation/ABI/README),
-  [Android compatibility matrix](Documentation/miui-compat-matrix.md), and
+  [Android compatibility matrix](Documentation/android-compat-matrix.md), and
   [SM6125/ginkgo board docs](Documentation/boards/sm6125-ginkgo/ginkgo-dt-map.md).
 
 ## Contributing

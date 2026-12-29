@@ -25,7 +25,7 @@
 | SMCCC / PSCI client | `smc #0` / `hvc #0` (`Conduit::Smc` on `ginkgo`, `Hvc` on QEMU); `CPU_ON`/`OFF`, `SYSTEM_RESET`/`OFF` | `Scaffold` | `arch/arm64/kernel/psci.rs` | QEMU `virt` PSCI shutdown/reboot; `fastboot boot` SMP bring-up |
 | Reserved memory protection | Exclude `hyp_region@45700000`, `xbl_aop_mem@45e00000`, `smem@46000000`, `modem_region@4b000000`, `pil_video_region@52e00000`, `wlan_msa_region@53300000`, `cdsp_regions@53500000`, `pil_adsp_region@55300000`, `ipa_gsi_region@57510000`, `gpu_region@57515000`, `cont_splash_region@5c000000`, `qseecom_region@5e400000`, `ramoops@61600000` | `Scaffold` | `mm/page_alloc.rs`, `arch/arm64/boards/sm6125-ginkgo/` | `parse_dtb.py` cross-check against `stock_boot/dtb` (idx 8); PMM selftest in QEMU |
 | Early console (`ttyMSM0` / PL011) | PL011 (`0x0900_0000`) on QEMU; Qualcomm QUPv3 GENI SE UART on `ginkgo` | `Scaffold` (PL011) / `Needs RE / HardwareBringup` (GENI) | `drivers/tty/serial/` | QEMU `virt` serial log; `parse_dtb.py` + `fastboot boot` |
-| Persistent crash log (`ramoops`) | `ramoops@61600000`, Linux `pstore`/`DBGC` compatible ring buffer | `Scaffold` | `drivers/tty/serial/` | In-memory buffer test in QEMU; reboot/recovery inspection on device |
+| Persistent crash log (`ramoops`) | `ramoops@61600000`, Linux `pstore`/`DBGC` compatible ring buffer | `Scaffold` | `fs/pstore/ramoops.rs` (`rusnux_fs::ramoops`) | In-memory buffer test in QEMU; reboot/recovery inspection on device |
 
 ---
 
@@ -102,7 +102,7 @@
 
 | Component | Stock / Hardware Fact | Status | Source Crate / Path | Verification Method |
 |---|---|---|---|---|
-| Continuous splash framebuffer | `cont_splash_region@5c000000`, 1080×2340 linear FB (`SimpleFb` + 8×8 `FbConsole`) | `Scaffold` | `drivers/video/` | `fastboot boot` visible kernel log on Redmi Note 8 screen |
+| Continuous splash framebuffer | `cont_splash_region@5c000000`, 1080×2340 linear FB (`SimpleFb` + 8×8 `FbConsole`) | `Scaffold` | `drivers/video/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | `fastboot boot` visible kernel log on Redmi Note 8 screen |
 | MDSS / SDE / DPU DRM | `msmdrm_smmu`, `sde_smmu`, `dfps_data_region@5cf00000`, `disp_rdump_region@5c000000` | `Needs RE / HardwareBringup` | `drivers/video/msm/` | `parse_dtb.py` + IDA 9.5 (`sde_kms`) |
 | Adreno 610 KGSL (`/dev/kgsl-3d0`) | `crw-rw-rw- system:system`, magic `0x09`, `gpu_region@57515000`, `59a0000.kgsl-smmu`, `soc:qcom,kgsl-hyp` | `Scaffold` | `drivers/gpu/msm/`, `drivers/iommu/arm/arm-smmu/` | IDA 9.5 (`kgsl`) + SMMU/GMU bring-up on device |
 | SurfaceFlinger / HWC / Vulkan | Requires `KGSL` + `ION` + `sync_file` fences + DRM/SDE vsync | `Needs RE / HardwareBringup` | `drivers/gpu/msm/`, `drivers/video/msm/`, `drivers/dma-buf/` | Run Android `hwcomposer` + `surfaceflinger` |
@@ -113,9 +113,9 @@
 
 | Component | Stock / Hardware Fact | Status | Source Crate / Path | Verification Method |
 |---|---|---|---|---|
-| Touchscreens & GPIO keys | `evdev` ABI (`EV_SYN`/`EV_KEY`/`EV_ABS`); Goodix GT9886/GT9xx, Novatek NT36xxx, FocalTech FT8xxx panels | `Scaffold` | `drivers/input/` | `parse_dtb.py` (identify panel variant) + GENI I2C + `fastboot boot` |
-| Haptics / vibrator | PMIC / awinic haptic controller | `Scaffold` | `drivers/input/` | DT inspection + SPMI/I2C test |
-| Audio DSP / FastRPC (`/dev/adsprpc-smd{,-secure}`) | `pil_adsp_region@55300000`, `cdsp_regions@53500000`, `cdsp_sec_regions@5f800000`, 33 `*_dlkm` modules (`bolero_cdc`, `wcd937x`, `apr`, `q6`, `wglink`, etc.) | `Scaffold` (FastRPC/APR/codec tables) / `Needs RE / HardwareBringup` (full DSP stack) | `sound/soc/qcom/` | IDA 9.5 RE of vendor `*_dlkm.ko` + `fastboot boot` |
+| Touchscreens & GPIO keys | `evdev` ABI (`EV_SYN`/`EV_KEY`/`EV_ABS`); Goodix GT9886/GT9xx, Novatek NT36xxx, FocalTech FT8xxx panels | `Scaffold` | `drivers/input/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | `parse_dtb.py` (identify panel variant) + GENI I2C + `fastboot boot` |
+| Haptics / vibrator | PMIC / awinic haptic controller | `Scaffold` | `drivers/input/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | DT inspection + SPMI/I2C test |
+| Audio DSP / FastRPC (`/dev/adsprpc-smd{,-secure}`) | `pil_adsp_region@55300000`, `cdsp_regions@53500000`, `cdsp_sec_regions@5f800000`, 33 `*_dlkm` modules (`bolero_cdc`, `wcd937x`, `apr`, `q6`, `wglink`, etc.) | `Scaffold` (FastRPC/APR/codec tables) / `Needs RE / HardwareBringup` (full DSP stack) | `sound/soc/qcom/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | IDA 9.5 RE of vendor `*_dlkm.ko` + `fastboot boot` |
 | Video (Venus) | `pil_video_region@52e00000`, V4L2/OMX/Codec2 HAL | `Needs RE / HardwareBringup` | `drivers/remoteproc/qcom/` (PIL descriptor only) | `parse_dtb.py` + IDA 9.5 |
 | Camera (`cam_smmu`) | `soc:qcom,cam_smmu`, `msm_cam_smmu`, CCI/CSIPHY/IFE | `Needs RE / HardwareBringup` | *(not yet created)* | `parse_dtb.py` + IDA 9.5 |
 | Sensors (SLPI / SSC / ADSP) | `sdsp_region` / FastRPC sensor hub | `Needs RE / HardwareBringup` | `sound/soc/qcom/` (FastRPC scaffold) | `parse_dtb.py` + vendor sensor HAL trace |
