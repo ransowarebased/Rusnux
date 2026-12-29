@@ -50,16 +50,6 @@ impl MidrInfo {
             revision: (raw & 0x0f) as u8,
         }
     }
-
-    /// True on Qualcomm Kryo 260 Silver (little) cores (`0x51:0x801`).
-    pub const fn is_kryo260_little(self) -> bool {
-        self.implementer == 0x51 && self.part_num == 0x801
-    }
-
-    /// True on Qualcomm Kryo 260 Gold (big) cores (`0x51:0x800`).
-    pub const fn is_kryo260_big(self) -> bool {
-        self.implementer == 0x51 && self.part_num == 0x800
-    }
 }
 
 /// Reads `MPIDR_EL1` (Multiprocessor Affinity Register).
@@ -83,7 +73,7 @@ pub const fn mpidr_aff0(mpidr: u64) -> u8 {
     (mpidr & 0xff) as u8
 }
 
-/// Extracts Aff1 (cluster / Qualcomm core-in-cluster) from `MPIDR_EL1`.
+/// Extracts Aff1 (cluster or core affinity level 1) from `MPIDR_EL1`.
 #[inline(always)]
 pub const fn mpidr_aff1(mpidr: u64) -> u8 {
     ((mpidr >> 8) & 0xff) as u8

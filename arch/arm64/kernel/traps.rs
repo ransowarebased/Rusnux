@@ -45,9 +45,9 @@ pub(super) fn on_sync_exception(frame: &mut TrapFrame, src: ExceptionSource) {
         frame.x[7],
         frame.x[29]
     );
-    if platform::on_phone() {
+    if platform::info().sole_runtime_owner {
         watchdog::sync_fault();
-    } else if crate::userspace::child_fault(frame) {
+    } else if platform::info().route_child_faults && crate::userspace::child_fault(frame) {
         return;
     }
     // SAFETY: The lower EL vector and active return frame were checked above.
@@ -66,11 +66,13 @@ pub(super) fn on_svc(frame: &mut TrapFrame) -> isize {
     let nr = frame.svc_nr();
     let args = frame.svc_args();
 
-    let sc_idx = platform::on_phone().then(watchdog::before_syscall);
+    let sc_idx = platform::info()
+        .sole_runtime_owner
+        .then(watchdog::before_syscall);
 
     let ret = {
-        // The boot CPU is the sole runtime owner on ginkgo. A contended
-        // lock here would spin forever with IRQs masked inside the SVC.
+        // When the boot CPU is the sole runtime owner, a contended lock here
+        // would spin forever with IRQs masked inside the SVC.
         let mut guard = if sc_idx.is_some() {
             RUNTIME.try_lock().expect("recursive SVC runtime lock")
         } else {

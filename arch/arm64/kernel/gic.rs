@@ -1,11 +1,9 @@
 //! ARM Generic Interrupt Controller drivers: **GICv2** and **GICv3**.
 //!
-//! - [`GicV2`]: memory-mapped `GICD` + `GICC` (default on QEMU `virt`:
-//!   `GICD = 0x0800_0000`, `GICC = 0x0801_0000`).
+//! - [`GicV2`]: memory-mapped `GICD` + `GICC`.
 //! - [`GicV3`]: memory-mapped `GICD` + `GICR` redistributors + ICC system
 //!   registers (`icc_sre_el1`, `icc_pmr_el1`, `icc_igrpen1_el1`,
-//!   `icc_iar1_el1`, `icc_eoir1_el1`, `icc_sgi1r_el1`) as used on
-//!   Qualcomm SM6125 / `ginkgo`.
+//!   `icc_iar1_el1`, `icc_eoir1_el1`, `icc_sgi1r_el1`).
 
 use core::arch::asm;
 
@@ -50,7 +48,7 @@ pub trait InterruptController {
 }
 
 // ===========================================================================
-// GICv2 (QEMU virt)
+// GICv2
 // ===========================================================================
 
 mod gicv2_reg {
@@ -58,6 +56,8 @@ mod gicv2_reg {
     pub(super) const GICD_TYPER: usize = 0x0004;
     pub(super) const GICD_ISENABLER: usize = 0x0100;
     pub(super) const GICD_ICENABLER: usize = 0x0180;
+    pub(super) const GICD_ISPENDR0: usize = 0x0200;
+    pub(super) const GICD_ICPENDR0: usize = 0x0280;
     pub(super) const GICD_IPRIORITYR: usize = 0x0400;
     pub(super) const GICD_ITARGETSR: usize = 0x0800;
     pub(super) const GICD_ICFGR: usize = 0x0C00;
@@ -97,6 +97,22 @@ impl GicV2 {
         // SAFETY: Assumes `gicd_base` points to a valid, device-mapped, 4-byte-aligned GICv2 Distributor.
         let typer = unsafe { mmio_read32(self.gicd_base + gicv2_reg::GICD_TYPER) };
         ((typer & 0x1f) + 1) * 32
+    }
+
+    /// Reads the calling PE's banked SGI/PPI pending bitmask (`GICD_ISPENDR0`).
+    pub fn read_ppi_pending(&self) -> u32 {
+        // SAFETY: `GICD_ISPENDR0` is banked per PE in GICv2; assumes `gicd_base` is valid.
+        unsafe { mmio_read32(self.gicd_base + gicv2_reg::GICD_ISPENDR0) }
+    }
+
+    /// Clears a pending SGI/PPI (`0..32`) via `GICD_ICPENDR0` (no-op for `intid >= 32`).
+    pub fn clear_ppi_pending(&self, intid: u32) {
+        if intid >= 32 {
+            return;
+        }
+        // SAFETY: `GICD_ICPENDR0` is banked per PE in GICv2; assumes `gicd_base` is valid.
+        unsafe { mmio_write32(self.gicd_base + gicv2_reg::GICD_ICPENDR0, 1u32 << intid) };
+        sysregs::dsb_sy();
     }
 }
 
@@ -207,7 +223,7 @@ impl InterruptController for GicV2 {
 }
 
 // ===========================================================================
-// GICv3 (Qualcomm SM6125 / ginkgo & QEMU virt gic-version=3)
+// GICv3
 // ===========================================================================
 
 mod gicv3_reg {

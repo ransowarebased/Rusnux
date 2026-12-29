@@ -2,7 +2,7 @@
 
 use crate::do_mounts::{PartitionProbe, RootSpec};
 use crate::RUNTIME;
-use rusnux_fs::{probe_ext4_root, BlockDevice, Ext4Reader, Ext4Volume, F2FS_SUPER_MAGIC};
+use rusnux_fs::{probe_ext4_paths, BlockDevice, Ext4Reader, Ext4Volume, F2FS_SUPER_MAGIC};
 use rusnux_kernel_core::{log_info, log_warn};
 use rusnux_security::parse_policydb_summary;
 
@@ -32,14 +32,14 @@ pub(super) const ROOT: RootSpec = RootSpec {
 };
 
 fn probe_system(view: &mut dyn BlockDevice) {
-    match probe_ext4_root(view, |_, _, _| {}) {
+    match probe_ext4_paths(view, &["/system/bin/init"], |_, _, _| {}, |_, _| {}) {
         Ok(ext) => log_info!(
             "ext4",
             "system bs={} ino={} blk={} init={}",
             ext.block_size,
             ext.inode_count,
             ext.block_count,
-            ext.has_system_bin_init
+            ext.matched_count > 0
         ),
         Err(e) => log_warn!("ext4", "system err: {:?}", e),
     }

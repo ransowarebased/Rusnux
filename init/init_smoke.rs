@@ -1,7 +1,7 @@
 //! Boot the embedded syscall test using statically allocated backing pages.
 
 use crate::memory::{map_user_page_cb, ROOT_PT_PA};
-use crate::virt::boot;
+use crate::{platform, watchdog};
 use core::sync::atomic::Ordering;
 
 use rusnux_arch_aarch64::mmu::{
@@ -86,7 +86,7 @@ fn alloc_user_backing_page() -> Option<usize> {
     Some(ptr as usize)
 }
 
-pub(super) fn run_el0_init_smoke(gic: Option<rusnux_arch_aarch64::GicV3>) -> bool {
+pub(super) fn run_el0_init_smoke(gic: Option<watchdog::Gic>) -> bool {
     let mut alloc = StaticPtAlloc;
     let Some(root_ptr) = alloc.alloc_table() else {
         log_warn!("el0", "failed to allocate root page table");
@@ -99,13 +99,20 @@ pub(super) fn run_el0_init_smoke(gic: Option<rusnux_arch_aarch64::GicV3>) -> boo
     // and exclusively owned by `pt` for the duration of this block.
     let mut pt = unsafe { PageTableBuilder::new(root_ptr, VaBits::Bits39, &mut alloc) };
 
-    for &(base, size) in boot::MMIO {
-        if pt.identity_map_mmio(base, size).is_err() {
-            log_warn!("el0", "MMIO identity map failed");
-            return false;
+    let mut mmio_ok = true;
+    platform::for_each_mmio(|base, size| {
+        if mmio_ok && pt.identity_map_mmio(base, size).is_err() {
+            mmio_ok = false;
         }
+    });
+    if !mmio_ok {
+        log_warn!("el0", "MMIO identity map failed");
+        return false;
     }
-    let (base, size) = boot::RAM_WINDOW;
+    let Some((base, size)) = platform::info().ram_window else {
+        log_warn!("el0", "RAM window unavailable");
+        return false;
+    };
     if pt.identity_map_ram(base, size).is_err() {
         log_warn!("el0", "RAM identity map failed");
         return false;
@@ -148,10 +155,10 @@ pub(super) fn run_el0_init_smoke(gic: Option<rusnux_arch_aarch64::GicV3>) -> boo
     );
 
     if let Some(gic) = gic {
-        let ppis = (
-            crate::virt::TIMER_PPI_VIRTUAL,
-            rusnux_arch_aarch64::timer::PHYSICAL_TIMER_PPI,
-        );
+        let Some(ppis) = platform::timer_ppis() else {
+            log_warn!("recovery", "missing timer PPIs");
+            return false;
+        };
         // SAFETY: The active tables cover the static backing pool and RUNTIME is installed.
         let result = unsafe { crate::process::probe(&mut pt, alloc_user_backing_page, gic, ppis) };
         if let Err(e) = result {

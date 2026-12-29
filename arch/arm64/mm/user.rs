@@ -1,6 +1,6 @@
 //! Private TTBR0 roots for the single-core initramfs process runner.
 //! Keep pages in a bounded contiguous arena so fork can rebase its own tables.
-use crate::{memory::ROOT_PT_PA, virt::boot};
+use crate::{memory::ROOT_PT_PA, platform};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use rusnux_arch_aarch64::mmu::{
     self, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
@@ -68,7 +68,7 @@ impl Space {
             .lock()
             .alloc_contiguous(SIZE / PAGE_SIZE)
             .ok_or(Errno::ENOMEM)? as usize;
-        let (start, len) = boot::RAM_WINDOW;
+        let (start, len) = platform::info().ram_window.ok_or(Errno::ENOMEM)?;
         if base < start || base + SIZE > start + len {
             return Err(Errno::ENOMEM);
         }
@@ -107,10 +107,16 @@ impl Space {
         let root = alloc.alloc_table().ok_or(Errno::ENOMEM)?;
         // SAFETY: This is a fresh root in an inactive arena.
         let mut pt = unsafe { PageTableBuilder::new(root, VaBits::Bits39, &mut alloc) };
-        for &(base, len) in boot::MMIO {
-            pt.identity_map_mmio(base, len).map_err(|_| Errno::ENOMEM)?;
+        let mut mmio_ok = true;
+        platform::for_each_mmio(|base, len| {
+            if mmio_ok && pt.identity_map_mmio(base, len).is_err() {
+                mmio_ok = false;
+            }
+        });
+        if !mmio_ok {
+            return Err(Errno::ENOMEM);
         }
-        let (start, len) = boot::RAM_WINDOW;
+        let (start, len) = platform::info().ram_window.ok_or(Errno::ENOMEM)?;
         pt.identity_map_ram(start, len).map_err(|_| Errno::ENOMEM)?;
         let mut random = [0; 16];
         rusnux_kernel_core::rng::fill_random(&mut random);

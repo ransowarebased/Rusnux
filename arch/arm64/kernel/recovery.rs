@@ -10,7 +10,7 @@ use rusnux_arch_aarch64::{
 };
 use rusnux_kernel_core::{log_info, log_warn};
 
-use crate::{board, platform, virt};
+use crate::platform;
 
 const TIMEOUT_MS: u64 = 3_000;
 const NO_CPU: usize = usize::MAX;
@@ -58,10 +58,7 @@ fn worker(cpu: usize, _: u64) -> ! {
             let now = timer::ticks();
             if now.saturating_sub(last) >= timeout {
                 // Do not touch the primary's stack, console or runtime.
-                if platform::on_phone() {
-                    board::emergency_reset();
-                }
-                virt::emergency_reset();
+                platform::emergency_reset();
             }
             SUPERVISOR.publish(now);
             timer::delay_ms(10);
@@ -72,9 +69,9 @@ fn worker(cpu: usize, _: u64) -> ! {
             core::hint::spin_loop();
         }
         loop {
-            if let Some(pressed) = board::boot::reset_requested() {
+            if let Some(pressed) = platform::reset_requested() {
                 if pressed {
-                    board::emergency_reset();
+                    platform::emergency_reset();
                 }
                 KEYS_READY.publish(timer::ticks());
             }
@@ -86,12 +83,8 @@ fn worker(cpu: usize, _: u64) -> ! {
 
 /// Establish a first heartbeat before CPU_ON so startup is covered too.
 pub(super) fn start(psci: &PsciClient, boot: u64) -> SmpReport {
-    let phone = platform::on_phone();
-    let cpus = if phone {
-        board::cpu_mpidrs()
-    } else {
-        &virt::cpu_mpidrs()[..2]
-    };
+    let has_buttons = platform::info().has_button_observer;
+    let cpus = platform::cpu_mpidrs();
     let mut ids = cpus
         .iter()
         .take(smp::MAX_CPUS)
@@ -99,7 +92,7 @@ pub(super) fn start(psci: &PsciClient, boot: u64) -> SmpReport {
         .filter(|(_, id)| mpidr_affinity_key(**id) != mpidr_affinity_key(boot))
         .map(|(i, _)| i);
     TIME_CPU.store(ids.next().unwrap_or(NO_CPU), Ordering::Release);
-    if phone {
+    if has_buttons {
         KEY_CPU.store(ids.next().unwrap_or(NO_CPU), Ordering::Release);
     }
     PRIMARY.publish(timer::ticks());
@@ -158,34 +151,31 @@ pub(super) fn progress() {
         return;
     }
     heartbeat();
-    if platform::on_phone() {
-        board::pet_hw_watchdog();
-    }
+    platform::pet_hw_watchdog();
 }
 
 /// Keep the software watchdog alive without reloading the hardware under test.
 pub(super) fn test_hardware() -> ! {
     log_info!("recovery", "WDT test: bite 3s, PSCI fallback 6s");
-    board::arm_hw_watchdog(2, 3);
+    platform::arm_hw_watchdog(2, 3);
     for _ in 0..6 {
         heartbeat();
-        board::boot::wait_ms(1000);
+        platform::wait_ms(1000);
     }
     log_warn!("recovery", "WDT did not reset, using PSCI");
-    board::emergency_reset();
+    platform::emergency_reset();
 }
 
 /// Verify sustained progress after the boot CPU has enabled its cache,
 /// then deliberately stop the heartbeat to exercise the same supervisor.
 pub(super) fn test_heartbeat(seconds: u64) -> ! {
+    let supervised = platform::info().supervised_boot;
     for elapsed in 0..seconds {
         progress();
-        if platform::on_phone() {
+        if supervised {
             log_info!("recovery", "heartbeat {}/{}s", elapsed, seconds);
-            board::boot::wait_ms(1000);
-        } else {
-            timer::delay_ms(1000);
         }
+        platform::wait_ms(1000);
     }
     log_info!("recovery", "heartbeat healthy for {}s", seconds);
     test_reset()
@@ -202,8 +192,5 @@ pub(super) fn test_reset() -> ! {
     progress();
     timer::delay_ms(TIMEOUT_MS + 2_000);
     log_warn!("recovery", "FAILED secondary reset, primary fallback");
-    if platform::on_phone() {
-        board::emergency_reset();
-    }
-    virt::emergency_reset();
+    platform::emergency_reset();
 }

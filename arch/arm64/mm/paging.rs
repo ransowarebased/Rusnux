@@ -9,8 +9,8 @@ use rusnux_arch_aarch64::sysregs;
 use rusnux_kernel_core::mm::pmm::{PhysRegion, PMM};
 use rusnux_kernel_core::{log_info, log_warn};
 
-use crate::board::boot;
 use crate::memory::{BootMemory, ROOT_PT_PA};
+use crate::platform;
 
 /// Max 2 MiB DDR blocks identity-mapped (1 GiB cap keeps table count small and boot fast).
 const MAX_RAM_MAP_BYTES: u64 = 0x4000_0000;
@@ -98,7 +98,7 @@ impl Tables {
             return Err("enable_mmu_el1 returned false");
         }
         ROOT_PT_PA.store(self.root_pa, Ordering::Release);
-        boot::mmu_enabled();
+        platform::notify_mmu_enabled();
         log_info!(
             "mmu",
             "{}ON ttbr0=0x{:x} wb2m={} nc2m={} sctlr=0x{:x}",
@@ -130,9 +130,14 @@ fn build_page_tables(memory: &BootMemory) -> Result<Tables, &'static str> {
     // SAFETY: `root_ptr` is a freshly zeroed, 4 KiB-aligned L1 table from `PMM`.
     let mut pt = unsafe { PageTableBuilder::new(root_ptr, VaBits::Bits39, &mut alloc) };
 
-    for (base, size) in boot::mmio() {
-        map_2m_range(&mut pt, base as u64, size as u64, PageFlags::mmio())
-            .map_err(|()| "MMIO map failed")?;
+    let mut mmio_ok = true;
+    platform::for_each_mmio(|base, size| {
+        if mmio_ok && map_2m_range(&mut pt, base as u64, size as u64, PageFlags::mmio()).is_err() {
+            mmio_ok = false;
+        }
+    });
+    if !mmio_ok {
+        return Err("MMIO map failed");
     }
 
     let mut wb_blocks = 0usize;
@@ -159,9 +164,18 @@ fn build_page_tables(memory: &BootMemory) -> Result<Tables, &'static str> {
         }
     }
     let mut nc_blocks = 0usize;
-    for (base, size) in boot::non_cacheable() {
-        nc_blocks += map_2m_range(&mut pt, base as u64, size as u64, PageFlags::normal_nc())
-            .map_err(|()| "non-cacheable map failed")?;
+    let mut nc_ok = true;
+    platform::for_each_non_cacheable(|base, size| {
+        if !nc_ok {
+            return;
+        }
+        match map_2m_range(&mut pt, base as u64, size as u64, PageFlags::normal_nc()) {
+            Ok(n) => nc_blocks += n,
+            Err(()) => nc_ok = false,
+        }
+    });
+    if !nc_ok {
+        return Err("non-cacheable map failed");
     }
     if pt.translate(root_pa).is_none() || pt.translate(memory.image.base as usize).is_none() {
         return Err("PT sanity translate failed");

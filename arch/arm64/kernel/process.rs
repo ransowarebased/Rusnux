@@ -18,14 +18,14 @@ use rusnux_kernel_core::{log_info, log_warn};
 pub(super) unsafe fn probe<A: PageTableAllocator>(
     pt: &mut PageTableBuilder<'_, A>,
     alloc: fn() -> Option<usize>,
-    gic: rusnux_arch_aarch64::GicV3,
+    gic: watchdog::Gic,
     ppis: (u32, u32),
 ) -> Result<(), &'static str> {
     const CODE: usize = 0x0011_0000_0000;
     const STACK: usize = CODE + PAGE_SIZE;
     const STATUS: i32 = 73;
-    let phone = crate::platform::on_phone();
-    if phone && !recovery::guards_live() {
+    let info = crate::platform::info();
+    if info.has_button_observer && !recovery::guards_live() {
         return Err("reset or button CPU stopped");
     }
     recovery::progress();
@@ -85,7 +85,7 @@ pub(super) unsafe fn probe<A: PageTableAllocator>(
         return Err("EL0 exit probe failed");
     }
     log_info!("recovery", "EL0 SYS_EXIT verified");
-    if !phone {
+    if info.probe_el0_timeout {
         if enter(CODE + 12)? != (-3, watchdog::ABORT_TIMER_TIMEOUT)
             || watchdog::irq_tick_count() < 2
         {

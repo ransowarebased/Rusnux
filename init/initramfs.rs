@@ -29,7 +29,9 @@ pub(super) fn locate(tree: &Fdt<'_>, mem: &BootMemory) -> Result<Option<PhysRegi
     let base = address("linux,initrd-start").ok_or("bad initrd-start")?;
     let end = address("linux,initrd-end").ok_or("bad initrd-end")?;
     let r = PhysRegion::new(base, end.saturating_sub(base));
-    let (window, len) = crate::virt::boot::RAM_WINDOW;
+    let (window, len) = crate::platform::info()
+        .ram_window
+        .ok_or("RAM window unavailable")?;
     if r.size == 0
         || r.size > 64 * 1024 * 1024
         || r.overlaps(&mem.image)

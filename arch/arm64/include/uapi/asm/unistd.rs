@@ -2,7 +2,7 @@
 //!
 //! Note: On AArch64, legacy non-`*at` syscalls such as `open`, `stat`,
 //! `chmod`, `chown`, `unlink`, `mkdir`, `rename`, `symlink`, and `readlink`
-//! do not exist in the kernel ABI; Android 11 bionic translates them to
+//! do not exist in the kernel ABI; libc implementations translate them to
 //! `openat`, `newfstatat`, `fchmodat`, `fchownat`, `unlinkat`, `mkdirat`,
 //! `renameat2`, `symlinkat`, and `readlinkat`.
 

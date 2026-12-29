@@ -12,7 +12,7 @@ use rusnux_kernel_core::runtime::{
 
 use crate::memory::{map_user_page_cb, BootMemory};
 use crate::paging::{alloc_user_page_from_pmm, PmmPtAlloc, Tables};
-use crate::{board, elf_files, process, RUNTIME};
+use crate::{elf_files, platform, process, RUNTIME};
 
 // Keep the initial user layout above the low identity mappings.
 const EXE_LOAD_BIAS: u64 = 0x0010_0000_0000;
@@ -24,7 +24,8 @@ const INIT_STACK_PAGES: usize = 16;
 const USER_MMAP_POOL_PAGES: usize = 1024;
 
 pub(super) fn probe_recovery(memory: &BootMemory) -> Result<(), &'static str> {
-    let ppis = board::boot::timer_ppis().ok_or("missing or invalid timer PPIs")?;
+    let ppis = platform::timer_ppis().ok_or("missing or invalid timer PPIs")?;
+    let gic = platform::irq_controller().ok_or("missing interrupt controller")?;
     let tables = Tables::prepare(memory)?;
     tables.activate("")?;
     let mut alloc = PmmPtAlloc;
@@ -37,14 +38,7 @@ pub(super) fn probe_recovery(memory: &BootMemory) -> Result<(), &'static str> {
         )
     };
     // SAFETY: Fresh PMM frames in the identity window, active root and initialized runtime.
-    unsafe {
-        process::probe(
-            &mut pt,
-            alloc_user_page_from_pmm,
-            board::interrupt_controller(),
-            ppis,
-        )
-    }
+    unsafe { process::probe(&mut pt, alloc_user_page_from_pmm, gic, ppis) }
 }
 
 pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
@@ -58,7 +52,7 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
     let files = elf_files::read_init(&mut disk, &root, candidates, || {
         // read_init calls back only after successfully reading another chunk.
         crate::recovery::progress();
-        board::boot::poll();
+        platform::poll_io();
     })?;
     let read_ms = timer::uptime_ms().saturating_sub(t_read_start);
     let hs = GLOBAL_HEAP.stats();

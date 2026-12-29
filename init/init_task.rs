@@ -103,7 +103,7 @@ impl KernelSyscallRuntime {
             seccomp_denials: 0,
             cpu_count: DEFAULT_CPU_COUNT,
             trace_enabled: false,
-            exec_path: String::from("/system/bin/init"),
+            exec_path: String::from("/init"),
             umask: 0o022,
             personality: 0,
             trace: None,

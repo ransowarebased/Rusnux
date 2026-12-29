@@ -1,8 +1,8 @@
 //! AArch64 4 KiB granule MMU & translation-table builder.
 //!
-//! Supports both 3-level (`VA_BITS = 39`, matching stock SM6125 Android
-//! kernel) and 4-level (`VA_BITS = 48`) page tables. Does NOT enable the MMU
-//! automatically during early boot — boards explicitly invoke [`enable_mmu`].
+//! Supports both 3-level (`VA_BITS = 39`) and 4-level (`VA_BITS = 48`) page
+//! tables. Does NOT enable the MMU automatically during early boot — platforms
+//! explicitly invoke [`enable_mmu_el1`].
 
 use crate::sysregs;
 

@@ -1,16 +1,16 @@
 //! ARM SMCCC v1.0+ (`smc` / `hvc`) and PSCI client.
 //!
-//! Raw [`smc_call`] / [`hvc_call`] helpers are reusable by Qualcomm's
-//! Secure Channel Manager (SCM) driver (`rusnux-drv-trustzone`).
+//! Raw [`smc_call`] / [`hvc_call`] helpers are reusable by firmware drivers
+//! implementing vendor-specific SMCCC protocols.
 
 use core::arch::asm;
 
 /// SMCCC conduit selected by firmware / DTB `psci/method`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Conduit {
-    /// Secure Monitor Call (`smc #0`) — used on Qualcomm SM6125 (`ginkgo`).
+    /// Secure Monitor Call (`smc #0`).
     Smc,
-    /// Hypervisor Call (`hvc #0`) — default on QEMU `virt`.
+    /// Hypervisor Call (`hvc #0`).
     Hvc,
 }
 
@@ -73,7 +73,7 @@ pub fn smccc_call(conduit: Conduit, fid: u64, args: [u64; 6]) -> SmcccResult {
     SmcccResult { x0, x1, x2, x3 }
 }
 
-/// Convenience wrapper issuing `smc #0` (reused by Qualcomm SCM).
+/// Convenience wrapper issuing `smc #0`.
 #[inline(always)]
 pub fn smc_call(fid: u64, args: [u64; 6]) -> SmcccResult {
     smccc_call(Conduit::Smc, fid, args)

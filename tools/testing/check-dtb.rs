@@ -21,14 +21,16 @@ fn main() {
     let mut reserved = [fdt::ReservedMemRange::default(); 64];
     let n = tree.reserved_memory_regions(&mut reserved);
     println!("reserved={n}");
-    match platform::Machine::discover(&tree) {
+    match platform::Machine::discover_with(&tree, |t| {
+        resources::Resources::discover(t).map(Box::new)
+    }) {
         Some(platform::Machine::Virt {
             uart,
             dist,
             cpu,
             v3,
         }) => println!("virt uart={uart:#x} gic={dist:#x}/{cpu:#x} v3={v3}"),
-        Some(platform::Machine::Ginkgo(r)) => {
+        Some(platform::Machine::Board(r)) => {
             println!(
                 "trinket/ginkgo gic={:#x}/{:#x} stride={:#x} cpus={:x?}",
                 r.dist.base, r.redist.base, r.stride, r.cpus

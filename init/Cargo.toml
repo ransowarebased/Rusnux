@@ -1,5 +1,5 @@
 [package]
-description = "An independent ARM64 kernel in Rust for QEMU and the Redmi Note 8"
+description = "Independent no_std ARM64 kernel written in Rust"
 name = "rusnux"
 version = "0.1.0"
 edition = "2021"
@@ -10,6 +10,18 @@ name = "rusnux"
 path = "main.rs"
 test = false
 bench = false
+
+[features]
+default = ["mach-qemu-virt", "board-sm6125-ginkgo", "qcom-drivers", "android-compat"]
+mach-qemu-virt = ["dep:rusnux-board-qemu-virt"]
+board-sm6125-ginkgo = ["dep:rusnux-board-sm6125-ginkgo", "dep:rusnux-drv-ipc"]
+qcom-drivers = [
+    "dep:rusnux-drv-trustzone",
+    "dep:rusnux-drv-gpu",
+    "dep:rusnux-drv-modem",
+    "dep:rusnux-drv-audio",
+]
+android-compat = []
 
 [dependencies]
 rusnux-arch-aarch64 = { path = "../arch/arm64" }
@@ -23,14 +35,14 @@ rusnux-drv-display = { path = "../drivers/video" }
 rusnux-drv-storage = { path = "../drivers/mmc" }
 rusnux-drv-bus = { path = "../drivers/bus" }
 rusnux-drv-input = { path = "../drivers/input" }
-rusnux-drv-ipc = { path = "../drivers/dma-buf" }
-rusnux-drv-trustzone = { path = "../drivers/firmware/qcom" }
-rusnux-drv-gpu = { path = "../drivers/gpu" }
-rusnux-drv-audio = { path = "../sound/soc/qcom" }
-rusnux-drv-modem = { path = "../drivers/remoteproc" }
+rusnux-drv-ipc = { path = "../drivers/dma-buf", optional = true }
+rusnux-drv-trustzone = { path = "../drivers/firmware/qcom", optional = true }
+rusnux-drv-gpu = { path = "../drivers/gpu", optional = true }
+rusnux-drv-audio = { path = "../sound/soc/qcom", optional = true }
+rusnux-drv-modem = { path = "../drivers/remoteproc", optional = true }
 rusnux-drv-usb = { path = "../drivers/usb" }
-rusnux-board-qemu-virt = { path = "../arch/arm64/boards/qemu-virt" }
-rusnux-board-sm6125-ginkgo = { path = "../arch/arm64/boards/sm6125-ginkgo" }
+rusnux-board-qemu-virt = { path = "../arch/arm64/boards/qemu-virt", optional = true }
+rusnux-board-sm6125-ginkgo = { path = "../arch/arm64/boards/sm6125-ginkgo", optional = true }
 
 [lints]
 workspace = true

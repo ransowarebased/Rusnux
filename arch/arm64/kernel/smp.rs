@@ -1,5 +1,5 @@
 //! Per-CPU state and PIE-compatible AArch64 SMP secondary-CPU bring-up via
-//! `PSCI CPU_ON` (`smc` on bare-metal ARM64 / Qualcomm SM6125, `hvc` on QEMU).
+//! `PSCI CPU_ON` (`smc` or `hvc` conduit selected by firmware DT).
 //!
 //! All bring-up paths are DT/slice-driven with zero hardcoded SoC MPIDRs.
 //! Secondary entry trampolines use strictly PC-relative addressing so the
@@ -20,13 +20,6 @@ pub const SECONDARY_STACK_SIZE: usize = 16 * 1024;
 /// bit 31 and `U` (uniprocessor) bit 30 so live `MPIDR_EL1` matches DTB `reg`.
 pub const MPIDR_AFFINITY_MASK: u64 = 0x0000_00FF_00FF_FFFF;
 
-/// Qualcomm `MIDR_EL1` implementer ID (kept for board/profile callers).
-pub const QCOM_IMPLEMENTER: u8 = 0x51;
-/// SM6125 Kryo 260 Silver (little) part number (kept for board/profile callers).
-pub const SM6125_KRYO260_LITTLE_PART: u16 = 0x801;
-/// SM6125 Kryo 260 Gold (big) part number (kept for board/profile callers).
-pub const SM6125_KRYO260_BIG_PART: u16 = 0x800;
-
 /// Extracts `Aff3..Aff0` affinity bits from a raw `MPIDR_EL1` or DTB `reg` value.
 #[inline(always)]
 pub const fn mpidr_affinity_key(mpidr: u64) -> u64 {
@@ -39,23 +32,19 @@ pub const fn mpidr_affinity_key(mpidr: u64) -> u64 {
 pub enum CpuCluster {
     /// Unrecognized or homogeneous CPU cluster.
     Unknown = 0,
-    /// Efficiency cluster (e.g., Kryo 260 Silver on SM6125).
+    /// Efficiency (little) cluster.
     Little = 1,
-    /// Performance cluster (e.g., Kryo 260 Gold on SM6125).
+    /// Performance (big) cluster.
     Big = 2,
 }
 
 impl CpuCluster {
-    /// Classifies a CPU cluster from its raw `MIDR_EL1` value.
-    pub const fn from_midr(midr: u64) -> Self {
-        let info = MidrInfo::decode(midr);
-        if info.is_kryo260_little() {
-            Self::Little
-        } else if info.is_kryo260_big() {
-            Self::Big
-        } else {
-            Self::Unknown
-        }
+    /// Generic fallback classifier returning [`CpuCluster::Unknown`].
+    ///
+    /// Vendor/SoC code may register a platform classifier via
+    /// [`register_cluster_classifier`], queried by [`classify_cluster`].
+    pub const fn from_midr(_midr: u64) -> Self {
+        Self::Unknown
     }
 
     /// Converts a raw atomic representation byte into a [`CpuCluster`].
@@ -66,6 +55,31 @@ impl CpuCluster {
             _ => Self::Unknown,
         }
     }
+}
+
+/// Optional platform callback classifying a CPU cluster from its decoded `MIDR_EL1`.
+pub type ClusterClassifierFn = fn(MidrInfo) -> CpuCluster;
+
+static CLUSTER_CLASSIFIER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Registers an optional platform-specific `MIDR_EL1` cluster classifier.
+pub fn register_cluster_classifier(classifier: ClusterClassifierFn) {
+    CLUSTER_CLASSIFIER.store(classifier as *mut (), Ordering::Release);
+    clean_cache_for_secondary(
+        core::ptr::addr_of!(CLUSTER_CLASSIFIER) as usize,
+        core::mem::size_of_val(&CLUSTER_CLASSIFIER),
+    );
+}
+
+/// Classifies a CPU cluster using the registered platform classifier, or [`CpuCluster::Unknown`].
+pub fn classify_cluster(midr: u64) -> CpuCluster {
+    let ptr = CLUSTER_CLASSIFIER.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return CpuCluster::Unknown;
+    }
+    // SAFETY: Only `register_cluster_classifier` writes `ClusterClassifierFn` pointers.
+    let f: ClusterClassifierFn = unsafe { core::mem::transmute(ptr) };
+    f(MidrInfo::decode(midr))
 }
 
 /// Lifecycle state of a logical CPU.
@@ -330,7 +344,7 @@ fn sync_online_bookkeeping(logical_id: usize, dcache_on: bool) {
         }
     } else {
         // Fresh PSCI_CPU_ON cores boot with SCTLR_EL1.M=0/C=0 (Device-nGnRnE),
-        // where LDXR/STXR exclusives may fault on Kryo/ARMv8 silicon.
+        // where LDXR/STXR exclusives may fault on some ARMv8-A silicon.
         // Single-copy atomic load/store (LDAR/STLR) is safe on Device memory
         // and race-free under sequential bring-up.
         let prev = ONLINE_CPU_MASK.load(Ordering::Acquire);
@@ -350,7 +364,7 @@ pub fn mark_boot_cpu_online(logical_id: usize, mpidr: u64, midr: u64) {
     let cpu = &CPUS[logical_id];
     cpu.mpidr.store(mpidr, Ordering::Release);
     cpu.midr.store(midr, Ordering::Release);
-    cpu.set_cluster(CpuCluster::from_midr(midr));
+    cpu.set_cluster(classify_cluster(midr));
     cpu.set_state(CpuState::Online);
 
     #[cfg(target_arch = "aarch64")]
@@ -558,7 +572,7 @@ pub extern "C" fn secondary_rust_entry(cpu_idx: usize) -> ! {
             let cpu = &CPUS[cpu_idx];
             cpu.mpidr.store(mpidr, Ordering::Release);
             cpu.midr.store(midr, Ordering::Release);
-            cpu.set_cluster(CpuCluster::from_midr(midr));
+            cpu.set_cluster(classify_cluster(midr));
             cpu.set_state(CpuState::Online);
             sync_online_bookkeeping(cpu_idx, dcache_on);
         }

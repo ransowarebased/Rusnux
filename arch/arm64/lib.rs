@@ -2,8 +2,7 @@
 
 //! Generic AArch64 Hardware Abstraction Layer for `rusnux`.
 //!
-//! Targets ARMv8-A EL1 execution (including Qualcomm SM6125/ginkgo under
-//! signed Qualcomm `hyp`) as well as QEMU `virt` (EL1 or EL2).
+//! Targets ARMv8-A EL1/EL2 execution on generic AArch64 platforms.
 //! Zero external crates and zero Linux dependencies.
 
 #[path = "kernel/boot.rs"]

@@ -9,7 +9,7 @@ use rusnux_arch_aarch64::sysregs;
 use rusnux_kernel_core::fdt::{Fdt, MemRange, ReservedMemRange};
 use rusnux_kernel_core::mm::pmm::{PhysRegion, PMM};
 
-use crate::platform::Machine;
+use crate::platform::{self, Machine};
 use rusnux_kernel_core::mm::pmm::{MAX_RAM_REGIONS, MAX_RESERVED_REGIONS};
 
 extern "C" {
@@ -57,12 +57,19 @@ impl BootMemory {
         {
             return None;
         }
-        if let Machine::Ginkgo(hw) = machine {
+        if platform::has_strict_mmio(machine) {
             // Do not alias RAM as device memory, even with 2 MiB page rounding.
             let block = rusnux_arch_aarch64::mmu::BLOCK_2M as u64;
-            for r in hw.mmio() {
-                let begin = r.base & !(block - 1);
-                let end = (r.base + r.size).next_multiple_of(block);
+            let mut valid = true;
+            platform::for_each_machine_mmio(machine, |base, size| {
+                if !valid {
+                    return;
+                }
+                let begin = base & !(block - 1);
+                let Some(end) = base.checked_add(size).map(|e| e.next_multiple_of(block)) else {
+                    valid = false;
+                    return;
+                };
                 let window = PhysRegion::new(begin, end - begin);
                 if ram
                     .iter()
@@ -70,17 +77,26 @@ impl BootMemory {
                     .chain([&image, &dtb])
                     .any(|r| window.overlaps(r))
                 {
-                    return None;
+                    valid = false;
                 }
-            }
-            for r in hw.buffers() {
-                let region = PhysRegion::new(r.base, r.size);
-                let start = r.base & !(block - 1);
-                let mapped =
-                    PhysRegion::new(start, (r.base + r.size).next_multiple_of(block) - start);
+            });
+            platform::for_each_machine_buffer(machine, |base, size| {
+                if !valid {
+                    return;
+                }
+                let region = PhysRegion::new(base, size);
+                let start = base & !(block - 1);
+                let Some(end) = base.checked_add(size).map(|e| e.next_multiple_of(block)) else {
+                    valid = false;
+                    return;
+                };
+                let mapped = PhysRegion::new(start, end - start);
                 if !reserved.contains(&region) || mapped.overlaps(&image) || mapped.overlaps(&dtb) {
-                    return None;
+                    valid = false;
                 }
+            });
+            if !valid {
+                return None;
             }
         }
         Some(Self {

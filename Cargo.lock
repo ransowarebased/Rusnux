@@ -61,6 +61,9 @@ dependencies = [
 [[package]]
 name = "rusnux-drv-audio"
 version = "0.1.0"
+dependencies = [
+ "rusnux-ipc",
+]
 
 [[package]]
 name = "rusnux-drv-bus"
@@ -77,6 +80,9 @@ version = "0.1.0"
 [[package]]
 name = "rusnux-drv-gpu"
 version = "0.1.0"
+dependencies = [
+ "rusnux-ipc",
+]
 
 [[package]]
 name = "rusnux-drv-input"
@@ -107,6 +113,9 @@ dependencies = [
 [[package]]
 name = "rusnux-drv-trustzone"
 version = "0.1.0"
+dependencies = [
+ "rusnux-ipc",
+]
 
 [[package]]
 name = "rusnux-drv-usb"

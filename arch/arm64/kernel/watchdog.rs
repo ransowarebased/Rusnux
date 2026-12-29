@@ -3,7 +3,102 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use rusnux_arch_aarch64::exceptions::{ExceptionSource, TrapFrame};
 use rusnux_arch_aarch64::{sysregs, timer, usermode};
-use rusnux_arch_aarch64::{GicV3, InterruptController, Once};
+use rusnux_arch_aarch64::{GicV2, GicV3, InterruptController, Once};
+
+/// Version-neutral interrupt controller handle supporting both GICv2 and GICv3.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Gic {
+    V2(GicV2),
+    V3(GicV3),
+}
+
+impl Gic {
+    fn read_ppi_pending(&self) -> u32 {
+        match self {
+            Self::V2(g) => g.read_ppi_pending(),
+            Self::V3(g) => g.read_ppi_pending(),
+        }
+    }
+
+    fn clear_ppi_pending(&self, intid: u32) {
+        match self {
+            Self::V2(g) => g.clear_ppi_pending(intid),
+            Self::V3(g) => g.clear_ppi_pending(intid),
+        }
+    }
+}
+
+impl InterruptController for Gic {
+    fn init_distributor(&self) {
+        match self {
+            Self::V2(g) => g.init_distributor(),
+            Self::V3(g) => g.init_distributor(),
+        }
+    }
+
+    fn init_cpu_interface(&self) {
+        match self {
+            Self::V2(g) => g.init_cpu_interface(),
+            Self::V3(g) => g.init_cpu_interface(),
+        }
+    }
+
+    fn enable_irq(&self, intid: u32) {
+        match self {
+            Self::V2(g) => g.enable_irq(intid),
+            Self::V3(g) => g.enable_irq(intid),
+        }
+    }
+
+    fn disable_irq(&self, intid: u32) {
+        match self {
+            Self::V2(g) => g.disable_irq(intid),
+            Self::V3(g) => g.disable_irq(intid),
+        }
+    }
+
+    fn set_priority(&self, intid: u32, priority: u8) {
+        match self {
+            Self::V2(g) => g.set_priority(intid, priority),
+            Self::V3(g) => g.set_priority(intid, priority),
+        }
+    }
+
+    fn set_trigger(&self, intid: u32, mode: rusnux_arch_aarch64::TriggerMode) {
+        match self {
+            Self::V2(g) => g.set_trigger(intid, mode),
+            Self::V3(g) => g.set_trigger(intid, mode),
+        }
+    }
+
+    fn set_target_cpu(&self, intid: u32, target: u64) {
+        match self {
+            Self::V2(g) => g.set_target_cpu(intid, target),
+            Self::V3(g) => g.set_target_cpu(intid, target),
+        }
+    }
+
+    fn acknowledge_irq(&self) -> u32 {
+        match self {
+            Self::V2(g) => g.acknowledge_irq(),
+            Self::V3(g) => g.acknowledge_irq(),
+        }
+    }
+
+    fn end_of_irq(&self, intid: u32) {
+        match self {
+            Self::V2(g) => g.end_of_irq(intid),
+            Self::V3(g) => g.end_of_irq(intid),
+        }
+    }
+
+    fn send_sgi(&self, intid: u8, target_list: u16, aff1: u8) {
+        match self {
+            Self::V2(g) => g.send_sgi(intid, target_list, aff1),
+            Self::V3(g) => g.send_sgi(intid, target_list, aff1),
+        }
+    }
+}
 
 /// Hard cap on EL0 syscalls during early bring-up so a busy loop always unwinds cleanly.
 const MAX_EL0_SYSCALLS: usize = 512;
@@ -12,7 +107,7 @@ const WATCHDOG_TICK_MS: u64 = 250;
 const PROBE_TICK_MS: u64 = 25;
 
 struct Route {
-    gic: GicV3,
+    gic: Gic,
     ppi: u32,
 }
 static ROUTE: Once<Route> = Once::new();
@@ -154,9 +249,9 @@ fn arm(route: &Route, ms: u64) -> bool {
     true
 }
 
-/// Exercise the real EL1 vector twice, including EOI and re-arm, before
+/// Exercise the live EL1 vector twice, including EOI and re-arm, before
 /// trusting this route to preempt EL0. An absent interrupt must time out.
-pub(super) fn probe(gic: GicV3, (vt, pt): (u32, u32)) -> bool {
+pub(super) fn probe(gic: Gic, (vt, pt): (u32, u32)) -> bool {
     let saved = sysregs::disable_irq();
     let route = ROUTE.call_once(|| Route { gic, ppi: vt });
     VERIFIED.store(false, Ordering::Release);
@@ -340,6 +435,6 @@ pub(super) fn after_syscall(sc_idx: usize) {
     // The dispatch finished and released its locks. IRQ ticks alone never count.
     crate::recovery::progress();
     if (sc_idx & 0x0f) == 0 {
-        crate::board::boot::poll_console();
+        crate::platform::poll_console();
     }
 }

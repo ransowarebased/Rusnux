@@ -18,7 +18,8 @@ use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use rusnux_arch_aarch64::gic::{GicV3, InterruptController};
 use rusnux_arch_aarch64::psci::{Conduit, PsciClient};
-use rusnux_arch_aarch64::sysregs;
+use rusnux_arch_aarch64::smp::{self, CpuCluster};
+use rusnux_arch_aarch64::sysregs::{self, MidrInfo};
 use rusnux_arch_aarch64::timer;
 use rusnux_arch_aarch64::IrqSafeSpinLock;
 use rusnux_drv_console::{ConsoleDriver, QcomGeniUart, RamoopsConsole, RamoopsHeader};
@@ -30,6 +31,23 @@ use rusnux_drv_usb::{
     Qusb2PhyProfile, UsbDeviceController,
 };
 use rusnux_kernel_core::console;
+
+/// Qualcomm `MIDR_EL1` implementer code.
+pub const QCOM_IMPLEMENTER: u8 = 0x51;
+/// Qualcomm Kryo 260 Silver (little) primary part number (`0x51:0x801`).
+pub const SM6125_KRYO260_LITTLE_PART: u16 = 0x801;
+/// Qualcomm Kryo 260 Gold (big) primary part number (`0x51:0x800`).
+pub const SM6125_KRYO260_BIG_PART: u16 = 0x800;
+
+fn classify_kryo260(info: MidrInfo) -> CpuCluster {
+    if info.implementer == QCOM_IMPLEMENTER && info.part_num == SM6125_KRYO260_LITTLE_PART {
+        CpuCluster::Little
+    } else if info.implementer == QCOM_IMPLEMENTER && info.part_num == SM6125_KRYO260_BIG_PART {
+        CpuCluster::Big
+    } else {
+        CpuCluster::Unknown
+    }
+}
 
 static HARDWARE: AtomicPtr<Resources> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -48,6 +66,7 @@ pub unsafe fn bind(resources: Box<Resources>) {
             Ordering::Relaxed
         )
         .is_ok());
+    smp::register_cluster_classifier(classify_kryo260);
 }
 
 fn hardware() -> &'static Resources {
@@ -732,8 +751,8 @@ pub fn init_console(progress: fn()) {
             size: u.core.size as usize,
             spi_irq: u.irq,
             reuse_bootloader_phy: false,
-            qscratch: Some(QscratchProfile::sm6125(u.wrapper.base as usize + 0xf8800)),
-            qusb2_phy: Some(phy),
+            glue: Some(QscratchProfile::sm6125_glue(u.wrapper.base as usize + 0xf8800)),
+            utmi_8bit: true,
         };
         // SAFETY: QUSB2 PHY and clamp ranges are checked and clocks were prepared above.
         let phy_ok = unsafe { init_qusb2_phy(&phy, usb_delay_us) };
