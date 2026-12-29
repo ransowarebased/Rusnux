@@ -128,6 +128,16 @@ def run(exe, folder, stock):
         else:
             props[key] = value
         verify(encode(tree), "emmc=disabled", absent=("io=0x16004000 size=0x1000",))
+    for interrupts, expected in [
+        (cells(1, 1, 4, 1, 2, 4, 1, 3, 4), "Some((19, 18))"),
+        (cells(1, 1, 4, 1, 2, 4, 1, 2, 4), "None"),
+        (cells(1, 1, 4, 1, 2, 4, 0, 3, 4), "None"),
+        (cells(1, 1, 4, 1, 2, 4, 1, 16, 4), "None"),
+        (cells(1, 1, 4, 1, 2, 4, 1, 3), "None"),
+    ]:
+        tree = fixture()
+        tree.find_path("/soc").children.append(node("timer", "arm,armv8-timer", interrupts=interrupts))
+        verify(encode(tree), f"timer_ppis={expected}")
     conflict = fixture()
     conflict.find_path("/soc/gcc").props["reg"] = cells(0x100000, 0x100000)
     verify(encode(conflict), reject=True)
@@ -145,7 +155,7 @@ def run(exe, folder, stock):
 
     data = (stock / "work/stock_boot/dtb").read_bytes()
     blob = dt.split_concatenated_dtbs(data)[8][2]
-    verify(blob, "emmc=disabled", "mmio=13 buffers=2",
+    verify(blob, "timer_ppis=Some((19, 18))", "emmc=disabled", "mmio=13 buffers=2",
            "usb=0x4e00000 irq=255 phy=0x1613000 clamp=0x3cb250",
            "watchdog=0xf017000 size=0x1000", "pshold=0x440b000 size=0x4")
     tree = dt.parse_fdt(blob)[2]

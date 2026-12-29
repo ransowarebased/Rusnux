@@ -97,6 +97,23 @@ pub fn psci_client(dtb_method: Option<&str>) -> PsciClient {
         .unwrap_or_else(|| PsciClient::new(Conduit::Hvc))
 }
 
+/// Write a short panic marker without waiting for the console or FIFO.
+pub fn try_record_panic(message: &str) {
+    if let Some(mut uart) = UART0.try_lock() {
+        for byte in b"[PANIC] "
+            .iter()
+            .copied()
+            .chain(message.bytes().take(128))
+            .chain(core::iter::once(b'\n'))
+        {
+            if uart.is_tx_full() {
+                break;
+            }
+            uart.write_byte(byte);
+        }
+    }
+}
+
 /// Emergency reset fallback (uses PSCI SYSTEM_RESET over HVC on QEMU virt).
 pub fn emergency_reset() -> ! {
     PsciClient::new(Conduit::Hvc).system_reset()

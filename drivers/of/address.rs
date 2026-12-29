@@ -142,6 +142,17 @@ impl<'a> Device<'a, '_> {
     /// Return the controller phandle and relative SPI number for a three-cell ARM interrupt.
     pub fn spi(self, name: &str) -> Option<(u32, u32)> {
         let index = self.index("interrupt-names", name, 0)?;
+        let (controller, kind, number) = self.gic_interrupt(index)?;
+        (kind == 0 && number < 988).then_some((controller, number))
+    }
+
+    /// Return the controller and absolute GIC INTID for a three-cell PPI.
+    pub fn ppi(self, index: usize) -> Option<(u32, u32)> {
+        let (controller, kind, number) = self.gic_interrupt(index)?;
+        (kind == 1 && number < 16).then(|| (controller, 16 + number))
+    }
+
+    fn gic_interrupt(self, index: usize) -> Option<(u32, u32, u32)> {
         let (controller, mut spec) = if let Some(ext) = self.node.property("interrupts-extended") {
             if !ext.value.len().is_multiple_of(16) {
                 return None;
@@ -160,6 +171,6 @@ impl<'a> Device<'a, '_> {
         };
         let kind = cells(&mut spec, 1)?;
         let number = cells(&mut spec, 1)?;
-        (controller != 0 && kind == 0 && number < 988).then_some((controller, number as u32))
+        (controller != 0).then_some((controller, kind as u32, number as u32))
     }
 }

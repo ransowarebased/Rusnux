@@ -37,6 +37,7 @@ fn main() {
                 "spmi={:#x}/{:#x}/{:#x}/{:#x}",
                 r.spmi.core.base, r.spmi.channels.base, r.spmi.observer.base, r.spmi.config.base
             );
+            println!("timer_ppis={:?}", r.timer_ppis);
             for window in r.mmio() {
                 println!("io={:#x} size={:#x}", window.base, window.size);
             }

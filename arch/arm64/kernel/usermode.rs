@@ -166,6 +166,18 @@ global_asm!(
     "    stp x25, x26, [x9, #48]",
     "    stp x27, x28, [x9, #64]",
     "    stp x29, x30, [x9, #80]",
+    // The non-local exit skips the trap epilogue. Preserve the AAPCS64
+    // callee-saved SIMD lanes and FP configuration on the EL1 stack too.
+    "    sub sp, sp, #80",
+    "    stp d8, d9, [sp, #0]",
+    "    stp d10, d11, [sp, #16]",
+    "    stp d12, d13, [sp, #32]",
+    "    stp d14, d15, [sp, #48]",
+    "    mrs x10, fpcr",
+    "    mrs x11, fpsr",
+    "    stp x10, x11, [sp, #64]",
+    "    msr fpcr, xzr",
+    "    msr fpsr, xzr",
     "    mov x10, sp",
     "    str x10, [x9, #96]",
 
@@ -226,6 +238,14 @@ global_asm!(
     "    ldp x29, x30, [x9, #80]",
     "    ldr x10, [x9, #96]",
     "    mov sp, x10",
+    "    ldp d8, d9, [sp, #0]",
+    "    ldp d10, d11, [sp, #16]",
+    "    ldp d12, d13, [sp, #32]",
+    "    ldp d14, d15, [sp, #48]",
+    "    ldp x10, x11, [sp, #64]",
+    "    msr fpcr, x10",
+    "    msr fpsr, x11",
+    "    add sp, sp, #80",
     "    isb",
     "    ret",
 );

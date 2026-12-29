@@ -33,6 +33,7 @@ pub struct Resources {
     pub(crate) dist: MemRange,
     pub(crate) redist: MemRange,
     pub(crate) stride: usize,
+    pub(crate) timer_ppis: Option<(u32, u32)>,
     pub(crate) spmi: Spmi,
     pub(crate) gcc: Option<MemRange>,
     pub(crate) emmc: Option<Emmc>,
@@ -146,6 +147,7 @@ impl Resources {
         }
         let mut irq = Controllers::default();
         let (mut gic, mut arb, mut gcc, mut phy) = (None, None, None, None);
+        let mut timer_ppis = None;
         let (mut uart, mut watchdog, mut pshold) = (None, None, None);
         let (mut splash, mut ramoops, mut qsee) = (None, None, None);
         let mut cpus = Vec::new();
@@ -231,7 +233,13 @@ impl Resources {
         // Resolve suppliers before consumers, independent of node ordering.
         tree.devices(|d| {
             let n = d.node;
-            if n.is_compatible("qcom,qcedev") {
+            if n.is_compatible("arm,armv8-timer") {
+                if let (Some((p, pt)), Some((v, vt)), Some(gic)) = (d.ppi(1), d.ppi(2), irq.gic) {
+                    if pt != vt && p == v && (p == gic || irq.wake == Some((p, gic))) {
+                        timer_ppis = Some((vt, pt));
+                    }
+                }
+            } else if n.is_compatible("qcom,qcedev") {
                 let Some(engine) = d.named_reg("crypto-base", 0).and_then(|r| checked(r, 4)) else {
                     return;
                 };
@@ -281,6 +289,7 @@ impl Resources {
             dist,
             redist,
             stride,
+            timer_ppis,
             spmi: arb?,
             gcc,
             emmc,

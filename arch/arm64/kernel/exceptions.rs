@@ -288,7 +288,7 @@ pub extern "C" fn __rusnux_exception_dispatch(frame: &mut TrapFrame, source: u32
         | ExceptionSource::CurSpxSync
         | ExceptionSource::Lower64Sync
         | ExceptionSource::Lower32Sync => {
-            if frame.is_svc_aarch64() {
+            if src == ExceptionSource::Lower64Sync && frame.is_svc_aarch64() {
                 let svc_ptr = SVC_HANDLER.load(Ordering::Acquire);
                 if !svc_ptr.is_null() {
                     // SAFETY: Only `register_svc_handler` writes to `SVC_HANDLER`,

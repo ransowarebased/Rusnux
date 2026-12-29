@@ -1,28 +1,31 @@
 //! EL0 boot watchdog and lock-free timer diagnostics for the block-root path.
 
-use crate::board;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use rusnux_arch_aarch64::exceptions::{ExceptionSource, TrapFrame};
 use rusnux_arch_aarch64::{sysregs, timer, usermode};
+use rusnux_arch_aarch64::{GicV3, InterruptController, Once};
 
 /// Hard cap on EL0 syscalls during early bring-up so a busy loop always unwinds cleanly.
 const MAX_EL0_SYSCALLS: usize = 512;
 /// Periodic timer watchdog tick interval (250 ms).
 const WATCHDOG_TICK_MS: u64 = 250;
-/// Threshold in ms below which consecutive timer IRQs are considered part of an IRQ storm.
-const STORM_DELTA_MS: u64 = 20;
-/// Number of consecutive rapid ticks before aborting EL0.
-const STORM_CONSEC_LIMIT: usize = 3;
-/// Minimum interval in ms between lock-free reset input polls inside `on_irq`.
-const IRQ_BTN_POLL_MS: u64 = 100;
+const PROBE_TICK_MS: u64 = 25;
+
+struct Route {
+    gic: GicV3,
+    ppi: u32,
+}
+static ROUTE: Once<Route> = Once::new();
+static PROBING: AtomicBool = AtomicBool::new(false);
+static VERIFIED: AtomicBool = AtomicBool::new(false);
 
 /// Abort reasons recorded before unwinding EL0 back to EL1.
 pub(super) const ABORT_NONE: u8 = 0;
 pub(super) const ABORT_SYNC_FAULT: u8 = 1;
 pub(super) const ABORT_SYSCALL_CAP: u8 = 2;
 pub(super) const ABORT_TIMER_TIMEOUT: u8 = 3;
-pub(super) const ABORT_BUTTON: u8 = 4;
 pub(super) const ABORT_TIMER_STORM: u8 = 5;
+pub(super) const ABORT_GUARD_UNAVAILABLE: u8 = 6;
 
 /// Lock-free snapshot of an EL0 trap frame captured on watchdog timeout or storm abort.
 #[derive(Clone, Copy, Debug)]
@@ -48,19 +51,12 @@ pub(super) struct TimerStormDiag {
     pub count: u64,
     pub ispendr0: u32,
     pub rapid_count: usize,
-    pub switched_to_phys: bool,
 }
 
-static HARD_RESET_DEADLINE_TICKS: AtomicU64 = AtomicU64::new(0);
 static EL0_DEADLINE_TICKS: AtomicU64 = AtomicU64::new(0);
 static EL0_SYSCALL_COUNT: AtomicUsize = AtomicUsize::new(0);
 static IRQ_TICK_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ACTIVE_TIMER_PPI: AtomicU32 = AtomicU32::new(timer::VIRTUAL_TIMER_PPI);
-static LAST_IRQ_TICK: AtomicU64 = AtomicU64::new(0);
-static LAST_BTN_POLL_TICK: AtomicU64 = AtomicU64::new(0);
-static STORM_CONSEC: AtomicUsize = AtomicUsize::new(0);
 static STORM_RAPID_TOTAL: AtomicUsize = AtomicUsize::new(0);
-static SWITCHED_TO_PHYS: AtomicBool = AtomicBool::new(false);
 static EL0_ABORT_REASON: AtomicU8 = AtomicU8::new(ABORT_NONE);
 
 // Lock-free first-tick timer diagnostic capture.
@@ -125,7 +121,6 @@ pub(super) fn take_timer_storm_diag() -> Option<TimerStormDiag> {
         count: FIRST_TICK_COUNT.load(Ordering::Relaxed),
         ispendr0: FIRST_TICK_ISPENDR0.load(Ordering::Relaxed),
         rapid_count: STORM_RAPID_TOTAL.load(Ordering::Relaxed),
-        switched_to_phys: SWITCHED_TO_PHYS.load(Ordering::Relaxed),
     })
 }
 
@@ -133,54 +128,94 @@ pub(super) fn irq_tick_count() -> usize {
     IRQ_TICK_COUNT.load(Ordering::Acquire)
 }
 
-pub(super) fn active_timer_ppi() -> u32 {
-    ACTIVE_TIMER_PPI.load(Ordering::Acquire)
+fn stop(route: &Route) {
+    timer::disable_virtual_timer();
+    route.gic.disable_irq(route.ppi);
+    route.gic.clear_ppi_pending(route.ppi);
+    sysregs::dsb_sy();
+    sysregs::isb();
 }
 
-pub(super) fn set_hard_reset_deadline(timeout_secs: u64) {
-    let freq = timer::frequency_hz();
-    if freq == 0 {
-        return;
+fn arm(route: &Route, ms: u64) -> bool {
+    stop(route);
+    route.gic.set_priority(route.ppi, 0x80);
+    if !timer::arm_virtual_timer_cval_ms(ms) {
+        stop(route);
+        return false;
     }
-    let deadline = timer::ticks().saturating_add(freq.saturating_mul(timeout_secs));
-    HARD_RESET_DEADLINE_TICKS.store(deadline, Ordering::Release);
+    route.gic.enable_irq(route.ppi);
+    sysregs::dsb_sy();
+    sysregs::isb();
+    if route.gic.read_ppi_pending() & (1 << route.ppi) != 0 || sysregs::read_cntv_ctl_el0() & 7 != 1
+    {
+        stop(route);
+        return false;
+    }
+    true
 }
 
-pub(super) fn begin_el0_watchdog(timeout_secs: u64) {
-    use rusnux_arch_aarch64::gic::InterruptController;
+/// Exercise the real EL1 vector twice, including EOI and re-arm, before
+/// trusting this route to preempt EL0. An absent interrupt must time out.
+pub(super) fn probe(gic: GicV3, (vt, pt): (u32, u32)) -> bool {
+    let saved = sysregs::disable_irq();
+    let route = ROUTE.call_once(|| Route { gic, ppi: vt });
+    VERIFIED.store(false, Ordering::Release);
+    timer::disable_physical_timer();
+    gic.disable_irq(pt);
+    gic.clear_ppi_pending(pt);
+    IRQ_TICK_COUNT.store(0, Ordering::Release);
+    EL0_ABORT_REASON.store(ABORT_NONE, Ordering::Release);
+    PROBING.store(true, Ordering::Release);
+    let armed = arm(route, PROBE_TICK_MS);
+    if armed {
+        let start = timer::ticks();
+        let budget = timer::us_to_ticks(300_000);
+        sysregs::enable_irq();
+        for _ in 0..10_000_000 {
+            if irq_tick_count() >= 2
+                || EL0_ABORT_REASON.load(Ordering::Acquire) != ABORT_NONE
+                || timer::ticks().wrapping_sub(start) >= budget
+            {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        sysregs::disable_irq();
+    }
+    stop(route);
+    PROBING.store(false, Ordering::Release);
+    let ok =
+        armed && irq_tick_count() == 2 && EL0_ABORT_REASON.load(Ordering::Acquire) == ABORT_NONE;
+    VERIFIED.store(ok, Ordering::Release);
+    sysregs::restore_daif(saved);
+    ok
+}
+
+pub(super) fn begin_el0_watchdog(timeout_ms: u64) -> bool {
+    let Some(route) = ROUTE.get() else {
+        return false;
+    };
+    if !VERIFIED.load(Ordering::Acquire) {
+        return false;
+    }
     EL0_SYSCALL_COUNT.store(0, Ordering::Release);
     IRQ_TICK_COUNT.store(0, Ordering::Release);
-    STORM_CONSEC.store(0, Ordering::Release);
     STORM_RAPID_TOTAL.store(0, Ordering::Release);
-    SWITCHED_TO_PHYS.store(false, Ordering::Release);
     FIRST_TICK_CAPTURED.store(false, Ordering::Release);
     TIMEOUT_FRAME_VALID.store(false, Ordering::Release);
     EL0_ABORT_REASON.store(ABORT_NONE, Ordering::Release);
-    LAST_IRQ_TICK.store(0, Ordering::Release);
-    LAST_BTN_POLL_TICK.store(0, Ordering::Release);
-    ACTIVE_TIMER_PPI.store(timer::VIRTUAL_TIMER_PPI, Ordering::Release);
-
-    let gic = board::interrupt_controller();
-    gic.disable_irq(timer::PHYSICAL_TIMER_PPI);
-    timer::disable_physical_timer();
-    gic.disable_irq(timer::VIRTUAL_TIMER_PPI);
-    timer::ack_virtual_timer();
-    let _ = timer::arm_virtual_timer_cval_ms(WATCHDOG_TICK_MS);
-    gic.clear_ppi_pending(timer::VIRTUAL_TIMER_PPI);
-    gic.set_priority(timer::VIRTUAL_TIMER_PPI, 0x80);
-    gic.enable_irq(timer::VIRTUAL_TIMER_PPI);
-
-    let freq = timer::frequency_hz();
-    if freq != 0 {
-        let now = timer::ticks();
-        let deadline = now.saturating_add(freq.saturating_mul(timeout_secs));
-        EL0_DEADLINE_TICKS.store(deadline, Ordering::Release);
-    } else {
-        EL0_DEADLINE_TICKS.store(0, Ordering::Release);
+    if !arm(route, WATCHDOG_TICK_MS) {
+        return false;
     }
+    let deadline = timer::ticks().saturating_add(timer::us_to_ticks(timeout_ms * 1000));
+    EL0_DEADLINE_TICKS.store(deadline, Ordering::Release);
+    true
 }
 
 pub(super) fn end_el0_watchdog() -> u8 {
+    if let Some(route) = ROUTE.get() {
+        stop(route);
+    }
     EL0_DEADLINE_TICKS.store(0, Ordering::Release);
     EL0_ABORT_REASON.load(Ordering::Acquire)
 }
@@ -191,60 +226,60 @@ pub(super) fn abort_reason_str(reason: u8) -> &'static str {
         ABORT_SYNC_FAULT => "sync_fault",
         ABORT_SYSCALL_CAP => "syscall_cap",
         ABORT_TIMER_TIMEOUT => "timer_timeout",
-        ABORT_BUTTON => "button",
         ABORT_TIMER_STORM => "timer_storm",
+        ABORT_GUARD_UNAVAILABLE => "guard_unavailable",
         _ => "unknown",
     }
 }
 
-pub(super) fn on_irq(frame: &mut TrapFrame, _src: ExceptionSource) {
-    use rusnux_arch_aarch64::gic::InterruptController;
-    let gic = board::interrupt_controller();
+pub(super) fn on_irq(frame: &mut TrapFrame, src: ExceptionSource) {
+    let Some(route) = ROUTE.get() else { return };
+    let gic = route.gic;
     let intid = gic.acknowledge_irq();
-    if intid == rusnux_arch_aarch64::gic::SPURIOUS_IRQ_ID {
+    // Special INTIDs are not acknowledged interrupts and require no EOI.
+    if intid >= 1020 {
+        // A spurious IRQ must not starve the bounded EL1 probe loop.
+        if PROBING.load(Ordering::Acquire) {
+            frame.spsr |= sysregs::daif::I;
+            EL0_ABORT_REASON.store(ABORT_TIMER_STORM, Ordering::Release);
+        }
         return;
     }
-    let is_virt = intid == timer::VIRTUAL_TIMER_PPI;
-    let is_phys = intid == timer::PHYSICAL_TIMER_PPI;
-    if !is_virt && !is_phys {
-        gic.end_of_irq(intid);
-        return;
+    let probing = PROBING.load(Ordering::Acquire);
+    let from_user = src == ExceptionSource::Lower64Irq && usermode::is_user_mode_active();
+    let ctl_pre = sysregs::read_cntv_ctl_el0();
+    let valid = intid == route.ppi && ctl_pre & 7 == 5;
+    if !valid {
+        // EOI alone immediately re-delivers an unowned level interrupt.
+        gic.disable_irq(intid);
+        STORM_RAPID_TOTAL.fetch_add(1, Ordering::Relaxed);
     }
-
-    let now = timer::ticks();
-    IRQ_TICK_COUNT.fetch_add(1, Ordering::Relaxed);
-
-    let ctl_pre = if is_virt {
-        let d = timer::virtual_timer_diag();
-        timer::ack_virtual_timer();
-        d.ctl
-    } else {
-        let d = timer::physical_timer_diag();
-        timer::ack_physical_timer();
-        d.ctl
-    };
-    sysregs::dsb_sy();
-    sysregs::isb();
-
-    let capture_first = !FIRST_TICK_CAPTURED.load(Ordering::Relaxed);
-    let ispendr0 = if capture_first {
-        gic.read_ppi_pending()
+    timer::ack_virtual_timer();
+    let count = if valid {
+        IRQ_TICK_COUNT.fetch_add(1, Ordering::Relaxed) + 1
     } else {
         0
     };
-
-    // Re-arm using CVAL (mask -> write CVAL -> isb -> unmask -> dsb/isb -> poll !ISTATUS).
-    let rearmed_ok = if is_virt {
-        timer::arm_virtual_timer_cval_ms(WATCHDOG_TICK_MS)
-    } else {
-        timer::arm_physical_timer_cval_ms(WATCHDOG_TICK_MS)
-    };
-    let post_diag = if is_virt {
-        timer::virtual_timer_diag()
-    } else {
-        timer::physical_timer_diag()
-    };
-    if capture_first {
+    let deadline = EL0_DEADLINE_TICKS.load(Ordering::Acquire);
+    let expired = !probing && (deadline == 0 || timer::ticks() >= deadline);
+    let mut reason = ABORT_NONE;
+    if !valid || (!probing && !from_user) {
+        reason = ABORT_TIMER_STORM;
+    } else if expired {
+        reason = ABORT_TIMER_TIMEOUT;
+    } else if !probing || count < 2 {
+        let ms = if probing {
+            PROBE_TICK_MS
+        } else {
+            WATCHDOG_TICK_MS
+        };
+        if !timer::arm_virtual_timer_cval_ms(ms) {
+            reason = ABORT_TIMER_STORM;
+        }
+    }
+    if !probing && !FIRST_TICK_CAPTURED.load(Ordering::Relaxed) {
+        let post_diag = timer::virtual_timer_diag();
+        let ispendr0 = gic.read_ppi_pending();
         FIRST_TICK_INTID.store(intid, Ordering::Relaxed);
         FIRST_TICK_ISPENDR0.store(ispendr0, Ordering::Relaxed);
         FIRST_TICK_CTL_PRE.store(ctl_pre, Ordering::Relaxed);
@@ -255,63 +290,29 @@ pub(super) fn on_irq(frame: &mut TrapFrame, _src: ExceptionSource) {
         FIRST_TICK_CAPTURED.store(true, Ordering::Release);
     }
 
-    gic.clear_ppi_pending(intid);
-    // Complete EOI (includes ISB) BEFORE any unwind/reset so GICv3 clears ICC_AP1R.
-    gic.end_of_irq(intid);
-
-    // Storm detection: consecutive ticks arriving < 20 ms apart (or failed re-arm).
-    let prev_tick = LAST_IRQ_TICK.swap(now, Ordering::Relaxed);
-    let rapid_delta = timer::us_to_ticks(STORM_DELTA_MS * 1_000);
-    let is_rapid = !rearmed_ok || (prev_tick != 0 && now.wrapping_sub(prev_tick) < rapid_delta);
-    if is_rapid {
-        STORM_RAPID_TOTAL.fetch_add(1, Ordering::Relaxed);
-        let consec = STORM_CONSEC.fetch_add(1, Ordering::Relaxed) + 1;
-        if consec >= STORM_CONSEC_LIMIT {
-            STORM_CONSEC.store(0, Ordering::Relaxed);
-            // NEVER switch off PPI 27 to an unverified timer while leaving EL0 running:
-            // fail fast straight back to EL1 and AUTO-RESET!
-            timer::disable_virtual_timer();
-            timer::disable_physical_timer();
-            gic.disable_irq(timer::VIRTUAL_TIMER_PPI);
-            gic.disable_irq(timer::PHYSICAL_TIMER_PPI);
-            gic.clear_ppi_pending(timer::VIRTUAL_TIMER_PPI);
-            gic.clear_ppi_pending(timer::PHYSICAL_TIMER_PPI);
-            if usermode::is_user_mode_active() {
-                save_timeout_frame_lockfree(frame);
-                EL0_DEADLINE_TICKS.store(0, Ordering::Release);
-                EL0_ABORT_REASON.store(ABORT_TIMER_STORM, Ordering::Release);
-                // SAFETY: No locks held in IRQ; `exit_user_mode` unwinds EL0 cleanly.
-                unsafe { usermode::exit_user_mode(-4) };
-            }
-            return;
-        }
+    if reason != ABORT_NONE || (probing && count >= 2) {
+        stop(route);
     } else {
-        STORM_CONSEC.store(0, Ordering::Relaxed);
+        gic.clear_ppi_pending(route.ppi);
     }
-
-    // Throttled lock-free hardware button check (at most once per 100 ms).
-    let btn_interval = timer::us_to_ticks(IRQ_BTN_POLL_MS * 1_000);
-    let prev_btn = LAST_BTN_POLL_TICK.load(Ordering::Relaxed);
-    if prev_btn == 0 || now.wrapping_sub(prev_btn) >= btn_interval {
-        LAST_BTN_POLL_TICK.store(now, Ordering::Relaxed);
-        if board::boot::reset_requested() {
-            EL0_ABORT_REASON.store(ABORT_BUTTON, Ordering::Release);
-            board::emergency_reset();
+    sysregs::dsb_sy();
+    gic.end_of_irq(intid);
+    if reason != ABORT_NONE {
+        EL0_ABORT_REASON.store(reason, Ordering::Release);
+        if probing {
+            frame.spsr |= sysregs::daif::I;
         }
-    }
-
-    let el0_dl = EL0_DEADLINE_TICKS.load(Ordering::Acquire);
-    if usermode::is_user_mode_active() && el0_dl != 0 && now >= el0_dl {
-        save_timeout_frame_lockfree(frame);
-        EL0_DEADLINE_TICKS.store(0, Ordering::Release);
-        EL0_ABORT_REASON.store(ABORT_TIMER_TIMEOUT, Ordering::Release);
-        // SAFETY: `RUNTIME` and `USB_DBG` locks are not held when IRQ preempts EL0;
-        // `exit_user_mode` atomically clears `USER_ACTIVE` and restores the EL1 frame.
-        unsafe { usermode::exit_user_mode(-3) };
-    }
-    let hard_dl = HARD_RESET_DEADLINE_TICKS.load(Ordering::Acquire);
-    if hard_dl != 0 && now >= hard_dl {
-        board::emergency_reset();
+        if from_user {
+            save_timeout_frame_lockfree(frame);
+            // SAFETY: Lower EL vector only, EOI complete, no locks held.
+            unsafe {
+                usermode::exit_user_mode(if reason == ABORT_TIMER_TIMEOUT {
+                    -3
+                } else {
+                    -4
+                })
+            };
+        }
     }
 }
 
@@ -336,11 +337,9 @@ pub(super) fn before_syscall() -> usize {
 }
 
 pub(super) fn after_syscall(sc_idx: usize) {
+    // The dispatch finished and released its locks. IRQ ticks alone never count.
+    crate::recovery::progress();
     if (sc_idx & 0x0f) == 0 {
-        board::boot::poll_console();
-        if board::boot::reset_requested() {
-            EL0_ABORT_REASON.store(ABORT_BUTTON, Ordering::Release);
-            board::emergency_reset();
-        }
+        crate::board::boot::poll_console();
     }
 }

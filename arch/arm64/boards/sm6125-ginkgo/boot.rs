@@ -7,7 +7,7 @@ use rusnux_drv_bus::{QcomSpmiArb, SpmiArbProfile};
 use rusnux_drv_storage::{SdhciHost, SdhciProfile};
 use rusnux_drv_trustzone::qseecom::probe_qseecom_region;
 use rusnux_drv_trustzone::scm::{probe_scm_readonly, ScmClient, SmcCall, SmcFn, SmcResult};
-use rusnux_kernel_core::{kprintln, log_info, log_warn};
+use rusnux_kernel_core::{log_info, log_warn};
 
 /// MMIO windows actually bound by the enabled devices.
 pub fn mmio() -> impl Iterator<Item = (usize, usize)> {
@@ -23,9 +23,17 @@ pub fn non_cacheable() -> impl Iterator<Item = (usize, usize)> {
         .map(|r| (r.base as usize, r.size as usize))
 }
 
-/// Arm the hardware failsafe as soon as the early console is ready.
+/// Arm the hardware failsafe before initializing the consoles.
+///
+/// The boot CPU reloads this backup only after confirming both heartbeats.
+/// Give the software supervisor time to request PSCI reset first.
 pub fn early_init() {
-    super::arm_hw_watchdog(55, 60);
+    super::arm_hw_watchdog(5, 6);
+}
+
+/// Virtual and non-secure physical timer INTIDs, if described by the live DT.
+pub fn timer_ppis() -> Option<(u32, u32)> {
+    hardware().timer_ppis
 }
 
 /// Report watchdog status after the boot banner.
@@ -33,11 +41,12 @@ pub fn report_early_devices() {
     let r = hardware();
     log_info!(
         "of",
-        "GICv3={:#x}/{:#x} SPMI={:#x} cpus={}",
+        "GICv3={:#x}/{:#x} SPMI={:#x} cpus={} timer_ppis={:?}",
         r.dist.base,
         r.redist.base,
         r.spmi.core.base,
-        r.cpus.len()
+        r.cpus.len(),
+        r.timer_ppis
     );
     if let Some(e) = r.emmc {
         log_info!(
@@ -70,7 +79,7 @@ pub fn report_early_devices() {
     let (ctl, sts, bark, bite) = super::read_hw_watchdog();
     log_info!(
         "wdt",
-        "armed ctl=0x{:x} sts=0x{:x} bark={} bite={}",
+        "readback ctl=0x{:x} sts=0x{:x} bark={} bite={}",
         ctl,
         sts,
         bark,
@@ -78,10 +87,15 @@ pub fn report_early_devices() {
     );
 }
 
-/// Initialize polled inputs after GIC setup and return the reset deadline in seconds.
-pub fn init_devices() -> Option<u64> {
+/// Finish boot CPU observer transactions before handing SPMI to the button CPU.
+///
+/// # Safety
+/// Call once with exclusive access to the mapped PMIC observer.
+pub unsafe fn init_devices() {
+    // SAFETY: The button CPU is still waiting for the handoff.
+    unsafe { probe_spmi_readonly() };
     let (pon_apid, vol_up_apid) = super::init_button_poll();
-    let b = super::read_buttons();
+    let b = super::read_buttons().unwrap_or_default();
     log_info!(
         "btn",
         "pon={:?} vol_up={:?} up={} dn={} pwr={}",
@@ -91,21 +105,23 @@ pub fn init_devices() -> Option<u64> {
         u8::from(b.volume_down),
         u8::from(b.power)
     );
-    Some(35)
-}
-
-/// Keep USB and the emergency reset buttons responsive during long reads.
-pub fn poll() {
-    super::poll_usb_console();
-    if reset_requested() {
-        kprintln!("[BTN] emergency reset requested");
-        super::emergency_reset();
+    // The observer CPU runs without a data cache.
+    for apid in [&super::PON_APID, &super::VOL_UP_APID] {
+        rusnux_arch_aarch64::sysregs::clean_dcache_range(
+            core::ptr::from_ref(apid) as usize,
+            core::mem::size_of_val(apid),
+        );
     }
 }
 
-/// Check the lock-free reset input, including in IRQ context.
-pub fn reset_requested() -> bool {
-    super::read_buttons().any_pressed()
+/// The button CPU exclusively owns the observer after startup.
+pub fn poll() {
+    super::poll_usb_console();
+}
+
+/// Check reset input on the designated observer CPU.
+pub fn reset_requested() -> Option<bool> {
+    super::read_buttons().map(|buttons| buttons.any_pressed())
 }
 
 /// Wait with the early console and emergency reset still serviced.
@@ -194,10 +210,8 @@ pub fn report_storage(host: &SdhciHost) {
 /// Run platform diagnostics even if no boot device was found.
 ///
 /// # Safety
-/// Run on the boot CPU with mapped device windows and exclusive PMIC observer access.
+/// Run on the boot CPU with mapped device windows.
 pub unsafe fn probe_platform() {
-    // SAFETY: The caller guarantees exclusive access to the mapped observer registers.
-    unsafe { probe_spmi_readonly() };
     probe_scm_and_qseecom_readonly();
 }
 

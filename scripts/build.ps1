@@ -2,10 +2,16 @@ param(
     [ValidateSet("qemu-virt", "sm6125-ginkgo", "all")]
     [string]$Board = "all",
     [switch]$Release,
-    [switch]$PackBootImg
+    [switch]$PackBootImg,
+    [switch]$Android,
+    [ValidateSet("Reset", "Heartbeat", "Wdt", "El0")]
+    [string]$RecoveryTest
 )
 
 $ErrorActionPreference = "Stop"
+if ($RecoveryTest -and ($Android -or -not $PackBootImg)) {
+    throw "-RecoveryTest requires -PackBootImg and cannot be combined with -Android."
+}
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $OutDir = Join-Path $RepoRoot "out"
@@ -89,9 +95,20 @@ function Build-Kernel {
         if ((Test-Path $MkBootImg) -and (Test-Path $StockDtb)) {
             $GzOut = Join-Path $OutDir "rusnux-sm6125-ginkgo.Image.gz"
             $BootOut = Join-Path $OutDir "rusnux-ginkgo-boot.img"
+            if ($RecoveryTest) {
+                $TestName = $RecoveryTest.ToLowerInvariant()
+                $BootOut = Join-Path $OutDir "rusnux-ginkgo-$TestName-test.img"
+            }
             Compress-GzipFile -InputPath $ImgOut -OutputPath $GzOut
             Write-Host ("  Gzip:  {0} ({1} bytes)" -f $GzOut, (Get-Item $GzOut).Length)
+            $Cmdline = "console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x4a90000 androidboot.hardware=qcom androidboot.console=ttyMSM0"
+            if ($Android) {
+                $Cmdline = "$Cmdline rusnux.android=1"
+            } elseif ($RecoveryTest) {
+                $Cmdline = "$Cmdline rusnux.$TestName-test=1"
+            }
             Write-Host "  Packing RAM-test Android boot.img (stock V12.5.2.0 header match, never auto-flashed)..." -ForegroundColor Yellow
+            Write-Host "  Cmdline: $Cmdline" -ForegroundColor Cyan
             & python $MkBootImg `
                 --kernel $GzOut `
                 --dtb $StockDtb `
@@ -105,14 +122,14 @@ function Build-Kernel {
                 --pagesize 4096 `
                 --os_version 11.0.0 `
                 --os_patch_level 2022-02 `
-                --cmdline "console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x4a90000 androidboot.hardware=qcom androidboot.console=ttyMSM0" `
+                --cmdline $Cmdline `
                 -o $BootOut
             if ($LASTEXITCODE -ne 0) {
                 throw "mkbootimg.py failed"
             }
-            Write-Host ("  Boot:  {0} ({1} bytes) -- use .\tools\boot-ginkgo-ram.ps1" -f $BootOut, (Get-Item $BootOut).Length)
+            Write-Host ("  Boot:  {0} ({1} bytes) -- validate with .\tools\boot-ginkgo-ram.ps1 -DryRun -BootImg '{0}'" -f $BootOut, (Get-Item $BootOut).Length)
         } else {
-            Write-Warning "mkbootimg.py or stock DTB not found; skipping boot.img packing."
+            throw "mkbootimg.py or stock DTB not found. No new boot image was packed."
         }
     }
 }

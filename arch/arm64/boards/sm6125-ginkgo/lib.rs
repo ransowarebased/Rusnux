@@ -59,6 +59,9 @@ fn hardware() -> &'static Resources {
 
 // Register offsets, masks and PMIC peripheral IDs relative to the discovered devices.
 const WDT_CLK_HZ: u32 = 32_765;
+/// Verified SM6125 `APSS WDT` bark/bite counter width (20-bit, max ~31.99s @ 32,765 Hz).
+const WDT_MAX_TICKS: u32 = 0x000F_FFFF;
+const WDT_MAX_SECS: u32 = WDT_MAX_TICKS / WDT_CLK_HZ;
 const WDT_RST_OFF: usize = 0x04;
 const WDT_CTL_OFF: usize = 0x08;
 const WDT_STS_OFF: usize = 0x0C;
@@ -97,12 +100,10 @@ const GCC_USB30_CBCR_OFFSETS: &[usize] = &[
 
 /// Short identifier for this board support package.
 pub const BOARD_NAME: &str = "sm6125-ginkgo";
-/// Never auto-poweroff on real hardware; instead auto-reboot back to stock MIUI
-/// after 20 seconds so Windows `usbser.sys` has time to enumerate `COMx`, drain
-/// the 16 KiB `tx_log` ring, and stream the countdown live.
+/// Normal USB drain after the diagnostic workload has finished.
 pub const AUTO_POWEROFF_AFTER_SELFTEST: bool = false;
 /// Countdown duration in seconds before automatically triggering a warm reset to MIUI.
-pub const AUTO_RESET_AFTER_SECONDS: Option<u64> = Some(20);
+pub const AUTO_RESET_AFTER_SECONDS: Option<u64> = Some(8);
 
 /// Persistent ASCII marker written into `ramoops` on early EL1 entry.
 pub const BOOT_MARKER: &str = "\n=== RUSNUX_BOOT_MARKER SM6125/GINKGO EL1 ===\n";
@@ -269,13 +270,15 @@ fn spmi_observer_read_byte_lockfree(apid: u16, reg_off: u8) -> Option<u8> {
 
 /// Reads the current physical state of `volume_up`, `volume_down`, and `power` buttons.
 ///
-/// Strictly read-only, zero-allocation, bounded, and lock-free (safe to call from
-/// `poll_usb_console` loops, `on_svc`, and the GICv3 virtual timer IRQ handler).
-pub fn read_buttons() -> ButtonSnapshot {
+/// Only the observer owner may poll. Report missing or failed reads
+/// separately from a successful poll with no pressed buttons.
+pub fn read_buttons() -> Option<ButtonSnapshot> {
     let mut snap = ButtonSnapshot::default();
+    let mut sampled = false;
     let pon = PON_APID.load(Ordering::Acquire);
     if pon != APID_UNSET {
         if let Some(rt_sts) = spmi_observer_read_byte_lockfree(pon, PM6125_PON_INT_RT_STS_OFF) {
+            sampled = true;
             snap.power = (rt_sts & PM6125_PON_KPDPWR_MASK) != 0;
             snap.volume_down = (rt_sts & PM6125_PON_RESIN_MASK) != 0;
         }
@@ -284,10 +287,11 @@ pub fn read_buttons() -> ButtonSnapshot {
     if vol_up != APID_UNSET {
         if let Some(sts) = spmi_observer_read_byte_lockfree(vol_up, PM6125_GPIO_STATUS_OFF) {
             // DTBO #14 `vol_up` is active-low (`GPIO_ACTIVE_LOW = 1`).
+            sampled = true;
             snap.volume_up = (sts & PM6125_GPIO_STATUS_VAL_MASK) == 0;
         }
     }
-    snap
+    sampled.then_some(snap)
 }
 
 /// Returns the auto-reset countdown duration so the broken-Power-button device
@@ -636,7 +640,7 @@ fn ginkgo_write_str(s: &str) {
 }
 
 /// Register available console transports. Missing nodes leave a transport idle.
-pub fn init_console() {
+pub fn init_console(progress: fn()) {
     let hw = hardware();
     let display = hw.splash.and_then(|r| {
         let info = FbInfo::ginkgo_splash(r.base as usize);
@@ -648,6 +652,7 @@ pub fn init_console() {
         paint_boot_banner(&mut fb);
         Some(fb)
     });
+    progress();
     if let Some(region) = hw.ramoops {
         // SAFETY: The firmware reservation is exclusively held under RAMOOPS after init.
         let mut r =
@@ -675,10 +680,12 @@ pub fn init_console() {
             Color::WHITE,
             Color::SLATE_BG,
         );
+        fbcon.set_wrap_rows(true);
         let dirty = fbcon.write_bytes_dirty(b"[ginkgo] framebuffer console ready\n");
         flush_dirty_fb_band(fbcon.inner(), dirty);
         *FBCON.lock() = Some(BufferedFbCon::new(fbcon));
     }
+    progress();
     let uart_ok = hw.uart.is_some_and(|r| {
         // SAFETY: The console node supplied a checked GENI window. The handle is
         // transferred to the UART lock before any console writer can use it.
@@ -710,6 +717,7 @@ pub fn init_console() {
         write_fbcon_and_clean("[ginkgo] GENI UART unavailable\n");
     }
 
+    progress();
     if let (Some(u), Some(gcc)) = (hw.usb, hw.gcc) {
         let gcc = gcc.base as usize;
         let gdsc_ok = enable_usb30_gdsc(gcc);
@@ -773,18 +781,26 @@ pub fn flush_persistent_logs() {
 
 /// Arms the verified SM6125 `APSS WDT` (`qcom,msm-watchdog`) hardware watchdog.
 ///
-/// Even if every CPU deadlocks with `DAIF=0xf` and GICv3 is unresponsive, the
-/// `BITE` counter forces a hardware SoC reset back to stock MIUI after `bite_secs`.
+/// Counter registers are 20-bit (`WDT_MAX_TICKS = 0x000F_FFFF`, max `31s` @ `32,765 Hz`);
+/// values are clamped strictly inside the 20-bit range so `BARK`/`BITE` never wrap.
+/// Successful readback only confirms the programmed values. Whether BITE
+/// resets this board under the shipping firmware needs a separate test.
 pub fn arm_hw_watchdog(bark_secs: u32, bite_secs: u32) {
     let Some(wdt) = hardware().watchdog else {
         return;
     };
     let base = wdt.base as usize;
-    let bark_ticks = bark_secs.saturating_mul(WDT_CLK_HZ).max(1);
-    let bite_ticks = bite_secs
-        .max(bark_secs.saturating_add(1))
+    let max_bark_secs = WDT_MAX_SECS.saturating_sub(1);
+    let clamped_bark = bark_secs.min(max_bark_secs);
+    let clamped_bite = bite_secs
+        .min(WDT_MAX_SECS)
+        .max(clamped_bark.saturating_add(1));
+    let bark_ticks = clamped_bark
         .saturating_mul(WDT_CLK_HZ)
-        .max(bark_ticks.saturating_add(WDT_CLK_HZ));
+        .clamp(1, WDT_MAX_TICKS.saturating_sub(WDT_CLK_HZ));
+    let bite_ticks = clamped_bite
+        .saturating_mul(WDT_CLK_HZ)
+        .clamp(bark_ticks.saturating_add(WDT_CLK_HZ), WDT_MAX_TICKS);
     // SAFETY: `WDT_BASE` and register offsets (`0x04..=0x14`) are verified directly
     // from `stock_boot/dtb` #8 (`qcom,msm-watchdog`) and `stock_boot/Image`
     // (`msm_watchdog_probe @ 0x53b114..0x53b230`, `wdog_disable @ 0x53b800`).
@@ -828,10 +844,32 @@ pub fn read_hw_watchdog() -> (u32, u32, u32, u32) {
     }
 }
 
-/// Reboots cleanly back into stock MIUI via PSCI SYSTEM_RESET, with SM6125
+/// Best-effort panic marker. Skip the ring on uncached secondaries, early
+/// boot and contention. It is mapped NormalNc after the boot MMU handoff.
+pub fn try_record_panic(message: &str) {
+    if sysregs::read_sctlr_el1() & sysregs::sctlr::M == 0 || !FB_MAPPED_NC.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(mut guard) = RAMOOPS.try_lock() {
+        if let Some(ring) = guard.as_mut() {
+            ring.write_str("\n[PANIC] ");
+            ring.write_str(if message.len() <= 128 {
+                message
+            } else {
+                "fatal kernel error"
+            });
+            ring.write_str("\n");
+            sysregs::dsb_sy();
+        }
+    }
+}
+
+/// Request PSCI SYSTEM_RESET without taking locks, with SM6125
 /// `PS_HOLD = 0` and `APSS WDT` immediate bite fallbacks.
 pub fn emergency_reset() -> ! {
-    flush_persistent_logs();
+    // Never acquire a console, USB or ramoops lock on a reset path. The
+    // interrupted CPU may own any of them and never release it.
+    sysregs::disable_all_exceptions();
     let psci = PsciClient::new(Conduit::Smc);
     let _ = rusnux_arch_aarch64::psci::smc_call(
         rusnux_arch_aarch64::psci::fid::PSCI_SYSTEM_RESET,
@@ -840,6 +878,7 @@ pub fn emergency_reset() -> ! {
     if let Some(hold) = hardware().pshold {
         // SAFETY: The enabled PS_HOLD window contains the reset register.
         unsafe { sysregs::mmio_write32(hold.base as usize, 0) };
+        sysregs::dsb_sy();
     }
     if let Some(wdt) = hardware().watchdog {
         // SAFETY: `WDT_BASE + WDT_BITE_TIME_OFF` / `WDT_RST_OFF` trigger hardware SoC reset.

@@ -497,6 +497,10 @@ impl InterruptController for GicV3 {
         // SAFETY: Assumes `rbase` is a valid, device-mapped GICv3 Redistributor frame
         // belonging to the calling PE.
         unsafe {
+            // Firmware can leave level-triggered PPIs enabled. Quiesce
+            // them before unmasking IRQs, then enable only owned sources.
+            mmio_write32(rbase + gicv3_reg::GICR_ICENABLER0, 0xFFFF_0000);
+            sysregs::dsb_sy();
             // Put all SGIs/PPIs in Non-secure Group 1.
             mmio_write32(rbase + gicv3_reg::GICR_IGROUPR0, 0xFFFF_FFFF);
             for i in 0..32u32 {

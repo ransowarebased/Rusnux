@@ -48,7 +48,10 @@ pub(super) fn prepare_namespace(
     for probe in spec.probes {
         if let Some(entry) = find(probe.label) {
             match PartitionView::from_entry(disk, entry) {
-                Ok(mut view) => (probe.inspect)(&mut view),
+                Ok(mut view) => {
+                    (probe.inspect)(&mut view);
+                    crate::recovery::progress();
+                }
                 Err(e) => log_warn!("gpt", "{} partition view: {:?}", probe.label, e),
             }
         }

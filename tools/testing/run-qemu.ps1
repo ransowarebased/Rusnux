@@ -1,7 +1,9 @@
 param(
     [int]$TimeoutSeconds = 10,
     [string]$Memory = "512M",
-    [string]$Cpu = "cortex-a53"
+    [string]$Cpu = "cortex-a53",
+    [ValidateSet("2", "3", "both")]
+    [string]$GicVersion = "both"
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,60 +23,89 @@ if (-not (Test-Path $Image)) {
     throw "Image not found: $Image. Run .\scripts\build.ps1 first."
 }
 
-Write-Host "=== Booting rusnux in QEMU virt ($Cpu, $Memory) ===" -ForegroundColor Cyan
-$ArgsList = @(
-    "-M", "virt",
-    "-cpu", $Cpu,
-    "-m", $Memory,
-    "-nographic",
-    "-no-reboot",
-    "-kernel", $Image
-)
+$GicVersions = if ($GicVersion -eq "both") { @("2", "3") } else { @($GicVersion) }
+$AllLogs = @()
 
-$ProcInfo = New-Object System.Diagnostics.ProcessStartInfo
-$ProcInfo.FileName = $Qemu
-$ProcInfo.Arguments = (($ArgsList | ForEach-Object { '"' + $_ + '"' }) -join " ")
-$ProcInfo.RedirectStandardOutput = $true
-$ProcInfo.RedirectStandardError = $true
-$ProcInfo.UseShellExecute = $false
-$ProcInfo.CreateNoWindow = $true
+foreach ($Ver in $GicVersions) {
+    $Machine = if ($Ver -eq "3") { "virt,gic-version=3" } else { "virt" }
+    Write-Host "=== Booting rusnux in QEMU $Machine ($Cpu, $Memory) ===" -ForegroundColor Cyan
+    $ArgsList = @(
+        "-M", $Machine,
+        "-cpu", $Cpu,
+        "-m", $Memory,
+        "-nographic",
+        "-no-reboot",
+        "-kernel", $Image
+    )
 
-$Proc = New-Object System.Diagnostics.Process
-$Proc.StartInfo = $ProcInfo
-$null = $Proc.Start()
+    $ProcInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $ProcInfo.FileName = $Qemu
+    $ProcInfo.Arguments = (($ArgsList | ForEach-Object { '"' + $_ + '"' }) -join " ")
+    $ProcInfo.RedirectStandardOutput = $true
+    $ProcInfo.RedirectStandardError = $true
+    $ProcInfo.UseShellExecute = $false
+    $ProcInfo.CreateNoWindow = $true
 
-$StdOutTask = $Proc.StandardOutput.ReadToEndAsync()
-$StdErrTask = $Proc.StandardError.ReadToEndAsync()
+    $Proc = New-Object System.Diagnostics.Process
+    $Proc.StartInfo = $ProcInfo
+    $null = $Proc.Start()
 
-$Exited = $Proc.WaitForExit($TimeoutSeconds * 1000)
-if (-not $Exited) {
-    $Proc.Kill()
-    $null = $Proc.WaitForExit(2000)
-    Write-Warning "QEMU timed out after ${TimeoutSeconds}s (killed)."
+    $StdOutTask = $Proc.StandardOutput.ReadToEndAsync()
+    $StdErrTask = $Proc.StandardError.ReadToEndAsync()
+
+    $Exited = $Proc.WaitForExit($TimeoutSeconds * 1000)
+    if (-not $Exited) {
+        $Proc.Kill()
+        $null = $Proc.WaitForExit(2000)
+        throw "QEMU ($Machine) timed out after ${TimeoutSeconds}s (killed)."
+    }
+    if ($Proc.ExitCode -ne 0) {
+        throw "QEMU ($Machine) failed: $($StdErrTask.GetAwaiter().GetResult())"
+    }
+
+    $OutText = $StdOutTask.GetAwaiter().GetResult()
+    $ErrText = $StdErrTask.GetAwaiter().GetResult()
+    $AllLogs += "=== $Machine ==="
+    $AllLogs += $OutText
+
+    Write-Host "--- SERIAL OUTPUT ($Machine) ---"
+    Write-Host $OutText
+    if ($ErrText) {
+        Write-Host "--- STDERR ($Machine) ---"
+        Write-Host $ErrText
+    }
+
+    if ($OutText -notmatch "Rusnux v0\.1\.0") {
+        throw "Boot banner missing from QEMU ($Machine) serial output!"
+    }
+    if ($Ver -eq "3" -and $OutText -notmatch "GICv3=") {
+        throw "GICv3 was not detected under $Machine!"
+    }
+    if ($Ver -eq "3" -and (
+        -not $OutText.Contains("virtual PPI=27 ticks=2 verified=true") -or
+        -not $OutText.Contains("EL0 SYS_EXIT verified") -or
+        -not $OutText.Contains("EL0 timeout verified"))) {
+        throw "Missing timer or EL0 recovery test results."
+    }
+    if ($Ver -eq "2" -and $OutText -notmatch "GICv2=") {
+        throw "GICv2 was not detected under $Machine!"
+    }
+    if (-not $OutText.Contains("[EL0] uname.sysname: Rusnux") -or
+        -not $OutText.Contains("[EL0] ALL SYSCALL CHECKS PASSED!")) {
+        throw "Missing Rusnux EL0 identity or syscall test results ($Machine)."
+    }
+    if ($OutText -match '(?m)(drv-test\S*|phase[0-9]+-test):[^\r\n]*=false') {
+        throw "Driver or platform self-test failed ($Machine)."
+    }
+    if ($OutText -notmatch "\[SELFTEST\] ALL PASSED") {
+        throw "Self-tests did not all pass in QEMU ($Machine)!"
+    }
+    Write-Host "=== QEMU $Machine verification PASSED ===" -ForegroundColor Green
 }
 
-$OutText = $StdOutTask.GetAwaiter().GetResult()
-$ErrText = $StdErrTask.GetAwaiter().GetResult()
-Set-Content -Path $LogOut -Value $OutText -Encoding UTF8
-
-Write-Host "--- SERIAL OUTPUT ---"
-Write-Host $OutText
-if ($ErrText) {
-    Write-Host "--- STDERR ---"
-    Write-Host $ErrText
+if ($GicVersions -contains "3") {
+    & python (Join-Path $PSScriptRoot "test-recovery.py") $Qemu $Image
+    if ($LASTEXITCODE -ne 0) { throw "Independent reset regression failed." }
 }
 
-if ($OutText -notmatch "Rusnux v0\.1\.0") {
-    throw "Boot banner missing from QEMU serial output!"
-}
-if (-not $OutText.Contains("[EL0] uname.sysname: Rusnux") -or
-    -not $OutText.Contains("[EL0] ALL SYSCALL CHECKS PASSED!")) {
-    throw "Missing Rusnux EL0 identity or syscall test results."
-}
-if ($OutText -match '(?m)(drv-test\S*|phase[0-9]+-test):[^\r\n]*=false') {
-    throw "Driver or platform self-test failed."
-}
-if ($OutText -notmatch "\[SELFTEST\] ALL PASSED") {
-    throw "Self-tests did not all pass in QEMU!"
-}
-Write-Host "=== QEMU boot verification PASSED ===" -ForegroundColor Green
+Set-Content -Path $LogOut -Value ($AllLogs -join "`r`n") -Encoding UTF8

@@ -9,7 +9,6 @@ extern crate alloc;
 use core::panic::PanicInfo;
 
 use rusnux_arch_aarch64::exceptions;
-use rusnux_arch_aarch64::smp::{bring_up_secondaries, set_secondary_vbar};
 use rusnux_arch_aarch64::sysregs::{self, MidrInfo};
 use rusnux_arch_aarch64::{boot::park_cpu, timer, BootInfo, IrqSafeSpinLock};
 use rusnux_kernel_core::fdt::Fdt;
@@ -44,6 +43,8 @@ mod paging;
 mod process;
 #[path = "../kernel/compat/android_boot.rs"]
 mod profile;
+#[path = "../arch/arm64/kernel/recovery.rs"]
+mod recovery;
 mod selftests;
 #[path = "../arch/arm64/kernel/traps.rs"]
 mod traps;
@@ -72,9 +73,10 @@ fn init_early_heap() {
 }
 
 /// Run platform diagnostics even when partition discovery fails.
-fn kernel_init(memory: &memory::BootMemory) {
+fn kernel_init(memory: &memory::BootMemory) -> bool {
     // SAFETY: Only the boot CPU probes the root controller, once after IRQ setup.
     let mut device = unsafe { board::boot::probe_root_device() };
+    recovery::progress();
     let root =
         device.as_mut().and_then(
             |disk| match do_mounts::prepare_namespace(disk, &profile::ROOT) {
@@ -89,20 +91,31 @@ fn kernel_init(memory: &memory::BootMemory) {
                 }
             },
         );
+    recovery::progress();
     // SAFETY: Platform probe windows remain accessible through the identity map.
     // No other CPU or IRQ handler is using these devices at this point.
     unsafe { board::boot::probe_platform() };
+    recovery::progress();
     if let Some(disk) = device {
         if let Some(root) = root {
-            if let Err(e) =
-                exec::run_init_process(disk, root, memory, profile::INIT_PATHS, profile::ENV)
-            {
-                log_warn!("el0-init", "{}", e);
-            }
+            return match exec::run_init_process(
+                disk,
+                root,
+                memory,
+                profile::INIT_PATHS,
+                profile::ENV,
+            ) {
+                Ok(()) => true,
+                Err(e) => {
+                    log_warn!("el0-init", "{}", e);
+                    false
+                }
+            };
         } else {
             board::boot::report_storage(&disk);
         }
     }
+    false
 }
 
 /// Primary Rust entry point invoked from the ARM64 boot stub in EL1.
@@ -113,6 +126,7 @@ fn kernel_init(memory: &memory::BootMemory) {
 pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     exceptions::register_sync_handler(traps::on_sync_exception);
     exceptions::register_irq_handler(traps::on_irq);
+    exceptions::register_fiq_handler(traps::on_fiq);
     exceptions::register_serror_handler(traps::on_serror_exception);
     exceptions::register_svc_handler(traps::on_svc);
 
@@ -124,15 +138,68 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     let Ok(tree) = (unsafe { Fdt::from_raw(boot.dtb_ptr as *const u8) }) else {
         park_cpu()
     };
+    if let Some(client) = tree
+        .psci_method()
+        .and_then(rusnux_arch_aarch64::PsciClient::from_method_str)
+    {
+        platform::set_reset_client(client);
+    }
     let Some(machine) = Machine::discover(&tree) else {
-        park_cpu()
+        panic!("unsupported firmware device tree");
     };
+    let psci = match &machine {
+        Machine::Ginkgo(_) => board::psci_client(tree.psci_method()),
+        Machine::Virt { .. } => virt::psci_client(tree.psci_method()),
+    };
+    platform::set_reset_client(psci);
     let Some(mut memory) = memory::BootMemory::discover(&tree, boot.dtb_ptr, &machine) else {
-        park_cpu()
+        panic!("invalid boot memory map");
     };
-    machine.init_console();
-    let phone = platform::on_phone();
+    machine.bind();
     log::set_level(LogLevel::Info);
+    let phone = platform::on_phone();
+    let args = tree.chosen_bootargs().unwrap_or("");
+    let option = |key: &str| args.split_ascii_whitespace().any(|s| s == key);
+    let reset_test = option("rusnux.reset-test=1");
+    let heartbeat_test = if option("rusnux.heartbeat-test=1") {
+        Some(32)
+    } else if !phone && option("rusnux.heartbeat-test=short") {
+        Some(4)
+    } else {
+        None
+    };
+    if phone || reset_test || heartbeat_test.is_some() {
+        if timer::frequency_hz() == 0 {
+            panic!("unavailable architectural counter");
+        }
+        let smp = recovery::start(&psci, boot.mpidr);
+        let ready = recovery::ready();
+        if phone {
+            if !ready {
+                panic!("no watchdog supervisor");
+            }
+            board::boot::early_init();
+            recovery::progress();
+            board::init_console(recovery::progress);
+            recovery::progress();
+        }
+        log_info!(
+            "smp",
+            "attempted={} online={} mask=0x{:x} errs={} reset_cpu_live={}",
+            smp.attempted,
+            smp.online_count,
+            smp.online_mask,
+            smp.errors,
+            ready
+        );
+        if !ready {
+            log_warn!("recovery", "no reset CPU, stopping boot");
+            psci.system_off();
+        }
+        if reset_test {
+            recovery::test_reset();
+        }
+    }
 
     let midr = MidrInfo::decode(boot.midr);
     kprintln!("================================================================");
@@ -184,13 +251,6 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     );
 
     rusnux_kernel_core::rng::seed_global_rng_from_fdt(&tree);
-    let args = tree.chosen_bootargs().unwrap_or("");
-    let option = |key: &str| args.split_ascii_whitespace().any(|s| s == key);
-    let psci = if phone {
-        board::psci_client(tree.psci_method())
-    } else {
-        virt::psci_client(tree.psci_method())
-    };
     let (psci_maj, psci_min) = psci.version();
     log_info!(
         "psci",
@@ -214,9 +274,11 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     if let Some(r) = initrd {
         memory.reserved.push(r);
     }
+    recovery::progress();
     let (total_ram, reserved_bytes) = memory.init_pmm();
     if phone {
         paging::enable_early_mmu(&memory);
+        recovery::progress();
     }
     let heap_stats = GLOBAL_HEAP.stats();
     log_info!(
@@ -231,10 +293,23 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     );
 
     machine.init_irq();
+    recovery::progress();
     if phone {
-        if let Some(secs) = board::boot::init_devices() {
-            // Arm the timer PPI only just before eret, after clearing stale interrupts.
-            watchdog::set_hard_reset_deadline(secs);
+        // SAFETY: The observer CPU waits for enable_buttons before accessing SPMI.
+        unsafe { board::boot::init_devices() };
+        if !recovery::enable_buttons() {
+            panic!("button CPU did not respond");
+        }
+        recovery::progress();
+        log_info!(
+            "recovery",
+            "buttons active, heartbeat timeout 3s, hardware backup 6s"
+        );
+        if let Some(seconds) = heartbeat_test {
+            recovery::test_heartbeat(seconds);
+        }
+        if option("rusnux.wdt-test=1") {
+            recovery::test_hardware();
         }
     }
     log_info!(
@@ -264,30 +339,12 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         }
     }
 
+    recovery::progress();
     selftests::run_driver_smoke_checks();
-
-    if phone {
-        set_secondary_vbar(sysregs::read_vbar_el1());
-        let smp = bring_up_secondaries(
-            &psci,
-            boot.mpidr,
-            board::cpu_mpidrs(),
-            20_000,
-            timer::delay_us,
-        );
-        log_info!(
-            "smp",
-            "attempted={} online={}/{} mask=0x{:x} errs={}",
-            smp.attempted,
-            smp.online_count,
-            board::cpu_mpidrs().len(),
-            smp.online_mask,
-            smp.errors
-        );
-    }
+    recovery::progress();
 
     let smoke_result = match machine {
-        Machine::Virt { .. } => {
+        Machine::Virt { dist, cpu, v3, .. } => {
             if let Some(r) = initrd {
                 // SAFETY: The firmware range is inside identity RAM, excluded from PMM and
                 // disjoint from the running Image and DTB. The archive is never mutated.
@@ -299,17 +356,26 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
                 log_info!("init", "shell exit={:?}", rc);
                 Some(rc == Ok(0))
             } else {
-                Some(init_smoke::run_el0_init_smoke())
+                // SAFETY: Same DT-validated windows used by machine.init_irq().
+                let gic = v3.then(|| unsafe { rusnux_arch_aarch64::GicV3::new(dist, cpu) });
+                Some(init_smoke::run_el0_init_smoke(gic))
             }
         }
         Machine::Ginkgo(_) => {
-            if option("rusnux.android=1") {
-                kernel_init(&memory);
+            let el0_test = option("rusnux.el0-test=1");
+            let android = !el0_test && option("rusnux.android=1");
+            if android || el0_test {
+                if let Err(e) = exec::probe_recovery(&memory) {
+                    log_warn!("recovery", "Android blocked: {}", e);
+                    Some(false)
+                } else {
+                    Some(!android || kernel_init(&memory))
+                }
             } else {
                 // SAFETY: Verified phone, identity-mapped platform registers, boot CPU only.
                 unsafe { board::boot::probe_platform() };
+                None
             }
-            None
         }
     };
 
@@ -329,6 +395,18 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     }
 
     if !phone {
+        if let Some(seconds) = heartbeat_test {
+            recovery::test_heartbeat(seconds);
+        }
+        if option("rusnux.panic-test=1") {
+            let _runtime = RUNTIME.lock();
+            panic!("injected kernel panic");
+        }
+        if option("rusnux.fault-test=1") {
+            // SAFETY: QEMU-only test of the installed EL1 synchronous fault vector.
+            unsafe { core::arch::asm!("brk #0", options(nostack)) };
+            log_warn!("recovery", "FAILED fatal trap returned");
+        }
         log_info!("power", "requesting PSCI SYSTEM_OFF");
         psci.system_off();
     }
@@ -337,6 +415,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         log_info!("power", "auto-reset armed: rebooting in {}s", secs);
         for rem in (1..=secs).rev() {
             kprintln!("[AUTO-RESET] rebooting in {}s (storage read-only)...", rem);
+            recovery::progress();
             board::boot::wait_ms(1000);
         }
         board::flush_persistent_logs();
@@ -352,6 +431,5 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    kprintln!("[PANIC] {}", info);
-    platform::fatal()
+    platform::panic_reboot(info)
 }

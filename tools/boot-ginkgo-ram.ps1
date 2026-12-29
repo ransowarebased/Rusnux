@@ -158,7 +158,9 @@ if ($Arm64Magic -eq $ExpectedArm64) {
 
 Write-Host ""
 Write-Host "Recovery Reminder (eMMC is NEVER modified):" -ForegroundColor Yellow
-Write-Host "  Hold the Power button for ~10 seconds to force reboot back into stock MIUI."
+Write-Host "  Verify the reset-test image first. A broken Power key cannot be relied on."
+Write-Host "  With button monitoring active, either volume key or Power requests reset."
+Write-Host "  A full SoC freeze may prevent recovery even with the secondary CPU timer."
 Write-Host "  To inspect ramoops after warm-rebooting, check /sys/fs/pstore/ or recovery."
 
 if (-not $DoExecute) {

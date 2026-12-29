@@ -8,8 +8,69 @@ position-independence caveats verified on `out/rusnux-sm6125-ginkgo.elf`.
 
 > **Safety invariant:** Never run `fastboot flash` during bring-up.
 > `tools/boot-ginkgo-ram.ps1` only ever invokes `fastboot boot`, which loads
-> the image into DDR RAM without touching eMMC. Holding the **Power** button
-> for ~10 seconds reboots straight back into stock MIUI.
+> the image into DDR RAM without touching eMMC. The test phone has an
+> unreliable Power button. A RAM boot can still hang until the battery drains.
+
+## Recovery tests before Android
+
+The previous USB log ended at `vt-pre`. A clear pending bit and the APSS
+watchdog register readback did not establish that an interrupt or reset
+would occur. The exact instruction where progress stopped is unknown.
+
+Build separate RAM images and check their headers offline with PowerShell.
+
+```powershell
+foreach ($test in 'Reset', 'Heartbeat', 'Wdt', 'El0') {
+    .\scripts\build.ps1 -Release -PackBootImg -RecoveryTest $test
+    $image = "out/rusnux-ginkgo-$($test.ToLowerInvariant())-test.img"
+    .\tools\boot-ginkgo-ram.ps1 -DryRun -BootImg $image
+}
+```
+
+These images skip Android and real eMMC discovery. The default build without
+`-Android` also skips the Android loader. Use an explicit `-BootImg` path for
+each test. The validator defaults to the separate `rusnux-ginkgo-boot.img`.
+
+| Image suffix | Expected behavior on ginkgo |
+| --- | --- |
+| `reset-test.img` | The primary masks interrupts, publishes its final heartbeat and waits. Expect a secondary PSCI reset after 3 s. The primary fallback at 5 s indicates failure. USB may enumerate too late, so watch the display. |
+| `heartbeat-test.img` | With caches and buttons active, watch 32 s of progress. The primary then stops sending heartbeats. Expect a reset about 3 s after the last signal. A reset during the progress phase is a failure. |
+| `wdt-test.img` | Programs APSS bark/bite for 2/3 seconds after button startup. A primary PSCI request after 6 seconds signals that the hardware reset was ineffective. |
+| `el0-test.img` | Requires two real EL1 timer interrupts and a tiny EL0 program returning 73 through SYS_EXIT. Look for `ticks=2 verified=true` and `EL0 SYS_EXIT verified`. |
+
+Test the secondary reset first. Verify a volume key also restarts a normal
+diagnostic boot before trying Android. The software cannot infer the result
+of a reset across RAM boots. Keep Android disabled if recovery is unreliable.
+
+The supervisor checks the primary timestamp every 10 ms and requests PSCI
+reset after **3 s without progress**. There is no wall-clock boot limit.
+The primary publishes progress at boot milestones, after successful ELF
+read chunks, after completed system calls and during bounded diagnostic
+countdowns. Timer IRQs, button reads and USB polling alone cannot keep it
+alive. A legitimate operation that runs for 3 s without a checkpoint can
+also trigger a reset. Only add checkpoints where work actually advances.
+
+The primary checks the supervisor timestamp before refreshing the APSS
+watchdog (5 s bark, 6 s bite). The dedicated hardware test intentionally
+withholds that refresh while maintaining the software heartbeat. Another
+CPU samples the PMIC roughly every 25 ms. Any detected Power or volume
+press requests reset. After the diagnostic workload completes, the normal
+8 s USB log drain still ends with a deliberate reboot.
+
+Rust panics, fatal EL1 faults, SError and unexpected FIQ request reset
+immediately. A short panic message goes to ramoops when mapped and available
+without waiting. Ordinary EL0 process faults can still unwind to the kernel.
+Before a valid PSCI conduit is known there may be no way to reset. Loss of
+the counter, a whole-SoC freeze or unresponsive firmware can defeat software
+recovery. APSS bite remains unconfirmed on this phone.
+
+With `-Android`, the kernel requires live recovery workers and the same
+EL1/EL0 checks every boot before invoking the Android loader. The GICv3
+QEMU test additionally preempts an infinite EL0 loop. The SMP regression
+checks the QMP shutdown reason after a stall, a missing secondary, a kernel
+panic while holding the runtime lock and a synchronous EL1 fault. Run the
+extended regression with `python tools/testing/test-recovery.py <qemu-exe> out/rusnux.Image --long`.
+QEMU cannot validate the Qualcomm PMIC, APSS bite or firmware reset.
 
 ---
 
@@ -139,10 +200,10 @@ Implemented in `arch/arm64/boards/sm6125-ginkgo/lib.rs`:
    - **CYAN** bar (row 28..56): `ramoops` `"DBGC"` ring + `RUSNUX_BOOT_MARKER` flushed.
    - **AMBER** bar (row 56..84): about to probe `GENI_UART@0x04a90000` (right-edge **GREEN** = probed, **RED** = skipped).
    - Large text: `RUSNUX SM6125/GINKGO EL1`.
-   - Boot logs scrolling below `y = 320` (plus `GENI_UART` if attached).
+   - Boot logs wrapping in place below `y = 320` (plus `GENI_UART` if attached).
 
 5. **Rollback / Recovery**:
-   - Because eMMC is never touched, **hold the Power button for ~10 seconds** to force a reboot directly back into stock MIUI.
+   - Once button monitoring starts, press either volume key or Power. Check the recovery limits above if the phone stays frozen.
    - After booting into recovery/rooted shell/pstore-capable kernel, inspect `ramoops@61600000` for `"DBGC"` (`0x43474244`) and `RUSNUX_BOOT_MARKER`.
 
 

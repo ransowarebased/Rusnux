@@ -56,6 +56,7 @@ pub struct FbConsole<F: Framebuffer> {
     fb: F,
     col: usize,
     row: usize,
+    wrap_rows: bool,
     scale: usize,
     margin_x: usize,
     margin_y: usize,
@@ -70,6 +71,7 @@ impl<F: Framebuffer> FbConsole<F> {
             fb,
             col: 0,
             row: 0,
+            wrap_rows: false,
             // 2x scale gives ~67x146 crisp cells on 1080x2340.
             scale: 2,
             margin_x: 16,
@@ -92,12 +94,19 @@ impl<F: Framebuffer> FbConsole<F> {
             fb,
             col: 0,
             row: 0,
+            wrap_rows: false,
             scale: scale.max(1),
             margin_x,
             margin_y,
             fg,
             bg,
         }
+    }
+
+    /// Reuse rows in place, preserving the banner and avoiding framebuffer
+    /// reads on displays backed by uncached memory.
+    pub fn set_wrap_rows(&mut self, enabled: bool) {
+        self.wrap_rows = enabled;
     }
 
     /// Returns a shared reference to the underlying framebuffer.
@@ -154,6 +163,17 @@ impl<F: Framebuffer> FbConsole<F> {
     fn newline_dirty(&mut self) -> DirtyBand {
         self.col = 0;
         self.row += 1;
+        if self.wrap_rows {
+            self.row %= self.max_rows();
+            let height = self.cell_height();
+            let y = self.margin_y + self.row * height;
+            self.fb.fill_rect(0, y, self.fb.width(), height, self.bg);
+            return DirtyBand {
+                y_start: y,
+                height: self.fb.height().saturating_sub(y).min(height),
+                scrolled: false,
+            };
+        }
         if self.row >= self.max_rows() {
             let line_px = self.cell_height();
             self.fb.scroll_up(line_px, self.bg);
@@ -176,8 +196,9 @@ impl<F: Framebuffer> FbConsole<F> {
             }
             b'\t' => {
                 let mut dirty = DirtyBand::EMPTY;
-                let next = (self.col + 4) & !3;
-                while self.col < next {
+                // A line wrap resets col, so a target beyond the right
+                // edge could never be reached by a cursor-based loop.
+                for _ in 0..(4 - self.col % 4) {
                     dirty.merge(self.put_byte_dirty(b' '));
                 }
                 dirty
@@ -272,5 +293,36 @@ impl<F: Framebuffer> fmt::Write for FbConsole<F> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.write_bytes(s.as_bytes());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FbInfo, PixelFormat, SimpleFb};
+
+    #[test]
+    fn tab_crosses_right_edge_and_wrapped_rows_preserve_banner() {
+        let mut pixels = [0x12345678u32; 24 * 24];
+        let info = FbInfo {
+            base: pixels.as_mut_ptr() as usize,
+            width: 24,
+            height: 24,
+            stride_bytes: 96,
+            format: PixelFormat::Xrgb8888,
+        };
+        // SAFETY: The aligned pixel buffer covers every row and outlives the console.
+        let fb = unsafe { SimpleFb::new(info) };
+        let mut con = FbConsole::with_style(fb, 1, 0, 2, Color::WHITE, Color::SLATE_BG);
+        con.set_wrap_rows(true);
+        con.write_bytes(b"AB\t");
+        assert_eq!((con.row, con.col), (1, 1));
+        let dirty = con.write_bytes_dirty(b"\n");
+        assert_eq!((con.row, con.col), (0, 0));
+        assert_eq!(
+            (dirty.y_start, dirty.height, dirty.scrolled),
+            (2, 10, false)
+        );
+        assert!(pixels[..48].iter().all(|&p| p == 0x12345678));
     }
 }

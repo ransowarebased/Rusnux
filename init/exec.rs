@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use rusnux_arch_aarch64::mmu::{PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE};
+use rusnux_arch_aarch64::timer;
 use rusnux_fs::{BlockDevice, GptEntry};
 use rusnux_kernel_core::log_info;
 use rusnux_kernel_core::mm::{heap::GLOBAL_HEAP, pmm::PMM};
@@ -22,6 +23,30 @@ const INIT_STACK_PAGES: usize = 16;
 /// Size of fallback user page pool handed to `RUNTIME` for `brk`/`mmap` (4 MiB).
 const USER_MMAP_POOL_PAGES: usize = 1024;
 
+pub(super) fn probe_recovery(memory: &BootMemory) -> Result<(), &'static str> {
+    let ppis = board::boot::timer_ppis().ok_or("missing or invalid timer PPIs")?;
+    let tables = Tables::prepare(memory)?;
+    tables.activate("")?;
+    let mut alloc = PmmPtAlloc;
+    // SAFETY: The live root is exclusively managed by the boot CPU.
+    let mut pt = unsafe {
+        PageTableBuilder::new(
+            tables.root_pa as *mut TranslationTable,
+            VaBits::Bits39,
+            &mut alloc,
+        )
+    };
+    // SAFETY: Fresh PMM frames in the identity window, active root and initialized runtime.
+    unsafe {
+        process::probe(
+            &mut pt,
+            alloc_user_page_from_pmm,
+            board::interrupt_controller(),
+            ppis,
+        )
+    }
+}
+
 pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
     mut disk: D,
     root: GptEntry,
@@ -29,15 +54,22 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
     candidates: &'static [&'static str],
     envp: &[&str],
 ) -> Result<(), &'static str> {
-    let files = elf_files::read_init(&mut disk, &root, candidates, board::boot::poll)?;
+    let t_read_start = timer::uptime_ms();
+    let files = elf_files::read_init(&mut disk, &root, candidates, || {
+        // read_init calls back only after successfully reading another chunk.
+        crate::recovery::progress();
+        board::boot::poll();
+    })?;
+    let read_ms = timer::uptime_ms().saturating_sub(t_read_start);
     let hs = GLOBAL_HEAP.stats();
     log_info!(
         "heap",
-        "used={}K free={}K init={}B interp={}B",
+        "used={}K free={}K init={}B interp={}B read={}ms",
         hs.used_bytes / 1024,
         hs.free_bytes / 1024,
         files.executable.len(),
-        files.interpreter.len()
+        files.interpreter.len(),
+        read_ms
     );
 
     let tables = Tables::prepare(memory)?;
@@ -63,10 +95,13 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
         uid: 0,
         gid: 0,
     };
+    let t_load_start = timer::uptime_ms();
     // SAFETY: PMM provides unique writable backing frames and the boot CPU owns the tables.
     let loaded = unsafe {
         load_dynamic_elf_user_image_with_backing(&plan, &mut pt, alloc_user_page_from_pmm)
     }?;
+    crate::recovery::progress();
+    let load_ms = timer::uptime_ms().saturating_sub(t_load_start);
 
     // Reserve a contiguous 4 MiB PMM user pool for EL0 brk/mmap syscalls.
     let pool_pa = PMM
@@ -82,13 +117,14 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
     tables.activate("")?;
     log_info!(
         "el0-init",
-        "enter {} e=0x{:x} exe_e=0x{:x} sp=0x{:x} pgs={} brk=0x{:x}",
+        "enter {} e=0x{:x} exe_e=0x{:x} sp=0x{:x} pgs={} brk=0x{:x} load={}ms",
         files.interp_path,
         loaded.image.entry,
         loaded.exe_entry,
         loaded.image.stack_top,
         loaded.mapped_pages,
-        loaded.image.brk_base
+        loaded.image.brk_base,
+        load_ms
     );
 
     // Never enter EL0 holding RUNTIME. The SVC handler acquires the same lock.
@@ -113,6 +149,12 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
     // SAFETY: The image and stack are mapped and the runtime lock has been released.
     let (rc, reason, cpacr) = unsafe { process::run(&loaded, root_pa) };
     finish(rc, reason, cpacr);
+    if reason != crate::watchdog::ABORT_NONE {
+        return Err(crate::watchdog::abort_reason_str(reason));
+    }
+    if rc != 0 {
+        return Err("init returned nonzero status");
+    }
     Ok(())
 }
 
@@ -140,6 +182,7 @@ fn finish(rc: i32, abort_reason: u8, cpacr_el1: u64) {
             );
             let entries = rt.trace_entries();
             for (i, e) in entries.iter().take(MAX_LOGGED_TRACE_LINES).enumerate() {
+                crate::recovery::progress();
                 log_info!(
                     "sc",
                     "[{}] nr={} a0=0x{:x} a1=0x{:x} r={}",

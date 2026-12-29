@@ -226,14 +226,18 @@ pub static CPUS: [PerCpuData; MAX_CPUS] = [
     PerCpuData::new(),
 ];
 
-/// Callback signature invoked by legacy `__rusnux_secondary_entry`.
+/// Callback run after a secondary publishes its online state.
 pub type SecondaryEntryFn = fn(logical_id: usize, mpidr: u64) -> !;
 
 static SECONDARY_ENTRY: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
-/// Registers an optional board/kernel callback used by `__rusnux_secondary_entry`.
+/// Registers a callback before PSCI CPU_ON. The secondary initially has no MMU.
 pub fn register_secondary_entry(entry: SecondaryEntryFn) {
     SECONDARY_ENTRY.store(entry as *mut (), Ordering::Release);
+    clean_cache_for_secondary(
+        core::ptr::addr_of!(SECONDARY_ENTRY) as usize,
+        core::mem::size_of_val(&SECONDARY_ENTRY),
+    );
 }
 
 /// Configures the `VBAR_EL1`/`VBAR_EL2` address installed by secondary cores.
@@ -537,7 +541,7 @@ pub fn bring_up_secondaries(
 ///
 /// Strictly avoids heap allocation, locks, and UART I/O. Records `MIDR_EL1`
 /// and `MPIDR_EL1`, updates `ONLINE_CPU_MASK` / `ONLINE_CPU_COUNT`, executes
-/// `dsb sy; sev`, and parks in a low-power `wfi` loop.
+/// `dsb sy; sev`, and runs the optional callback or parks.
 #[no_mangle]
 pub extern "C" fn secondary_rust_entry(cpu_idx: usize) -> ! {
     #[cfg(target_arch = "aarch64")]
@@ -561,9 +565,7 @@ pub extern "C" fn secondary_rust_entry(cpu_idx: usize) -> ! {
 
         sysregs::dsb_sy();
         sysregs::sev();
-        loop {
-            sysregs::wfi();
-        }
+        run_secondary(cpu_idx, mpidr)
     }
 
     #[cfg(not(target_arch = "aarch64"))]
@@ -587,6 +589,10 @@ pub extern "C" fn __rusnux_secondary_entry(logical_id: usize) -> ! {
     let midr = sysregs::read_midr_el1();
     mark_boot_cpu_online(logical_id, mpidr, midr);
 
+    run_secondary(logical_id, mpidr)
+}
+
+fn run_secondary(logical_id: usize, mpidr: u64) -> ! {
     let ptr = SECONDARY_ENTRY.load(Ordering::Acquire);
     if !ptr.is_null() {
         // SAFETY: Only `register_secondary_entry` writes `SecondaryEntryFn` pointers to `SECONDARY_ENTRY`.

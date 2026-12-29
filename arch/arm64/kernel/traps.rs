@@ -9,12 +9,15 @@ use rusnux_linux_compat::dispatch::dispatch_syscall;
 use crate::{platform, watchdog};
 
 pub(super) fn on_irq(frame: &mut TrapFrame, src: ExceptionSource) {
-    if platform::on_phone() {
-        watchdog::on_irq(frame, src);
-    }
+    watchdog::on_irq(frame, src);
 }
 
 pub(super) fn on_sync_exception(frame: &mut TrapFrame, src: ExceptionSource) {
+    // An EL1 fault can interrupt a console or runtime lock holder. Never
+    // attempt to log through it or unwind the interrupted kernel frame.
+    if src != ExceptionSource::Lower64Sync || !usermode::is_user_mode_active() {
+        panic!("fatal synchronous kernel exception");
+    }
     kprintln!(
         "[EXC] SYNC {:?}: ec=0x{:02x} iss=0x{:06x} elr=0x{:016x} far=0x{:016x} spsr=0x{:x} sp0=0x{:016x}",
         src,
@@ -42,28 +45,21 @@ pub(super) fn on_sync_exception(frame: &mut TrapFrame, src: ExceptionSource) {
         frame.x[7],
         frame.x[29]
     );
-    if usermode::is_user_mode_active() {
-        if platform::on_phone() {
-            watchdog::sync_fault();
-        } else if crate::userspace::child_fault(frame) {
-            return;
-        }
-        // SAFETY: `is_user_mode_active()` guarantees a prior `enter_user_mode` call saved
-        // a valid EL1 return frame to unwind into on synchronous fault from EL0.
-        unsafe { usermode::exit_user_mode(-1) };
+    if platform::on_phone() {
+        watchdog::sync_fault();
+    } else if crate::userspace::child_fault(frame) {
+        return;
     }
-    platform::fatal()
+    // SAFETY: The lower EL vector and active return frame were checked above.
+    unsafe { usermode::exit_user_mode(-1) };
 }
 
-pub(super) fn on_serror_exception(frame: &mut TrapFrame, src: ExceptionSource) {
-    kprintln!(
-        "[EXC] SERROR {:?}: esr=0x{:016x} elr=0x{:016x} far=0x{:016x}",
-        src,
-        frame.esr,
-        frame.elr,
-        frame.far
-    );
-    platform::fatal()
+pub(super) fn on_serror_exception(_: &mut TrapFrame, _: ExceptionSource) {
+    panic!("fatal SError");
+}
+
+pub(super) fn on_fiq(_: &mut TrapFrame, _: ExceptionSource) {
+    panic!("unexpected FIQ");
 }
 
 pub(super) fn on_svc(frame: &mut TrapFrame) -> isize {
@@ -73,7 +69,13 @@ pub(super) fn on_svc(frame: &mut TrapFrame) -> isize {
     let sc_idx = platform::on_phone().then(watchdog::before_syscall);
 
     let ret = {
-        let mut guard = RUNTIME.lock();
+        // The boot CPU is the sole runtime owner on ginkgo. A contended
+        // lock here would spin forever with IRQs masked inside the SVC.
+        let mut guard = if sc_idx.is_some() {
+            RUNTIME.try_lock().expect("recursive SVC runtime lock")
+        } else {
+            RUNTIME.lock()
+        };
         let Some(ref mut rt) = *guard else {
             return rusnux_linux_compat::errno::Errno::ENOSYS.as_isize();
         };

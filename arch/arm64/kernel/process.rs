@@ -1,38 +1,118 @@
 //! Enter the first EL0 process with timer supervision and capture a stalled frame.
 
-use crate::{board, paging::PmmPtAlloc, watchdog};
-use rusnux_arch_aarch64::mmu::{PageTableBuilder, TranslationTable, VaBits};
-use rusnux_arch_aarch64::{timer, usermode};
+use crate::{paging::PmmPtAlloc, recovery, watchdog};
+use rusnux_arch_aarch64::mmu::{
+    PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
+};
+use rusnux_arch_aarch64::sysregs;
+use rusnux_arch_aarch64::usermode;
 use rusnux_kernel_core::runtime::LoadedDynamicUserImage;
 use rusnux_kernel_core::{log_info, log_warn};
+
+/// Exercise the live GIC, EL0 transition and SYS_EXIT before attaching any
+/// filesystem. The test pages are reserved for this one-shot boot session.
+///
+/// # Safety
+/// The allocator must supply fresh identity-mapped frames and the page
+/// table must be active on this CPU, with the syscall runtime installed.
+pub(super) unsafe fn probe<A: PageTableAllocator>(
+    pt: &mut PageTableBuilder<'_, A>,
+    alloc: fn() -> Option<usize>,
+    gic: rusnux_arch_aarch64::GicV3,
+    ppis: (u32, u32),
+) -> Result<(), &'static str> {
+    const CODE: usize = 0x0011_0000_0000;
+    const STACK: usize = CODE + PAGE_SIZE;
+    const STATUS: i32 = 73;
+    let phone = crate::platform::on_phone();
+    if phone && !recovery::guards_live() {
+        return Err("reset or button CPU stopped");
+    }
+    recovery::progress();
+    let ok = watchdog::probe(gic, ppis);
+    log_info!(
+        "recovery",
+        "virtual PPI={} ticks={} verified={}",
+        ppis.0,
+        watchdog::irq_tick_count(),
+        ok
+    );
+    if !ok {
+        return Err("timer IRQ delivery failed");
+    }
+    if pt.translate(CODE).is_some() || pt.translate(STACK).is_some() {
+        return Err("probe VA occupied");
+    }
+    let code = alloc().ok_or("probe code allocation")?;
+    let stack = alloc().ok_or("probe stack allocation")?;
+    // mov x8, #93 (exit), svc #0, brk #0. QEMU also tests a stuck EL0 with b .
+    let stub = [0xd280_0ba8u32, 0xd400_0001, 0xd420_0000, 0x1400_0000];
+    // SAFETY: Both boot allocators supply fresh identity-mapped frames.
+    unsafe {
+        core::ptr::write_bytes(code as *mut u8, 0, PAGE_SIZE);
+        core::ptr::write_bytes(stack as *mut u8, 0, PAGE_SIZE);
+        core::ptr::copy_nonoverlapping(stub.as_ptr(), code as *mut u32, stub.len());
+    }
+    sysregs::clean_dcache_range(code, PAGE_SIZE);
+    pt.map_page(CODE, code, PageFlags::user_rx())
+        .map_err(|_| "probe code mapping")?;
+    pt.map_page(STACK, stack, PageFlags::user_rw())
+        .map_err(|_| "probe stack mapping")?;
+    sysregs::dsb_ish();
+    sysregs::tlbi_vmalle1is();
+    sysregs::icache_inv_all();
+    let enter = |entry: usize| {
+        if !watchdog::begin_el0_watchdog(400) {
+            return Err("probe timer arm failed");
+        }
+        // SAFETY: Fresh RX code and RW stack above, live EL1 root, no locks held.
+        let rc = unsafe {
+            usermode::enter_user_mode_with_spsr(
+                entry as u64,
+                (STACK + PAGE_SIZE) as u64,
+                STATUS as u64,
+                usermode::SPSR_EL0T_IRQ_UNMASKED,
+            )
+        };
+        Ok((rc, watchdog::end_el0_watchdog()))
+    };
+    let result = enter(CODE)?;
+    let status = crate::RUNTIME
+        .lock()
+        .as_mut()
+        .and_then(|rt| rt.exit_status.take());
+    if result != (STATUS, watchdog::ABORT_NONE) || status != Some(STATUS) {
+        return Err("EL0 exit probe failed");
+    }
+    log_info!("recovery", "EL0 SYS_EXIT verified");
+    if !phone {
+        if enter(CODE + 12)? != (-3, watchdog::ABORT_TIMER_TIMEOUT)
+            || watchdog::irq_tick_count() < 2
+        {
+            return Err("EL0 timeout failed");
+        }
+        log_info!("recovery", "EL0 timeout verified");
+    }
+    Ok(())
+}
 
 /// # Safety
 /// The caller must install the user image, stack, live root and syscall runtime, and
 /// release all locks taken by the exception handlers before transferring control.
 pub(super) unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i32, u8, u64) {
-    watchdog::begin_el0_watchdog(5);
-    let vt = timer::virtual_timer_diag();
-    let isp0 = board::interrupt_controller().read_ppi_pending();
-    log_info!(
-        "vt-pre",
-        "ctl=0x{:x} tval=0x{:x} cval=0x{:x} cnt=0x{:x} isp0=0x{:x}",
-        vt.ctl,
-        vt.tval,
-        vt.cval,
-        vt.count,
-        isp0
-    );
-    let rc = if (isp0 & (1u32 << timer::VIRTUAL_TIMER_PPI)) != 0 || (vt.ctl & (1 << 2)) != 0 {
+    // No console I/O between the final timer check and eret. A slow USB
+    // transfer can otherwise consume the whole first timer interval.
+    recovery::progress();
+    if !recovery::guards_live() || !watchdog::begin_el0_watchdog(5000) {
         log_warn!(
             "el0-init",
-            "skip EL0: PPI 27 stuck pending before eret (isp0=0x{:x} ctl=0x{:x})",
-            isp0,
-            vt.ctl
+            "skipped: reset CPU, buttons or timer unavailable"
         );
-        -4
-    } else {
+        return (-4, watchdog::ABORT_GUARD_UNAVAILABLE, 0);
+    }
+    let rc = {
         // SAFETY: EL1 MMU is enabled, `RUNTIME` lock is dropped with `unwind_on_exit = true`,
-        // `PPI 27` watchdog is armed & verified clear with EOI-before-unwind, and
+        // virtual timer PPI watchdog is armed & verified clear with EOI-before-unwind, and
         // `loaded.image.entry`/`loaded.image.stack_top` are mapped EL0-accessible outside MMIO/DDR.
         unsafe {
             usermode::enter_user_mode_with_spsr(
@@ -44,6 +124,7 @@ pub(super) unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i3
         }
     };
     let abort_reason = watchdog::end_el0_watchdog();
+    recovery::progress();
     let cpacr_el1: u64;
     // SAFETY: Reading `cpacr_el1` at EL1 is side-effect-free.
     unsafe {
@@ -53,14 +134,12 @@ pub(super) unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i3
     if let Some(td) = watchdog::take_timer_storm_diag() {
         log_info!(
             "irq-d",
-            "id={} ctl={:x}->{:x} isp0=0x{:x} rapid={} phys={} ppi={}",
+            "id={} ctl={:x}->{:x} isp0=0x{:x} rapid={}",
             td.intid,
             td.ctl_pre,
             td.ctl_post,
             td.ispendr0,
-            td.rapid_count,
-            u8::from(td.switched_to_phys),
-            watchdog::active_timer_ppi()
+            td.rapid_count
         );
         if td.rapid_count > 0 {
             log_info!(
