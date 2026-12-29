@@ -85,9 +85,6 @@ pub(super) fn sys_readlinkat(
         }
         return Ok(n);
     }
-    if KernelSyscallRuntime::parse_binder_domain(&path).is_some() || path == "/dev/ashmem" {
-        return Err(Errno::EINVAL);
-    }
     if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
         return if is_known_selinux_node(node) {
             Err(Errno::EINVAL)
@@ -111,6 +108,9 @@ pub(super) fn sys_readlinkat(
             Err(VfsError::NotFound) => {}
             Err(e) => return Err(vfs_to_errno(e)),
         }
+    }
+    if KernelSyscallRuntime::parse_binder_domain(&path).is_some() || path == "/dev/ashmem" {
+        return Err(Errno::EINVAL);
     }
     if let Some(ref mut backend) = rt.ro_fs {
         if backend.stat_size(&path).is_some() {

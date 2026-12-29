@@ -12,9 +12,10 @@ use rusnux_ipc::ashmem::{
     ASHMEM_SET_PROT_MASK, ASHMEM_SET_SIZE, ASHMEM_UNPIN,
 };
 use rusnux_ipc::binder::{
-    BinderVersion, BinderWriteRead, FlatBinderObject, BINDER_SET_CONTEXT_MGR,
-    BINDER_SET_CONTEXT_MGR_EXT, BINDER_SET_MAX_THREADS, BINDER_THREAD_EXIT, BINDER_VERSION,
-    BINDER_WRITE_READ,
+    BinderFreezeInfo, BinderFrozenStatusInfo, BinderVersion, BinderWriteRead, BinderfsDevice,
+    FlatBinderObject, BINDER_CTL_ADD, BINDER_FREEZE, BINDER_GET_FROZEN_INFO,
+    BINDER_SET_CONTEXT_MGR, BINDER_SET_CONTEXT_MGR_EXT, BINDER_SET_MAX_THREADS, BINDER_THREAD_EXIT,
+    BINDER_VERSION, BINDER_WRITE_READ,
 };
 use rusnux_linux_compat::errno::Errno;
 
@@ -74,6 +75,32 @@ pub(super) fn sys_ioctl(
                     Ok(0)
                 }
                 BINDER_THREAD_EXIT => Ok(0),
+                BINDER_FREEZE => {
+                    if arg == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    let info: BinderFreezeInfo = uaccess::read_user_val(arg)?;
+                    rt.binder_freeze(domain, info)?;
+                    Ok(0)
+                }
+                BINDER_GET_FROZEN_INFO => {
+                    if arg == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    let info: BinderFrozenStatusInfo = uaccess::read_user_val(arg)?;
+                    let status = rt.binder_get_frozen_info(domain, info.pid)?;
+                    uaccess::write_user_val(arg, status)?;
+                    Ok(0)
+                }
+                BINDER_CTL_ADD => {
+                    if arg == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    let mut dev: BinderfsDevice = uaccess::read_user_val(arg)?;
+                    let _id = KernelSyscallRuntime::binder_ctl_add_global(&mut dev)?;
+                    uaccess::write_user_val(arg, dev)?;
+                    Ok(0)
+                }
                 BINDER_WRITE_READ => {
                     if arg == 0 {
                         return Err(Errno::EFAULT);

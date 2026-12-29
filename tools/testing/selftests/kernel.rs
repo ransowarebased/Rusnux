@@ -544,5 +544,49 @@ fn test_devfs_binderfs_separation() -> SelfTestResult {
         }
     }
 
+    // 4. Syscall readlinkat must consult DevFs symlinks before virtual binder fallback.
+    use rusnux_linux_compat::dispatch::SyscallHandler;
+    use rusnux_linux_compat::errno::Errno;
+    let binder_link = b"/dev/binder\0";
+    let binderfs_dev = b"/dev/binderfs/binder\0";
+    let mut rl_buf = [0u8; 64];
+
+    let mut rt_sym = crate::runtime::KernelSyscallRuntime::new();
+    rt_sym.unwind_on_exit = false;
+    rt_sym.attach_vfs(user_vfs);
+    let expected = b"/dev/binderfs/binder";
+    if rt_sym.sys_readlinkat(
+        crate::runtime::AT_FDCWD,
+        binder_link.as_ptr() as usize,
+        rl_buf.as_mut_ptr() as usize,
+        rl_buf.len(),
+    ) != Ok(expected.len())
+        || &rl_buf[..expected.len()] != expected
+    {
+        return SelfTestResult::fail("binderfs", "sys_readlinkat /dev/binder symlink mismatch");
+    }
+    if rt_sym.sys_readlinkat(
+        crate::runtime::AT_FDCWD,
+        binderfs_dev.as_ptr() as usize,
+        rl_buf.as_mut_ptr() as usize,
+        rl_buf.len(),
+    ) != Err(Errno::EINVAL)
+    {
+        return SelfTestResult::fail("binderfs", "sys_readlinkat /dev/binderfs/binder != EINVAL");
+    }
+
+    let mut rt_virt = crate::runtime::KernelSyscallRuntime::new();
+    rt_virt.unwind_on_exit = false;
+    rt_virt.attach_vfs(ipc_vfs);
+    if rt_virt.sys_readlinkat(
+        crate::runtime::AT_FDCWD,
+        binder_link.as_ptr() as usize,
+        rl_buf.as_mut_ptr() as usize,
+        rl_buf.len(),
+    ) != Err(Errno::EINVAL)
+    {
+        return SelfTestResult::fail("binderfs", "sys_readlinkat virtual /dev/binder != EINVAL");
+    }
+
     SelfTestResult::pass("binderfs", "core/binderfs/symlink separation ok")
 }
