@@ -23,7 +23,12 @@ pwd
 cat passwd
 cd /
 echo kernel | /bin/tr a-z A-Z | /bin/cat
+/bin/sh -c 'i=0; while [ $i -lt 1000 ]; do i=$((i+1)); done; echo delayed-writer' | /bin/cat
 /bin/sh -c 'echo nested-child; /bin/ls /etc'
+printf '#!/bin/sh\\necho shebang-ok "$1"\\n' >/tmp/rusnux-test
+/bin/chmod +x /tmp/rusnux-test
+/tmp/rusnux-test script-arg
+/bin/sh -c 'trap "echo signal-handled" USR1; kill -USR1 $$; echo signal-returned'
 /bin/false
 echo status=$?
 exit 0
@@ -54,7 +59,8 @@ def verify(log, args):
     for pattern in (rf"GICv{args.gic}=", r"^shell-ready$", r"(?m)^bin(?:\s|$)", r"(?m)\bproc\b",
                     r"^Rusnux 0\.1\.0", r"^MemTotal:", r"^ *1 +root +\d+:\d+ /bin/sh -i$",
                     r"^ *(?:[2-9]|[1-9]\d+) +root +\d+:\d+ ps$", r"^/etc$", r"^root:x:0:0:",
-                    r"^KERNEL$", r"^nested-child$", r"(?m)^group(?:\s|$)", r"^status=1$",
+                    r"^KERNEL$", r"^delayed-writer$", r"^nested-child$", r"(?m)^group(?:\s|$)", r"^status=1$",
+                    r"^shebang-ok script-arg$", r"^signal-handled$", r"^signal-returned$",
                     r"shell exit=Ok\(0\)", r"\[SELFTEST\] ALL PASSED"):
         if not re.search(pattern, clean, re.MULTILINE):
             raise SystemExit(f"Missing serial result: {pattern}")

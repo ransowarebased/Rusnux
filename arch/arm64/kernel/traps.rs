@@ -47,7 +47,7 @@ pub(super) fn on_sync_exception(frame: &mut TrapFrame, src: ExceptionSource) {
     );
     if platform::info().sole_runtime_owner {
         watchdog::sync_fault();
-    } else if platform::info().route_child_faults && crate::userspace::child_fault(frame) {
+    } else if platform::info().route_child_faults && rusnux_kernel_core::child_fault(frame) {
         return;
     }
     // SAFETY: The lower EL vector and active return frame were checked above.
@@ -84,7 +84,7 @@ pub(super) fn on_svc(frame: &mut TrapFrame) -> isize {
         // Defer the assembly unwind until both spinlocks have been released.
         let unwind = rt.unwind_on_exit;
         rt.unwind_on_exit = false;
-        let r = match crate::userspace::syscall(frame, rt) {
+        let r = match rusnux_kernel_core::el0_syscall(frame, rt) {
             Some(ret) => ret,
             None => {
                 let dispatched = dispatch_syscall(rt, nr, args);

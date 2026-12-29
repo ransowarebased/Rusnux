@@ -1,17 +1,27 @@
 //! Private TTBR0 roots for the single-core initramfs process runner.
 //! Keep pages in a bounded contiguous arena so fork can rebase its own tables.
-use crate::{memory::ROOT_PT_PA, platform};
+use crate::elf::Elf64Image;
+use crate::mm::pmm::PMM;
+use crate::runtime::{
+    self, DynamicLoadPlan, KernelSyscallRuntime, LoadedDynamicUserImage,
+};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use rusnux_arch_aarch64::mmu::{
     self, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
 };
 use rusnux_arch_aarch64::{sysregs, usermode};
-use rusnux_kernel_core::elf::Elf64Image;
-use rusnux_kernel_core::mm::pmm::PMM;
-use rusnux_kernel_core::runtime::{
-    self, DynamicLoadPlan, KernelSyscallRuntime, LoadedDynamicUserImage,
-};
 use rusnux_linux_compat::errno::Errno;
+
+/// Physical address of the active TTBR0 root, shared with the boot mappings.
+pub static ROOT_PT_PA: AtomicUsize = AtomicUsize::new(0);
+
+/// Identity mappings retained across address space changes on the boot CPU.
+pub struct UserLayout {
+    /// Physical RAM base and length.
+    pub ram: (usize, usize),
+    /// Device windows discovered at boot, as (base, length) pairs.
+    pub mmio: alloc::vec::Vec<(usize, usize)>,
+}
 
 const SIZE: usize = 16 * 1024 * 1024;
 const TABLES: usize = 128;
@@ -130,12 +140,12 @@ pub(super) struct Space {
 }
 
 impl Space {
-    pub(super) fn allocate() -> Result<Self, Errno> {
+    pub(super) fn allocate(layout: &UserLayout) -> Result<Self, Errno> {
         let base = PMM
             .lock()
             .alloc_contiguous(SIZE / PAGE_SIZE)
             .ok_or(Errno::ENOMEM)? as usize;
-        let (start, len) = platform::info().ram_window.ok_or(Errno::ENOMEM)?;
+        let (start, len) = layout.ram;
         if base < start || base + SIZE > start + len {
             return Err(Errno::ENOMEM);
         }
@@ -148,6 +158,7 @@ impl Space {
 
     pub(super) fn load(
         &mut self,
+        layout: &UserLayout,
         bytes: &[u8],
         path: &str,
         argv: &[&str],
@@ -174,19 +185,13 @@ impl Space {
         let root = alloc.alloc_table().ok_or(Errno::ENOMEM)?;
         // SAFETY: This is a fresh root in an inactive arena.
         let mut pt = unsafe { PageTableBuilder::new(root, VaBits::Bits39, &mut alloc) };
-        let mut mmio_ok = true;
-        platform::for_each_mmio(|base, len| {
-            if mmio_ok && pt.identity_map_mmio(base, len).is_err() {
-                mmio_ok = false;
-            }
-        });
-        if !mmio_ok {
-            return Err(Errno::ENOMEM);
+        for &(base, len) in &layout.mmio {
+            pt.identity_map_mmio(base, len).map_err(|_| Errno::ENOMEM)?;
         }
-        let (start, len) = platform::info().ram_window.ok_or(Errno::ENOMEM)?;
+        let (start, len) = layout.ram;
         pt.identity_map_ram(start, len).map_err(|_| Errno::ENOMEM)?;
         let mut random = [0; 16];
-        rusnux_kernel_core::rng::fill_random(&mut random);
+        crate::rng::fill_random(&mut random);
         let plan = DynamicLoadPlan {
             exe_bytes: bytes,
             exe_load_bias: 0,

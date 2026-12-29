@@ -1,22 +1,19 @@
-//! Discover the root partition and run optional, read-only probes in profile order.
+//! Select the block-backed root from the boot command line.
 
 use alloc::vec;
-use rusnux_fs::{scan_gpt_partitions_summary, BlockDevice, GptEntry, PartitionView, StorageError};
-use rusnux_kernel_core::{log_info, log_warn};
+use rusnux_fs::{scan_gpt_partitions_summary, BlockDevice, GptEntry, StorageError};
+use rusnux_kernel_core::log_info;
 
-pub(super) struct PartitionProbe {
-    pub(super) label: &'static str,
-    pub(super) inspect: fn(&mut dyn BlockDevice),
-}
-
-pub(super) struct RootSpec {
-    pub(super) label: &'static str,
-    pub(super) probes: &'static [PartitionProbe],
+/// Only GPT partition labels are currently supported by the block boot path.
+pub(super) fn root_label(args: &str) -> Option<&str> {
+    crate::boot_arg(args, "root")?
+        .strip_prefix("PARTLABEL=")
+        .filter(|label| !label.is_empty())
 }
 
 pub(super) fn prepare_namespace(
     disk: &mut dyn BlockDevice,
-    spec: &RootSpec,
+    label: &str,
 ) -> Result<Option<GptEntry>, StorageError> {
     let mut entries = vec![GptEntry::default(); 96];
     let summary = scan_gpt_partitions_summary(disk, &mut entries)?;
@@ -30,31 +27,15 @@ pub(super) fn prepare_namespace(
         summary.live_partitions,
         mib(disk.block_count())
     );
-    for entry in parts {
-        let mut buf = [0u8; 144];
-        let name = entry.decode_name(&mut buf);
-        if name == spec.label || spec.probes.iter().any(|p| p.label == name) {
-            log_info!(
-                "gpt",
-                "part={} lba={} mib={}",
-                name,
-                entry.first_lba,
-                mib(entry.sector_count())
-            );
-        }
+    let root = parts.iter().rev().find(|entry| entry.name_eq(label));
+    if let Some(entry) = root {
+        log_info!(
+            "gpt",
+            "part={} lba={} mib={}",
+            label,
+            entry.first_lba,
+            mib(entry.sector_count())
+        );
     }
-
-    let find = |label: &str| parts.iter().rev().find(|p| p.name_eq(label));
-    for probe in spec.probes {
-        if let Some(entry) = find(probe.label) {
-            match PartitionView::from_entry(disk, entry) {
-                Ok(mut view) => {
-                    (probe.inspect)(&mut view);
-                    crate::recovery::progress();
-                }
-                Err(e) => log_warn!("gpt", "{} partition view: {:?}", probe.label, e),
-            }
-        }
-    }
-    Ok(find(spec.label).copied())
+    Ok(root.copied())
 }

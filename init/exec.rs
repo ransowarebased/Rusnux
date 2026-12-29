@@ -45,7 +45,7 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
     mut disk: D,
     root: GptEntry,
     memory: &BootMemory,
-    candidates: &'static [&'static str],
+    candidates: &[&str],
     envp: &[&str],
 ) -> Result<(), &'static str> {
     let t_read_start = timer::uptime_ms();

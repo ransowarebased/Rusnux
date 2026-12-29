@@ -112,7 +112,7 @@ function Build-Kernel {
             Write-Host ("  Gzip:  {0} ({1} bytes)" -f $GzOut, (Get-Item $GzOut).Length)
             $Cmdline = "console=ttyMSM0,115200n8 earlycon=msm_geni_serial,0x4a90000 androidboot.hardware=qcom androidboot.console=ttyMSM0"
             if ($Android) {
-                $Cmdline = "$Cmdline rusnux.android=1"
+                $Cmdline = "$Cmdline root=PARTLABEL=system init=/system/bin/init PATH=/sbin:/system/sbin:/system/bin:/system/xbin:/vendor/bin"
             } elseif ($RecoveryTest) {
                 $Cmdline = "$Cmdline rusnux.$TestName-test=1"
             }

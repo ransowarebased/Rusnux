@@ -1,8 +1,15 @@
 use super::namespace::vfs_to_errno;
 use super::{uaccess, KernelSyscallRuntime, FD_CLOEXEC};
+use crate::binfmt_script::parse_shebang;
+use crate::runtime::RUNTIME;
+use crate::task::{InitImage, RunQueue, TaskState, WaitReason, EL0_TIMESLICE_TICKS};
+use crate::user_mm::{Space, UserLayout};
 use crate::vfs::NodeKind;
+use crate::vfs::{procfs, Vfs};
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
+use rusnux_arch_aarch64::{exceptions::TrapFrame, sysregs, usermode};
 use rusnux_linux_compat::errno::Errno;
 
 /// Owned arguments copied before switching away from the calling address space.
@@ -119,5 +126,133 @@ impl KernelSyscallRuntime {
     /// Registers an optional `execve` handler for launching follow-up binaries.
     pub fn set_execve_hook(&mut self, hook: fn(path: &str) -> Result<i32, Errno>) {
         self.execve_hook = Some(hook);
+    }
+}
+
+/// Install the initial static ELF and reserve PID 1 before enabling preemption.
+///
+/// # Safety
+/// Only the boot CPU may call this once, using validated RAM and device
+/// windows that keep the kernel mapped across the TTBR0 switch.
+pub unsafe fn prepare_init(
+    layout: UserLayout,
+    vfs: Vfs,
+    bytes: &[u8],
+    argv: &[&str],
+    envp: &[&str],
+) -> Result<InitImage, Errno> {
+    let path = *argv.first().ok_or(Errno::EINVAL)?;
+    let mut memory = Space::allocate(&layout)?;
+    let loaded = memory.load(&layout, bytes, path, argv, envp)?;
+    let sched_id = {
+        let mut lock = RUNTIME.lock();
+        let rt = lock.as_mut().ok_or(Errno::EIO)?;
+        rt.attach_vfs(vfs);
+        rt.unwind_on_exit = true;
+        memory.install(rt, path, &loaded);
+        memory.activate()?;
+        rt.scheduler.set_timeslice(EL0_TIMESLICE_TICKS);
+        let id = rt.scheduler.spawn(
+            path,
+            loaded.image.entry as usize,
+            loaded.image.stack_top as usize,
+        );
+        let _ = rt.scheduler.pick_next();
+        id
+    };
+
+    procfs::publish_process(1, 0, argv);
+    Ok(InitImage {
+        layout,
+        memory,
+        sched_id,
+        entry: loaded.image.entry,
+        stack_top: loaded.image.stack_top,
+    })
+}
+
+fn read_executable(rt: &KernelSyscallRuntime, path: &str) -> Result<Cow<'static, [u8]>, Errno> {
+    if let Some(bytes) = rt.vfs.as_ref().and_then(|fs| fs.static_executable(path)) {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    rt.vfs_read_executable(path).map(Cow::Owned)
+}
+
+impl RunQueue {
+    pub(crate) fn execve(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+    ) -> Result<isize, Errno> {
+        const MAX_SHEBANG_DEPTH: usize = 4;
+        let args = frame.svc_args();
+        let a = rt.exec_args(args)?;
+        let mut exec_path = a.path;
+        let mut exec_argv = a.argv;
+        let env: Vec<_> = a.env.iter().map(String::as_str).collect();
+
+        let mut bytes = read_executable(rt, &exec_path)?;
+        for _ in 0..MAX_SHEBANG_DEPTH {
+            let Some((interp, opt_arg)) = parse_shebang(bytes.as_ref())? else {
+                break;
+            };
+            let mut next_argv = Vec::with_capacity(exec_argv.len() + 2);
+            next_argv.push(interp.clone());
+            if let Some(arg) = opt_arg {
+                next_argv.push(arg);
+            }
+            next_argv.push(exec_path.clone());
+            if exec_argv.len() > 1 {
+                next_argv.extend_from_slice(&exec_argv[1..]);
+            }
+            exec_path = interp;
+            exec_argv = next_argv;
+            bytes = read_executable(rt, &exec_path)?;
+        }
+
+        let argv: Vec<_> = exec_argv.iter().map(String::as_str).collect();
+        let mut fresh = self.spare()?;
+        let image = match fresh.load(&self.layout, bytes.as_ref(), &exec_path, &argv, &env) {
+            Ok(img) => img,
+            Err(e) => {
+                self.spare.push(fresh);
+                return Err(e);
+            }
+        };
+        self.active_mem.sync_tables();
+        fresh.activate()?;
+        fresh.install(rt, &exec_path, &image);
+        rt.reset_sigactions_on_exec(rt.pid);
+        procfs::publish_process(rt.pid, rt.ppid, &argv);
+        let old_mem = core::mem::replace(&mut self.active_mem, fresh);
+        if let Some(vparent_pid) = self.tasks[self.active_idx].vfork_parent_pid.take() {
+            if let Some(parent) = self.tasks.iter_mut().find(|t| t.pid == vparent_pid) {
+                parent.memory = Some(old_mem);
+                parent.vfork_waiting = false;
+                parent.state = TaskState::Ready;
+                parent.wait_reason = WaitReason::None;
+                parent.wakeup_deadline_ns = None;
+                let _ = rt.scheduler.wake_by_id(parent.sched_id);
+            } else {
+                self.spare.push(old_mem);
+            }
+            self.update_ready_count();
+        } else {
+            self.spare.push(old_mem);
+        }
+        // SAFETY: A successful exec starts without the old image's TLS.
+        unsafe { sysregs::write_tpidr_el0(0) };
+        frame.x.fill(0);
+        frame.q.fill(0);
+        frame.fpcr = 0;
+        frame.fpsr = 0;
+        frame.elr = image.image.entry;
+        frame.sp_el0 = image.image.stack_top;
+        frame.spsr = if self.preempt_enabled {
+            usermode::SPSR_EL0T_IRQ_UNMASKED
+        } else {
+            usermode::SPSR_EL0T_MASKED
+        };
+        Ok(0)
     }
 }

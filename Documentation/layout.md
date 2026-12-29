@@ -14,7 +14,7 @@ as a unified multiplatform image (default) or without vendor/board crates:
 - `mach-qemu-virt`: QEMU `virt` machine support
 - `board-sm6125-ginkgo`: Redmi Note 8 (`SM6125` / `ginkgo`) board support
 - `qcom-drivers`: Qualcomm vendor drivers (GPU/KGSL, TrustZone, IPA/WLAN, modem, audio)
-- `android-compat`: Optional Android boot profile and IPC compatibility hooks
+- `android-compat`: Optional Android IPC device registration
 - `input-drivers`: Optional generic input drivers (`rusnux-drv-input`; excluded from lean `mach-qemu-virt` builds)
 
 ## Finding code
@@ -22,16 +22,17 @@ as a unified multiplatform image (default) or without vendor/board crates:
 | Area | Entry points |
 | --- | --- |
 | Boot sequence, root discovery and first process | [init/main.rs](../init/main.rs), [init/do_mounts.rs](../init/do_mounts.rs), [init/exec.rs](../init/exec.rs) |
-| Android partition labels, policy header and init paths | [kernel/compat/android_boot.rs](../kernel/compat/android_boot.rs) |
+| Block root and PID 1 | [init/do_mounts.rs](../init/do_mounts.rs), [init/main.rs](../init/main.rs), [init/exec.rs](../init/exec.rs) |
 | Initial executable, ELF parsing and loading | [init/elf_files.rs](../init/elf_files.rs), [fs/binfmt_elf.rs](../fs/binfmt_elf.rs), [fs/elf_load.rs](../fs/elf_load.rs) |
 | ARM64 exception handling and EL0 supervision | [traps.rs](../arch/arm64/kernel/traps.rs), [watchdog.rs](../arch/arm64/kernel/watchdog.rs), [process.rs](../arch/arm64/kernel/process.rs) |
 | AArch64 CPU, exceptions, translation tables | [arch/arm64/kernel](../arch/arm64/kernel), [arch/arm64/mm](../arch/arm64/mm) |
 | Device Tree and ARM64 setup | [drivers/of/platform.rs](../drivers/of/platform.rs), [setup.rs](../arch/arm64/kernel/setup.rs), [board code](../arch/arm64/boards), [vmlinux.lds](../arch/arm64/kernel/vmlinux.lds) |
-| Early userspace | [initramfs.rs](../init/initramfs.rs), [userspace.rs](../init/userspace.rs), [user.rs](../arch/arm64/mm/user.rs), [fork.rs](../kernel/fork.rs) |
+| Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/exec.rs](../fs/exec.rs), [user.rs](../arch/arm64/mm/user.rs) |
+| EL0 scheduling and waits | [kernel/sched/core.rs](../kernel/sched/core.rs), [kernel/sched/wait.rs](../kernel/sched/wait.rs) |
 | Tasks, credentials, kernel log | [kernel/sched/core.rs](../kernel/sched/core.rs), [kernel/cred.rs](../kernel/cred.rs), [kernel/printk](../kernel/printk) |
 | Page allocation, heap, process address spaces | [mm](../mm) |
 | Linux syscall numbers, layouts and dispatch | [unistd.rs](../arch/arm64/include/uapi/asm/unistd.rs), [include/uapi](../include/uapi), [kernel/compat](../kernel/compat) |
-| Process state and syscall implementations | [kernel/runtime.rs](../kernel/runtime.rs), [kernel/compat/syscalls.rs](../kernel/compat/syscalls.rs), [subsystem map](#system-calls) |
+| Process state and syscall implementations | [kernel/runtime.rs](../kernel/runtime.rs), [arch/arm64/kernel/sys.rs](../arch/arm64/kernel/sys.rs), [subsystem map](#system-calls) |
 | Pipes and local sockets | [fs/pipe.rs](../fs/pipe.rs), [net/unix/af_unix.rs](../net/unix/af_unix.rs) |
 | Block interface and GPT | [block](../block), [block/partitions/efi.rs](../block/partitions/efi.rs) |
 | MMC protocol and eMMC reads | [drivers/mmc/core](../drivers/mmc/core), [block.rs](../drivers/mmc/core/block.rs), [mmc.rs](../drivers/mmc/core/mmc.rs) |
@@ -44,19 +45,19 @@ as a unified multiplatform image (default) or without vendor/board crates:
 
 ## System calls
 
-For a `read` from EL0, [the ARM64 trap handler](../arch/arm64/kernel/traps.rs)
-passes the syscall number in `x8` and arguments in `x0..x5` to
-[the ABI dispatcher](../kernel/compat/dispatch.rs). It decodes `SYS_READ`
-and calls `SyscallHandler::sys_read`. The [runtime binding](../kernel/compat/syscalls.rs)
-forwards the typed arguments to [fs/read_write.rs](../fs/read_write.rs).
-The [process runner](../init/userspace.rs) also handles calls that need to
-replace or restore a saved EL0 frame.
+The [ARM64 trap handler](../arch/arm64/kernel/traps.rs) passes the saved
+registers to [entry-common.rs](../arch/arm64/kernel/entry-common.rs).
+Calls such as `clone`, `execve`, `wait4` and `rt_sigreturn` can switch or
+replace the saved frame. For a `read`, the [ABI dispatcher](../arch/arm64/kernel/syscall.rs)
+decodes the syscall number in `x8` and arguments in `x0..x5`. The
+[runtime binding](../arch/arm64/kernel/sys.rs) forwards the typed arguments
+to [fs/read_write.rs](../fs/read_write.rs).
 
 | Operation | Implementation |
 | --- | --- |
 | Identity, resource limits, groups, capabilities | [kernel/sys.rs](../kernel/sys.rs), [groups.rs](../kernel/groups.rs), [capability.rs](../kernel/capability.rs) |
 | Process creation, image replacement, exit and wait | [kernel/fork.rs](../kernel/fork.rs), [fs/exec.rs](../fs/exec.rs), [kernel/exit.rs](../kernel/exit.rs) |
-| Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), [futex.rs](../kernel/futex.rs) |
+| Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), [ARM64 signal frames](../arch/arm64/kernel/signal.rs), [futex](../kernel/futex/) |
 | Clocks, sleep and interval timers | [kernel/time/posix_timers.rs](../kernel/time/posix_timers.rs), [hrtimer.rs](../kernel/time/hrtimer.rs), [itimer.rs](../kernel/time/itimer.rs) |
 | Syscall filters and tracing | [kernel/seccomp.rs](../kernel/seccomp.rs), [kernel/trace/trace_syscalls.rs](../kernel/trace/trace_syscalls.rs) |
 | Descriptors, paths, open and close | [fs/file.rs](../fs/file.rs), [namei.rs](../fs/namei.rs), [open.rs](../fs/open.rs) |
@@ -108,28 +109,34 @@ Optional devices without usable bindings stay idle. SoC register offsets, bit
 masks, PHY tuning and panel geometry stay inside their vendor/board layers.
 
 The [eMMC boot hook](../arch/arm64/boards/sm6125-ginkgo/boot.rs) runs only
-when `rusnux.android=1` is present. It needs an enabled 8-bit non-removable
+when the bootloader supplies `root=PARTLABEL=<label>`. It needs an enabled 8-bit non-removable
 controller, valid HC and CQHCI windows, a host SPI and a matching GCC provider.
 Both vendor and [upstream SM6125 register names](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/qcom/sm6125.dtsi)
 are accepted. The Qualcomm driver receives translated addresses and the SPI
 via `SdhciProfile::msm_v5_emmc`. Reads still use polling and PIO.
 
-The QEMU process runner uses a 4 MiB arena and private translation tables per
-process. It supports five nested child-first forks via `clone(SIGCHLD, NULL)`,
-static ELF `execve`, and `wait4`. Concurrent jobs, full TTY support and streaming
-large pipes are outside the current implementation. CPU time counters in
-`/proc` are placeholders.
+For an initramfs boot, `run_init_process` in [init/main.rs](../init/main.rs)
+starts `/bin/sh -i` as PID 1. The [scheduler](../kernel/sched/core.rs)
+tracks up to 16 EL0 tasks on the boot CPU. A private [address space](../arch/arm64/mm/user.rs)
+uses a 16 MiB arena with its own translation tables. A `vfork` child borrows
+the parent's address space until exec or exit. [execve](../fs/exec.rs)
+uses the VFS to borrow immutable executable bytes or read the file, resolves
+[script interpreters](../fs/binfmt_script.rs), and installs the static ELF.
 
-For block boot, `prepare_namespace` scans GPT through `BlockDevice` and passes
-read-only partition views to the profile's probes. The Android profile checks
-the ext4 system root, the vendor SELinux policy header, the metadata
-superblock and the userdata F2FS signature. The ELF reader uses the first
-matching init path and follows its `PT_INTERP`. The kernel releases the syscall
-runtime lock before entering EL0 and detaches the read-only backend on return.
+For block boot, [prepare_namespace](../init/do_mounts.rs) looks up the GPT
+label supplied via `root=PARTLABEL=<label>`. [init/main.rs](../init/main.rs)
+uses `init=<path>` when supplied, or tries the default init paths. The
+[ELF reader](../init/elf_files.rs) reads the selected executable and its
+`PT_INTERP` from a read-only ext4 view of that partition. Additional mounts
+and policy selection belong to userspace.
 
-Keep resource discovery in the BSP, hardware operations in drivers, and partition
-names and userspace paths in a boot profile. The `boot_root` check exercises
-the same discovery code on a RAM disk with a missing label and a valid ext4 root.
+The [packaging script](../scripts/build.ps1) supplies the Android root label,
+init path and PATH when invoked with `-PackBootImg -Android`. Older boot
+arguments containing only `rusnux.android=1` need to be replaced with the
+new parameters. The `android-compat` feature controls IPC device registration.
+
+The `boot_root` check exercises boot argument parsing, missing labels and
+read-only ext4 discovery on a synthetic RAM disk.
 A successful QEMU smoke test does not establish Android boot on hardware.
 
 ## Crate boundaries

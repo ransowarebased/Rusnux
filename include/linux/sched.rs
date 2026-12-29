@@ -38,6 +38,10 @@ pub use crate::ext4_file::{Ext4RoBackend, ReadOnlyFsBackend};
 pub use crate::fcntl_flags::AT_FDCWD;
 pub use crate::fork::ParentState;
 pub use crate::mmap::UserPagePool;
+#[cfg(not(feature = "android-ipc"))]
+pub use crate::namespace::init_vfs_mounts as init_boot_vfs;
+#[cfg(feature = "android-ipc")]
+pub use crate::namespace::init_vfs_mounts_with_android_ipc as init_boot_vfs;
 pub use crate::namespace::{init_vfs_mounts, init_vfs_mounts_with_android_ipc};
 pub use crate::pipe::PipeTable;
 pub use crate::sys::{compat_release, set_compat_release};
@@ -298,3 +302,8 @@ pub struct Task {
     /// Set by timer preemption when this task should yield on return to EL0.
     pub need_resched: bool,
 }
+
+/// Active syscall state shared by SVC, the timer IRQ and boot code.
+/// Acquire this lock before taking the EL0 run queue lock.
+pub static RUNTIME: crate::arch::IrqSafeSpinLock<Option<KernelSyscallRuntime>> =
+    crate::arch::IrqSafeSpinLock::new(None);

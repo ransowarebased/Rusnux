@@ -1,15 +1,19 @@
 //! Read-only newc root. File data borrows the firmware-reserved RAM disk.
 use crate::memory::BootMemory;
 use alloc::{
+    boxed::Box,
     format,
     string::{String, ToString},
     vec::Vec,
 };
 use rusnux_kernel_core::fdt::Fdt;
 use rusnux_kernel_core::mm::pmm::PhysRegion;
+use rusnux_kernel_core::runtime;
 use rusnux_kernel_core::vfs::{
-    normalize_path, DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs, MAX_SYMLINK_DEPTH,
+    normalize_path, DirEntry, Filesystem, NodeKind, Stat, TmpFs, Vfs, VfsError, VfsStatFs,
+    MAX_SYMLINK_DEPTH,
 };
+use rusnux_linux_compat::errno::Errno;
 
 const RAMFS_MAGIC: i64 = 0x8584_58f6;
 const MAX_INITRAMFS_ENTRIES: usize = 2048;
@@ -178,6 +182,10 @@ impl RamFs {
 }
 
 impl Filesystem for RamFs {
+    fn static_executable(&self, path: &str) -> Option<&'static [u8]> {
+        self.executable(path)
+    }
+
     fn fs_type(&self) -> &'static str {
         "rootfs"
     }
@@ -246,4 +254,14 @@ impl Filesystem for RamFs {
     fn is_read_only(&self) -> bool {
         true
     }
+}
+
+/// Mount the read-only root and the shell's writable scratch directories.
+pub(super) fn mount(fs: RamFs) -> Result<Vfs, Errno> {
+    let mut vfs = runtime::init_vfs_mounts();
+    vfs.mount("/", Box::new(fs)).map_err(|_| Errno::EINVAL)?;
+    let _ = vfs.mount("/tmp", Box::new(TmpFs::new()));
+    let _ = vfs.mount("/var", Box::new(TmpFs::with_root_mode(0o755)));
+    let _ = vfs.mount("/run", Box::new(TmpFs::with_root_mode(0o755)));
+    Ok(vfs)
 }

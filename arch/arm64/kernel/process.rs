@@ -238,3 +238,19 @@ pub(super) unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i3
 
     (rc, abort_reason, cpacr_el1)
 }
+
+/// Enter PID 1 with IRQ delivery matching the configured timer route.
+///
+/// # Safety
+/// The executable and stack must be mapped in the active EL0 address space.
+/// The caller must release all runtime and scheduler locks before entry.
+pub(super) unsafe fn enter_init(entry: u64, stack_top: u64, preempt_enabled: bool) -> i32 {
+    let entry_spsr = if preempt_enabled {
+        usermode::SPSR_EL0T_IRQ_UNMASKED
+    } else {
+        usermode::SPSR_EL0T_MASKED
+    };
+
+    // SAFETY: The caller installed the initial EL0 context and released the locks.
+    unsafe { usermode::enter_user_mode_with_spsr(entry, stack_top, 0, entry_spsr) }
+}

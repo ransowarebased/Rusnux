@@ -1,11 +1,14 @@
-//! Child-first process switching. Open pipes stay in the shared kernel table.
+//! Process creation and saved per-task state. Open pipes stay in the shared kernel table.
 use super::file::FdEntry;
 use super::{uaccess, KernelSyscallRuntime, UserPagePool};
+use crate::itimer::ItimerVal;
 use crate::mm::vmm::AddressSpace;
+use crate::task::{RunQueue, TaskState, UserTask, WaitReason, MAX_TASKS};
+use crate::vfs::procfs;
 use alloc::string::String;
 use alloc::vec::Vec;
+use rusnux_arch_aarch64::{exceptions::TrapFrame, sysregs};
 use rusnux_linux_compat::errno::Errno;
-use crate::itimer::ItimerVal;
 use rusnux_linux_compat::types::SigAltStack;
 
 /// Saved syscall-visible state of a suspended or backgrounded process.
@@ -283,5 +286,186 @@ impl KernelSyscallRuntime {
         self.posix.sig_altstack = state.sig_altstack;
         self.posix.itimers = state.itimers;
         child
+    }
+}
+
+// Linux AArch64 clone(2) flags.
+const CSIGNAL_MASK: usize = 0xff;
+const CLONE_VM: usize = 0x0000_0100;
+const CLONE_FS: usize = 0x0000_0200;
+const CLONE_FILES: usize = 0x0000_0400;
+const CLONE_SIGHAND: usize = 0x0000_0800;
+const CLONE_VFORK: usize = 0x0000_4000;
+const CLONE_THREAD: usize = 0x0001_0000;
+const CLONE_SETTLS: usize = 0x0008_0000;
+const CLONE_PARENT_SETTID: usize = 0x0010_0000;
+const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+
+impl RunQueue {
+    pub(crate) fn clone_task(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+    ) -> Result<isize, Errno> {
+        let args = frame.svc_args();
+        if self.tasks.len() >= MAX_TASKS {
+            return Err(Errno::EAGAIN);
+        }
+        let flags = args[0];
+        let stack = args[1];
+        let ptid = args[2];
+        let tls = args[3];
+        let ctid = args[4];
+        if (flags & CLONE_THREAD) != 0 {
+            return Err(Errno::EAGAIN);
+        }
+        let known_flags = CSIGNAL_MASK
+            | CLONE_VM
+            | CLONE_FS
+            | CLONE_FILES
+            | CLONE_SIGHAND
+            | CLONE_VFORK
+            | CLONE_SETTLS
+            | CLONE_PARENT_SETTID
+            | CLONE_CHILD_CLEARTID
+            | CLONE_CHILD_SETTID;
+        if (flags & !known_flags) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let is_vfork = (flags & CLONE_VFORK) != 0 && (flags & CLONE_VM) != 0;
+        if !is_vfork && (flags & CLONE_VM) != 0 {
+            return Err(Errno::EINVAL);
+        }
+
+        if is_vfork {
+            let parent_idx = self.active_idx;
+            let mut parent_frame = *frame;
+            let parent_tls = sysregs::read_tpidr_el0();
+            let base = self.active_mem.base;
+            // SAFETY: vfork shares the active Space with the parent until execve or _exit.
+            let parent_state = unsafe { rt.fork_process(base, base) };
+            let child_pid = rt.pid;
+            let parent_pid = rt.ppid;
+            parent_frame.x[0] = child_pid;
+            rt.copy_sigactions_on_fork(parent_pid, child_pid);
+            procfs::fork_process(child_pid, parent_pid);
+            if (flags & CLONE_PARENT_SETTID) != 0 && ptid != 0 {
+                let _ = rt.write_user_pid(ptid, child_pid);
+            }
+            if (flags & CLONE_CHILD_SETTID) != 0 && ctid != 0 {
+                let _ = rt.write_user_pid(ctid, child_pid);
+            }
+            if (flags & CLONE_CHILD_CLEARTID) != 0 && ctid != 0 {
+                rt.set_clear_child_tid(ctid);
+            }
+            if (flags & CLONE_SETTLS) != 0 {
+                // SAFETY: Child explicitly requested a new TLS base.
+                unsafe { sysregs::write_tpidr_el0(tls as u64) };
+            }
+            if stack != 0 {
+                frame.sp_el0 = stack as u64;
+            }
+
+            // Park parent waiting for child execve/_exit.
+            let parent_sid = self.tasks[parent_idx].sched_id;
+            self.tasks[parent_idx].frame = parent_frame;
+            self.tasks[parent_idx].tls = parent_tls;
+            self.tasks[parent_idx].memory = None;
+            self.tasks[parent_idx].runtime = Some(parent_state);
+            self.tasks[parent_idx].vfork_waiting = true;
+            self.tasks[parent_idx].state = TaskState::Blocked;
+            self.tasks[parent_idx].wait_reason = WaitReason::WaitChild {
+                target_pid: child_pid as i32,
+            };
+            let _ = rt.scheduler.block_task_with(
+                parent_sid,
+                WaitReason::WaitChild {
+                    target_pid: child_pid as i32,
+                },
+                None,
+            );
+
+            let child_sid = rt.scheduler.spawn("vfork-child", 0, frame.sp_el0 as usize);
+            for _ in 0..self.tasks.len().saturating_add(2) {
+                match rt.scheduler.pick_next() {
+                    Some(id) if id == child_sid => break,
+                    Some(_) => continue,
+                    None => break,
+                }
+            }
+
+            self.tasks.push(UserTask {
+                vfork_parent_pid: Some(parent_pid),
+                ..UserTask::new(
+                    child_pid,
+                    parent_pid,
+                    child_sid,
+                    *frame,
+                    sysregs::read_tpidr_el0(),
+                    TaskState::Running,
+                )
+            });
+            self.active_idx = self.tasks.len() - 1;
+            self.update_ready_count();
+            return Ok(0);
+        }
+
+        // Private-address-space fork: copy pages, enqueue child as Ready, return child_pid to parent.
+        let mut child_space = self.spare()?;
+        let pool_next = rt.pool_next_pa();
+        self.active_mem.copy_to(&mut child_space, pool_next);
+        let parent_base = self.active_mem.base;
+        let child_base = child_space.base;
+        child_space.activate()?;
+
+        // SAFETY: copy_to duplicated the active prefix including the current pool.
+        let mut other_state = unsafe { rt.fork_process(parent_base, child_base) };
+        let child_pid = rt.pid;
+        let parent_pid = rt.ppid;
+        rt.copy_sigactions_on_fork(parent_pid, child_pid);
+        procfs::fork_process(child_pid, parent_pid);
+        if (flags & CLONE_CHILD_SETTID) != 0 && ctid != 0 {
+            let _ = rt.write_user_pid(ctid, child_pid);
+        }
+        if (flags & CLONE_CHILD_CLEARTID) != 0 && ctid != 0 {
+            rt.set_clear_child_tid(ctid);
+        }
+        let child_tls = if (flags & CLONE_SETTLS) != 0 {
+            tls as u64
+        } else {
+            sysregs::read_tpidr_el0()
+        };
+        let mut child_frame = *frame;
+        if stack != 0 {
+            child_frame.sp_el0 = stack as u64;
+        }
+        child_frame.x[0] = 0;
+
+        // Swap parent back into the active runtime and reactivate parent's TTBR0.
+        rt.swap_process_state(&mut other_state);
+        self.active_mem.activate()?;
+        if (flags & CLONE_PARENT_SETTID) != 0 && ptid != 0 {
+            let _ = rt.write_user_pid(ptid, child_pid);
+        }
+
+        let child_sid = rt
+            .scheduler
+            .spawn("fork-child", 0, child_frame.sp_el0 as usize);
+
+        self.tasks.push(UserTask {
+            memory: Some(child_space),
+            runtime: Some(other_state),
+            ..UserTask::new(
+                child_pid,
+                parent_pid,
+                child_sid,
+                child_frame,
+                child_tls,
+                TaskState::Ready,
+            )
+        });
+        self.update_ready_count();
+        Ok(child_pid as isize)
     }
 }

@@ -9,19 +9,19 @@ use rusnux_kernel_core::mm::pmm::PMM;
 
 const MAX_ELF_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
-pub(super) struct InitFiles {
-    pub(super) path: &'static str,
+pub(super) struct InitFiles<'a> {
+    pub(super) path: &'a str,
     pub(super) executable: &'static [u8],
     pub(super) interp_path: &'static str,
     pub(super) interpreter: &'static [u8],
 }
 
-pub(super) fn read_init(
+pub(super) fn read_init<'a>(
     disk: &mut dyn BlockDevice,
     root: &GptEntry,
-    candidates: &'static [&'static str],
+    candidates: &[&'a str],
     poll: fn(),
-) -> Result<InitFiles, &'static str> {
+) -> Result<InitFiles<'a>, &'static str> {
     let mut view = PartitionView::from_entry(disk, root).map_err(|_| "invalid root partition")?;
     let mut vol = Ext4Volume::mount(&mut view, 0).map_err(|_| "root mount failed")?;
     let (path, ino) = candidates

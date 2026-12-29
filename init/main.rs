@@ -10,11 +10,12 @@ use core::panic::PanicInfo;
 
 use rusnux_arch_aarch64::exceptions;
 use rusnux_arch_aarch64::sysregs::{self, MidrInfo};
-use rusnux_arch_aarch64::{boot::park_cpu, timer, BootInfo, IrqSafeSpinLock};
+use rusnux_arch_aarch64::{boot::park_cpu, timer, BootInfo};
 use rusnux_kernel_core::fdt::Fdt;
 use rusnux_kernel_core::log::{self, LogLevel};
 use rusnux_kernel_core::mm::heap::GLOBAL_HEAP;
-use rusnux_kernel_core::runtime::{self, KernelSyscallRuntime};
+use rusnux_kernel_core::runtime::{self, KernelSyscallRuntime, RUNTIME};
+use rusnux_linux_compat::errno::Errno;
 use rusnux_kernel_core::selftest;
 use rusnux_kernel_core::{kprintln, log_info, log_warn};
 
@@ -37,28 +38,61 @@ mod memory;
 mod paging;
 #[path = "../arch/arm64/kernel/process.rs"]
 mod process;
-#[cfg(feature = "android-compat")]
-#[path = "android_boot.rs"]
-mod profile;
-#[cfg(not(feature = "android-compat"))]
-#[path = "default_boot.rs"]
-mod profile;
 #[path = "../arch/arm64/kernel/recovery.rs"]
 mod recovery;
 mod selftests;
 #[path = "../arch/arm64/kernel/traps.rs"]
 mod traps;
-#[path = "../arch/arm64/mm/user.rs"]
-mod user_mm;
-mod userspace;
 #[path = "../arch/arm64/kernel/watchdog.rs"]
 mod watchdog;
 
-// ===========================================================================
-// Global syscall runtime (wired to EL0 SVC #0 vector)
-// ===========================================================================
+fn run_init_process(
+    fs: initramfs::RamFs,
+    trace: bool,
+    preempt_gic: Option<watchdog::Gic>,
+    timer_ppis: Option<(u32, u32)>,
+) -> Result<i32, Errno> {
+    let path = "/bin/sh";
+    let bytes = fs.executable(path).ok_or(Errno::ENOENT)?;
 
-static RUNTIME: IrqSafeSpinLock<Option<KernelSyscallRuntime>> = IrqSafeSpinLock::new(None);
+    let ram = platform::info().ram_window.ok_or(Errno::ENOMEM)?;
+    let mut mmio = alloc::vec::Vec::new();
+    platform::for_each_mmio(|base, len| mmio.push((base, len)));
+    // SAFETY: The boot CPU uses the same platform windows as early paging.
+    let init = unsafe {
+        rusnux_kernel_core::prepare_init(
+            rusnux_kernel_core::UserLayout { ram, mmio },
+            initramfs::mount(fs)?,
+            bytes,
+            &[path, "-i"],
+            &["PATH=/bin", "HOME=/", "TERM=dumb", "PS1=rusnux# "],
+        )?
+    };
+    let preempt_enabled = match (preempt_gic, timer_ppis) {
+        (Some(gic), Some(ppis)) => {
+            watchdog::init_preempt_route(gic, ppis)
+                && watchdog::begin_el0_preempt(watchdog::DEFAULT_PREEMPT_TICK_MS)
+        }
+        _ => false,
+    };
+
+    let (entry, stack_top) = init.start(trace, preempt_enabled);
+    log_info!(
+        "init",
+        "exec {} -i ({} bytes, EL0, preempt={})",
+        path,
+        bytes.len(),
+        preempt_enabled
+    );
+
+    // SAFETY: The installed image owns the active page tables and initial stack.
+    let rc = unsafe { process::enter_init(entry, stack_top, preempt_enabled) };
+    if preempt_enabled {
+        watchdog::end_el0_preempt();
+    }
+    rusnux_kernel_core::task::end_init();
+    Ok(rc)
+}
 
 fn init_early_heap() {
     let heap_start = core::ptr::addr_of!(__heap_start) as usize;
@@ -72,25 +106,33 @@ fn init_early_heap() {
     }
 }
 
+/// For repeated parameters the last value supplied by the bootloader wins.
+fn boot_arg<'a>(args: &'a str, key: &str) -> Option<&'a str> {
+    args.split_ascii_whitespace()
+        .take_while(|arg| *arg != "--")
+        .filter_map(|arg| arg.split_once('='))
+        .filter_map(|(name, value)| (name == key).then_some(value))
+        .last()
+}
+
 /// Run platform diagnostics even when partition discovery fails.
-fn kernel_init(memory: &memory::BootMemory) -> bool {
+fn kernel_init(memory: &memory::BootMemory, label: &str, args: &str) -> bool {
     // SAFETY: Only the boot CPU probes the root controller, once after IRQ setup.
     let mut device = unsafe { platform::probe_root_device() };
     recovery::progress();
-    let root =
-        device.as_mut().and_then(
-            |disk| match do_mounts::prepare_namespace(disk, &profile::ROOT) {
-                Ok(entry) => {
-                    platform::report_scan(disk);
-                    entry
-                }
-                Err(e) => {
-                    log_warn!("gpt", "scan failed: {:?}", e);
-                    platform::report_scan_failure(disk);
-                    None
-                }
-            },
-        );
+    let root = device.as_mut().and_then(|disk| {
+        match do_mounts::prepare_namespace(disk, label) {
+            Ok(entry) => {
+                platform::report_scan(disk);
+                entry
+            }
+            Err(e) => {
+                log_warn!("gpt", "scan failed: {:?}", e);
+                platform::report_scan_failure(disk);
+                None
+            }
+        }
+    });
     recovery::progress();
     // SAFETY: Platform probe windows remain accessible through the identity map.
     // No other CPU or IRQ handler is using these devices at this point.
@@ -98,13 +140,14 @@ fn kernel_init(memory: &memory::BootMemory) -> bool {
     recovery::progress();
     if let Some(disk) = device {
         if let Some(root) = root {
-            return match exec::run_init_process(
-                disk,
-                root,
-                memory,
-                profile::INIT_PATHS,
-                profile::ENV,
-            ) {
+            let init = boot_arg(args, "init");
+            let candidates: &[&str] = match init.as_slice() {
+                [] => &["/sbin/init", "/etc/init", "/bin/init", "/init", "/bin/sh"],
+                explicit => explicit,
+            };
+            let path = boot_arg(args, "PATH").unwrap_or("/sbin:/bin");
+            let env = alloc::format!("PATH={path}");
+            return match exec::run_init_process(disk, root, memory, candidates, &[&env]) {
                 Ok(()) => true,
                 Err(e) => {
                     log_warn!("el0-init", "{}", e);
@@ -296,11 +339,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     // Initialize VFS mounts and global syscall runtime before smoke tests / EL0.
     {
         let mut rt = KernelSyscallRuntime::new();
-        #[cfg(feature = "android-compat")]
-        let vfs = runtime::init_vfs_mounts_with_android_ipc();
-        #[cfg(not(feature = "android-compat"))]
-        let vfs = runtime::init_vfs_mounts();
-        rt.attach_vfs(vfs);
+        rt.attach_vfs(runtime::init_boot_vfs());
         *RUNTIME.lock() = Some(rt);
     }
 
@@ -347,7 +386,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
             let rc = initramfs::RamFs::parse(data)
                 .ok_or(rusnux_linux_compat::errno::Errno::EINVAL)
                 .and_then(|fs| {
-                    userspace::start(
+                    run_init_process(
                         fs,
                         option("rusnux.trace=1"),
                         preempt_gic,
@@ -370,13 +409,15 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         }
     } else {
         let el0_test = option("rusnux.el0-test=1");
-        let android = !el0_test && option("rusnux.android=1");
-        if android || el0_test {
+        let root = do_mounts::root_label(args);
+        if root.is_some() || el0_test {
             if let Err(e) = exec::probe_recovery(&memory) {
-                log_warn!("recovery", "Android blocked: {}", e);
+                log_warn!("recovery", "EL0 blocked: {}", e);
                 Some(false)
+            } else if el0_test {
+                Some(true)
             } else {
-                Some(!android || kernel_init(&memory))
+                root.map(|label| kernel_init(&memory, label, args))
             }
         } else {
             // SAFETY: Verified platform, identity-mapped device registers, boot CPU only.

@@ -1,7 +1,14 @@
 //! Task representation, POSIX credentials, and round-robin scheduler.
 
+use crate::runtime::{KernelSyscallRuntime, ParentState, RUNTIME};
+use crate::user_mm::{Space, UserLayout};
+use crate::vfs::procfs;
+use crate::wait::{apply_wakeup_result, wake_hook, wake_tid_hook};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rusnux_arch_aarch64::{exceptions::TrapFrame, sysregs, timer, usermode};
+use rusnux_linux_compat::errno::Errno;
 
 use rusnux_arch_aarch64::sync::IrqSafeSpinLock;
 use rusnux_arch_aarch64::TaskContext;
@@ -514,5 +521,353 @@ impl Scheduler {
 impl Default for Scheduler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// Each EL0 task owns a saved frame. The running task lends its runtime
+// and address space to the boot CPU until the next context switch.
+pub(crate) const MAX_TASKS: usize = 16;
+pub(crate) const EL0_TIMESLICE_TICKS: u32 = 2;
+
+pub(crate) struct UserTask {
+    pub(crate) pid: u64,
+    pub(crate) tid: u64,
+    pub(crate) ppid: u64,
+    pub(crate) sched_id: u64,
+    pub(crate) frame: TrapFrame,
+    pub(crate) tls: u64,
+    /// `None` for the active task (owned by `RunQueue::active_mem`) or a `vfork` parent
+    /// whose `Space` is temporarily lent to its child.
+    pub(crate) memory: Option<Space>,
+    /// `None` for the active task (owned by `KernelSyscallRuntime`).
+    pub(crate) runtime: Option<ParentState>,
+    /// Parent PID awaiting this `vfork()` child's `execve`/`_exit`.
+    pub(crate) vfork_parent_pid: Option<u64>,
+    pub(crate) state: TaskState,
+    pub(crate) wait_reason: WaitReason,
+    pub(crate) wakeup_deadline_ns: Option<u64>,
+    pub(crate) blocked_orig_x0: u64,
+    pub(crate) blocked_orig_elr: u64,
+    pub(crate) blocked_initial_ret: isize,
+    pub(crate) pending_kill: bool,
+    pub(crate) vfork_waiting: bool,
+    pub(crate) woke_by_timeout: bool,
+    pub(crate) woke_by_signal: bool,
+}
+
+pub(crate) struct RunQueue {
+    pub(crate) layout: UserLayout,
+    pub(crate) tasks: Vec<UserTask>,
+    pub(crate) active_idx: usize,
+    pub(crate) active_mem: Space,
+    pub(crate) spare: Vec<Space>,
+    pub(crate) trace: bool,
+    pub(crate) preempt_enabled: bool,
+}
+
+pub(crate) static RUN_QUEUE: IrqSafeSpinLock<Option<RunQueue>> = IrqSafeSpinLock::new(None);
+/// Lock-free count of `Ready` tasks other than the currently executing task.
+static READY_OTHER_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn empty_trap_frame() -> TrapFrame {
+    TrapFrame {
+        x: [0; 31],
+        sp_el0: 0,
+        elr: 0,
+        spsr: usermode::SPSR_EL0T_MASKED,
+        esr: 0,
+        far: 0,
+        q: [0; 32],
+        fpcr: 0,
+        fpsr: 0,
+    }
+}
+
+fn runnable_hook(_current: u64) -> bool {
+    READY_OTHER_COUNT.load(Ordering::Acquire) > 0
+}
+
+impl UserTask {
+    pub(crate) fn new(
+        pid: u64,
+        ppid: u64,
+        sched_id: u64,
+        frame: TrapFrame,
+        tls: u64,
+        state: TaskState,
+    ) -> Self {
+        Self {
+            pid,
+            tid: pid,
+            ppid,
+            sched_id,
+            frame,
+            tls,
+            memory: None,
+            runtime: None,
+            vfork_parent_pid: None,
+            state,
+            wait_reason: WaitReason::None,
+            wakeup_deadline_ns: None,
+            blocked_orig_x0: 0,
+            blocked_orig_elr: 0,
+            blocked_initial_ret: 0,
+            pending_kill: false,
+            vfork_waiting: false,
+            woke_by_timeout: false,
+            woke_by_signal: false,
+        }
+    }
+}
+
+/// Initial process image with its address space active, before enabling timer IRQs.
+pub struct InitImage {
+    pub(crate) layout: UserLayout,
+    pub(crate) memory: Space,
+    pub(crate) sched_id: TaskId,
+    pub(crate) entry: u64,
+    pub(crate) stack_top: u64,
+}
+
+impl InitImage {
+    /// Publish PID 1 and return the initial EL0 program counter and stack pointer.
+    pub fn start(self, trace: bool, preempt_enabled: bool) -> (u64, u64) {
+        register_wake_hook(wake_hook);
+        register_wake_tid_hook(wake_tid_hook);
+        register_runnable_hook(runnable_hook);
+        let init_task = UserTask::new(
+            1,
+            0,
+            self.sched_id,
+            empty_trap_frame(),
+            0,
+            TaskState::Running,
+        );
+        READY_OTHER_COUNT.store(0, Ordering::Release);
+        let mut tasks = Vec::with_capacity(MAX_TASKS);
+        tasks.push(init_task);
+        *RUN_QUEUE.lock() = Some(RunQueue {
+            layout: self.layout,
+            tasks,
+            active_idx: 0,
+            active_mem: self.memory,
+            spare: Vec::new(),
+            trace,
+            preempt_enabled,
+        });
+
+        (self.entry, self.stack_top)
+    }
+}
+
+/// Drop the boot CPU's queue once PID 1 has returned to the kernel.
+pub fn end_init() {
+    procfs::remove_process(1);
+    *RUN_QUEUE.lock() = None;
+    READY_OTHER_COUNT.store(0, Ordering::Release);
+}
+
+impl RunQueue {
+    pub(crate) fn spare(&mut self) -> Result<Space, Errno> {
+        self.spare
+            .pop()
+            .map_or_else(|| Space::allocate(&self.layout), Ok)
+    }
+
+    pub(crate) fn update_ready_count(&self) {
+        let mut count = 0usize;
+        for (idx, t) in self.tasks.iter().enumerate() {
+            if idx != self.active_idx && t.state == TaskState::Ready {
+                count += 1;
+            }
+        }
+        READY_OTHER_COUNT.store(count, Ordering::Release);
+    }
+
+    pub(crate) fn sync_states_from_scheduler(&mut self, rt: &KernelSyscallRuntime) {
+        let mut changed = false;
+        for (idx, t) in self.tasks.iter_mut().enumerate() {
+            if idx == self.active_idx || t.vfork_waiting {
+                continue;
+            }
+            if matches!(t.state, TaskState::Blocked | TaskState::Sleeping) {
+                if let Some(st) = rt.scheduler.get(t.sched_id) {
+                    if st.state == TaskState::Ready {
+                        t.state = TaskState::Ready;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.update_ready_count();
+        }
+    }
+
+    fn pick_next_ready_idx(&self) -> Option<usize> {
+        let n = self.tasks.len();
+        if n <= 1 {
+            return None;
+        }
+        for offset in 1..n {
+            let idx = (self.active_idx + offset) % n;
+            if self.tasks[idx].state == TaskState::Ready && self.tasks[idx].memory.is_some() {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn switch_to_idx(&mut self, rt: &mut KernelSyscallRuntime, frame: &mut TrapFrame, next: usize) {
+        if next == self.active_idx {
+            return;
+        }
+        let prev = self.active_idx;
+        let next_mem = self.tasks[next]
+            .memory
+            .take()
+            .expect("runnable task must own a Space");
+        let mut next_rt = self.tasks[next]
+            .runtime
+            .take()
+            .expect("inactive task must own a ParentState");
+
+        // Save outgoing task's TrapFrame, TLS, Space, and runtime state.
+        self.active_mem.sync_tables();
+        self.tasks[prev].frame = *frame;
+        self.tasks[prev].tls = sysregs::read_tpidr_el0();
+        let prev_mem = core::mem::replace(&mut self.active_mem, next_mem);
+        if !self.tasks[prev].vfork_waiting {
+            self.tasks[prev].memory = Some(prev_mem);
+        } else {
+            // Unexpected case: vfork parent should only switch while its child takes active_mem.
+            self.spare.push(prev_mem);
+        }
+        rt.swap_process_state(&mut next_rt);
+        self.tasks[prev].runtime = Some(next_rt);
+
+        // Activate incoming task's Space, TLS, and TrapFrame.
+        self.active_mem
+            .activate()
+            .expect("activate incoming task TTBR0");
+        // SAFETY: Restore the incoming task's saved TLS pointer alongside its address space.
+        unsafe { sysregs::write_tpidr_el0(self.tasks[next].tls) };
+        *frame = self.tasks[next].frame;
+        self.tasks[next].state = TaskState::Running;
+        self.active_idx = next;
+
+        if self.tasks[next].wait_reason != WaitReason::None {
+            apply_wakeup_result(&mut self.tasks[next], frame);
+        }
+        self.update_ready_count();
+    }
+
+    fn switch_next(&mut self, rt: &mut KernelSyscallRuntime, frame: &mut TrapFrame) -> bool {
+        let Some(next) = self.pick_next_ready_idx() else {
+            return false;
+        };
+        let prev = self.active_idx;
+        if self.tasks[prev].state == TaskState::Running {
+            self.tasks[prev].state = TaskState::Ready;
+        }
+        // Keep scheduler current_id aligned with the chosen task.
+        let target_sid = self.tasks[next].sched_id;
+        for _ in 0..self.tasks.len().saturating_add(2) {
+            match rt.scheduler.pick_next() {
+                Some(id) if id == target_sid => break,
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        self.switch_to_idx(rt, frame, next);
+        true
+    }
+
+    pub(crate) fn wait_and_switch(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+        req: WaitRequest,
+        orig_x0: u64,
+        orig_elr: u64,
+        initial_ret: isize,
+    ) {
+        let cur = self.active_idx;
+        let cur_sid = self.tasks[cur].sched_id;
+        self.tasks[cur].wait_reason = req.reason;
+        self.tasks[cur].wakeup_deadline_ns = req.deadline_ns;
+        self.tasks[cur].blocked_orig_x0 = orig_x0;
+        self.tasks[cur].blocked_orig_elr = orig_elr;
+        self.tasks[cur].blocked_initial_ret = initial_ret;
+        self.tasks[cur].woke_by_timeout = false;
+        self.tasks[cur].woke_by_signal = false;
+        self.tasks[cur].state = if matches!(req.reason, WaitReason::Sleep) {
+            TaskState::Sleeping
+        } else {
+            TaskState::Blocked
+        };
+        let _ = rt
+            .scheduler
+            .block_task_with(cur_sid, req.reason, req.deadline_ns);
+        self.update_ready_count();
+
+        loop {
+            let now = timer::uptime_ns();
+            self.pump_wakeups(rt, now);
+            if let Some(next) = self.pick_next_ready_idx() {
+                let target_sid = self.tasks[next].sched_id;
+                for _ in 0..self.tasks.len().saturating_add(2) {
+                    match rt.scheduler.pick_next() {
+                        Some(id) if id == target_sid => break,
+                        Some(_) => continue,
+                        None => break,
+                    }
+                }
+                self.switch_to_idx(rt, frame, next);
+                return;
+            }
+            if self.tasks[self.active_idx].state == TaskState::Ready {
+                // Current task itself woke up while no peers were ready.
+                let idx = self.active_idx;
+                self.tasks[idx].state = TaskState::Running;
+                let _ = rt.scheduler.pick_next();
+                apply_wakeup_result(&mut self.tasks[idx], frame);
+                self.update_ready_count();
+                return;
+            }
+            let wait_us = match self.earliest_deadline_ns() {
+                Some(dl) => dl.saturating_sub(now).div_ceil(1_000).clamp(1, 1_000),
+                None => 1_000,
+            };
+            timer::delay_us(wait_us);
+        }
+    }
+}
+
+/// Called from `traps::on_irq` on a preemptive EL0 virtual timer tick.
+///
+/// Uses `try_lock()` so an IRQ can never deadlock if a lock is contended.
+pub fn on_timer_tick(frame: &mut TrapFrame) {
+    let exit_root = {
+        let Some(mut rt_guard) = RUNTIME.try_lock() else {
+            return;
+        };
+        let Some(mut runner_guard) = RUN_QUEUE.try_lock() else {
+            return;
+        };
+        let (Some(rt), Some(runner)) = (rt_guard.as_mut(), runner_guard.as_mut()) else {
+            return;
+        };
+        let now = timer::uptime_ns();
+        runner.pump_wakeups(rt, now);
+        let expired = rt.scheduler.on_timer_tick();
+        if (expired || rt.scheduler.need_resched()) && runner.pick_next_ready_idx().is_some() {
+            let _ = runner.switch_next(rt, frame);
+        }
+        runner.maybe_deliver_signal(rt, frame)
+    };
+    if let Some(code) = exit_root {
+        // SAFETY: Both runtime and runner locks were released above, and PID 1 terminated.
+        unsafe { usermode::exit_user_mode(code) };
     }
 }

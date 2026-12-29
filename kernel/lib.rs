@@ -14,6 +14,8 @@ pub mod console;
 mod cred;
 #[path = "../fs/binfmt_elf.rs"]
 pub mod elf;
+#[path = "../fs/binfmt_script.rs"]
+mod binfmt_script;
 #[path = "../drivers/of/fdt.rs"]
 pub mod fdt;
 #[path = "printk/printk.rs"]
@@ -29,6 +31,20 @@ pub mod selftest;
 pub mod task;
 #[path = "../fs/vfs.rs"]
 pub mod vfs;
+
+#[path = "../arch/arm64/kernel/entry-common.rs"]
+mod el0_entry;
+#[path = "../arch/arm64/kernel/signal.rs"]
+mod signal_frame;
+#[path = "../arch/arm64/mm/user.rs"]
+mod user_mm;
+#[path = "sched/wait.rs"]
+mod wait;
+
+pub use el0_entry::el0_syscall;
+pub use exec::prepare_init;
+pub use exit::child_fault;
+pub use user_mm::{UserLayout, ROOT_PT_PA};
 
 pub use rusnux_arch_aarch64 as arch;
 pub use rusnux_linux_compat as compat;

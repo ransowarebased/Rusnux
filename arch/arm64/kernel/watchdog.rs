@@ -413,7 +413,7 @@ pub(super) fn on_irq(frame: &mut TrapFrame, src: ExceptionSource) {
         sysregs::dsb_sy();
         gic.end_of_irq(intid);
         if from_user {
-            crate::userspace::on_timer_tick(frame);
+            rusnux_kernel_core::task::on_timer_tick(frame);
         }
         return;
     }

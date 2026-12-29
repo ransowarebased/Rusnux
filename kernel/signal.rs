@@ -1,6 +1,9 @@
 use super::{task, uaccess, KernelSyscallRuntime};
+use crate::signal_frame::setup_rt_frame;
+use crate::task::{RunQueue, TaskState};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use rusnux_arch_aarch64::exceptions::TrapFrame;
 use rusnux_arch_aarch64::sync::IrqSafeSpinLock;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{KernelSigAction, SigAltStack, Timespec};
@@ -15,6 +18,7 @@ const SIG_IGN: usize = 1;
 const MAX_SIG: u32 = 64;
 
 const SIGKILL: u32 = 9;
+pub(crate) const SIGSEGV: i32 = 11;
 const SIGCHLD: u32 = 17;
 const SIGCONT: u32 = 18;
 const SIGSTOP: u32 = 19;
@@ -354,5 +358,122 @@ impl KernelSyscallRuntime {
     /// Clears installed signal actions for exiting `pid`.
     pub fn clear_sigactions_on_exit(&self, pid: u64) {
         clear_sigactions_on_exit(pid);
+    }
+}
+
+fn is_ignored_default_signal(sig: i32) -> bool {
+    // Include stop signals (19..=22) since our runner has no job-control stop state
+    // (otherwise `killall5` calling `kill(-1, SIGSTOP)` would exit 128+19 = 147).
+    matches!(sig, 17 | 18 | 19 | 20 | 21 | 22 | 23 | 28)
+}
+
+impl RunQueue {
+    /// Delivers pending unmasked signals to the active task before returning to EL0.
+    /// Returns `Some(exit_code)` only if PID 1 itself is terminated by a fatal signal.
+    pub(crate) fn maybe_deliver_signal(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+    ) -> Option<i32> {
+        if self.tasks[self.active_idx].pending_kill {
+            self.tasks[self.active_idx].pending_kill = false;
+            return self.finish_current_task(rt, frame, SIGKILL as i32, Some(128 + SIGKILL as i32));
+        }
+        if !rt.has_unmasked_pending_signal() {
+            return None;
+        }
+        while let Some(sig) = rt.take_next_pending_signal() {
+            let (kind, handler, restorer, _flags, mask) = rt.signal_disposition(sig);
+            match kind {
+                0 | 2 => continue, // Ignore / Stop (no job control stop state)
+                1 => {
+                    // Terminate default action
+                    return self.finish_current_task(
+                        rt,
+                        frame,
+                        (sig as i32) & 0x7f,
+                        Some(128 + sig as i32),
+                    );
+                }
+                3 => {
+                    if handler == 0 {
+                        return self.finish_current_task(
+                            rt,
+                            frame,
+                            (sig as i32) & 0x7f,
+                            Some(128 + sig as i32),
+                        );
+                    }
+
+                    if !setup_rt_frame(rt, frame, sig, handler, restorer, mask) {
+                        return self.finish_current_task(rt, frame, SIGSEGV, Some(128 + SIGSEGV));
+                    }
+                    return None;
+                }
+                _ => continue,
+            }
+        }
+        None
+    }
+
+    pub(crate) fn kill_call(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+        target: i32,
+        sig: i32,
+    ) -> Result<isize, Errno> {
+        if !(0..=64).contains(&sig) {
+            return Err(Errno::EINVAL);
+        }
+        let target_pid = target as u64;
+        // Per POSIX kill(2), kill(-1, sig) never signals the calling process or PID 1.
+        let is_broadcast = target == -1;
+        let is_self = target == 0 || (target > 0 && target_pid == rt.pid);
+        let is_zombie = target > 0 && rt.has_zombie(target_pid);
+        let target_idx = if target > 0 && !is_self {
+            self.tasks.iter().position(|t| t.pid == target_pid)
+        } else {
+            None
+        };
+        if !is_broadcast && !is_self && !is_zombie && target_idx.is_none() {
+            return Err(Errno::ESRCH);
+        }
+        if sig == 0 || is_ignored_default_signal(sig) || is_broadcast {
+            return Ok(0);
+        }
+        if is_self {
+            if sig == SIGKILL as i32 {
+                if self
+                    .finish_current_task(rt, frame, SIGKILL as i32, Some(128 + SIGKILL as i32))
+                    .is_some()
+                {
+                    return Ok(0);
+                }
+                return Ok(frame.x[0] as isize);
+            }
+            rt.add_sig_pending(sig as u32);
+            return Ok(0);
+        }
+        if let Some(idx) = target_idx {
+            if sig == SIGKILL as i32 {
+                self.tasks[idx].pending_kill = true;
+            } else if let Some(t_rt) = self.tasks[idx].runtime.as_mut() {
+                t_rt.set_pending_signal(sig as u32);
+            }
+            if !self.tasks[idx].vfork_waiting
+                && matches!(
+                    self.tasks[idx].state,
+                    TaskState::Blocked | TaskState::Sleeping
+                )
+            {
+                self.tasks[idx].woke_by_signal = true;
+                self.tasks[idx].state = TaskState::Ready;
+                let sid = self.tasks[idx].sched_id;
+                let _ = rt.scheduler.wake_by_id(sid);
+                self.update_ready_count();
+            }
+        }
+        Ok(0)
     }
 }

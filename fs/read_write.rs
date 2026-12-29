@@ -31,7 +31,9 @@ fn maybe_block_pipe(rt: &mut KernelSyscallRuntime, fd: i32, id: usize, write: bo
         .get(fd as usize)
         .and_then(Option::as_ref)
         .is_some_and(|e| (e.status_flags & O_NONBLOCK) != 0);
-    if nonblock || !rt.unwind_on_exit {
+    // SVC defers the EL0 unwind while holding the runtime lock. A runnable
+    // peer can still fill or drain this pipe while the caller sleeps.
+    if nonblock || (!rt.unwind_on_exit && !task::has_other_runnable_task(rt.tid)) {
         return Errno::EAGAIN;
     }
     if signal::has_unmasked_pending(rt) {

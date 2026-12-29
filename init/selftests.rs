@@ -190,23 +190,25 @@ pub(super) fn run_driver_smoke_checks() {
     );
 }
 
-/// Exercise the root selection path without touching a controller.
-#[cfg(feature = "android-compat")]
+/// Exercise command-line parsing and GPT lookup without a hardware controller.
 fn selftest_boot_root() -> bool {
-    use crate::{
-        do_mounts::{prepare_namespace, RootSpec},
-        profile,
-    };
+    use crate::do_mounts::{prepare_namespace, root_label};
     use rusnux_fs::{Ext4Volume, PartitionView};
+
+    let args = "root=PARTLABEL=old root=PARTLABEL=system init=/system/bin/init -- root=PARTLABEL=ignored";
+    let Some(label) = root_label(args) else {
+        return false;
+    };
+    if root_label("root=PARTLABEL=").is_some()
+        || root_label("root=/dev/unknown").is_some()
+    {
+        return false;
+    }
     rusnux_fs::gpt::with_ext4_test_disk(|dev| {
-        let absent = RootSpec {
-            label: "missing",
-            probes: &[],
-        };
-        if !matches!(prepare_namespace(dev, &absent), Ok(None)) {
+        if !matches!(prepare_namespace(dev, "missing"), Ok(None)) {
             return false;
         }
-        let Ok(Some(entry)) = prepare_namespace(dev, &profile::ROOT) else {
+        let Ok(Some(entry)) = prepare_namespace(dev, label) else {
             return false;
         };
         let Ok(mut view) = PartitionView::from_entry(dev, &entry) else {
@@ -215,13 +217,6 @@ fn selftest_boot_root() -> bool {
         let Ok(mut vol) = Ext4Volume::mount(&mut view, 0) else {
             return false;
         };
-        profile::INIT_PATHS
-            .iter()
-            .any(|path| vol.lookup_path(path).is_ok())
+        crate::boot_arg(args, "init").is_some_and(|path| vol.lookup_path(path).is_ok())
     })
-}
-
-#[cfg(not(feature = "android-compat"))]
-fn selftest_boot_root() -> bool {
-    true
 }

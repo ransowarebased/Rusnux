@@ -28,7 +28,8 @@ qcom-drivers = [
     "dep:rusnux-drv-audio",
 ]
 input-drivers = ["dep:rusnux-drv-input"]
-android-compat = []
+# Compatibility feature for IPC device registration only.
+android-compat = ["rusnux-kernel-core/android-ipc"]
 
 [dependencies]
 rusnux-arch-aarch64 = { path = "../arch/arm64" }

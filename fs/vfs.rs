@@ -240,6 +240,12 @@ pub struct Inode {
 /// Mutating and metadata methods provide default `ReadOnly` / `NotSupported`
 /// implementations so read-only filesystems only need to implement core methods.
 pub trait Filesystem: Send + Sync {
+    /// Borrow an executable directly when its backing store lives for the whole boot.
+    /// Other filesystems use the normal stat and read path.
+    fn static_executable(&self, _path: &str) -> Option<&'static [u8]> {
+        None
+    }
+
     /// Returns the filesystem type name reported in `/proc/mounts` (e.g. `"proc"`, `"devtmpfs"`).
     fn fs_type(&self) -> &'static str;
     /// Looks up metadata for a mount-relative path, following a trailing symlink when supported.
@@ -374,6 +380,11 @@ impl Vfs {
             fs,
         });
         Ok(())
+    }
+
+    pub(crate) fn static_executable(&self, path: &str) -> Option<&'static [u8]> {
+        let (mount, rel) = self.resolve_mount(path).ok()?;
+        mount.fs.static_executable(rel)
     }
 
     fn resolve_mount<'a, 'b>(

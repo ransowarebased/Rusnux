@@ -1,11 +1,12 @@
 //! Early ARM64 memory discovery and the live EL0 page-table callback.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
 use rusnux_arch_aarch64::mmu::{
     PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits,
 };
 use rusnux_arch_aarch64::sysregs;
+pub(super) use rusnux_kernel_core::ROOT_PT_PA;
 use rusnux_kernel_core::fdt::{Fdt, MemRange, ReservedMemRange};
 use rusnux_kernel_core::mm::pmm::{PhysRegion, PMM};
 
@@ -123,8 +124,6 @@ impl BootMemory {
         (stats.total_ram_bytes, stats.reserved_bytes)
     }
 }
-
-pub(super) static ROOT_PT_PA: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn map_user_page_cb<A: PageTableAllocator + Default>(
     va: usize,
