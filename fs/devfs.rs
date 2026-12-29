@@ -277,7 +277,7 @@ impl DevFs {
     }
 
     fn insert_entry(&mut self, name: &str, entry: DevEntry) {
-        let clean = name.trim_start_matches('/').to_string();
+        let clean = name.trim_matches('/').to_string();
         if let Some(existing) = self.nodes.iter_mut().find(|n| n.name == clean) {
             existing.entry = entry;
         } else {
@@ -285,7 +285,7 @@ impl DevFs {
         }
     }
 
-    /// Registers a named device node (e.g. `"binder"` → `/dev/binder`).
+    /// Registers a named device node (e.g. `"binderfs/binder"` → `/dev/binderfs/binder`).
     pub fn register_device(
         &mut self,
         name: &str,
@@ -439,7 +439,11 @@ impl Filesystem for DevFs {
     }
 
     fn readlink(&self, rel_path: &str) -> Result<String, VfsError> {
-        match &self.find(rel_path)?.entry {
+        let clean = rel_path.trim_matches('/');
+        if clean.is_empty() || self.has_dir(clean) {
+            return Err(VfsError::InvalidArg);
+        }
+        match &self.find(clean)?.entry {
             DevEntry::Symlink { target, .. } => Ok((*target).to_string()),
             DevEntry::Device(_) => Err(VfsError::InvalidArg),
         }

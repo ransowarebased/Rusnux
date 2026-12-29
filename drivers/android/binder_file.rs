@@ -30,6 +30,11 @@ impl KernelSyscallRuntime {
         }
     }
 
+    /// Resolves a Binder IPC domain path.
+    ///
+    /// `/dev/binderfs/*` is the primary kernel-exposed interface; legacy
+    /// `/dev/{binder,hwbinder,vndbinder}` paths remain accepted for userspace
+    /// symlinks and early smoke-test compatibility.
     pub(super) fn parse_binder_domain(path: &str) -> Option<BinderDomain> {
         match path {
             "/dev/binder" | "/dev/binderfs/binder" => Some(BinderDomain::Binder),

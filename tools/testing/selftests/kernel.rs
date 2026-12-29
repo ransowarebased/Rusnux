@@ -11,13 +11,13 @@ use crate::mm::heap::LinkedListHeap;
 use crate::mm::pmm::FrameAllocator;
 use crate::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 use crate::task::Scheduler;
-use crate::vfs::{DevFs, ProcFs, SysFs, Vfs};
+use crate::vfs::{DevFs, NodeKind, ProcFs, SysFs, Vfs, VfsError};
 
 #[path = "futex/functional/futex_wait_wake.rs"]
 mod futex_wait_wake;
 
 /// Total number of core self-tests executed by [`run_selftests`].
-pub const SELFTEST_COUNT: usize = 10;
+pub const SELFTEST_COUNT: usize = 11;
 
 /// Outcome of an individual boot-time self-test.
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +84,7 @@ pub fn run_selftests(dtb_ptr: Option<usize>) -> SelfTestSummary {
         test_scheduler_rr(),
         test_runtime_syscalls(),
         test_devfs_core_char_devices(),
+        test_devfs_binderfs_separation(),
     ];
 
     let mut passed = 0usize;
@@ -442,4 +443,106 @@ fn test_devfs_core_char_devices() -> SelfTestResult {
     }
 
     SelfTestResult::pass("devfs-char", "null/zero/urandom/kmsg ok")
+}
+
+fn test_devfs_binderfs_separation() -> SelfTestResult {
+    // 1. Core-only /dev must provide standard Unix nodes and must not expose
+    //    vendor or Android IPC nodes.
+    let mut core_dev = DevFs::new();
+    core_dev.register_core_nodes();
+    let mut core_vfs = Vfs::new();
+    if core_vfs.mount("/dev", Box::new(core_dev)).is_err() {
+        return SelfTestResult::fail("binderfs", "core /dev mount failed");
+    }
+    for required in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/kmsg"] {
+        if core_vfs.stat(required).is_err() {
+            return SelfTestResult::fail("binderfs", "core node missing");
+        }
+    }
+    for forbidden in ["/dev/diag", "/dev/binder", "/dev/binderfs"] {
+        if core_vfs.stat(forbidden) != Err(VfsError::NotFound) {
+            return SelfTestResult::fail("binderfs", "unexpected node in core /dev");
+        }
+    }
+
+    // 2. Kernel Android IPC registration exposes /dev/binderfs/* + /dev/ashmem,
+    //    NOT legacy /dev/{binder,hwbinder,vndbinder} directly.
+    let mut dev = DevFs::new();
+    dev.register_core_nodes();
+    dev.register_android_ipc_nodes();
+    let mut ipc_vfs = Vfs::new();
+    if ipc_vfs.mount("/dev", Box::new(dev)).is_err() {
+        return SelfTestResult::fail("binderfs", "ipc /dev mount failed");
+    }
+    for node in [
+        "/dev/binderfs/binder",
+        "/dev/binderfs/hwbinder",
+        "/dev/binderfs/vndbinder",
+        "/dev/ashmem",
+    ] {
+        match ipc_vfs.stat(node) {
+            Ok(st) if st.kind == NodeKind::CharDevice => {}
+            _ => return SelfTestResult::fail("binderfs", "missing binderfs/ashmem char node"),
+        }
+    }
+    for legacy in ["/dev/binder", "/dev/hwbinder", "/dev/vndbinder", "/dev/diag"] {
+        if ipc_vfs.stat(legacy) != Err(VfsError::NotFound) {
+            return SelfTestResult::fail("binderfs", "kernel unexpectedly exposed legacy node");
+        }
+    }
+
+    // 3. Userspace (init.rc / ueventd.rc) creates /dev/binder -> /dev/binderfs/binder.
+    let mut user_dev = DevFs::new();
+    user_dev.register_core_nodes();
+    user_dev.register_android_ipc_nodes();
+    user_dev.register_symlink("binder", "/dev/binderfs/binder");
+    let mut user_vfs = Vfs::new();
+    if user_vfs.mount("/dev", Box::new(user_dev)).is_err() {
+        return SelfTestResult::fail("binderfs", "userspace /dev mount failed");
+    }
+    match user_vfs.lstat("/dev/binder") {
+        Ok(st) if st.kind == NodeKind::Symlink => {}
+        _ => return SelfTestResult::fail("binderfs", "lstat /dev/binder not symlink"),
+    }
+    if user_vfs.readlink("/dev/binder").as_deref() != Ok("/dev/binderfs/binder") {
+        return SelfTestResult::fail("binderfs", "readlink /dev/binder mismatch");
+    }
+    let target_stat = match user_vfs.stat("/dev/binderfs/binder") {
+        Ok(st) => st,
+        Err(_) => return SelfTestResult::fail("binderfs", "stat /dev/binderfs/binder failed"),
+    };
+    match user_vfs.stat("/dev/binder") {
+        Ok(st) if st.kind == NodeKind::CharDevice && st.rdev == target_stat.rdev => {}
+        _ => return SelfTestResult::fail("binderfs", "symlink resolution mismatch"),
+    }
+    if user_vfs.readlink("/dev/binderfs") != Err(VfsError::InvalidArg) {
+        return SelfTestResult::fail("binderfs", "readlink on directory should fail EINVAL");
+    }
+    let dev_entries = match user_vfs.readdir("/dev") {
+        Ok(entries) => entries,
+        Err(_) => return SelfTestResult::fail("binderfs", "readdir /dev failed"),
+    };
+    let has_binder_link = dev_entries
+        .iter()
+        .any(|e| e.name == "binder" && e.kind == NodeKind::Symlink);
+    let has_binderfs_dir = dev_entries
+        .iter()
+        .any(|e| e.name == "binderfs" && e.kind == NodeKind::Directory);
+    if !(has_binder_link && has_binderfs_dir) {
+        return SelfTestResult::fail("binderfs", "readdir /dev missing binder/binderfs");
+    }
+    let bfs_entries = match user_vfs.readdir("/dev/binderfs") {
+        Ok(entries) => entries,
+        Err(_) => return SelfTestResult::fail("binderfs", "readdir /dev/binderfs failed"),
+    };
+    for name in ["binder", "hwbinder", "vndbinder"] {
+        if !bfs_entries
+            .iter()
+            .any(|e| e.name == name && e.kind == NodeKind::CharDevice)
+        {
+            return SelfTestResult::fail("binderfs", "readdir /dev/binderfs incomplete");
+        }
+    }
+
+    SelfTestResult::pass("binderfs", "core/binderfs/symlink separation ok")
 }
