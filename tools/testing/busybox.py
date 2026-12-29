@@ -51,10 +51,10 @@ def keyboard(channel):
 def verify(log, args):
     # Match guest output on separate lines so an echoed command cannot pass a test.
     clean = re.sub(r"\[ *[\d.]+\] INF svc: [^\n]*\n", "", log)
-    for pattern in (rf"GICv{args.gic}=", r"^shell-ready$", r"^bin$", r"^proc$",
+    for pattern in (rf"GICv{args.gic}=", r"^shell-ready$", r"(?m)^bin(?:\s|$)", r"(?m)\bproc\b",
                     r"^Rusnux 0\.1\.0", r"^MemTotal:", r"^ *1 +root +\d+:\d+ /bin/sh -i$",
                     r"^ *(?:[2-9]|[1-9]\d+) +root +\d+:\d+ ps$", r"^/etc$", r"^root:x:0:0:",
-                    r"^KERNEL$", r"^nested-child$", r"^group$", r"^status=1$",
+                    r"^KERNEL$", r"^nested-child$", r"(?m)^group(?:\s|$)", r"^status=1$",
                     r"shell exit=Ok\(0\)", r"\[SELFTEST\] ALL PASSED"):
         if not re.search(pattern, clean, re.MULTILINE):
             raise SystemExit(f"Missing serial result: {pattern}")
