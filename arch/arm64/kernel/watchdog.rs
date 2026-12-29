@@ -105,6 +105,8 @@ const MAX_EL0_SYSCALLS: usize = 512;
 /// Periodic timer watchdog tick interval (250 ms).
 const WATCHDOG_TICK_MS: u64 = 250;
 const PROBE_TICK_MS: u64 = 25;
+/// Default preemptive EL0 scheduler tick interval (10 ms).
+pub(super) const DEFAULT_PREEMPT_TICK_MS: u64 = 10;
 
 struct Route {
     gic: Gic,
@@ -113,6 +115,8 @@ struct Route {
 static ROUTE: Once<Route> = Once::new();
 static PROBING: AtomicBool = AtomicBool::new(false);
 static VERIFIED: AtomicBool = AtomicBool::new(false);
+static PREEMPT_MODE: AtomicBool = AtomicBool::new(false);
+static PREEMPT_TICK_INTERVAL_MS: AtomicU64 = AtomicU64::new(DEFAULT_PREEMPT_TICK_MS);
 
 /// Abort reasons recorded before unwinding EL0 back to EL1.
 pub(super) const ABORT_NONE: u8 = 0;
@@ -315,6 +319,48 @@ pub(super) fn end_el0_watchdog() -> u8 {
     EL0_ABORT_REASON.load(Ordering::Acquire)
 }
 
+/// Registers the interrupt controller and timer PPI pair used for preemptive EL0 ticks.
+///
+/// Separate from [`probe`] so generic interactive EL0 execution works on both GICv2 and
+/// GICv3 without altering the recovery watchdog storm/timeout semantics.
+pub(super) fn init_preempt_route(gic: Gic, (vt, pt): (u32, u32)) -> bool {
+    if timer::frequency_hz() == 0 {
+        return false;
+    }
+    let _ = ROUTE.call_once(|| Route { gic, ppi: vt });
+    timer::disable_physical_timer();
+    gic.disable_irq(pt);
+    gic.clear_ppi_pending(pt);
+    true
+}
+
+/// Arms periodic virtual timer ticks for preemptive EL0 scheduling.
+pub(super) fn begin_el0_preempt(tick_ms: u64) -> bool {
+    let Some(route) = ROUTE.get() else {
+        return false;
+    };
+    let interval = tick_ms.max(1);
+    PREEMPT_TICK_INTERVAL_MS.store(interval, Ordering::Release);
+    EL0_DEADLINE_TICKS.store(0, Ordering::Release);
+    EL0_ABORT_REASON.store(ABORT_NONE, Ordering::Release);
+    IRQ_TICK_COUNT.store(0, Ordering::Release);
+    PROBING.store(false, Ordering::Release);
+    PREEMPT_MODE.store(true, Ordering::Release);
+    if !arm(route, interval) {
+        PREEMPT_MODE.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+/// Stops preemptive EL0 timer ticks and disables preempt mode.
+pub(super) fn end_el0_preempt() {
+    PREEMPT_MODE.store(false, Ordering::Release);
+    if let Some(route) = ROUTE.get() {
+        stop(route);
+    }
+}
+
 pub(super) fn abort_reason_str(reason: u8) -> &'static str {
     match reason {
         ABORT_NONE => "none",
@@ -337,6 +383,37 @@ pub(super) fn on_irq(frame: &mut TrapFrame, src: ExceptionSource) {
         if PROBING.load(Ordering::Acquire) {
             frame.spsr |= sysregs::daif::I;
             EL0_ABORT_REASON.store(ABORT_TIMER_STORM, Ordering::Release);
+        }
+        return;
+    }
+    if PREEMPT_MODE.load(Ordering::Acquire) {
+        let from_user = src == ExceptionSource::Lower64Irq && usermode::is_user_mode_active();
+        let ctl_pre = sysregs::read_cntv_ctl_el0();
+        let valid = intid == route.ppi && ctl_pre & 7 == 5;
+        if !valid {
+            // Avoid re-delivering an unowned level interrupt, without triggering a storm abort.
+            gic.disable_irq(intid);
+            if intid == route.ppi {
+                timer::ack_virtual_timer();
+            }
+            gic.clear_ppi_pending(intid);
+            sysregs::dsb_sy();
+            gic.end_of_irq(intid);
+            return;
+        }
+        timer::ack_virtual_timer();
+        IRQ_TICK_COUNT.fetch_add(1, Ordering::Relaxed);
+        let interval = PREEMPT_TICK_INTERVAL_MS.load(Ordering::Relaxed).max(1);
+        if !timer::arm_virtual_timer_cval_ms(interval) {
+            stop(route);
+            gic.end_of_irq(intid);
+            return;
+        }
+        gic.clear_ppi_pending(route.ppi);
+        sysregs::dsb_sy();
+        gic.end_of_irq(intid);
+        if from_user {
+            crate::userspace::on_timer_tick(frame);
         }
         return;
     }

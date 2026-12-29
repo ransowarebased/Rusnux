@@ -288,6 +288,14 @@ impl Space {
         }
     }
 
+    /// Captures the current page-table count from `USED` when this `Space` is active,
+    /// preventing context switches from resetting allocations made via `map()`.
+    pub(super) fn sync_tables(&mut self) {
+        if ROOT_PT_PA.load(Ordering::Acquire) == self.base {
+            self.tables = USED.load(Ordering::Acquire);
+        }
+    }
+
     pub(super) fn activate(&self) -> Result<(), Errno> {
         // SAFETY: Every constructed root has identical kernel RAM and MMIO mappings.
         unsafe {

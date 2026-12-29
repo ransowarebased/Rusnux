@@ -84,8 +84,14 @@ pub(super) fn on_svc(frame: &mut TrapFrame) -> isize {
         // Defer the assembly unwind until both spinlocks have been released.
         let unwind = rt.unwind_on_exit;
         rt.unwind_on_exit = false;
-        let r =
-            crate::userspace::syscall(frame, rt).unwrap_or_else(|| dispatch_syscall(rt, nr, args));
+        let r = match crate::userspace::syscall(frame, rt) {
+            Some(ret) => ret,
+            None => {
+                let dispatched = dispatch_syscall(rt, nr, args);
+                frame.set_return_val(dispatched);
+                dispatched
+            }
+        };
         rt.unwind_on_exit = unwind;
         if let Some(status) = rt.exit_status {
             drop(guard);
