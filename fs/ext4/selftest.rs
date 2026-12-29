@@ -12,7 +12,7 @@ use crate::ext4::{
     EXT4_FT_DIR, EXT4_FT_REG_FILE, EXT4_FT_SYMLINK, EXT4_ROOT_INO, EXT4_SUPER_MAGIC, S_IFDIR,
     S_IFLNK, S_IFREG,
 };
-use crate::RamBlockDevice;
+use crate::{RamBlockDevice, StorageError};
 
 const BS: usize = 1024;
 const TOTAL_BLOCKS: usize = 20;
@@ -41,9 +41,19 @@ const INO_FAST_LINK: u32 = 6;
 const INO_TREE_BIN: u32 = 7;
 const INO_LONG_LINK: u32 = 8;
 const INO_LEGACY_TXT: u32 = 9;
+const INO_REL_LINK: u32 = 10;
+const INO_DIR_LINK: u32 = 11;
+const INO_CHAIN_LINK: u32 = 12;
+const INO_LOOP_A: u32 = 13;
+const INO_LOOP_B: u32 = 14;
 
 const BUILD_PROP_TAIL: &[u8] = b"ro.product.device=ginkgo\nro.build.rusnux=1\n";
 const FAST_LINK_TARGET: &[u8] = b"/system/build.prop";
+const REL_LINK_TARGET: &[u8] = b"../system/build.prop";
+const DIR_LINK_TARGET: &[u8] = b"../system";
+const CHAIN_LINK_TARGET: &[u8] = b"link";
+const LOOP_A_TARGET: &[u8] = b"loop_b";
+const LOOP_B_TARGET: &[u8] = b"loop_a";
 const LONG_LINK_TARGET: &[u8] =
     b"/system/vendor/etc/permissions/android.hardware.rusnux.xml.target";
 const TREE_DATA_PREFIX: &[u8] = b"EXTENT_DEPTH1_OK";
@@ -193,6 +203,113 @@ pub fn selftest_ext4() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Phase 3 self-test covering [`Ext4Volume::read_inode_range`] (partial,
+/// cross-block, EOF, sparse/uninitialized holes) and
+/// [`Ext4Volume::resolve_path_follow`] (direct, root, `.`/`..`, absolute,
+/// relative, intermediate directory, chained, loop rejection, buffer bounds).
+pub fn selftest_ext4_phase3() -> bool {
+    let mut img = [0u8; IMG_SIZE];
+    build_test_image(&mut img);
+    let Ok(mut dev) = RamBlockDevice::new(&mut img, BS) else {
+        return false;
+    };
+    let Ok(mut vol) = Ext4Volume::mount(&mut dev, 0) else {
+        return false;
+    };
+
+    // 1. read_inode_range: partial within block 0, cross-block, EOF, empty out.
+    let Ok(bp_inode) = vol.stat_path("/system/build.prop") else {
+        return false;
+    };
+    let mut buf = [0u8; 32];
+    if vol.read_inode_range(&bp_inode, 0, &mut []) != Ok(0) {
+        return false;
+    }
+    if vol.read_inode_range(&bp_inode, 0, &mut buf[..4]) != Ok(4) || &buf[..4] != b"#AAA" {
+        return false;
+    }
+    if vol.read_inode_range(&bp_inode, 1020, &mut buf[..20]) != Ok(20) {
+        return false;
+    }
+    if &buf[..4] != b"AAAZ" || buf[4..20] != BUILD_PROP_TAIL[..16] {
+        return false;
+    }
+    if vol.read_inode_range(&bp_inode, bp_inode.size, &mut buf) != Ok(0) {
+        return false;
+    }
+    if vol.read_inode_range(&bp_inode, bp_inode.size + 100, &mut buf) != Ok(0) {
+        return false;
+    }
+
+    // Sparse hole and uninitialized extent read directly via read_inode_range.
+    let Ok(legacy_inode) = vol.stat_path("/system/legacy.txt") else {
+        return false;
+    };
+    buf.fill(0xCC);
+    if vol.read_inode_range(&legacy_inode, BS as u64, &mut buf[..16]) != Ok(16)
+        || buf[..16].iter().any(|&b| b != 0)
+    {
+        return false;
+    }
+    let Ok(tree_inode) = vol.stat_path("/system/tree.bin") else {
+        return false;
+    };
+    buf.fill(0xDD);
+    if vol.read_inode_range(&tree_inode, BS as u64, &mut buf[..16]) != Ok(16)
+        || buf[..16].iter().any(|&b| b != 0)
+    {
+        return false;
+    }
+
+    // 2. resolve_path_follow cases.
+    let mut path_out = [0u8; 128];
+    let expect_bp = b"/system/build.prop";
+    for input in [
+        "/system/build.prop",
+        "/system/./../etc/../system/build.prop",
+        "/etc/link",
+        "/etc/rellink",
+        "/etc/sysdir/build.prop",
+        "/etc/chain",
+    ] {
+        match vol.resolve_path_follow(input, 8, &mut path_out) {
+            Ok((len, inode)) if &path_out[..len] == expect_bp && inode == bp_inode => {}
+            _ => return false,
+        }
+    }
+
+    // Root normalization.
+    match vol.resolve_path_follow("/.././", 8, &mut path_out) {
+        Ok((1, inode)) if path_out[0] == b'/' && inode.is_dir() => {}
+        _ => return false,
+    }
+
+    // Hop limit: `/etc/chain` -> `link` -> `/system/build.prop` needs 2 hops.
+    if vol.resolve_path_follow("/etc/chain", 1, &mut path_out) != Err(StorageError::InvalidPath) {
+        return false;
+    }
+    if vol.resolve_path_follow("/etc/chain", 2, &mut path_out).is_err() {
+        return false;
+    }
+
+    // Symlink loop rejected cleanly without hanging.
+    if vol.resolve_path_follow("/etc/loop_a", 8, &mut path_out) != Err(StorageError::InvalidPath) {
+        return false;
+    }
+
+    // BufferTooSmall and NotFound.
+    let mut tiny = [0u8; 4];
+    if vol.resolve_path_follow("/system/build.prop", 8, &mut tiny)
+        != Err(StorageError::BufferTooSmall)
+    {
+        return false;
+    }
+    if vol.resolve_path_follow("/etc/missing", 8, &mut path_out) != Err(StorageError::NotFound) {
+        return false;
+    }
+    true
+}
+
 fn verify_64bit_metadata_parsing() -> Result<(), &'static str> {
     let mut sb_raw = [0u8; 1024];
     put_u32(&mut sb_raw, 0x00, 128);
@@ -323,7 +440,12 @@ fn build_test_image(img: &mut [u8; IMG_SIZE]) {
         off += put_dirent(blk, off, INO_ETC, EXT4_FT_DIR, b".", false);
         off += put_dirent(blk, off, EXT4_ROOT_INO, EXT4_FT_DIR, b"..", false);
         off += put_dirent(blk, off, INO_FAST_LINK, EXT4_FT_SYMLINK, b"link", false);
-        let _ = put_dirent(blk, off, INO_LONG_LINK, EXT4_FT_SYMLINK, b"longlink", true);
+        off += put_dirent(blk, off, INO_LONG_LINK, EXT4_FT_SYMLINK, b"longlink", false);
+        off += put_dirent(blk, off, INO_REL_LINK, EXT4_FT_SYMLINK, b"rellink", false);
+        off += put_dirent(blk, off, INO_DIR_LINK, EXT4_FT_SYMLINK, b"sysdir", false);
+        off += put_dirent(blk, off, INO_CHAIN_LINK, EXT4_FT_SYMLINK, b"chain", false);
+        off += put_dirent(blk, off, INO_LOOP_A, EXT4_FT_SYMLINK, b"loop_a", false);
+        let _ = put_dirent(blk, off, INO_LOOP_B, EXT4_FT_SYMLINK, b"loop_b", true);
     }
 
     // `/system/build.prop` (inode 4): contiguous 2-block extent across blocks 10 and 11.
@@ -349,14 +471,21 @@ fn build_test_image(img: &mut [u8; IMG_SIZE]) {
         b1.copy_from_slice(BUILD_PROP_TAIL);
     }
 
-    // `/etc/link` (inode 6): fast inline symlink inside `i_block[60]`.
-    {
-        let ino = inode_slice(img, INO_FAST_LINK);
+    // `/etc/link` (inode 6) and Phase 3 fast inline symlinks.
+    for (ino_num, target) in [
+        (INO_FAST_LINK, FAST_LINK_TARGET),
+        (INO_REL_LINK, REL_LINK_TARGET),
+        (INO_DIR_LINK, DIR_LINK_TARGET),
+        (INO_CHAIN_LINK, CHAIN_LINK_TARGET),
+        (INO_LOOP_A, LOOP_A_TARGET),
+        (INO_LOOP_B, LOOP_B_TARGET),
+    ] {
+        let ino = inode_slice(img, ino_num);
         put_u16(ino, 0x00, S_IFLNK | 0o777);
-        put_u32(ino, 0x04, FAST_LINK_TARGET.len() as u32);
+        put_u32(ino, 0x04, target.len() as u32);
         put_u16(ino, 0x1A, 1);
         put_u32(ino, 0x1C, 0); // blocks_lo = 0 -> fast inline symlink
-        ino[0x28..0x28 + FAST_LINK_TARGET.len()].copy_from_slice(FAST_LINK_TARGET);
+        ino[0x28..0x28 + target.len()].copy_from_slice(target);
     }
 
     // `/system/tree.bin` (inode 7): depth-1 extent tree with initialized block 0 and uninitialized block 1.

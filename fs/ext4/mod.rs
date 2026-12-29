@@ -93,6 +93,8 @@ pub const EXT4_FT_SYMLINK: u8 = 7;
 // Maximum inline (fast) symlink length stored directly inside `i_block[60]`.
 /// Maximum byte length of a fast inline symlink stored inside `i_block[0..60]`.
 pub const EXT4_FAST_SYMLINK_MAX: usize = 60;
+/// Maximum path length supported by stack-buffered no-alloc symlink resolution.
+pub const EXT4_MAX_PATH_LEN: usize = 512;
 
 mod extents;
 #[path = "super.rs"]
@@ -582,25 +584,31 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
         out_buf: &mut [u8],
     ) -> Result<usize, StorageError> {
         let inode = self.read_inode(inode_num)?;
-        self.read_inode_data_inner(&inode, offset, out_buf)
+        self.read_inode_range(&inode, offset, out_buf)
     }
 
-    fn read_inode_data_inner(
+    /// Read up to `out.len()` bytes from an already-parsed `inode` starting at
+    /// `offset` directly via extent/block mapping (no reads from offset 0).
+    ///
+    /// Returns `Ok(0)` when `out` is empty or `offset >= inode.size`. Sparse
+    /// holes and uninitialized extents are zero-filled, and reads spanning
+    /// block boundaries are handled seamlessly.
+    pub fn read_inode_range(
         &mut self,
         inode: &Ext4Inode,
         offset: u64,
-        out_buf: &mut [u8],
+        out: &mut [u8],
     ) -> Result<usize, StorageError> {
-        if out_buf.is_empty() || offset >= inode.size {
+        if out.is_empty() || offset >= inode.size {
             return Ok(0);
         }
         let fs_bs = self.sb.block_size as usize;
         let fs_bs_u64 = fs_bs as u64;
         let remain_file = inode.size - offset;
-        let to_read = if remain_file < out_buf.len() as u64 {
+        let to_read = if remain_file < out.len() as u64 {
             remain_file as usize
         } else {
-            out_buf.len()
+            out.len()
         };
 
         let mut block_buf = [0u8; EXT4_MAX_BLOCK_SIZE];
@@ -645,15 +653,15 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
 
             match mapping {
                 BlockMapping::Zero { .. } => {
-                    out_buf[copied..copied + chunk].fill(0);
+                    out[copied..copied + chunk].fill(0);
                 }
                 BlockMapping::Data { phys_block, .. } => {
                     if in_block == 0 && chunk == fs_bs {
                         // Zero-copy direct read into caller buffer for full aligned blocks.
-                        self.read_block(phys_block, &mut out_buf[copied..copied + fs_bs])?;
+                        self.read_block(phys_block, &mut out[copied..copied + fs_bs])?;
                     } else {
                         self.read_block(phys_block, &mut block_buf)?;
-                        out_buf[copied..copied + chunk]
+                        out[copied..copied + chunk]
                             .copy_from_slice(&block_buf[in_block..in_block + chunk]);
                     }
                 }
@@ -752,6 +760,130 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
         Ok(current)
     }
 
+    /// Resolve `path` following intermediate and final symbolic links (up to
+    /// `max_hops` expansions), returning `(resolved_path_len, final_inode)`
+    /// with the normalized absolute UTF-8 path written to `out_path`.
+    ///
+    /// Zero heap allocation (`no_std`, fixed stack buffers of
+    /// [`EXT4_MAX_PATH_LEN`] bytes). Handles both absolute (`/system/bin`) and
+    /// relative symlink targets as well as `.` and `..` components. Returns
+    /// [`StorageError::InvalidPath`] if symlink expansion exceeds `max_hops`
+    /// (preventing loops), if a symlink target is empty, or if a component is
+    /// invalid UTF-8; returns [`StorageError::BufferTooSmall`] if `out_path` or
+    /// the internal path buffer is too small.
+    pub fn resolve_path_follow(
+        &mut self,
+        path: &str,
+        max_hops: usize,
+        out_path: &mut [u8],
+    ) -> Result<(usize, Ext4Inode), StorageError> {
+        let path_bytes = path.as_bytes();
+        if path_bytes.len() > EXT4_MAX_PATH_LEN {
+            return Err(StorageError::BufferTooSmall);
+        }
+
+        let mut cur_buf = [0u8; EXT4_MAX_PATH_LEN];
+        let mut cur_len = 0usize;
+        let mut cur_ino = EXT4_ROOT_INO;
+
+        let mut pending = [0u8; EXT4_MAX_PATH_LEN];
+        let mut pending_pos = 0usize;
+        let mut pending_len = path_bytes.len();
+        pending[..pending_len].copy_from_slice(path_bytes);
+
+        let mut link_buf = [0u8; EXT4_MAX_PATH_LEN];
+        let mut hops = 0usize;
+
+        loop {
+            while pending_pos < pending_len && pending[pending_pos] == b'/' {
+                pending_pos += 1;
+            }
+            if pending_pos == pending_len {
+                if cur_len == 0 {
+                    cur_buf[0] = b'/';
+                    cur_len = 1;
+                }
+                if out_path.len() < cur_len {
+                    return Err(StorageError::BufferTooSmall);
+                }
+                out_path[..cur_len].copy_from_slice(&cur_buf[..cur_len]);
+                let inode = self.read_inode(cur_ino)?;
+                return Ok((cur_len, inode));
+            }
+
+            let start = pending_pos;
+            while pending_pos < pending_len && pending[pending_pos] != b'/' {
+                pending_pos += 1;
+            }
+            let comp = &pending[start..pending_pos];
+
+            if comp == b"." {
+                continue;
+            }
+            if comp == b".." {
+                if cur_len > 0 {
+                    let parent_ino = self.lookup_in_dir(cur_ino, "..")?;
+                    while cur_len > 0 && cur_buf[cur_len - 1] != b'/' {
+                        cur_len -= 1;
+                    }
+                    if cur_len > 0 && cur_buf[cur_len - 1] == b'/' {
+                        cur_len -= 1;
+                    }
+                    cur_ino = parent_ino;
+                }
+                continue;
+            }
+
+            let comp_str = core::str::from_utf8(comp).map_err(|_| StorageError::InvalidPath)?;
+            let next_ino = self.lookup_in_dir(cur_ino, comp_str)?;
+            let next_inode = self.read_inode(next_ino)?;
+
+            if next_inode.is_symlink() {
+                if hops >= max_hops {
+                    return Err(StorageError::InvalidPath);
+                }
+                hops += 1;
+                let link_len = self.read_symlink_inner(&next_inode, &mut link_buf)?;
+                if link_len == 0 {
+                    return Err(StorageError::InvalidPath);
+                }
+                let rem_len = pending_len - pending_pos;
+                let sep_len = usize::from(rem_len > 0);
+                let new_len = link_len
+                    .checked_add(sep_len)
+                    .and_then(|v| v.checked_add(rem_len))
+                    .ok_or(StorageError::BufferTooSmall)?;
+                if new_len > pending.len() {
+                    return Err(StorageError::BufferTooSmall);
+                }
+                if rem_len > 0 {
+                    pending.copy_within(pending_pos..pending_len, link_len + sep_len);
+                    pending[link_len] = b'/';
+                }
+                pending[..link_len].copy_from_slice(&link_buf[..link_len]);
+                pending_pos = 0;
+                pending_len = new_len;
+
+                if link_buf[0] == b'/' {
+                    cur_len = 0;
+                    cur_ino = EXT4_ROOT_INO;
+                }
+            } else {
+                let needed = cur_len
+                    .checked_add(1)
+                    .and_then(|v| v.checked_add(comp.len()))
+                    .ok_or(StorageError::BufferTooSmall)?;
+                if needed > cur_buf.len() {
+                    return Err(StorageError::BufferTooSmall);
+                }
+                cur_buf[cur_len] = b'/';
+                cur_buf[cur_len + 1..needed].copy_from_slice(comp);
+                cur_len = needed;
+                cur_ino = next_ino;
+            }
+        }
+    }
+
     /// Resolve `path` and return its parsed [`Ext4Inode`] metadata without reading file data.
     ///
     /// Note: [`Self::lookup_path`] does not follow symlinks; if the final component is a
@@ -774,7 +906,7 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
         if inode.is_dir() {
             return Err(StorageError::IsADirectory);
         }
-        self.read_inode_data_inner(&inode, offset, out_buf)
+        self.read_inode_range(&inode, offset, out_buf)
     }
 
     /// Read up to `out.len()` bytes from the beginning of the file at `path`.
@@ -794,7 +926,7 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
         if inode.is_dir() {
             return Err(StorageError::IsADirectory);
         }
-        let read = self.read_inode_data_inner(&inode, 0, out)?;
+        let read = self.read_inode_range(&inode, 0, out)?;
         Ok((read, inode.size))
     }
 
@@ -806,10 +938,18 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
         out_buf: &mut [u8],
     ) -> Result<usize, StorageError> {
         let inode = self.read_inode(inode_num)?;
+        self.read_symlink_inner(&inode, out_buf)
+    }
+
+    fn read_symlink_inner(
+        &mut self,
+        inode: &Ext4Inode,
+        out_buf: &mut [u8],
+    ) -> Result<usize, StorageError> {
         if !inode.is_symlink() {
             return Err(StorageError::NotASymlink);
         }
-        let len = inode.size as usize;
+        let len = usize::try_from(inode.size).map_err(|_| StorageError::BufferTooSmall)?;
         if out_buf.len() < len {
             return Err(StorageError::BufferTooSmall);
         }
@@ -826,7 +966,7 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
             out_buf[..len].copy_from_slice(&inode.block[..len]);
             Ok(len)
         } else {
-            self.read_inode_data_inner(&inode, 0, &mut out_buf[..len])
+            self.read_inode_range(inode, 0, &mut out_buf[..len])
         }
     }
 }
