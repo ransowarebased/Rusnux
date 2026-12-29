@@ -1,6 +1,14 @@
 //! Linux `AF_NETLINK` message header & attribute builder/parser (`no_std`).
 //!
-//! Used by Android `netd`, `ueventd`, and `wpa_supplicant`.
+//! Used by Android `netd`, `ueventd`, `wpa_supplicant`, and BusyBox `ip`.
+
+pub mod route;
+
+pub use route::{
+    handle_rtnetlink_request, IfAddrMsg, IfInfoMsg, NetlinkSocketTable, RtMsg, MAX_NETLINK_SOCKS,
+    RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_GETADDR, RTM_GETLINK, RTM_GETNEIGH, RTM_GETROUTE,
+    RTM_GETRULE, RTM_NEWADDR, RTM_NEWLINK, RTM_NEWNEIGH, RTM_NEWROUTE, RTM_NEWRULE,
+};
 
 /// Netlink socket address family (`AF_NETLINK`).
 pub const AF_NETLINK: u16 = 16;
@@ -179,6 +187,20 @@ impl<'a> NlMsgBuilder<'a> {
         })
     }
 
+    /// Appends raw payload bytes, zero-padding to [`NLMSG_ALIGNTO`].
+    pub fn push_raw(&mut self, payload: &[u8]) -> bool {
+        let aligned = nlmsg_align(payload.len());
+        if self.pos + aligned > self.buf.len() {
+            return false;
+        }
+        self.buf[self.pos..self.pos + payload.len()].copy_from_slice(payload);
+        for b in &mut self.buf[self.pos + payload.len()..self.pos + aligned] {
+            *b = 0;
+        }
+        self.pos += aligned;
+        true
+    }
+
     /// Appends a [`NlAttr`] with `attr_type` and `payload`, zero-padding to [`NLA_ALIGNTO`].
     pub fn push_attr(&mut self, attr_type: u16, payload: &[u8]) -> bool {
         let total = NlAttr::SIZE + payload.len();
@@ -194,6 +216,16 @@ impl<'a> NlMsgBuilder<'a> {
         }
         self.pos += aligned;
         true
+    }
+
+    /// Appends a native-endian `u32` Netlink attribute.
+    pub fn push_attr_u32(&mut self, attr_type: u16, val: u32) -> bool {
+        self.push_attr(attr_type, &val.to_ne_bytes())
+    }
+
+    /// Appends a single `u8` Netlink attribute.
+    pub fn push_attr_u8(&mut self, attr_type: u16, val: u8) -> bool {
+        self.push_attr(attr_type, &[val])
     }
 
     /// Writes the final `nlmsg_len` into the header and returns the total encoded byte count.

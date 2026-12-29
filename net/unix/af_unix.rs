@@ -3,6 +3,39 @@ use rusnux_linux_compat::errno::Errno;
 
 use super::{ByteRing, MAX_ACCEPT_QUEUE, MAX_UNIX_PATH, MAX_UNIX_SOCKS, UNIX_BUF_CAP};
 
+const AF_UNIX: i32 = 1;
+const SOCK_STREAM: i32 = 1;
+const SOCK_DGRAM: i32 = 2;
+
+const SHUT_RD: i32 = 0;
+const SHUT_WR: i32 = 1;
+const SHUT_RDWR: i32 = 2;
+
+const MSG_PEEK: i32 = 0x02;
+const MSG_TRUNC: i32 = 0x20;
+const MSG_DONTWAIT: i32 = 0x40;
+const MSG_NOSIGNAL: i32 = 0x4000;
+
+const SOL_SOCKET: i32 = 1;
+const SO_REUSEADDR: i32 = 2;
+const SO_TYPE: i32 = 3;
+const SO_ERROR: i32 = 4;
+const SO_SNDBUF: i32 = 7;
+const SO_RCVBUF: i32 = 8;
+const SO_KEEPALIVE: i32 = 9;
+const SO_PASSCRED: i32 = 16;
+const SO_ACCEPTCONN: i32 = 30;
+const SO_PROTOCOL: i32 = 38;
+const SO_DOMAIN: i32 = 39;
+
+const MAX_DGRAM_QUEUE: usize = 8;
+const MAX_UNIX_DGRAM: usize = 4096;
+
+struct UnixDgram {
+    src: Option<Vec<u8>>,
+    data: Vec<u8>,
+}
+
 enum UnixSockState {
     Unbound,
     Bound {
@@ -15,15 +48,34 @@ enum UnixSockState {
     Connected {
         peer: Option<usize>,
         rx: ByteRing,
+        rx_len: usize,
+    },
+    Dgram {
+        path: Option<Vec<u8>>,
+        peer_slot: Option<usize>,
+        peer_path: Option<Vec<u8>>,
+        queue: Vec<UnixDgram>,
     },
 }
 
 struct UnixSockEntry {
+    sock_type: i32,
+    local_path: Option<Vec<u8>>,
+    peer_path: Option<Vec<u8>>,
+    shut_rd: bool,
+    shut_wr: bool,
+    nonblock: bool,
+    reuseaddr: bool,
+    keepalive: bool,
+    passcred: bool,
+    rcvbuf: u32,
+    sndbuf: u32,
+    so_error: i32,
     state: UnixSockState,
     refs: usize,
 }
 
-/// Bounded in-kernel `AF_UNIX` `SOCK_STREAM` socket table.
+/// Bounded in-kernel `AF_UNIX` socket table supporting `SOCK_STREAM` and `SOCK_DGRAM`.
 pub struct UnixSocketTable {
     slots: Vec<Option<UnixSockEntry>>,
 }
@@ -44,10 +96,25 @@ impl UnixSocketTable {
         Self { slots }
     }
 
-    fn alloc_slot(&mut self, state: UnixSockState) -> Result<usize, Errno> {
+    fn alloc_slot(&mut self, sock_type: i32, state: UnixSockState) -> Result<usize, Errno> {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.is_none() {
-                *slot = Some(UnixSockEntry { state, refs: 1 });
+                *slot = Some(UnixSockEntry {
+                    sock_type,
+                    local_path: None,
+                    peer_path: None,
+                    shut_rd: false,
+                    shut_wr: false,
+                    nonblock: false,
+                    reuseaddr: false,
+                    keepalive: false,
+                    passcred: false,
+                    rcvbuf: UNIX_BUF_CAP as u32,
+                    sndbuf: UNIX_BUF_CAP as u32,
+                    so_error: 0,
+                    state,
+                    refs: 1,
+                });
                 return Ok(i);
             }
         }
@@ -56,33 +123,111 @@ impl UnixSocketTable {
 
     /// Creates an unbound `AF_UNIX` `SOCK_STREAM` socket and returns its slot ID.
     pub fn create(&mut self) -> Result<usize, Errno> {
-        self.alloc_slot(UnixSockState::Unbound)
+        self.create_with_type(SOCK_STREAM)
     }
 
-    /// Creates a connected pair of `AF_UNIX` stream sockets backed by bidirectional rings.
-    pub fn create_pair(&mut self) -> Result<(usize, usize), Errno> {
-        let a = self.alloc_slot(UnixSockState::Connected {
-            peer: None,
-            rx: ByteRing::new(UNIX_BUF_CAP),
-        })?;
-        let b = match self.alloc_slot(UnixSockState::Connected {
-            peer: Some(a),
-            rx: ByteRing::new(UNIX_BUF_CAP),
-        }) {
-            Ok(idx) => idx,
-            Err(e) => {
-                self.slots[a] = None;
-                return Err(e);
-            }
-        };
-        if let Some(Some(UnixSockEntry {
-            state: UnixSockState::Connected { peer, .. },
-            ..
-        })) = self.slots.get_mut(a)
-        {
-            *peer = Some(b);
+    /// Creates an unbound `AF_UNIX` socket with type `SOCK_STREAM` or `SOCK_DGRAM`.
+    pub fn create_with_type(&mut self, sock_type: i32) -> Result<usize, Errno> {
+        match sock_type {
+            SOCK_STREAM => self.alloc_slot(SOCK_STREAM, UnixSockState::Unbound),
+            SOCK_DGRAM => self.alloc_slot(
+                SOCK_DGRAM,
+                UnixSockState::Dgram {
+                    path: None,
+                    peer_slot: None,
+                    peer_path: None,
+                    queue: Vec::new(),
+                },
+            ),
+            _ => Err(Errno::EPROTONOSUPPORT),
         }
-        Ok((a, b))
+    }
+
+    /// Creates a connected pair of `AF_UNIX` `SOCK_STREAM` sockets.
+    pub fn create_pair(&mut self) -> Result<(usize, usize), Errno> {
+        self.create_pair_with_type(SOCK_STREAM)
+    }
+
+    /// Creates a connected pair of `AF_UNIX` sockets (`SOCK_STREAM` or `SOCK_DGRAM`).
+    pub fn create_pair_with_type(&mut self, sock_type: i32) -> Result<(usize, usize), Errno> {
+        match sock_type {
+            SOCK_STREAM => {
+                let a = self.alloc_slot(
+                    SOCK_STREAM,
+                    UnixSockState::Connected {
+                        peer: None,
+                        rx: ByteRing::new(UNIX_BUF_CAP),
+                        rx_len: 0,
+                    },
+                )?;
+                let b = match self.alloc_slot(
+                    SOCK_STREAM,
+                    UnixSockState::Connected {
+                        peer: Some(a),
+                        rx: ByteRing::new(UNIX_BUF_CAP),
+                        rx_len: 0,
+                    },
+                ) {
+                    Ok(idx) => idx,
+                    Err(e) => {
+                        self.slots[a] = None;
+                        return Err(e);
+                    }
+                };
+                if let Some(Some(UnixSockEntry {
+                    state: UnixSockState::Connected { peer, .. },
+                    ..
+                })) = self.slots.get_mut(a)
+                {
+                    *peer = Some(b);
+                }
+                Ok((a, b))
+            }
+            SOCK_DGRAM => {
+                let a = self.alloc_slot(
+                    SOCK_DGRAM,
+                    UnixSockState::Dgram {
+                        path: None,
+                        peer_slot: None,
+                        peer_path: None,
+                        queue: Vec::new(),
+                    },
+                )?;
+                let b = match self.alloc_slot(
+                    SOCK_DGRAM,
+                    UnixSockState::Dgram {
+                        path: None,
+                        peer_slot: Some(a),
+                        peer_path: None,
+                        queue: Vec::new(),
+                    },
+                ) {
+                    Ok(idx) => idx,
+                    Err(e) => {
+                        self.slots[a] = None;
+                        return Err(e);
+                    }
+                };
+                if let Some(Some(UnixSockEntry {
+                    state: UnixSockState::Dgram { peer_slot, .. },
+                    ..
+                })) = self.slots.get_mut(a)
+                {
+                    *peer_slot = Some(b);
+                }
+                Ok((a, b))
+            }
+            _ => Err(Errno::EPROTONOSUPPORT),
+        }
+    }
+
+    /// Returns the socket type (`SOCK_STREAM` or `SOCK_DGRAM`) of slot `id`.
+    pub fn sock_type(&self, id: usize) -> Result<i32, Errno> {
+        self.slots
+            .get(id)
+            .and_then(|s| s.as_ref())
+            .map(|e| e.sock_type)
+            .ok_or(Errno::EBADF)
     }
 
     /// Increments the reference count for socket `id`.
@@ -95,11 +240,21 @@ impl UnixSocketTable {
     /// Drops one reference to socket `id`, detaching its peer and freeing the slot at zero refs.
     pub fn close(&mut self, id: usize) {
         let mut peer_to_detach: Option<usize> = None;
+        let mut pending: Vec<usize> = Vec::new();
         let drop_slot = if let Some(Some(s)) = self.slots.get_mut(id) {
             s.refs = s.refs.saturating_sub(1);
             if s.refs == 0 {
-                if let UnixSockState::Connected { peer, .. } = &s.state {
-                    peer_to_detach = *peer;
+                match &mut s.state {
+                    UnixSockState::Connected { peer, .. } => {
+                        peer_to_detach = *peer;
+                    }
+                    UnixSockState::Dgram { peer_slot, .. } => {
+                        peer_to_detach = *peer_slot;
+                    }
+                    UnixSockState::Listening { accept_queue, .. } => {
+                        pending = core::mem::take(accept_queue);
+                    }
+                    UnixSockState::Unbound | UnixSockState::Bound { .. } => {}
                 }
                 true
             } else {
@@ -111,13 +266,24 @@ impl UnixSocketTable {
         if drop_slot {
             self.slots[id] = None;
             if let Some(pid) = peer_to_detach {
-                if let Some(Some(UnixSockEntry {
-                    state: UnixSockState::Connected { peer, .. },
-                    ..
-                })) = self.slots.get_mut(pid)
-                {
-                    *peer = None;
+                if let Some(Some(entry)) = self.slots.get_mut(pid) {
+                    match &mut entry.state {
+                        UnixSockState::Connected { peer, .. } => {
+                            if *peer == Some(id) {
+                                *peer = None;
+                            }
+                        }
+                        UnixSockState::Dgram { peer_slot, .. } => {
+                            if *peer_slot == Some(id) {
+                                *peer_slot = None;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
+            }
+            for child in pending {
+                self.close(child);
             }
         }
     }
@@ -127,15 +293,25 @@ impl UnixSocketTable {
         if path.is_empty() || path.len() > MAX_UNIX_PATH {
             return Err(Errno::EINVAL);
         }
+        let sock_type = self
+            .slots
+            .get(id)
+            .and_then(|s| s.as_ref())
+            .map(|e| e.sock_type)
+            .ok_or(Errno::EBADF)?;
         for (i, slot) in self.slots.iter().enumerate() {
             if i == id {
                 continue;
             }
             if let Some(s) = slot {
+                if s.sock_type != sock_type {
+                    continue;
+                }
                 let bound = match &s.state {
                     UnixSockState::Bound { path: p }
                     | UnixSockState::Listening { path: p, .. } => p.as_slice() == path,
-                    _ => false,
+                    UnixSockState::Dgram { path: Some(p), .. } => p.as_slice() == path,
+                    _ => s.local_path.as_deref() == Some(path),
                 };
                 if bound {
                     return Err(Errno::EADDRINUSE);
@@ -145,20 +321,34 @@ impl UnixSocketTable {
         let Some(Some(s)) = self.slots.get_mut(id) else {
             return Err(Errno::EBADF);
         };
-        if !matches!(s.state, UnixSockState::Unbound) {
-            return Err(Errno::EINVAL);
+        match &mut s.state {
+            UnixSockState::Unbound => {
+                s.local_path = Some(path.to_vec());
+                s.state = UnixSockState::Bound {
+                    path: path.to_vec(),
+                };
+                Ok(())
+            }
+            UnixSockState::Dgram { path: dp, .. } => {
+                if dp.is_some() {
+                    return Err(Errno::EINVAL);
+                }
+                *dp = Some(path.to_vec());
+                s.local_path = Some(path.to_vec());
+                Ok(())
+            }
+            _ => Err(Errno::EINVAL),
         }
-        s.state = UnixSockState::Bound {
-            path: path.to_vec(),
-        };
-        Ok(())
     }
 
-    /// Transitions a bound socket into the listening state (idempotent if already listening).
+    /// Transitions a bound `SOCK_STREAM` socket into the listening state.
     pub fn listen(&mut self, id: usize, _backlog: i32) -> Result<(), Errno> {
         let Some(Some(s)) = self.slots.get_mut(id) else {
             return Err(Errno::EBADF);
         };
+        if s.sock_type != SOCK_STREAM {
+            return Err(Errno::EOPNOTSUPP);
+        }
         let path = match &s.state {
             UnixSockState::Bound { path } => path.clone(),
             UnixSockState::Listening { .. } => return Ok(()),
@@ -171,27 +361,60 @@ impl UnixSocketTable {
         Ok(())
     }
 
-    /// Connects an unbound client socket to the listener bound at `path`.
+    /// Connects a client socket to the peer bound at `path`.
+    ///
+    /// For `SOCK_DGRAM`, records the default destination address cleanly.
     pub fn connect(&mut self, client_id: usize, path: &[u8]) -> Result<(), Errno> {
         if path.is_empty() || path.len() > MAX_UNIX_PATH {
             return Err(Errno::EINVAL);
         }
+        let (client_type, client_local) = match self.slots.get(client_id) {
+            Some(Some(c)) => {
+                match c.state {
+                    UnixSockState::Connected { .. } => return Err(Errno::EISCONN),
+                    UnixSockState::Listening { .. } => return Err(Errno::EINVAL),
+                    _ => {}
+                }
+                (c.sock_type, c.local_path.clone())
+            }
+            _ => return Err(Errno::EBADF),
+        };
+        if client_type == SOCK_DGRAM {
+            let exists = self.slots.iter().any(|slot| {
+                matches!(
+                    slot,
+                    Some(UnixSockEntry {
+                        state: UnixSockState::Dgram { path: Some(p), .. },
+                        ..
+                    }) if p.as_slice() == path
+                )
+            });
+            if !exists {
+                return Err(Errno::ECONNREFUSED);
+            }
+            if let Some(Some(c)) = self.slots.get_mut(client_id) {
+                c.peer_path = Some(path.to_vec());
+                if let UnixSockState::Dgram { peer_path, .. } = &mut c.state {
+                    *peer_path = Some(path.to_vec());
+                }
+            }
+            return Ok(());
+        }
+
         let listener_id = self
             .slots
             .iter()
             .position(|slot| {
-                matches!(slot, Some(UnixSockEntry { state: UnixSockState::Listening { path: p, .. }, .. }) if p.as_slice() == path)
+                matches!(
+                    slot,
+                    Some(UnixSockEntry {
+                        state: UnixSockState::Listening { path: p, .. },
+                        ..
+                    }) if p.as_slice() == path
+                )
             })
             .ok_or(Errno::ECONNREFUSED)?;
-        if !matches!(
-            self.slots.get(client_id),
-            Some(Some(UnixSockEntry {
-                state: UnixSockState::Unbound,
-                ..
-            }))
-        ) {
-            return Err(Errno::EISCONN);
-        }
+
         // Check accept queue capacity before allocating server-side socket.
         let qfull = matches!(
             self.slots.get(listener_id),
@@ -203,14 +426,24 @@ impl UnixSocketTable {
         if qfull {
             return Err(Errno::EAGAIN);
         }
-        let server_id = self.alloc_slot(UnixSockState::Connected {
-            peer: Some(client_id),
-            rx: ByteRing::new(UNIX_BUF_CAP),
-        })?;
+        let server_id = self.alloc_slot(
+            SOCK_STREAM,
+            UnixSockState::Connected {
+                peer: Some(client_id),
+                rx: ByteRing::new(UNIX_BUF_CAP),
+                rx_len: 0,
+            },
+        )?;
+        if let Some(Some(srv)) = self.slots.get_mut(server_id) {
+            srv.local_path = Some(path.to_vec());
+            srv.peer_path = client_local;
+        }
         if let Some(Some(c)) = self.slots.get_mut(client_id) {
+            c.peer_path = Some(path.to_vec());
             c.state = UnixSockState::Connected {
                 peer: Some(server_id),
                 rx: ByteRing::new(UNIX_BUF_CAP),
+                rx_len: 0,
             };
         }
         if let Some(Some(UnixSockEntry {
@@ -225,33 +458,71 @@ impl UnixSocketTable {
 
     /// Dequeues the oldest pending server-side connection from `listener_id`.
     pub fn accept(&mut self, listener_id: usize) -> Result<usize, Errno> {
-        let Some(Some(UnixSockEntry {
-            state: UnixSockState::Listening { accept_queue, .. },
-            ..
-        })) = self.slots.get_mut(listener_id)
-        else {
-            return Err(Errno::EINVAL);
+        self.accept_with_peer(listener_id).map(|(id, _)| id)
+    }
+
+    /// Dequeues the oldest pending connection and returns `(conn_id, peer_path)`.
+    pub fn accept_with_peer(
+        &mut self,
+        listener_id: usize,
+    ) -> Result<(usize, Option<Vec<u8>>), Errno> {
+        let conn_id = {
+            let Some(Some(s)) = self.slots.get_mut(listener_id) else {
+                return Err(Errno::EBADF);
+            };
+            if s.sock_type != SOCK_STREAM {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            let UnixSockState::Listening { accept_queue, .. } = &mut s.state else {
+                return Err(Errno::EINVAL);
+            };
+            if accept_queue.is_empty() {
+                return Err(Errno::EAGAIN);
+            }
+            accept_queue.remove(0)
         };
-        if accept_queue.is_empty() {
-            return Err(Errno::EAGAIN);
-        }
-        Ok(accept_queue.remove(0))
+        let peer_path = self
+            .slots
+            .get(conn_id)
+            .and_then(|s| s.as_ref())
+            .and_then(|e| e.peer_path.clone());
+        Ok((conn_id, peer_path))
     }
 
     /// Writes bytes to the connected peer's receive ring, returning `EPIPE` if detached or `EAGAIN` if full.
     pub fn send(&mut self, id: usize, data: &[u8]) -> Result<usize, Errno> {
-        let peer_id = match self.slots.get(id) {
+        self.send_flags(id, data, 0)
+    }
+
+    /// Writes bytes on a connected socket with `MSG_NOSIGNAL` / `MSG_DONTWAIT` awareness.
+    pub fn send_flags(&mut self, id: usize, data: &[u8], flags: i32) -> Result<usize, Errno> {
+        let _ = (flags & (MSG_NOSIGNAL | MSG_DONTWAIT)) != 0;
+        let sock_type = self
+            .slots
+            .get(id)
+            .and_then(|s| s.as_ref())
+            .map(|e| e.sock_type)
+            .ok_or(Errno::EBADF)?;
+        if sock_type == SOCK_DGRAM {
+            return self.sendto(id, data, None, flags);
+        }
+        let (peer_id, shut_wr) = match self.slots.get(id) {
             Some(Some(UnixSockEntry {
+                shut_wr,
                 state: UnixSockState::Connected { peer, .. },
                 ..
-            })) => peer.ok_or(Errno::EPIPE)?,
+            })) => (*peer, *shut_wr),
             Some(Some(_)) => return Err(Errno::ENOTCONN),
             _ => return Err(Errno::EBADF),
         };
+        if shut_wr {
+            return Err(Errno::EPIPE);
+        }
+        let pid = peer_id.ok_or(Errno::EPIPE)?;
         let Some(Some(UnixSockEntry {
-            state: UnixSockState::Connected { rx, .. },
+            state: UnixSockState::Connected { rx, rx_len, .. },
             ..
-        })) = self.slots.get_mut(peer_id)
+        })) = self.slots.get_mut(pid)
         else {
             return Err(Errno::EPIPE);
         };
@@ -261,31 +532,346 @@ impl UnixSocketTable {
         if rx.is_full() {
             return Err(Errno::EAGAIN);
         }
-        Ok(rx.write(data))
+        let n = rx.write(data);
+        *rx_len = rx_len.saturating_add(n);
+        Ok(n)
     }
 
-    /// Reads bytes from socket `id`'s receive ring, returning `Ok(0)` on peer close or `EAGAIN` if empty.
-    pub fn recv(&mut self, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
+    /// Sends bytes on `SOCK_STREAM` or delivers a discrete datagram on `SOCK_DGRAM`.
+    pub fn sendto(
+        &mut self,
+        id: usize,
+        data: &[u8],
+        dest: Option<&[u8]>,
+        flags: i32,
+    ) -> Result<usize, Errno> {
+        let (sock_type, shut_wr, src_path, peer_slot, peer_path) = match self.slots.get(id) {
+            Some(Some(e)) => {
+                let (ps, pp) = match &e.state {
+                    UnixSockState::Dgram {
+                        peer_slot,
+                        peer_path,
+                        ..
+                    } => (*peer_slot, peer_path.clone()),
+                    _ => (None, None),
+                };
+                (e.sock_type, e.shut_wr, e.local_path.clone(), ps, pp)
+            }
+            _ => return Err(Errno::EBADF),
+        };
+        if sock_type == SOCK_STREAM {
+            return self.send_flags(id, data, flags);
+        }
+        if shut_wr {
+            return Err(Errno::EPIPE);
+        }
+        if data.len() > MAX_UNIX_DGRAM {
+            return Err(Errno::EMSGSIZE);
+        }
+        let target_id = if let Some(path) = dest {
+            if path.is_empty() || path.len() > MAX_UNIX_PATH {
+                return Err(Errno::EINVAL);
+            }
+            self.slots
+                .iter()
+                .position(|slot| {
+                    matches!(
+                        slot,
+                        Some(UnixSockEntry {
+                            state: UnixSockState::Dgram { path: Some(p), .. },
+                            ..
+                        }) if p.as_slice() == path
+                    )
+                })
+                .ok_or(Errno::ECONNREFUSED)?
+        } else if let Some(pid) = peer_slot {
+            pid
+        } else if let Some(path) = peer_path {
+            self.slots
+                .iter()
+                .position(|slot| {
+                    matches!(
+                        slot,
+                        Some(UnixSockEntry {
+                            state: UnixSockState::Dgram { path: Some(p), .. },
+                            ..
+                        }) if p.as_slice() == path.as_slice()
+                    )
+                })
+                .ok_or(Errno::ECONNREFUSED)?
+        } else {
+            return Err(Errno::EDESTADDRREQ);
+        };
         let Some(Some(UnixSockEntry {
-            state: UnixSockState::Connected { peer, rx },
+            state: UnixSockState::Dgram { queue, .. },
             ..
-        })) = self.slots.get_mut(id)
+        })) = self.slots.get_mut(target_id)
         else {
-            return match self.slots.get(id) {
-                Some(Some(_)) => Err(Errno::ENOTCONN),
-                _ => Err(Errno::EBADF),
+            return Err(Errno::ECONNREFUSED);
+        };
+        if queue.len() >= MAX_DGRAM_QUEUE {
+            return Err(Errno::EAGAIN);
+        }
+        queue.push(UnixDgram {
+            src: src_path,
+            data: data.to_vec(),
+        });
+        Ok(data.len())
+    }
+
+    /// Reads bytes from socket `id`, returning `Ok(0)` on peer close or `EAGAIN` if empty.
+    pub fn recv(&mut self, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
+        self.recv_flags(id, out, 0)
+    }
+
+    /// Reads bytes from socket `id` with `MSG_PEEK`, `MSG_TRUNC`, and `MSG_DONTWAIT` support.
+    pub fn recv_flags(&mut self, id: usize, out: &mut [u8], flags: i32) -> Result<usize, Errno> {
+        self.recvfrom(id, out, flags).map(|(n, _)| n)
+    }
+
+    /// Receives bytes and optional sender path from `SOCK_STREAM` or `SOCK_DGRAM` socket `id`.
+    pub fn recvfrom(
+        &mut self,
+        id: usize,
+        out: &mut [u8],
+        flags: i32,
+    ) -> Result<(usize, Option<Vec<u8>>), Errno> {
+        let peek = (flags & MSG_PEEK) != 0;
+        let trunc = (flags & MSG_TRUNC) != 0;
+        let _ = (flags & MSG_DONTWAIT) != 0;
+
+        let (sock_type, shut_rd, peer_slot) = match self.slots.get(id) {
+            Some(Some(e)) => {
+                let ps = match &e.state {
+                    UnixSockState::Connected { peer, .. } => *peer,
+                    _ => None,
+                };
+                (e.sock_type, e.shut_rd, ps)
+            }
+            _ => return Err(Errno::EBADF),
+        };
+        if shut_rd {
+            return Ok((0, None));
+        }
+        let peer_shut_wr = peer_slot
+            .and_then(|pid| self.slots.get(pid))
+            .and_then(|s| s.as_ref())
+            .is_some_and(|p| p.shut_wr);
+
+        let Some(Some(entry)) = self.slots.get_mut(id) else {
+            return Err(Errno::EBADF);
+        };
+        if sock_type == SOCK_DGRAM {
+            let UnixSockState::Dgram { queue, .. } = &mut entry.state else {
+                return Err(Errno::EINVAL);
             };
+            let Some(dg) = queue.first() else {
+                return Err(Errno::EAGAIN);
+            };
+            let full_len = dg.data.len();
+            let copy_len = full_len.min(out.len());
+            out[..copy_len].copy_from_slice(&dg.data[..copy_len]);
+            let src = dg.src.clone();
+            if !peek {
+                queue.remove(0);
+            }
+            return Ok((if trunc { full_len } else { copy_len }, src));
+        }
+
+        let peer_path = entry.peer_path.clone();
+        let UnixSockState::Connected { peer, rx, rx_len } = &mut entry.state else {
+            return Err(Errno::ENOTCONN);
         };
         if out.is_empty() {
-            return Ok(0);
+            return Ok((0, peer_path));
         }
         if rx.is_empty() {
-            return if peer.is_none() {
-                Ok(0) // EOF
+            return if peer.is_none() || peer_shut_wr {
+                Ok((0, peer_path)) // EOF
             } else {
                 Err(Errno::EAGAIN)
             };
         }
-        Ok(rx.read(out))
+        if peek {
+            let mut snapshot = alloc::vec![0u8; (*rx_len).max(out.len()).min(rx.cap())];
+            let got = rx.read(&mut snapshot);
+            let _ = rx.write(&snapshot[..got]);
+            let n = got.min(out.len());
+            out[..n].copy_from_slice(&snapshot[..n]);
+            Ok((n, peer_path))
+        } else {
+            let n = rx.read(out);
+            *rx_len = rx_len.saturating_sub(n);
+            Ok((n, peer_path))
+        }
+    }
+
+    /// Shuts down read, write, or both halves of socket `id`.
+    pub fn shutdown(&mut self, id: usize, how: i32) -> Result<(), Errno> {
+        if !matches!(how, SHUT_RD | SHUT_WR | SHUT_RDWR) {
+            return Err(Errno::EINVAL);
+        }
+        let Some(Some(entry)) = self.slots.get_mut(id) else {
+            return Err(Errno::EBADF);
+        };
+        if entry.sock_type == SOCK_STREAM
+            && !matches!(entry.state, UnixSockState::Connected { .. })
+        {
+            return Err(Errno::ENOTCONN);
+        }
+        if how == SHUT_RD || how == SHUT_RDWR {
+            entry.shut_rd = true;
+        }
+        if how == SHUT_WR || how == SHUT_RDWR {
+            entry.shut_wr = true;
+        }
+        Ok(())
+    }
+
+    /// Returns the local bound path for socket `id` (`None` if unbound).
+    pub fn getsockname(&self, id: usize) -> Result<Option<Vec<u8>>, Errno> {
+        let Some(Some(entry)) = self.slots.get(id) else {
+            return Err(Errno::EBADF);
+        };
+        Ok(entry.local_path.clone())
+    }
+
+    /// Returns the remote peer path for connected socket `id`.
+    pub fn getpeername(&self, id: usize) -> Result<Option<Vec<u8>>, Errno> {
+        let Some(Some(entry)) = self.slots.get(id) else {
+            return Err(Errno::EBADF);
+        };
+        match &entry.state {
+            UnixSockState::Connected { peer: Some(_), .. } => Ok(entry.peer_path.clone()),
+            UnixSockState::Dgram {
+                peer_slot: Some(_), ..
+            } => Ok(entry.peer_path.clone()),
+            UnixSockState::Dgram {
+                peer_path: Some(p), ..
+            } => Ok(Some(p.clone())),
+            _ => Err(Errno::ENOTCONN),
+        }
+    }
+
+    /// Updates a `SOL_SOCKET` option on socket `id`.
+    pub fn setsockopt(
+        &mut self,
+        id: usize,
+        level: i32,
+        optname: i32,
+        val: &[u8],
+    ) -> Result<(), Errno> {
+        let Some(Some(entry)) = self.slots.get_mut(id) else {
+            return Err(Errno::EBADF);
+        };
+        if level != SOL_SOCKET || val.len() < 4 {
+            return Err(if level != SOL_SOCKET {
+                Errno::ENOPROTOOPT
+            } else {
+                Errno::EINVAL
+            });
+        }
+        let v = u32::from_ne_bytes([val[0], val[1], val[2], val[3]]);
+        match optname {
+            SO_REUSEADDR => entry.reuseaddr = v != 0,
+            SO_KEEPALIVE => entry.keepalive = v != 0,
+            SO_PASSCRED => entry.passcred = v != 0,
+            SO_RCVBUF => entry.rcvbuf = v.clamp(256, 1024 * 1024),
+            SO_SNDBUF => entry.sndbuf = v.clamp(256, 1024 * 1024),
+            _ => return Err(Errno::ENOPROTOOPT),
+        }
+        Ok(())
+    }
+
+    /// Reads a `SOL_SOCKET` option from socket `id` into `out`.
+    pub fn getsockopt(
+        &mut self,
+        id: usize,
+        level: i32,
+        optname: i32,
+        out: &mut [u8],
+    ) -> Result<usize, Errno> {
+        let Some(Some(entry)) = self.slots.get_mut(id) else {
+            return Err(Errno::EBADF);
+        };
+        if level != SOL_SOCKET {
+            return Err(Errno::ENOPROTOOPT);
+        }
+        if out.len() < 4 {
+            return Err(Errno::EINVAL);
+        }
+        let val: i32 = match optname {
+            SO_REUSEADDR => i32::from(entry.reuseaddr),
+            SO_TYPE => entry.sock_type,
+            SO_ERROR => {
+                let err = entry.so_error;
+                entry.so_error = 0;
+                err
+            }
+            SO_SNDBUF => entry.sndbuf as i32,
+            SO_RCVBUF => entry.rcvbuf as i32,
+            SO_KEEPALIVE => i32::from(entry.keepalive),
+            SO_PASSCRED => i32::from(entry.passcred),
+            SO_ACCEPTCONN => i32::from(matches!(entry.state, UnixSockState::Listening { .. })),
+            SO_PROTOCOL => 0,
+            SO_DOMAIN => AF_UNIX,
+            _ => return Err(Errno::ENOPROTOOPT),
+        };
+        out[0..4].copy_from_slice(&val.to_ne_bytes());
+        Ok(4)
+    }
+
+    /// Returns `(readable, writable, hangup)` readiness for socket `id`.
+    pub fn poll_ready(&self, id: usize) -> Result<(bool, bool, bool), Errno> {
+        let Some(Some(entry)) = self.slots.get(id) else {
+            return Err(Errno::EBADF);
+        };
+        match &entry.state {
+            UnixSockState::Unbound | UnixSockState::Bound { .. } => Ok((false, false, false)),
+            UnixSockState::Listening { accept_queue, .. } => {
+                Ok((!accept_queue.is_empty(), false, false))
+            }
+            UnixSockState::Connected { peer, rx_len, .. } => {
+                let peer_entry = peer
+                    .and_then(|pid| self.slots.get(pid))
+                    .and_then(|s| s.as_ref());
+                let peer_shut_wr = peer_entry.is_some_and(|p| p.shut_wr);
+                let peer_full = match peer_entry {
+                    Some(UnixSockEntry {
+                        state: UnixSockState::Connected { rx, .. },
+                        ..
+                    }) => rx.is_full(),
+                    _ => true,
+                };
+                let readable = *rx_len > 0 || peer.is_none() || peer_shut_wr || entry.shut_rd;
+                let writable = peer.is_some() && !entry.shut_wr && !peer_full;
+                let hangup = peer.is_none() || (entry.shut_rd && entry.shut_wr);
+                Ok((readable, writable, hangup))
+            }
+            UnixSockState::Dgram { queue, .. } => {
+                Ok((!queue.is_empty() || entry.shut_rd, !entry.shut_wr, false))
+            }
+        }
+    }
+
+    /// Returns the number of readable bytes currently queued (`FIONREAD`).
+    pub fn bytes_available(&self, id: usize) -> Result<usize, Errno> {
+        let Some(Some(entry)) = self.slots.get(id) else {
+            return Err(Errno::EBADF);
+        };
+        match &entry.state {
+            UnixSockState::Connected { rx_len, .. } => Ok(*rx_len),
+            UnixSockState::Dgram { queue, .. } => Ok(queue.first().map_or(0, |d| d.data.len())),
+            _ => Ok(0),
+        }
+    }
+
+    /// Updates the non-blocking flag mirrored on socket `id`.
+    pub fn set_nonblock(&mut self, id: usize, nonblock: bool) -> Result<(), Errno> {
+        let Some(Some(entry)) = self.slots.get_mut(id) else {
+            return Err(Errno::EBADF);
+        };
+        entry.nonblock = nonblock;
+        Ok(())
     }
 }
