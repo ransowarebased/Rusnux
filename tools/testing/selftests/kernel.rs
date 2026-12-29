@@ -13,6 +13,9 @@ use crate::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 use crate::task::Scheduler;
 use crate::vfs::{DevFs, ProcFs, SysFs, Vfs};
 
+#[path = "futex/functional/futex_wait_wake.rs"]
+mod futex_wait_wake;
+
 /// Total number of core self-tests executed by [`run_selftests`].
 pub const SELFTEST_COUNT: usize = 10;
 
@@ -343,7 +346,7 @@ fn test_scheduler_rr() -> SelfTestResult {
 fn test_runtime_syscalls() -> SelfTestResult {
     use rusnux_linux_compat::dispatch::dispatch_syscall;
     use rusnux_linux_compat::syscall_nr::{
-        SYS_CLOSE, SYS_EPOLL_CREATE1, SYS_FUTEX, SYS_GETPID, SYS_GETTID, SYS_OPENAT, SYS_UNAME,
+        SYS_CLOSE, SYS_EPOLL_CREATE1, SYS_GETPID, SYS_GETTID, SYS_OPENAT, SYS_UNAME,
     };
     use rusnux_linux_compat::types::UtsName;
 
@@ -367,21 +370,8 @@ fn test_runtime_syscalls() -> SelfTestResult {
     if epfd < 3 || dispatch_syscall(&mut rt, SYS_CLOSE, [epfd as usize, 0, 0, 0, 0, 0]) != 0 {
         return SelfTestResult::fail("runtime", "epoll_create1/close failed");
     }
-    let futex_word: u32 = 0;
-    let woken = dispatch_syscall(
-        &mut rt,
-        SYS_FUTEX,
-        [
-            core::ptr::addr_of!(futex_word) as usize,
-            0x81,
-            1,
-            0,
-            0,
-            0,
-        ],
-    );
-    if woken != 0 {
-        return SelfTestResult::fail("runtime", "futex wake mismatch");
+    if !futex_wait_wake::run(&mut rt) {
+        return SelfTestResult::fail("runtime", "futex wait/wake mismatch");
     }
     let path = b"/dev/binder\0";
     let bfd = dispatch_syscall(

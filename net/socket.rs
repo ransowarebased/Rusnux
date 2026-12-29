@@ -1,7 +1,7 @@
 use super::file::FdKind;
 use super::{
-    net_to_errno, uaccess, KernelSyscallRuntime, AF_INET, AF_INET6, AF_NETLINK, AF_UNIX,
-    FD_CLOEXEC, MAX_UNIX_PATH, SOCK_CLOEXEC,
+    uaccess, KernelSyscallRuntime, AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, FD_CLOEXEC,
+    MAX_UNIX_PATH, SOCK_CLOEXEC,
 };
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -9,6 +9,11 @@ use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::IoVec;
 use rusnux_net::inet::InetAddr;
 use rusnux_net::loopback;
+use rusnux_net::netbuf::NetError;
+
+fn net_to_errno(err: NetError) -> Errno {
+    Errno::from_code(err.errno()).unwrap_or(Errno::EINVAL)
+}
 
 const SIOCGIFCONF: u32 = 0x8912;
 const SOCK_TYPE_MASK: i32 = 0xf;

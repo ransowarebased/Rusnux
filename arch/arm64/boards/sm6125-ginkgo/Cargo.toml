@@ -9,7 +9,7 @@ rusnux-drv-storage = { path = "../../../../drivers/mmc" }
 rusnux-drv-bus = { path = "../../../../drivers/bus" }
 rusnux-drv-trustzone = { path = "../../../../drivers/firmware/qcom" }
 rusnux-arch-aarch64 = { path = "../.." }
-rusnux-kernel-core = { path = "../../../../rust/kernel" }
+rusnux-kernel-core = { path = "../../../../kernel" }
 rusnux-drv-console = { path = "../../../../drivers/tty/serial" }
 rusnux-drv-display = { path = "../../../../drivers/video" }
 rusnux-drv-usb = { path = "../../../../drivers/usb" }

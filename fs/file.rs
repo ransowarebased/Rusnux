@@ -42,6 +42,33 @@ pub(super) enum FdKind {
     EventFd { id: usize },
 }
 
+pub(super) fn sys_close_range(
+    rt: &mut KernelSyscallRuntime,
+    first: u32,
+    last: u32,
+    flags: u32,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if first > last {
+        return Err(Errno::EINVAL);
+    }
+    let cloexec_only = (flags & 4) != 0; // CLOSE_RANGE_CLOEXEC
+    let start = first as usize;
+    let end = (last as usize).min(rt.fds.len().saturating_sub(1));
+    if start <= end {
+        for fd in start..=end {
+            if cloexec_only {
+                if let Some(Some(entry)) = rt.fds.get_mut(fd) {
+                    entry.fd_flags |= FD_CLOEXEC;
+                }
+            } else if let Some(entry) = rt.fds.get_mut(fd).and_then(Option::take) {
+                rt.drop_fd_kind(entry.kind);
+            }
+        }
+    }
+    Ok(0)
+}
+
 pub(super) fn sys_dup(rt: &mut KernelSyscallRuntime, oldfd: i32) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     if oldfd < 0 {

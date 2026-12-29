@@ -6,60 +6,7 @@ use alloc::vec::Vec;
 use rusnux_arch_aarch64::TaskContext;
 
 use crate::mm::vmm::AddressSpace;
-
-/// Unique task/thread identifier.
-pub type TaskId = u64;
-
-/// Scheduling lifecycle state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TaskState {
-    /// Runnable and waiting in the scheduler run queue.
-    Ready,
-    /// Currently executing on the CPU.
-    Running,
-    /// Waiting on a kernel event or synchronization primitive.
-    Blocked,
-    /// Waiting for a timer or timeout expiry.
-    Sleeping,
-    /// Exited and awaiting parent reap/status collection.
-    Zombie,
-}
-pub use crate::cred::Creds;
-
-/// Kernel/userspace schedulable task descriptor.
-#[derive(Clone, Debug)]
-pub struct Task {
-    /// Unique task/thread identifier.
-    pub id: TaskId,
-    /// Parent task ID (`0` for bootstrap/kernel root tasks).
-    pub parent_id: TaskId,
-    /// NUL-padded UTF-8 task name buffer (`comm`).
-    pub name: [u8; 32],
-    /// Number of valid bytes stored in `name`.
-    pub name_len: usize,
-    /// Current scheduling state.
-    pub state: TaskState,
-    /// Scheduling priority (Linux-style default `120`).
-    pub priority: u8,
-    /// POSIX/Android credentials, capabilities, and SELinux SID.
-    pub creds: Creds,
-    /// Saved callee-saved AArch64 context used during context switches.
-    pub ctx: TaskContext,
-    /// Task virtual address space descriptor.
-    pub vmm: AddressSpace,
-    /// Total scheduler timer ticks accumulated by this task.
-    pub ticks_used: u64,
-    /// Remaining ticks in the task's current preemptive timeslice.
-    pub timeslice_left: u32,
-    /// Exit status recorded when transitioning to [`TaskState::Zombie`].
-    pub exit_code: i32,
-    /// Top virtual address of the task's EL1 kernel stack.
-    pub kernel_stack_top: usize,
-    /// Top virtual address of the task's EL0 user stack (`0` for kernel threads).
-    pub user_stack_top: usize,
-    /// `true` if the task runs exclusively in EL1 without a userspace context.
-    pub is_kernel_thread: bool,
-}
+pub use crate::runtime::{Creds, Task, TaskId, TaskState};
 
 impl Task {
     /// Constructs a new `Ready` task with root credentials and an empty VA39 address space.

@@ -1,8 +1,10 @@
 //! Multi-sink kernel logger with level filtering and an in-memory ring buffer
 //! suitable for `ramoops` / `dmesg` inspection.
 
+use super::KernelSyscallRuntime;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use rusnux_linux_compat::errno::Errno;
 
 use rusnux_arch_aarch64::IrqSafeSpinLock;
 
@@ -65,45 +67,9 @@ pub trait LogSink: Send {
     fn flush(&mut self) {}
 }
 
-struct RingBuffer {
-    buf: [u8; LOG_RING_SIZE],
-    head: usize,
-    len: usize,
-}
-
-impl RingBuffer {
-    const fn new() -> Self {
-        Self {
-            buf: [0; LOG_RING_SIZE],
-            head: 0,
-            len: 0,
-        }
-    }
-
-    fn push_bytes(&mut self, data: &[u8]) {
-        for &b in data {
-            self.buf[self.head] = b;
-            self.head = (self.head + 1) % LOG_RING_SIZE;
-            if self.len < LOG_RING_SIZE {
-                self.len += 1;
-            }
-        }
-    }
-
-    fn copy_out(&self, out: &mut [u8]) -> usize {
-        let count = self.len.min(out.len());
-        let start = (self.head + LOG_RING_SIZE - self.len) % LOG_RING_SIZE;
-        for i in 0..count {
-            out[i] = self.buf[(start + i) % LOG_RING_SIZE];
-        }
-        count
-    }
-
-    fn clear(&mut self) {
-        self.head = 0;
-        self.len = 0;
-    }
-}
+#[path = "printk_ringbuffer.rs"]
+mod printk_ringbuffer;
+use printk_ringbuffer::RingBuffer;
 
 struct LogState {
     sinks: [Option<*mut dyn LogSink>; MAX_LOG_SINKS],
@@ -158,7 +124,7 @@ pub fn read_ring(out: &mut [u8]) -> usize {
 
 /// Number of valid bytes currently retained in the ring buffer.
 pub fn ring_len() -> usize {
-    LOG_STATE.lock().ring.len
+    LOG_STATE.lock().ring.len()
 }
 
 /// Clears the ring buffer.
@@ -203,7 +169,14 @@ pub fn log_fmt(lvl: LogLevel, target: &str, args: fmt::Arguments<'_>) {
 
     let ts_ms = rusnux_arch_aarch64::timer::uptime_ms();
     let mut line = StackLineBuf::new();
-    let _ = write!(line, "[{:6}.{:03}] {} {}: ", ts_ms / 1000, ts_ms % 1000, lvl.as_str(), target);
+    let _ = write!(
+        line,
+        "[{:6}.{:03}] {} {}: ",
+        ts_ms / 1000,
+        ts_ms % 1000,
+        lvl.as_str(),
+        target
+    );
     let _ = line.write_fmt(args);
     let _ = line.write_str("\n");
     let bytes = line.as_bytes();
@@ -267,4 +240,17 @@ macro_rules! log_trace {
     ($target:expr, $($arg:tt)*) => {
         $crate::log::log_fmt($crate::log::LogLevel::Trace, $target, core::format_args!($($arg)*))
     };
+}
+
+pub(super) fn sys_syslog(
+    rt: &mut KernelSyscallRuntime,
+    ty: i32,
+    _bufp: usize,
+    _len: i32,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if ty == 10 {
+        return Ok(LOG_RING_SIZE);
+    }
+    Ok(0)
 }

@@ -9,6 +9,7 @@
 //! overflow checks are still enforced, while hardware EL0 page-table checks
 //! are skipped so tests may pass EL1 stack, static, or heap buffers.
 
+use crate::KernelSyscallRuntime;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -195,4 +196,10 @@ pub(super) fn copy_cstr_from_user(src: usize, max_len: usize) -> Result<String, 
         bytes.push(b);
     }
     Err(Errno::ENAMETOOLONG)
+}
+
+impl KernelSyscallRuntime {
+    pub(crate) fn read_cstr(&self, ptr: usize, max_len: usize) -> Result<String, Errno> {
+        copy_cstr_from_user(ptr, max_len)
+    }
 }

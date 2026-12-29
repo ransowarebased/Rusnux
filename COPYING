@@ -14,8 +14,8 @@ repository. The following packages retain their original licensing terms,
 including the Rust modules they include by path.
 
   rusnux-arch-aarch64   arch/arm64/Cargo.toml    MIT OR Apache-2.0
-  rusnux-kernel-core    rust/kernel/Cargo.toml   MIT OR Apache-2.0
-  rusnux-linux-compat   rust/uapi/Cargo.toml     MPL-2.0
+  rusnux-kernel-core    kernel/Cargo.toml        MIT OR Apache-2.0
+  rusnux-linux-compat   include/uapi/Cargo.toml  MPL-2.0
   rusnux-security       security/Cargo.toml      MPL-2.0
 
 Nested packages use their own Cargo manifests. For example, the board

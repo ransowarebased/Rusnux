@@ -48,9 +48,9 @@ impl SyscallHandler for KernelSyscallRuntime {
         ioprio::sys_ioprio_get(_which: i32, _who: i32);
         ioprio::sys_ioprio_set(_which: i32, _who: i32, _ioprio: i32);
 
-        getrandom::sys_getrandom(buf: usize, buflen: usize, _flags: u32);
+        rng::sys_getrandom(buf: usize, buflen: usize, _flags: u32);
 
-        dcache::sys_getcwd(buf: usize, size: usize);
+        d_path::sys_getcwd(buf: usize, size: usize);
 
         eventfd::sys_eventfd2(initval: u32, flags: i32);
 
@@ -69,6 +69,7 @@ impl SyscallHandler for KernelSyscallRuntime {
 
         fcntl::sys_fcntl(fd: i32, cmd: i32, arg: usize);
 
+        file::sys_close_range(first: u32, last: u32, flags: u32);
         file::sys_dup(oldfd: i32);
         file::sys_dup3(oldfd: i32, newfd: i32, flags: i32);
 
@@ -98,7 +99,6 @@ impl SyscallHandler for KernelSyscallRuntime {
         open::sys_chdir(ptr: usize);
         open::sys_chroot(ptr: usize);
         open::sys_close(fd: i32);
-        open::sys_close_range(first: u32, last: u32, flags: u32);
         open::sys_faccessat(dirfd: i32, pathname: usize, _mode: i32, _flags: i32);
         open::sys_fallocate(fd: i32, mode: i32, offset: isize, len: isize);
         open::sys_fchdir(fd: i32);
@@ -199,7 +199,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         groups::sys_getgroups(size: i32, list: usize);
         groups::sys_setgroups(size: i32, list: usize);
 
-        syslog::sys_syslog(ty: i32, _bufp: usize, _len: i32);
+        log::sys_syslog(ty: i32, _bufp: usize, _len: i32);
 
         sched::sys_sched_get_priority_max(policy: i32);
         sched::sys_sched_get_priority_min(policy: i32);
@@ -298,7 +298,7 @@ impl SyscallHandler for KernelSyscallRuntime {
 
         readahead::sys_readahead(fd: i32, _offset: isize, _count: usize);
 
-        shmem::sys_memfd_create(name: usize, flags: u32);
+        memfd::sys_memfd_create(name: usize, flags: u32);
 
         socket::sys_accept4(sockfd: i32, addr: usize, addrlen: usize, flags: i32);
         socket::sys_bind(sockfd: i32, addr: usize, addrlen: u32);

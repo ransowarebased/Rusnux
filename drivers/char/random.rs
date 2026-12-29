@@ -4,6 +4,8 @@
 //! counter (`timer::ticks()`), `MIDR_EL1`, and a non-zero fallback constant so
 //! output is never all-zeros even before external seeding.
 
+use super::{uaccess, KernelSyscallRuntime};
+use rusnux_linux_compat::errno::Errno;
 use rusnux_arch_aarch64::{sysregs, timer, IrqSafeSpinLock};
 
 /// RFC 8439 "expand 32-byte k" sigma constants.
@@ -258,4 +260,30 @@ pub fn seed_global_rng_from_fdt(fdt: &crate::fdt::Fdt<'_>) {
 /// Fills `out` with bytes from the global ChaCha20 CSPRNG.
 pub fn fill_random(out: &mut [u8]) {
     GLOBAL_RNG.lock().fill_bytes(out);
+}
+
+
+pub(super) fn sys_getrandom(
+    rt: &mut KernelSyscallRuntime,
+    buf: usize,
+    buflen: usize,
+    _flags: u32,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if buf == 0 && buflen > 0 {
+        return Err(Errno::EFAULT);
+    }
+    if buflen == 0 {
+        return Ok(0);
+    }
+    uaccess::validate_user_range(buf, buflen, true)?;
+    let mut chunk = [0u8; 256];
+    let mut total = 0usize;
+    while total < buflen {
+        let take = (buflen - total).min(chunk.len());
+        fill_random(&mut chunk[..take]);
+        uaccess::copy_to_user(buf + total, &chunk[..take])?;
+        total += take;
+    }
+    Ok(buflen)
 }

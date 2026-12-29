@@ -7,7 +7,7 @@ extern crate alloc;
 pub mod heap;
 #[path = "page_alloc.rs"]
 pub mod pmm;
-#[path = "mmap.rs"]
+#[path = "vma.rs"]
 pub mod vmm;
 
 /// Standard architectural page size (4 KiB).

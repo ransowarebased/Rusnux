@@ -1,283 +1,284 @@
-//! Virtual memory area tracker (`VmArea`, `AddressSpace`) for kernel and
-//! future userspace process address spaces (also formats `/proc/self/maps`).
+use super::file::FdKind;
+use super::namespace::vfs_to_errno;
+use super::{align_up_u64, uaccess, KernelSyscallRuntime, MapPageFn};
+use crate::mm::pmm::PMM;
+use crate::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
+use rusnux_arch_aarch64::mmu::{PageFlags, PAGE_SIZE};
+use rusnux_linux_compat::errno::Errno;
+use rusnux_linux_compat::types::{MmapFlags, MmapProt};
 
-use alloc::string::String;
-use alloc::vec::Vec;
-use core::fmt::Write;
-
-use super::{align_up, PAGE_SIZE};
-
-/// Protection and mapping attributes for a virtual memory area.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct VmProt(pub u32);
-
-impl VmProt {
-    /// No access permissions (`PROT_NONE`).
-    pub const NONE: Self = Self(0);
-    /// Read permission (`PROT_READ`).
-    pub const READ: Self = Self(1 << 0);
-    /// Write permission (`PROT_WRITE`).
-    pub const WRITE: Self = Self(1 << 1);
-    /// Execute permission (`PROT_EXEC`).
-    pub const EXEC: Self = Self(1 << 2);
-    /// Accessible from unprivileged userspace (EL0).
-    pub const USER: Self = Self(1 << 3);
-    /// Device / MMIO memory attribute (non-cacheable, ordered).
-    pub const DEVICE: Self = Self(1 << 4);
-    /// Normal non-cacheable memory attribute.
-    pub const NOCACHE: Self = Self(1 << 5);
-    /// Shared mapping (`MAP_SHARED`, displayed as `'s'` in `/proc/<pid>/maps`).
-    pub const SHARED: Self = Self(1 << 6);
-
-    /// Returns `true` if all bits in `other` are set in `self`.
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    /// Returns the bitwise union of `self` and `other`.
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// Convenience read-write permission set (`READ | WRITE`).
-    pub const fn rw() -> Self {
-        Self(Self::READ.0 | Self::WRITE.0)
-    }
-
-    /// Convenience read-execute permission set (`READ | EXEC`).
-    pub const fn rx() -> Self {
-        Self(Self::READ.0 | Self::EXEC.0)
-    }
-
-    /// Convenience read-write-execute permission set (`READ | WRITE | EXEC`).
-    pub const fn rwx() -> Self {
-        Self(Self::READ.0 | Self::WRITE.0 | Self::EXEC.0)
-    }
-
-    /// Formats the protection bits as a 4-character `/proc/<pid>/maps` string (`rwxp`/`rwxs`).
-    pub fn perm_chars(self) -> [char; 4] {
-        [
-            if self.contains(Self::READ) { 'r' } else { '-' },
-            if self.contains(Self::WRITE) { 'w' } else { '-' },
-            if self.contains(Self::EXEC) { 'x' } else { '-' },
-            if self.contains(Self::SHARED) { 's' } else { 'p' },
-        ]
-    }
+/// Optional page-mapping pool for `brk`/`mmap` when running without external
+/// dynamic page-table allocation callbacks.
+pub struct UserPagePool {
+    pub(crate) next_pa: usize,
+    pub(crate) end_pa: usize,
 }
 
-/// Classification of the backing store or role of a [`VmArea`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VmKind {
-    /// Zero-initialized anonymous memory mapping (`MAP_ANONYMOUS`).
-    Anonymous,
-    /// Mapping backed by a regular file.
-    FileBacked,
-    /// Memory-mapped hardware peripheral register range.
-    Mmio,
-    /// Kernel image or kernel-owned internal mapping.
-    Kernel,
-    /// Thread or process stack region.
-    Stack,
-    /// Process heap (`brk`) region.
-    Heap,
-    /// Android Binder IPC shared transaction buffer.
-    Binder,
-    /// Explicit shared memory segment (e.g. `ashmem` / `memfd`).
-    SharedMem,
-}
-
-/// Error returned by [`AddressSpace`] operations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VmmError {
-    /// Start or end address is not aligned to [`PAGE_SIZE`].
-    Unaligned,
-    /// Range has `end <= start`.
-    EmptyRange,
-    /// Range overlaps an existing [`VmArea`].
-    Overlap,
-    /// No [`VmArea`] matched the requested start address.
-    NotFound,
-    /// Range extends past [`AddressSpace::va_limit`].
-    OutOfAddressSpace,
-}
-
-/// A single contiguous virtual memory mapping descriptor.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VmArea {
-    /// Inclusive starting virtual address.
-    pub start: u64,
-    /// Exclusive ending virtual address.
-    pub end: u64,
-    /// Access permissions and memory attributes.
-    pub prot: VmProt,
-    /// Backing kind/role of the mapping.
-    pub kind: VmKind,
-    /// Byte offset into the backing file or object (0 for anonymous mappings).
-    pub offset: u64,
-    /// UTF-8 label buffer displayed in `/proc/<pid>/maps`.
-    pub name: [u8; 32],
-    /// Number of valid bytes stored in [`Self::name`].
-    pub name_len: usize,
-}
-
-impl VmArea {
-    /// Creates a new [`VmArea`], truncating `label` to at most 32 bytes.
-    pub fn new(start: u64, end: u64, prot: VmProt, kind: VmKind, label: &str) -> Self {
-        let mut name = [0u8; 32];
-        let b = label.as_bytes();
-        let n = b.len().min(name.len());
-        name[..n].copy_from_slice(&b[..n]);
+impl UserPagePool {
+    /// Creates an empty pool with zero backing memory.
+    pub const fn empty() -> Self {
         Self {
-            start,
-            end,
-            prot,
-            kind,
-            offset: 0,
-            name,
-            name_len: n,
+            next_pa: 0,
+            end_pa: 0,
         }
     }
 
-    /// Returns the human-readable mapping label slice.
-    pub fn label(&self) -> &str {
-        core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("")
-    }
-
-    /// Returns the size of the mapping in bytes (saturating at 0).
-    pub const fn size(&self) -> u64 {
-        self.end.saturating_sub(self.start)
-    }
-
-    /// Returns `true` if `self` overlaps the half-open range `[start, end)`.
-    pub const fn overlaps(&self, start: u64, end: u64) -> bool {
-        self.start < end && start < self.end
-    }
-}
-
-/// Sorted, non-overlapping set of virtual memory areas for one address space.
-#[derive(Clone, Debug)]
-pub struct AddressSpace {
-    /// Exclusive upper virtual address bound for mappings in this space.
-    pub va_limit: u64,
-    areas: Vec<VmArea>,
-}
-
-impl AddressSpace {
-    /// Creates an empty address space (default `VA_BITS = 39` user limit).
-    pub const fn new(va_limit: u64) -> Self {
+    /// Creates a pool covering `[base_pa, base_pa + size)`.
+    ///
+    /// # Safety
+    /// The caller must ensure `[base_pa, base_pa.saturating_add(size))` refers
+    /// to valid, writable, identity-mapped (or directly addressable) backing RAM
+    /// that outlives this pool (and any allocations handed out from it) and is
+    /// not aliased by active Rust references while managed by the pool.
+    pub const unsafe fn new(base_pa: usize, size: usize) -> Self {
         Self {
-            va_limit,
-            areas: Vec::new(),
+            next_pa: base_pa,
+            end_pa: base_pa.saturating_add(size),
         }
     }
 
-    /// Creates an empty address space with the AArch64 `VA_BITS = 39` limit (`512 GiB`).
-    pub const fn new_va39() -> Self {
-        Self::new(1u64 << 39)
-    }
-
-    /// Returns all mapped virtual memory areas sorted by start address.
-    pub fn areas(&self) -> &[VmArea] {
-        &self.areas
-    }
-
-    /// Inserts a non-overlapping page-aligned [`VmArea`].
-    pub fn add_area(&mut self, area: VmArea) -> Result<(), VmmError> {
-        if area.end <= area.start {
-            return Err(VmmError::EmptyRange);
-        }
-        if (area.start & (PAGE_SIZE - 1)) != 0 || (area.end & (PAGE_SIZE - 1)) != 0 {
-            return Err(VmmError::Unaligned);
-        }
-        if area.end > self.va_limit {
-            return Err(VmmError::OutOfAddressSpace);
-        }
-        let mut insert_idx = self.areas.len();
-        for (i, existing) in self.areas.iter().enumerate() {
-            if existing.overlaps(area.start, area.end) {
-                return Err(VmmError::Overlap);
-            }
-            if existing.start > area.start && insert_idx == self.areas.len() {
-                insert_idx = i;
-            }
-        }
-        self.areas.insert(insert_idx, area);
-        Ok(())
-    }
-
-    /// Removes the area starting at exact address `start`.
-    pub fn remove_area(&mut self, start: u64) -> Result<VmArea, VmmError> {
-        let pos = self
-            .areas
-            .iter()
-            .position(|a| a.start == start)
-            .ok_or(VmmError::NotFound)?;
-        Ok(self.areas.remove(pos))
-    }
-
-    /// Looks up the area containing virtual address `va`.
-    pub fn find(&self, va: u64) -> Option<&VmArea> {
-        self.areas.iter().find(|a| va >= a.start && va < a.end)
-    }
-
-    /// Finds the lowest free gap >= `len` aligned to `align` starting at `hint`.
-    pub fn find_free_gap(&self, len: u64, align: u64, hint: u64) -> Option<u64> {
-        if len == 0 {
+    /// Allocates and zeroes the next 4 KiB-aligned page from the pool, if space remains.
+    pub fn alloc_zeroed_page(&mut self) -> Option<usize> {
+        let aligned = (self.next_pa + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let end = aligned.checked_add(PAGE_SIZE)?;
+        if end > self.end_pa {
             return None;
         }
-        let eff_align = align.max(PAGE_SIZE);
-        let mut candidate = align_up(hint, eff_align);
-        for area in &self.areas {
-            if area.end <= candidate {
-                continue;
-            }
-            if candidate.checked_add(len)? <= area.start {
-                return Some(candidate);
-            }
-            candidate = align_up(area.end, eff_align);
-        }
-        if candidate.checked_add(len)? <= self.va_limit {
-            Some(candidate)
-        } else {
-            None
-        }
-    }
-
-    /// Updates protection bits for the area containing `start`.
-    pub fn protect(&mut self, start: u64, prot: VmProt) -> Result<(), VmmError> {
-        let area = self
-            .areas
-            .iter_mut()
-            .find(|a| a.start == start)
-            .ok_or(VmmError::NotFound)?;
-        area.prot = prot;
-        Ok(())
-    }
-
-    /// Formats mappings in Linux `/proc/<pid>/maps` style.
-    pub fn format_proc_maps(&self) -> String {
-        let mut out = String::new();
-        for a in &self.areas {
-            let p = a.prot.perm_chars();
-            let _ = writeln!(
-                out,
-                "{:012x}-{:012x} {}{}{}{} {:08x} 00:00 0 {}",
-                a.start,
-                a.end,
-                p[0],
-                p[1],
-                p[2],
-                p[3],
-                a.offset,
-                a.label()
-            );
-        }
-        out
+        self.next_pa = end;
+        // SAFETY: The caller configured `[base_pa, end_pa)` as writable,
+        // identity-mapped (or directly addressable) backing RAM not aliased
+        // by live Rust references, and `aligned..end` is strictly within it.
+        unsafe { core::ptr::write_bytes(aligned as *mut u8, 0, PAGE_SIZE) };
+        Some(aligned)
     }
 }
 
-impl Default for AddressSpace {
-    fn default() -> Self {
-        Self::new_va39()
+pub(super) fn sys_brk(rt: &mut KernelSyscallRuntime, brk: usize) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    let req = brk as u64;
+    if req == 0 || req < rt.brk_base {
+        return Ok(rt.brk_cur as usize);
+    }
+    let aligned_old = align_up_u64(rt.brk_cur, PAGE_SIZE as u64);
+    let aligned_new = align_up_u64(req, PAGE_SIZE as u64);
+    if aligned_new > aligned_old {
+        rt.map_new_user_pages(aligned_old, aligned_new, PageFlags::user_rw())?;
+        let _ = rt.vmm.add_area(VmArea::new(
+            aligned_old,
+            aligned_new,
+            VmProt::rw().union(VmProt::USER),
+            VmKind::Heap,
+            "[heap]",
+        ));
+    }
+    rt.brk_cur = req;
+    Ok(rt.brk_cur as usize)
+}
+
+pub(super) fn sys_mmap(
+    rt: &mut KernelSyscallRuntime,
+    addr: usize,
+    len: usize,
+    prot: u32,
+    flags: u32,
+    fd: i32,
+    offset: usize,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if len == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let aligned_len = align_up_u64(len as u64, PAGE_SIZE as u64);
+    let mflags = MmapFlags(flags);
+    let mprot = MmapProt(prot);
+
+    let va = if addr != 0 && mflags.is_fixed() {
+        if (addr & (PAGE_SIZE - 1)) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        addr as u64
+    } else {
+        let gap = rt
+            .vmm
+            .find_free_gap(aligned_len, PAGE_SIZE as u64, rt.mmap_cursor)
+            .ok_or(Errno::ENOMEM)?;
+        rt.mmap_cursor = gap.saturating_add(aligned_len);
+        gap
+    };
+
+    let is_file_backed = !mflags.is_anonymous() && fd >= 0;
+    let map_flags = PageFlags {
+        writable: mprot.contains(MmapProt::WRITE),
+        executable: mprot.contains(MmapProt::EXEC),
+        user: true,
+        global: false,
+        attr: rusnux_arch_aarch64::mmu::MemAttr::NormalWb,
+    };
+    if !is_file_backed {
+        rt.map_new_user_pages(va, va + aligned_len, map_flags)?;
+    } else {
+        let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        if !matches!(
+            kind,
+            FdKind::Ext4File { .. } | FdKind::Memfd { .. } | FdKind::VfsFile { .. }
+        ) {
+            return Err(Errno::ENODEV);
+        }
+        if (offset & (PAGE_SIZE - 1)) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let num_pages = (aligned_len as usize) / PAGE_SIZE;
+        for p in 0..num_pages {
+            let page_va = (va as usize) + p * PAGE_SIZE;
+            let file_off = (offset as u64)
+                .checked_add((p * PAGE_SIZE) as u64)
+                .ok_or(Errno::EINVAL)?;
+            let target_pa = if rt.map_page_cb.is_some() {
+                rt.alloc_backing_page().ok_or(Errno::ENOMEM)?
+            } else {
+                uaccess::validate_user_range(page_va, PAGE_SIZE, true)?;
+                // SAFETY: `validate_user_range` verified writability of this page.
+                unsafe { core::ptr::write_bytes(page_va as *mut u8, 0, PAGE_SIZE) };
+                page_va
+            };
+            // SAFETY: `target_pa` is a freshly zeroed, unaliased 4 KiB page directly
+            // addressable in kernel identity mapping (or validated writable in EL1 tests).
+            let dst = unsafe { core::slice::from_raw_parts_mut(target_pa as *mut u8, PAGE_SIZE) };
+            let copied = match &kind {
+                FdKind::Ext4File { path, .. } => {
+                    let backend = rt.ro_fs.as_mut().ok_or(Errno::ENOENT)?;
+                    backend.read_at(path, file_off, dst)?
+                }
+                FdKind::Memfd { id, .. } => rt.memfds.read(*id, file_off as usize, dst)?,
+                FdKind::VfsFile { path, .. } => {
+                    let vfs = rt.vfs.as_ref().ok_or(Errno::ENOSYS)?;
+                    vfs.read(path, file_off, dst).map_err(vfs_to_errno)?
+                }
+                _ => 0,
+            };
+            if copied < PAGE_SIZE {
+                dst[copied..].fill(0);
+            }
+            if let Some(cb) = rt.map_page_cb {
+                rusnux_arch_aarch64::sysregs::clean_inv_dcache_range(target_pa, PAGE_SIZE);
+                cb(page_va, target_pa, map_flags).map_err(|()| Errno::ENOMEM)?;
+            }
+        }
+        if rt.map_page_cb.is_some() {
+            if map_flags.executable {
+                rusnux_arch_aarch64::sysregs::icache_inv_all();
+            }
+            rusnux_arch_aarch64::sysregs::tlbi_vmalle1is();
+        }
+    }
+
+    let mut vm_prot = VmProt::USER;
+    if mprot.contains(MmapProt::READ) {
+        vm_prot = vm_prot.union(VmProt::READ);
+    }
+    if mprot.contains(MmapProt::WRITE) {
+        vm_prot = vm_prot.union(VmProt::WRITE);
+    }
+    if mprot.contains(MmapProt::EXEC) {
+        vm_prot = vm_prot.union(VmProt::EXEC);
+    }
+    let _ = rt.vmm.add_area(VmArea::new(
+        va,
+        va + aligned_len,
+        vm_prot,
+        VmKind::Anonymous,
+        "[anon]",
+    ));
+    Ok(va as usize)
+}
+
+pub(super) fn sys_munmap(
+    rt: &mut KernelSyscallRuntime,
+    addr: usize,
+    len: usize,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if (addr & (PAGE_SIZE - 1)) != 0 || len == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let _ = rt.vmm.remove_area(addr as u64);
+    Ok(0)
+}
+
+impl KernelSyscallRuntime {
+    /// Returns the high-water physical address of the active user page pool.
+    pub fn pool_next_pa(&self) -> usize {
+        self.fallback_pool.next_pa
+    }
+
+    /// Registers a callback that maps newly allocated 4 KiB pages into the active page table.
+    pub fn set_map_page_cb(&mut self, cb: MapPageFn) {
+        self.map_page_cb = Some(cb);
+    }
+
+    /// Configures a contiguous physical pool used to back `brk` and `mmap` pages
+    /// when `PMM` has no mapped frames or isn't initialized yet.
+    ///
+    /// # Safety
+    /// Same requirements as [`UserPagePool::new`]: `[base_pa, base_pa + size)`
+    /// must be valid, writable, directly addressable backing RAM that outlives
+    /// `self` (and any page mappings installed from it) and is not aliased by
+    /// active Rust references while managed by `self`.
+    pub unsafe fn set_user_page_pool(&mut self, base_pa: usize, size: usize) {
+        // SAFETY: Caller upholds `UserPagePool::new`'s contract for `[base_pa, base_pa + size)`.
+        self.fallback_pool = unsafe { UserPagePool::new(base_pa, size) };
+    }
+
+    /// Resets heap/mmap cursors and exit status for launching a fresh EL0 process.
+    pub fn reset_for_process(&mut self, brk_base: u64, mmap_base: u64) {
+        self.brk_base = brk_base;
+        self.brk_cur = brk_base;
+        self.mmap_cursor = mmap_base;
+        self.exit_status = None;
+        self.vmm = AddressSpace::new_va39();
+    }
+
+    pub(super) fn alloc_backing_page(&mut self) -> Option<usize> {
+        if let Some(pa) = self.fallback_pool.alloc_zeroed_page() {
+            return Some(pa);
+        }
+        if self.serial_shell {
+            return None;
+        }
+        let pa = PMM.lock().alloc_frame()? as usize;
+        // SAFETY: `PMM::alloc_frame` returns a freshly allocated, unaliased
+        // 4 KiB-aligned physical frame assumed writable via identity mapping.
+        unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE) };
+        Some(pa)
+    }
+
+    pub(super) fn map_new_user_pages(
+        &mut self,
+        start_va: u64,
+        end_va: u64,
+        flags: PageFlags,
+    ) -> Result<(), Errno> {
+        let mut va = start_va as usize;
+        while va < end_va as usize {
+            let pa = match self.map_page_cb {
+                Some(_) => self.alloc_backing_page().ok_or(Errno::ENOMEM)?,
+                None => {
+                    uaccess::validate_user_range(va, PAGE_SIZE, true)?;
+                    // SAFETY: Without a remap callback, `va` was validated as
+                    // non-null, non-wrapping, and (in EL0 mode) EL0-writable via
+                    // `AT S1E0W` before zeroing the page.
+                    unsafe { core::ptr::write_bytes(va as *mut u8, 0, PAGE_SIZE) };
+                    va
+                }
+            };
+            if let Some(cb) = self.map_page_cb {
+                cb(va, pa, flags).map_err(|()| Errno::ENOMEM)?;
+            }
+            va += PAGE_SIZE;
+        }
+        Ok(())
     }
 }

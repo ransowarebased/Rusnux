@@ -11,21 +11,21 @@
 
 #[path = "../../arch/arm64/kernel/syscall.rs"]
 pub mod dispatch;
-#[path = "../../include/linux/syscalls.rs"]
+#[path = "../linux/syscalls.rs"]
 mod syscalls;
-#[path = "../../include/uapi/asm-generic/errno.rs"]
+#[path = "asm-generic/errno.rs"]
 pub mod errno;
 #[path = "../../drivers/android/miui_contracts.rs"]
 pub mod miui_contracts;
 #[path = "../../arch/arm64/include/uapi/asm/unistd.rs"]
 pub mod syscall_nr;
-#[path = "../../include/uapi/linux/types.rs"]
+#[path = "linux/types.rs"]
 pub mod types;
 
 pub use dispatch::{
     dispatch_syscall, write_default_utsname, SyscallHandler, SyscallTraceEvent,
-    DEFAULT_COMPAT_DOMAIN, DEFAULT_COMPAT_MACHINE, DEFAULT_COMPAT_NODENAME,
-    DEFAULT_COMPAT_RELEASE, DEFAULT_COMPAT_SYSNAME, DEFAULT_COMPAT_VERSION,
+    DEFAULT_COMPAT_DOMAIN, DEFAULT_COMPAT_MACHINE, DEFAULT_COMPAT_NODENAME, DEFAULT_COMPAT_RELEASE,
+    DEFAULT_COMPAT_SYSNAME, DEFAULT_COMPAT_VERSION,
 };
 pub use errno::Errno;
 pub use syscall_nr::syscall_name;
