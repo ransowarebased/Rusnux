@@ -31,6 +31,14 @@ pub const BINDER_FREEZE: u32 = iow::<BinderFreezeInfo>(BINDER_IOC_MAGIC, 14);
 pub const BINDER_GET_FROZEN_INFO: u32 = iowr::<BinderFrozenStatusInfo>(BINDER_IOC_MAGIC, 15);
 /// Enables or disables one-way transaction spam detection (`BINDER_ENABLE_ONEWAY_SPAM_DETECTION`).
 pub const BINDER_ENABLE_ONEWAY_SPAM_DETECTION: u32 = iow::<u32>(BINDER_IOC_MAGIC, 16);
+/// Dynamically allocates a new binder device node inside `binderfs` (`BINDER_CTL_ADD`).
+pub const BINDER_CTL_ADD: u32 = iowr::<BinderfsDevice>(BINDER_IOC_MAGIC, 1);
+
+/// Maximum name length (excluding trailing NUL) for a `binderfs` device node.
+pub const BINDERFS_MAX_NAME: usize = 255;
+
+/// Flag on [`BinderBufferObject::flags`] indicating that `parent` and `parent_offset` are valid.
+pub const BINDER_BUFFER_FLAG_HAS_PARENT: u32 = 0x01;
 
 /// Binder object type identifiers (`B_PACK_CHARS`).
 pub const fn pack_chars(c1: u8, c2: u8, c3: u8, c4: u8) -> u32 {
@@ -147,6 +155,10 @@ pub const BR_CLEAR_DEATH_NOTIFICATION_DONE: u32 = ior::<u64>(b'r', 16);
 pub const BR_FAILED_REPLY: u32 = io(b'r', 17);
 /// Delivers an incoming transaction together with a security context pointer (`BR_TRANSACTION_SEC_CTX`).
 pub const BR_TRANSACTION_SEC_CTX: u32 = ior::<BinderTransactionDataSecctx>(b'r', 18);
+/// Reports that a synchronous transaction targeted a frozen process (`BR_FROZEN_REPLY`).
+pub const BR_FROZEN_REPLY: u32 = io(b'r', 19);
+/// Warns that one-way transactions are accumulating rapidly on the target node (`BR_ONEWAY_SPAM_SUSPECT`).
+pub const BR_ONEWAY_SPAM_SUSPECT: u32 = io(b'r', 20);
 
 /// ABI-exact `struct binder_version`.
 #[repr(C)]
@@ -398,8 +410,45 @@ pub struct BinderFrozenStatusInfo {
     pub async_recv: u32,
 }
 
+/// ABI-exact `struct binderfs_device` used with [`BINDER_CTL_ADD`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BinderfsDevice {
+    /// NUL-terminated device node name (up to [`BINDERFS_MAX_NAME`] bytes plus NUL).
+    pub name: [u8; BINDERFS_MAX_NAME + 1],
+    /// Output major device number assigned by `binderfs`.
+    pub major: u8,
+    /// Output minor device number assigned by `binderfs`.
+    pub minor: u8,
+}
+
+impl Default for BinderfsDevice {
+    fn default() -> Self {
+        Self {
+            name: [0u8; BINDERFS_MAX_NAME + 1],
+            major: 0,
+            minor: 0,
+        }
+    }
+}
+
 // Compile-time ABI checks for AArch64 (64-bit) Binder structures.
 const _: () = assert!(core::mem::size_of::<BinderVersion>() == 4);
 const _: () = assert!(core::mem::size_of::<BinderWriteRead>() == 48);
+const _: () = assert!(core::mem::size_of::<BinderObjectHeader>() == 4);
 const _: () = assert!(core::mem::size_of::<FlatBinderObject>() == 24);
+const _: () = assert!(core::mem::size_of::<BinderFdObject>() == 24);
+const _: () = assert!(core::mem::size_of::<BinderFdArrayObject>() == 32);
+const _: () = assert!(core::mem::size_of::<BinderBufferObject>() == 40);
 const _: () = assert!(core::mem::size_of::<BinderTransactionData>() == 64);
+const _: () = assert!(core::mem::size_of::<BinderTransactionDataSg>() == 72);
+const _: () = assert!(core::mem::size_of::<BinderTransactionDataSecctx>() == 72);
+const _: () = assert!(core::mem::size_of::<BinderPtrCookie>() == 16);
+const _: () = assert!(core::mem::size_of::<BinderPriDesc>() == 8);
+const _: () = assert!(core::mem::size_of::<BinderPriPtrCookie>() == 24);
+const _: () = assert!(core::mem::size_of::<BinderHandleCookie>() == 16);
+const _: () = assert!(core::mem::size_of::<BinderNodeDebugInfo>() == 24);
+const _: () = assert!(core::mem::size_of::<BinderNodeInfoForRef>() == 24);
+const _: () = assert!(core::mem::size_of::<BinderFreezeInfo>() == 12);
+const _: () = assert!(core::mem::size_of::<BinderFrozenStatusInfo>() == 12);
+const _: () = assert!(core::mem::size_of::<BinderfsDevice>() == 258);
