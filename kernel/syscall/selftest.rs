@@ -516,3 +516,295 @@ pub fn selftest_runtime_phase2() -> bool {
 
     true
 }
+
+/// Phase-3 self-test verifying:
+/// - Syscall trace ring buffer (sticky first 32 + rolling last 32 + unhandled tracking)
+/// - `writev`, `pread64`, `newfstatat` (including `AT_EMPTY_PATH`), `faccessat`, `readlinkat`
+/// - `MAP_FIXED` anonymous + file-backed `mmap` over a mock [`ReadOnlyFsBackend`]
+/// - `madvise`, `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`, `capget`, `getrlimit`, `prlimit64`
+/// - `umask` and `personality` via `sys_unhandled`
+pub fn selftest_runtime_phase3() -> bool {
+    use rusnux_linux_compat::syscall_nr::{
+        SYS_GETPID, SYS_PERSONALITY, SYS_UMASK,
+    };
+    use rusnux_linux_compat::types::KernelSigAction;
+
+    struct MockLibFs;
+    impl ReadOnlyFsBackend for MockLibFs {
+        fn stat_size(&mut self, path: &str) -> Option<u64> {
+            match path {
+                "/system/lib64/libtest.so" => Some(b"ELF64-LIB-PAYLOAD".len() as u64),
+                "/system/bin/init" => Some(16),
+                _ => None,
+            }
+        }
+
+        fn read_at(&mut self, path: &str, offset: u64, out: &mut [u8]) -> Result<usize, Errno> {
+            if path != "/system/lib64/libtest.so" {
+                return Err(Errno::ENOENT);
+            }
+            let data = b"ELF64-LIB-PAYLOAD";
+            let off = offset as usize;
+            if off >= data.len() {
+                return Ok(0);
+            }
+            let n = out.len().min(data.len() - off);
+            out[..n].copy_from_slice(&data[off..off + n]);
+            Ok(n)
+        }
+    }
+
+    let mut rt = Box::new(KernelSyscallRuntime::new());
+    rt.unwind_on_exit = false;
+    rt.attach_vfs(init_vfs_mounts());
+    rt.attach_ro_fs(Box::new(MockLibFs));
+    rt.set_exec_path("/system/bin/init");
+
+    // 1. Syscall trace ring: sticky head (32) + rolling tail (32) + unhandled summary.
+    rt.reset_trace();
+    for i in 0..40usize {
+        let nr = if i == 3 {
+            999
+        } else if i == 35 {
+            998
+        } else {
+            SYS_GETPID
+        };
+        let ret = if nr >= 900 {
+            Errno::ENOSYS.as_isize()
+        } else {
+            i as isize
+        };
+        rt.record_syscall_trace(nr, [i, i + 1, i + 2, 0, 0, 0], ret);
+    }
+    let summary = rt.trace_summary();
+    let entries = rt.trace_entries();
+    if summary.total_syscalls != 40
+        || summary.unhandled_count != 2
+        || summary.first_unhandled_nr != Some(999)
+        || summary.head_len != SYSCALL_TRACE_HEAD
+        || summary.tail_len != 8
+        || entries.len() != SYSCALL_TRACE_HEAD + 8
+        || entries[0].arg0 != 0
+        || entries[3].nr != 999
+        || entries[39].arg0 != 39
+    {
+        return false;
+    }
+    // Overflow rolling tail (> 64 total): head[0] stays sticky, last entry is 79.
+    for i in 40..80usize {
+        rt.record_syscall_trace(SYS_GETPID, [i, 0, 0, 0, 0, 0], i as isize);
+    }
+    let entries2 = rt.trace_entries();
+    if entries2.len() != MAX_SYSCALL_TRACE
+        || entries2[0].arg0 != 0
+        || entries2[MAX_SYSCALL_TRACE - 1].arg0 != 79
+    {
+        return false;
+    }
+    rt.reset_trace();
+    if !rt.trace_entries().is_empty() || rt.trace_summary().total_syscalls != 0 {
+        return false;
+    }
+
+    // 2. writev into memfd + pread64 without advancing offset.
+    let mname = b"phase3-iov\0";
+    let mfd = match rt.sys_memfd_create(mname.as_ptr() as usize, 0) {
+        Ok(fd) => fd as i32,
+        Err(_) => return false,
+    };
+    let part1 = b"hello-";
+    let part2 = b"bionic";
+    let iov = [
+        IoVec {
+            iov_base: part1.as_ptr() as usize,
+            iov_len: part1.len(),
+        },
+        IoVec {
+            iov_base: part2.as_ptr() as usize,
+            iov_len: part2.len(),
+        },
+    ];
+    if rt.sys_writev(mfd, iov.as_ptr() as usize, 2) != Ok(12) {
+        return false;
+    }
+    let cur_off = match rt.sys_lseek(mfd, 0, SEEK_CUR) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if cur_off != 12 {
+        return false;
+    }
+    let mut pbuf = [0u8; 6];
+    if rt.sys_pread64(mfd, pbuf.as_mut_ptr() as usize, 6, 6) != Ok(6)
+        || &pbuf != b"bionic"
+        || rt.sys_lseek(mfd, 0, SEEK_CUR) != Ok(12)
+    {
+        return false;
+    }
+    let _ = rt.sys_close(mfd);
+
+    // 3. faccessat, newfstatat (path + AT_EMPTY_PATH), pread64 on Ext4File.
+    let lib_path = b"/system/lib64/libtest.so\0";
+    let missing_path = b"/system/lib64/nope.so\0";
+    if rt.sys_faccessat(AT_FDCWD, lib_path.as_ptr() as usize, 0, 0) != Ok(0)
+        || rt.sys_faccessat(AT_FDCWD, missing_path.as_ptr() as usize, 0, 0) != Err(Errno::ENOENT)
+    {
+        return false;
+    }
+    let mut st = AbiStat::default();
+    if rt.sys_newfstatat(
+        AT_FDCWD,
+        lib_path.as_ptr() as usize,
+        core::ptr::from_mut(&mut st) as usize,
+        0,
+    ) != Ok(0)
+        || st.st_size != 17
+    {
+        return false;
+    }
+    let lfd = match rt.sys_openat(AT_FDCWD, lib_path.as_ptr() as usize, 0, 0) {
+        Ok(fd) => fd as i32,
+        Err(_) => return false,
+    };
+    let empty = b"\0";
+    let mut st2 = AbiStat::default();
+    if rt.sys_newfstatat(
+        lfd,
+        empty.as_ptr() as usize,
+        core::ptr::from_mut(&mut st2) as usize,
+        AT_EMPTY_PATH,
+    ) != Ok(0)
+        || st2.st_size != 17
+    {
+        return false;
+    }
+    let mut lbuf = [0u8; 7];
+    if rt.sys_pread64(lfd, lbuf.as_mut_ptr() as usize, 7, 6) != Ok(7) || &lbuf != b"LIB-PAY" {
+        return false;
+    }
+
+    // 4. readlinkat("/proc/self/exe") and EINVAL for regular file.
+    let exe_link = b"/proc/self/exe\0";
+    let mut rl_buf = [0u8; 64];
+    if rt.sys_readlinkat(
+        AT_FDCWD,
+        exe_link.as_ptr() as usize,
+        rl_buf.as_mut_ptr() as usize,
+        rl_buf.len(),
+    ) != Ok("/system/bin/init".len())
+        || &rl_buf[.."/system/bin/init".len()] != b"/system/bin/init"
+    {
+        return false;
+    }
+    if rt.sys_readlinkat(
+        AT_FDCWD,
+        lib_path.as_ptr() as usize,
+        rl_buf.as_mut_ptr() as usize,
+        rl_buf.len(),
+    ) != Err(Errno::EINVAL)
+    {
+        return false;
+    }
+
+    // 5. MAP_FIXED + file-backed mmap using an aligned heap buffer (safe in EL1 tests).
+    let mut backing = alloc::vec![0u8; PAGE_SIZE * 2];
+    let bstart = backing.as_mut_ptr() as usize;
+    let map_va = (bstart + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    if map_va + PAGE_SIZE <= bstart + backing.len() {
+        let mapped = match rt.sys_mmap(
+            map_va,
+            PAGE_SIZE,
+            MmapProt::READ | MmapProt::WRITE,
+            MmapFlags::PRIVATE | MmapFlags::FIXED,
+            lfd,
+            0,
+        ) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        if mapped != map_va {
+            return false;
+        }
+        // SAFETY: `mapped..mapped + PAGE_SIZE` lies strictly within `backing`.
+        let slice = unsafe { core::slice::from_raw_parts(mapped as *const u8, 17) };
+        if slice != b"ELF64-LIB-PAYLOAD" {
+            return false;
+        }
+    }
+    let _ = rt.sys_close(lfd);
+
+    // 6. madvise, rt_sigaction, rt_sigprocmask, sigaltstack, capget, getrlimit/prlimit64, umask/personality.
+    if rt.sys_madvise(0x1000, PAGE_SIZE, 4) != Ok(0) {
+        return false;
+    }
+    let mut old_act = KernelSigAction::default();
+    let mut old_mask = [0xAAu8; 8];
+    if rt.sys_rt_sigaction(
+        11,
+        0,
+        core::ptr::from_mut(&mut old_act) as usize,
+        8,
+    ) != Ok(0)
+        || rt.sys_rt_sigprocmask(0, 0, old_mask.as_mut_ptr() as usize, 8) != Ok(0)
+        || old_mask != [0u8; 8]
+        || rt.sys_sigaltstack(0, 0) != Ok(0)
+    {
+        return false;
+    }
+    let mut cap_hdr = CapUserHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut cap_data = [CapUserData::default(); 2];
+    if rt.sys_capget(
+        core::ptr::from_mut(&mut cap_hdr) as usize,
+        core::ptr::from_mut(&mut cap_data) as usize,
+    ) != Ok(0)
+        || cap_data[0].effective != u32::MAX
+    {
+        return false;
+    }
+    let mut rlim = Rlimit::default();
+    if rt.sys_getrlimit(RLIMIT_STACK, core::ptr::from_mut(&mut rlim) as usize) != Ok(0)
+        || rlim.rlim_cur != DEFAULT_STACK_RLIMIT
+    {
+        return false;
+    }
+    let mut rlim2 = Rlimit::default();
+    if rt.sys_prlimit64(0, RLIMIT_NOFILE, 0, core::ptr::from_mut(&mut rlim2) as usize) != Ok(0)
+        || rlim2.rlim_cur != DEFAULT_NOFILE_RLIMIT
+    {
+        return false;
+    }
+    if rt.sys_unhandled(SYS_UMASK, [0o077, 0, 0, 0, 0, 0]) != Ok(0o022)
+        || rt.sys_unhandled(SYS_UMASK, [0o022, 0, 0, 0, 0, 0]) != Ok(0o077)
+        || rt.sys_unhandled(SYS_PERSONALITY, [usize::MAX, 0, 0, 0, 0, 0]) != Ok(0)
+    {
+        return false;
+    }
+
+    // 7. sched_* family (118..=127)
+    let mut sp = SchedParam { sched_priority: 7 };
+    let mut mask_buf = [0xAAu8; 16];
+    let mut rr_ts = Timespec::default();
+    rt.sys_sched_getscheduler(0) == Ok(SCHED_NORMAL as usize)
+        && rt.sys_sched_setscheduler(0, SCHED_NORMAL, 0) == Ok(0)
+        && rt.sys_sched_setscheduler(0, 99, 0) == Err(Errno::EINVAL)
+        && rt.sys_sched_getparam(0, core::ptr::from_mut(&mut sp) as usize) == Ok(0)
+        && sp.sched_priority == 0
+        && rt.sys_sched_setparam(0, 0) == Ok(0)
+        && rt.sys_sched_get_priority_max(SCHED_FIFO) == Ok(99)
+        && rt.sys_sched_get_priority_max(SCHED_NORMAL) == Ok(0)
+        && rt.sys_sched_get_priority_min(SCHED_RR) == Ok(1)
+        && rt.sys_sched_get_priority_min(SCHED_NORMAL) == Ok(0)
+        && rt.sys_sched_getaffinity(0, 4, mask_buf.as_mut_ptr() as usize) == Err(Errno::EINVAL)
+        && rt.sys_sched_getaffinity(0, 16, mask_buf.as_mut_ptr() as usize) == Ok(8)
+        && u64::from_le_bytes(mask_buf[..8].try_into().unwrap_or([0; 8])) == 0xff
+        && mask_buf[8..16] == [0u8; 8]
+        && rt.sys_sched_setaffinity(0, 8, mask_buf.as_ptr() as usize) == Ok(0)
+        && rt.sys_sched_yield() == Ok(0)
+        && rt.sys_sched_rr_get_interval(0, core::ptr::from_mut(&mut rr_ts) as usize) == Ok(0)
+        && rr_ts.tv_sec == 0
+        && rr_ts.tv_nsec == 10_000_000
+}

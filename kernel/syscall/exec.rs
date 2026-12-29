@@ -66,6 +66,8 @@ pub struct LoadedDynamicUserImage {
     pub interp_entry: Option<u64>,
     /// Virtual address of the main executable's program header table (`AT_PHDR`).
     pub phdr_vaddr: u64,
+    /// Total count of 4 KiB pages mapped for main exe, interpreter, and initial stack.
+    pub mapped_pages: usize,
     /// Metadata for the populated AArch64 initial stack.
     pub stack: InitialStackLayout,
 }
@@ -321,7 +323,25 @@ unsafe fn map_elf_segments_with_backing<F: FnMut() -> Option<usize>>(
         return Err("ELF PT_LOAD segments not page-aligned");
     }
 
-    let mut mapped: Vec<MappedUserPage> = Vec::new();
+    // Pre-size `mapped` to avoid repeated realloc/churn on ~1.5 MiB ELFs (~400 pages)
+    // when running on constrained early kernel heap.
+    let mut est_pages = 0usize;
+    for seg in image.load_segments() {
+        if seg.p_memsz == 0 {
+            continue;
+        }
+        let seg_start = load_bias
+            .checked_add(seg.p_vaddr)
+            .ok_or("ELF segment VA overflow")?;
+        let seg_end = seg_start
+            .checked_add(seg.p_memsz)
+            .ok_or("ELF segment end overflow")?;
+        let page_start = seg_start & !(PAGE_SIZE as u64 - 1);
+        let page_end = align_up_u64(seg_end, PAGE_SIZE as u64);
+        est_pages = est_pages.saturating_add(((page_end - page_start) / PAGE_SIZE as u64) as usize);
+    }
+
+    let mut mapped: Vec<MappedUserPage> = Vec::with_capacity(est_pages);
     let mut highest_end = 0u64;
 
     for seg in image.load_segments() {
@@ -441,15 +461,52 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
     let exe_entry = exe_image.relocated_entry(exe_load_bias);
     let phdr_vaddr = exe_image.phdr_vaddr(exe_load_bias);
 
+    // Validate interpreter requirement and parse its ELF header BEFORE allocating any pages.
+    let interp_parsed = match plan.interp_bytes {
+        Some(interp_bytes) => {
+            let interp_image =
+                Elf64Image::parse(interp_bytes).map_err(|_| "invalid interpreter ELF64 image")?;
+            if !interp_image.is_page_aligned(ELF_PAGE_SIZE) {
+                return Err("interpreter ELF PT_LOAD segments not page-aligned");
+            }
+            Some((interp_bytes, interp_image))
+        }
+        None => {
+            if exe_image.interp_path().is_some() {
+                return Err("ELF requires PT_INTERP dynamic linker");
+            }
+            None
+        }
+    };
+
+    if !exe_image.is_page_aligned(ELF_PAGE_SIZE) {
+        return Err("ELF PT_LOAD segments not page-aligned");
+    }
+
+    // Validate stack geometry and staging size BEFORE allocating any segment pages.
+    let stack_bytes = (plan.stack_pages as u64)
+        .checked_mul(PAGE_SIZE as u64)
+        .ok_or("user stack size overflow")?;
+    let stack_top = plan.stack_top;
+    let stack_base = stack_top
+        .checked_sub(stack_bytes)
+        .ok_or("user stack underflow")?;
+    if (stack_top & (PAGE_SIZE as u64 - 1)) != 0 {
+        return Err("user stack_top must be page-aligned");
+    }
+    let staging_len = estimate_initial_stack_bytes(plan.argv, plan.envp, plan.execfn)
+        .ok_or("initial stack size overflow")?;
+    if staging_len as u64 > stack_bytes {
+        return Err("user stack too small for argv/envp/auxv");
+    }
+
     // SAFETY: Caller guarantees `alloc_pa` returns unique, writable, directly addressable frames.
     let (highest_exe_end, exe_pages) = unsafe {
         map_elf_segments_with_backing(&exe_image, plan.exe_bytes, exe_load_bias, &[], &mut alloc_pa)
     }?;
 
-    let (interp_base, interp_entry, interp_pages) = match plan.interp_bytes {
-        Some(interp_bytes) => {
-            let interp_image =
-                Elf64Image::parse(interp_bytes).map_err(|_| "invalid interpreter ELF64 image")?;
+    let (interp_base, interp_entry, interp_pages) = match interp_parsed {
+        Some((interp_bytes, interp_image)) => {
             let bias = if interp_image.is_pie() {
                 plan.interp_load_bias
             } else {
@@ -467,26 +524,10 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
             }?;
             (bias, Some(interp_image.relocated_entry(bias)), pages)
         }
-        None => {
-            if exe_image.interp_path().is_some() {
-                return Err("ELF requires PT_INTERP dynamic linker");
-            }
-            (0, None, Vec::new())
-        }
+        None => (0, None, Vec::new()),
     };
 
     // Allocate backing frames for the EL0 stack and verify no VA overlap with exe/interp.
-    let stack_bytes = (plan.stack_pages as u64)
-        .checked_mul(PAGE_SIZE as u64)
-        .ok_or("user stack size overflow")?;
-    let stack_top = plan.stack_top;
-    let stack_base = stack_top
-        .checked_sub(stack_bytes)
-        .ok_or("user stack underflow")?;
-    if (stack_top & (PAGE_SIZE as u64 - 1)) != 0 {
-        return Err("user stack_top must be page-aligned");
-    }
-
     let mut stack_pages_pa: Vec<(usize, usize)> = Vec::with_capacity(plan.stack_pages);
     let mut sva = stack_base as usize;
     while sva < stack_top as usize {
@@ -501,11 +542,6 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
     }
 
     // Build initial stack into a minimal staging buffer anchored at `stack_top`.
-    let staging_len = estimate_initial_stack_bytes(plan.argv, plan.envp, plan.execfn)
-        .ok_or("initial stack size overflow")?;
-    if staging_len as u64 > stack_bytes {
-        return Err("user stack too small for argv/envp/auxv");
-    }
     let mut staging = alloc::vec![0u8; staging_len];
     let params = InitialStackParams {
         load_bias: exe_load_bias,
@@ -567,6 +603,7 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
     rusnux_arch_aarch64::sysregs::icache_inv_all();
     rusnux_arch_aarch64::sysregs::tlbi_vmalle1is();
 
+    let mapped_pages = exe_pages.len() + interp_pages.len() + stack_pages_pa.len();
     let brk_base = align_up_u64(highest_exe_end.max(DEFAULT_USER_BRK_BASE), PAGE_SIZE as u64);
     let entry = interp_entry.unwrap_or(exe_entry);
 
@@ -581,6 +618,7 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
         interp_base,
         interp_entry,
         phdr_vaddr,
+        mapped_pages,
         stack,
     })
 }

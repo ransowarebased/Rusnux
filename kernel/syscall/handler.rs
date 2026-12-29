@@ -995,10 +995,22 @@ impl SyscallHandler for KernelSyscallRuntime {
 
     fn sys_unhandled(&mut self, nr: usize, args: [usize; 6]) -> Result<usize, Errno> {
         self.seccomp_guard()?;
-        if nr == SYS_FTRUNCATE_NR {
-            return self.ftruncate_fd(args[0] as i32, args[1]);
+        match nr {
+            SYS_FTRUNCATE_NR => self.ftruncate_fd(args[0] as i32, args[1]),
+            SYS_UMASK => {
+                let prev = self.umask;
+                self.umask = (args[0] as u32) & 0o777;
+                Ok(prev as usize)
+            }
+            SYS_PERSONALITY => {
+                let prev = self.personality;
+                if args[0] != u32::MAX as usize && args[0] != usize::MAX {
+                    self.personality = args[0] as u32;
+                }
+                Ok(prev as usize)
+            }
+            _ => Err(Errno::ENOSYS),
         }
-        Err(Errno::ENOSYS)
     }
 
     fn sys_openat(
@@ -1117,6 +1129,486 @@ impl SyscallHandler for KernelSyscallRuntime {
             return Err(Errno::EBADF);
         };
         self.drop_fd_kind(entry.kind);
+        Ok(0)
+    }
+
+    fn sys_writev(&mut self, fd: i32, iov: usize, iovcnt: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if !(0..=1024).contains(&iovcnt) {
+            return Err(Errno::EINVAL);
+        }
+        if iovcnt == 0 {
+            return Ok(0);
+        }
+        if iov == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let mut total = 0usize;
+        for i in 0..(iovcnt as usize) {
+            let entry_addr = iov
+                .checked_add(i.checked_mul(size_of::<IoVec>()).ok_or(Errno::EFAULT)?)
+                .ok_or(Errno::EFAULT)?;
+            let vec: IoVec = uaccess::read_user_val(entry_addr)?;
+            if vec.iov_len == 0 {
+                continue;
+            }
+            let n = self.sys_write(fd, vec.iov_base, vec.iov_len)?;
+            total = total.saturating_add(n);
+            if n < vec.iov_len {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    fn sys_pread64(
+        &mut self,
+        fd: i32,
+        buf: usize,
+        count: usize,
+        offset: isize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if offset < 0 {
+            return Err(Errno::EINVAL);
+        }
+        if buf == 0 && count > 0 {
+            return Err(Errno::EFAULT);
+        }
+        if fd < 0 {
+            return Err(Errno::EBADF);
+        }
+        let kind = match self.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+            Some(entry) => entry.kind.clone(),
+            None => return Err(Errno::EBADF),
+        };
+        if count == 0 {
+            return Ok(0);
+        }
+        uaccess::validate_user_range(buf, count, true)?;
+        let off_u64 = offset as u64;
+        let mut stack_buf = [0u8; 256];
+        let mut heap_buf = if count > stack_buf.len() {
+            alloc::vec![0u8; count.min(4096)]
+        } else {
+            Vec::new()
+        };
+        let mut total = 0usize;
+        while total < count {
+            let chunk: &mut [u8] = if heap_buf.is_empty() {
+                let take = (count - total).min(stack_buf.len());
+                &mut stack_buf[..take]
+            } else {
+                let take = (count - total).min(heap_buf.len());
+                &mut heap_buf[..take]
+            };
+            let cur_off = off_u64.checked_add(total as u64).ok_or(Errno::EINVAL)?;
+            let n = match &kind {
+                FdKind::Ext4File { path, .. } => {
+                    let backend = self.ro_fs.as_mut().ok_or(Errno::ENOENT)?;
+                    backend.read_at(path, cur_off, chunk)?
+                }
+                FdKind::Memfd { id, .. } => self.memfds.read(*id, cur_off as usize, chunk)?,
+                FdKind::VfsFile { path, .. } => {
+                    let vfs = self.vfs.as_ref().ok_or(Errno::ENOSYS)?;
+                    vfs.read(path, cur_off, chunk).map_err(vfs_to_errno)?
+                }
+                FdKind::PipeRead { .. } | FdKind::PipeWrite { .. } | FdKind::UnixSock { .. } => {
+                    return Err(Errno::ESPIPE);
+                }
+                _ => return Err(Errno::EINVAL),
+            };
+            if n > 0 {
+                uaccess::copy_to_user(buf + total, &chunk[..n])?;
+            }
+            total += n;
+            if n < chunk.len() {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    fn sys_faccessat(
+        &mut self,
+        dirfd: i32,
+        pathname: usize,
+        _mode: i32,
+        _flags: i32,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let path = self.read_cstr(pathname, 256)?;
+        if dirfd != AT_FDCWD && !path.starts_with('/') {
+            return Err(Errno::EBADF);
+        }
+        if Self::parse_binder_domain(&path).is_some() || path == "/dev/ashmem" {
+            return Ok(0);
+        }
+        if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
+            return if is_known_selinux_node(node) {
+                Ok(0)
+            } else {
+                Err(Errno::ENOENT)
+            };
+        }
+        if let Some(ref vfs) = self.vfs {
+            if vfs.stat(&path).is_ok() {
+                return Ok(0);
+            }
+        }
+        if let Some(ref mut backend) = self.ro_fs {
+            if backend.stat_size(&path).is_some() {
+                return Ok(0);
+            }
+        }
+        Err(Errno::ENOENT)
+    }
+
+    fn sys_readlinkat(
+        &mut self,
+        dirfd: i32,
+        pathname: usize,
+        buf: usize,
+        bufsiz: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        let path = self.read_cstr(pathname, 256)?;
+        if dirfd != AT_FDCWD && !path.starts_with('/') {
+            return Err(Errno::EBADF);
+        }
+        if path == "/proc/self/exe" {
+            let target = self.exec_path.as_bytes();
+            let n = target.len().min(bufsiz);
+            if n > 0 {
+                if buf == 0 {
+                    return Err(Errno::EFAULT);
+                }
+                uaccess::copy_to_user(buf, &target[..n])?;
+            }
+            return Ok(n);
+        }
+        if Self::parse_binder_domain(&path).is_some() || path == "/dev/ashmem" {
+            return Err(Errno::EINVAL);
+        }
+        if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
+            return if is_known_selinux_node(node) {
+                Err(Errno::EINVAL)
+            } else {
+                Err(Errno::ENOENT)
+            };
+        }
+        if let Some(ref vfs) = self.vfs {
+            if vfs.stat(&path).is_ok() {
+                return Err(Errno::EINVAL);
+            }
+        }
+        if let Some(ref mut backend) = self.ro_fs {
+            if backend.stat_size(&path).is_some() {
+                return Err(Errno::EINVAL);
+            }
+        }
+        Err(Errno::ENOENT)
+    }
+
+    fn sys_newfstatat(
+        &mut self,
+        dirfd: i32,
+        pathname: usize,
+        statbuf: usize,
+        flags: i32,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if statbuf == 0 {
+            return Err(Errno::EFAULT);
+        }
+        if (flags & AT_EMPTY_PATH) != 0 && pathname != 0 {
+            let p = self.read_cstr(pathname, 256)?;
+            if p.is_empty() {
+                return self.sys_fstat(dirfd, statbuf);
+            }
+        }
+        let path = self.read_cstr(pathname, 256)?;
+        if dirfd != AT_FDCWD && !path.starts_with('/') {
+            return Err(Errno::EBADF);
+        }
+        let mut st = AbiStat {
+            st_nlink: 1,
+            st_blksize: 4096,
+            ..AbiStat::default()
+        };
+        if let Some(domain) = Self::parse_binder_domain(&path) {
+            st.st_ino = 5000 + Self::binder_index(domain) as u64;
+            st.st_mode = 0o020_666;
+            uaccess::write_user_val(statbuf, st)?;
+            return Ok(0);
+        }
+        if path == "/dev/ashmem" {
+            st.st_ino = 6000;
+            st.st_mode = 0o020_666;
+            uaccess::write_user_val(statbuf, st)?;
+            return Ok(0);
+        }
+        if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
+            let size = self.selinux_node_size(node).ok_or(Errno::ENOENT)?;
+            st.st_ino = 7000;
+            st.st_mode = 0o100_644;
+            st.st_size = size as i64;
+            uaccess::write_user_val(statbuf, st)?;
+            return Ok(0);
+        }
+        if let Some(ref vfs) = self.vfs {
+            if let Ok(vst) = vfs.stat(&path) {
+                let ftype = match vst.kind {
+                    NodeKind::Regular => 0o100_000,
+                    NodeKind::Directory => 0o040_000,
+                    NodeKind::CharDevice => 0o020_000,
+                    NodeKind::BlockDevice => 0o060_000,
+                    NodeKind::Symlink => 0o120_000,
+                    NodeKind::Fifo => 0o010_000,
+                    NodeKind::Socket => 0o140_000,
+                };
+                st.st_ino = vst.ino;
+                st.st_mode = ftype | (vst.mode & 0o7777);
+                st.st_uid = vst.uid;
+                st.st_gid = vst.gid;
+                st.st_rdev = vst.rdev;
+                st.st_size = vst.size as i64;
+                uaccess::write_user_val(statbuf, st)?;
+                return Ok(0);
+            }
+        }
+        if let Some(ref mut backend) = self.ro_fs {
+            if let Some(size) = backend.stat_size(&path) {
+                st.st_ino = 8000;
+                st.st_mode = 0o100_644;
+                st.st_size = size as i64;
+                st.st_blocks = size.div_ceil(512) as i64;
+                uaccess::write_user_val(statbuf, st)?;
+                return Ok(0);
+            }
+        }
+        Err(Errno::ENOENT)
+    }
+
+    fn sys_capget(&mut self, hdrp: usize, datap: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if hdrp == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let mut hdr: CapUserHeader = uaccess::read_user_val(hdrp)?;
+        if hdr.version != LINUX_CAPABILITY_VERSION_3 {
+            hdr.version = LINUX_CAPABILITY_VERSION_3;
+            uaccess::write_user_val(hdrp, hdr)?;
+            return if datap == 0 {
+                Ok(0)
+            } else {
+                Err(Errno::EINVAL)
+            };
+        }
+        if datap != 0 {
+            let full = CapUserData {
+                effective: u32::MAX,
+                permitted: u32::MAX,
+                inheritable: 0,
+            };
+            uaccess::write_user_val(datap, [full, full])?;
+        }
+        Ok(0)
+    }
+
+    fn sys_getrlimit(&mut self, resource: u32, rlim: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if rlim == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let lim = match resource {
+            RLIMIT_STACK => Rlimit {
+                rlim_cur: DEFAULT_STACK_RLIMIT,
+                rlim_max: RLIM_INFINITY,
+            },
+            RLIMIT_NOFILE => Rlimit {
+                rlim_cur: DEFAULT_NOFILE_RLIMIT,
+                rlim_max: DEFAULT_NOFILE_RLIMIT * 4,
+            },
+            RLIMIT_AS => Rlimit {
+                rlim_cur: RLIM_INFINITY,
+                rlim_max: RLIM_INFINITY,
+            },
+            _ => Rlimit {
+                rlim_cur: RLIM_INFINITY,
+                rlim_max: RLIM_INFINITY,
+            },
+        };
+        uaccess::write_user_val(rlim, lim)?;
+        Ok(0)
+    }
+
+    fn sys_prlimit64(
+        &mut self,
+        _pid: i32,
+        resource: u32,
+        _new_limit: usize,
+        old_limit: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if old_limit != 0 {
+            self.sys_getrlimit(resource, old_limit)?;
+        }
+        Ok(0)
+    }
+
+    fn sys_rt_sigaction(
+        &mut self,
+        _sig: i32,
+        _act: usize,
+        oldact: usize,
+        _sigsetsize: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if oldact != 0 {
+            uaccess::write_user_val(oldact, rusnux_linux_compat::types::KernelSigAction::default())?;
+        }
+        Ok(0)
+    }
+
+    fn sys_rt_sigprocmask(
+        &mut self,
+        _how: i32,
+        _set: usize,
+        oldset: usize,
+        sigsetsize: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if oldset != 0 && sigsetsize > 0 {
+            let zeros = [0u8; 8];
+            let n = sigsetsize.min(zeros.len());
+            uaccess::copy_to_user(oldset, &zeros[..n])?;
+        }
+        Ok(0)
+    }
+
+    fn sys_sigaltstack(&mut self, _ss: usize, _old_ss: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        Ok(0)
+    }
+
+    fn sys_madvise(&mut self, _addr: usize, _len: usize, _advice: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        Ok(0)
+    }
+
+    fn sys_sched_yield(&mut self) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        Ok(0)
+    }
+
+    fn sys_sched_setparam(&mut self, _pid: i32, _param: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        Ok(0)
+    }
+
+    fn sys_sched_setscheduler(
+        &mut self,
+        _pid: i32,
+        policy: i32,
+        _param: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if !(SCHED_NORMAL..=SCHED_MAX_POLICY).contains(&policy) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(0)
+    }
+
+    fn sys_sched_getscheduler(&mut self, _pid: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        Ok(SCHED_NORMAL as usize)
+    }
+
+    fn sys_sched_getparam(&mut self, _pid: i32, param: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if param == 0 {
+            return Err(Errno::EINVAL);
+        }
+        uaccess::write_user_val(param, SchedParam { sched_priority: 0 })?;
+        Ok(0)
+    }
+
+    fn sys_sched_get_priority_max(&mut self, policy: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        match policy {
+            SCHED_FIFO | SCHED_RR => Ok(99),
+            SCHED_NORMAL..=SCHED_MAX_POLICY => Ok(0),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    fn sys_sched_get_priority_min(&mut self, policy: i32) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        match policy {
+            SCHED_FIFO | SCHED_RR => Ok(1),
+            SCHED_NORMAL..=SCHED_MAX_POLICY => Ok(0),
+            _ => Err(Errno::EINVAL),
+        }
+    }
+
+    fn sys_sched_rr_get_interval(&mut self, _pid: i32, interval: usize) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if interval == 0 {
+            return Err(Errno::EFAULT);
+        }
+        uaccess::write_user_val(
+            interval,
+            Timespec {
+                tv_sec: 0,
+                tv_nsec: 10_000_000,
+            },
+        )?;
+        Ok(0)
+    }
+
+    fn sys_sched_getaffinity(
+        &mut self,
+        _pid: i32,
+        len: usize,
+        mask: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
+        if len < size_of::<u64>() {
+            return Err(Errno::EINVAL);
+        }
+        if mask == 0 {
+            return Err(Errno::EFAULT);
+        }
+        let ncpus = self.cpu_count.clamp(1, 64);
+        let cpu_mask: u64 = if ncpus >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << ncpus) - 1
+        };
+        let bytes = cpu_mask.to_le_bytes();
+        let copy_len = len.min(128);
+        uaccess::validate_user_range(mask, copy_len, true)?;
+        uaccess::copy_to_user(mask, &bytes)?;
+        if copy_len > bytes.len() {
+            let zeros = [0u8; 32];
+            let mut off = bytes.len();
+            while off < copy_len {
+                let take = (copy_len - off).min(zeros.len());
+                uaccess::copy_to_user(mask + off, &zeros[..take])?;
+                off += take;
+            }
+        }
+        Ok(size_of::<u64>())
+    }
+
+    fn sys_sched_setaffinity(
+        &mut self,
+        _pid: i32,
+        _len: usize,
+        _mask: usize,
+    ) -> Result<usize, Errno> {
+        self.seccomp_guard()?;
         Ok(0)
     }
 
@@ -1293,7 +1785,7 @@ impl SyscallHandler for KernelSyscallRuntime {
         prot: u32,
         flags: u32,
         fd: i32,
-        _offset: usize,
+        offset: usize,
     ) -> Result<usize, Errno> {
         self.seccomp_guard()?;
         if len == 0 {
@@ -1317,15 +1809,71 @@ impl SyscallHandler for KernelSyscallRuntime {
             gap
         };
 
-        let page_flags = PageFlags {
+        let is_file_backed = !mflags.is_anonymous() && fd >= 0;
+        let map_flags = PageFlags {
             writable: mprot.contains(MmapProt::WRITE),
             executable: mprot.contains(MmapProt::EXEC),
             user: true,
             global: false,
             attr: rusnux_arch_aarch64::mmu::MemAttr::NormalWb,
         };
-        if mflags.is_anonymous() || fd < 0 {
-            self.map_new_user_pages(va, va + aligned_len, page_flags)?;
+        if !is_file_backed {
+            self.map_new_user_pages(va, va + aligned_len, map_flags)?;
+        } else {
+            let kind = match self.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+                Some(entry) => entry.kind.clone(),
+                None => return Err(Errno::EBADF),
+            };
+            if !matches!(
+                kind,
+                FdKind::Ext4File { .. } | FdKind::Memfd { .. } | FdKind::VfsFile { .. }
+            ) {
+                return Err(Errno::ENODEV);
+            }
+            if (offset & (PAGE_SIZE - 1)) != 0 {
+                return Err(Errno::EINVAL);
+            }
+            let num_pages = (aligned_len as usize) / PAGE_SIZE;
+            for p in 0..num_pages {
+                let page_va = (va as usize) + p * PAGE_SIZE;
+                let file_off = (offset as u64).checked_add((p * PAGE_SIZE) as u64).ok_or(Errno::EINVAL)?;
+                let target_pa = if self.map_page_cb.is_some() {
+                    self.alloc_backing_page().ok_or(Errno::ENOMEM)?
+                } else {
+                    uaccess::validate_user_range(page_va, PAGE_SIZE, true)?;
+                    // SAFETY: `validate_user_range` verified writability of this page.
+                    unsafe { core::ptr::write_bytes(page_va as *mut u8, 0, PAGE_SIZE) };
+                    page_va
+                };
+                // SAFETY: `target_pa` is a freshly zeroed, unaliased 4 KiB page directly
+                // addressable in kernel identity mapping (or validated writable in EL1 tests).
+                let dst = unsafe { core::slice::from_raw_parts_mut(target_pa as *mut u8, PAGE_SIZE) };
+                let copied = match &kind {
+                    FdKind::Ext4File { path, .. } => {
+                        let backend = self.ro_fs.as_mut().ok_or(Errno::ENOENT)?;
+                        backend.read_at(path, file_off, dst)?
+                    }
+                    FdKind::Memfd { id, .. } => self.memfds.read(*id, file_off as usize, dst)?,
+                    FdKind::VfsFile { path, .. } => {
+                        let vfs = self.vfs.as_ref().ok_or(Errno::ENOSYS)?;
+                        vfs.read(path, file_off, dst).map_err(vfs_to_errno)?
+                    }
+                    _ => 0,
+                };
+                if copied < PAGE_SIZE {
+                    dst[copied..].fill(0);
+                }
+                if let Some(cb) = self.map_page_cb {
+                    rusnux_arch_aarch64::sysregs::clean_inv_dcache_range(target_pa, PAGE_SIZE);
+                    cb(page_va, target_pa, map_flags).map_err(|()| Errno::ENOMEM)?;
+                }
+            }
+            if self.map_page_cb.is_some() {
+                if map_flags.executable {
+                    rusnux_arch_aarch64::sysregs::icache_inv_all();
+                }
+                rusnux_arch_aarch64::sysregs::tlbi_vmalle1is();
+            }
         }
 
         let mut vm_prot = VmProt::USER;

@@ -13,7 +13,7 @@ use core::mem::size_of;
 
 use rusnux_arch_aarch64::mmu::{PageFlags, PageTableAllocator, PageTableBuilder, PAGE_SIZE};
 use rusnux_arch_aarch64::{timer, usermode};
-use rusnux_fs::{BlockDevice, Ext4Volume, StorageError};
+use rusnux_fs::{ext4::EXT4_MAX_PATH_LEN, BlockDevice, Ext4Volume, StorageError};
 use rusnux_ipc::ashmem::{
     AshmemError, AshmemIoctlArg, AshmemPin, AshmemRegion, ASHMEM_GET_NAME, ASHMEM_GET_PIN_STATUS,
     ASHMEM_GET_PROT_MASK, ASHMEM_GET_SIZE, ASHMEM_NAME_LEN, ASHMEM_PIN, ASHMEM_PURGE_ALL_CACHES,
@@ -27,10 +27,10 @@ use rusnux_ipc::binder::{
 use rusnux_linux_compat::dispatch::{write_default_utsname, SyscallHandler};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::syscall_nr::{
-    SYS_EXIT, SYS_EXIT_GROUP, SYS_READ, SYS_RT_SIGRETURN, SYS_WRITE,
+    SYS_EXIT, SYS_EXIT_GROUP, SYS_PERSONALITY, SYS_READ, SYS_RT_SIGRETURN, SYS_UMASK, SYS_WRITE,
 };
 use rusnux_linux_compat::types::{
-    EpollEvent, FutexOp, MmapFlags, MmapProt, Stat as AbiStat, Timespec, UtsName,
+    EpollEvent, FutexOp, IoVec, MmapFlags, MmapProt, Rlimit, Stat as AbiStat, Timespec, UtsName,
 };
 use rusnux_security::seccomp::{
     seccomp_ret_action, seccomp_ret_data, SeccompData, SeccompError, SeccompFilterStack,
@@ -65,7 +65,7 @@ pub use exec::{
 };
 use memfd::MemfdTable;
 pub use pipe::PipeTable;
-pub use selftest::{selftest_runtime_android, selftest_runtime_phase2};
+pub use selftest::{selftest_runtime_android, selftest_runtime_phase2, selftest_runtime_phase3};
 
 /// Maximum number of open file descriptors per process runtime.
 pub const MAX_FDS: usize = 32;
@@ -174,6 +174,199 @@ const SOCK_CLOEXEC: i32 = 0o2_000_000;
 // `SYS_FTRUNCATE` on AArch64 (routed via `sys_unhandled` so `kernel/compat` stays untouched).
 const SYS_FTRUNCATE_NR: usize = 46;
 
+// `newfstatat` / `faccessat2` flags (Linux AArch64 ABI).
+const AT_EMPTY_PATH: i32 = 0x1000;
+
+// `rlimit` resource constants (Linux AArch64 ABI).
+const RLIMIT_STACK: u32 = 3;
+const RLIMIT_NOFILE: u32 = 7;
+const RLIMIT_AS: u32 = 9;
+const DEFAULT_STACK_RLIMIT: u64 = 8 * 1024 * 1024;
+const DEFAULT_NOFILE_RLIMIT: u64 = 1024;
+const RLIM_INFINITY: u64 = u64::MAX;
+
+/// Number of sticky bootstrap entries captured from the start of a trace session.
+pub const SYSCALL_TRACE_HEAD: usize = 32;
+/// Number of rolling tail entries captured at the end of a trace session.
+pub const SYSCALL_TRACE_TAIL: usize = 32;
+/// Total capacity of the compact syscall trace ring (`32` head + `32` tail).
+pub const MAX_SYSCALL_TRACE: usize = SYSCALL_TRACE_HEAD + SYSCALL_TRACE_TAIL;
+
+/// Compact syscall trace record stored inside [`KernelSyscallRuntime`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyscallTraceEntry {
+    /// AArch64 syscall number (`x8`).
+    pub nr: u32,
+    /// First argument (`x0`).
+    pub arg0: u64,
+    /// Second argument (`x1`).
+    pub arg1: u64,
+    /// Third argument (`x2`).
+    pub arg2: u64,
+    /// Signed Linux ABI return value (`>= 0` or `-errno`).
+    pub ret: i64,
+}
+
+/// Summary counters for the active syscall trace buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyscallTraceSummary {
+    /// Total syscalls recorded since the last [`KernelSyscallRuntime::reset_trace`].
+    pub total_syscalls: u64,
+    /// Number of recorded calls that returned `-ENOSYS`.
+    pub unhandled_count: u64,
+    /// First syscall number that returned `-ENOSYS`, if any.
+    pub first_unhandled_nr: Option<u32>,
+    /// Number of sticky head entries currently stored (`0..=32`).
+    pub head_len: usize,
+    /// Number of rolling tail entries currently stored (`0..=32`).
+    pub tail_len: usize,
+}
+
+struct SyscallTraceBuffer {
+    head: [SyscallTraceEntry; SYSCALL_TRACE_HEAD],
+    head_len: usize,
+    tail: [SyscallTraceEntry; SYSCALL_TRACE_TAIL],
+    tail_len: usize,
+    tail_pos: usize,
+    ordered: [SyscallTraceEntry; MAX_SYSCALL_TRACE],
+    ordered_len: usize,
+    total_syscalls: u64,
+    unhandled_count: u64,
+    first_unhandled_nr: Option<u32>,
+}
+
+impl SyscallTraceBuffer {
+    const fn new() -> Self {
+        let empty = SyscallTraceEntry {
+            nr: 0,
+            arg0: 0,
+            arg1: 0,
+            arg2: 0,
+            ret: 0,
+        };
+        Self {
+            head: [empty; SYSCALL_TRACE_HEAD],
+            head_len: 0,
+            tail: [empty; SYSCALL_TRACE_TAIL],
+            tail_len: 0,
+            tail_pos: 0,
+            ordered: [empty; MAX_SYSCALL_TRACE],
+            ordered_len: 0,
+            total_syscalls: 0,
+            unhandled_count: 0,
+            first_unhandled_nr: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.head_len = 0;
+        self.tail_len = 0;
+        self.tail_pos = 0;
+        self.ordered_len = 0;
+        self.total_syscalls = 0;
+        self.unhandled_count = 0;
+        self.first_unhandled_nr = None;
+    }
+
+    fn record(&mut self, nr: usize, args: [usize; 6], ret: isize) {
+        let entry = SyscallTraceEntry {
+            nr: nr as u32,
+            arg0: args[0] as u64,
+            arg1: args[1] as u64,
+            arg2: args[2] as u64,
+            ret: ret as i64,
+        };
+        self.total_syscalls = self.total_syscalls.saturating_add(1);
+        if ret == Errno::ENOSYS.as_isize() {
+            self.unhandled_count = self.unhandled_count.saturating_add(1);
+            if self.first_unhandled_nr.is_none() {
+                self.first_unhandled_nr = Some(nr as u32);
+            }
+        }
+        if self.head_len < SYSCALL_TRACE_HEAD {
+            self.head[self.head_len] = entry;
+            self.head_len += 1;
+        } else {
+            self.tail[self.tail_pos] = entry;
+            self.tail_pos = (self.tail_pos + 1) % SYSCALL_TRACE_TAIL;
+            if self.tail_len < SYSCALL_TRACE_TAIL {
+                self.tail_len += 1;
+            }
+        }
+        self.sync_ordered();
+    }
+
+    fn sync_ordered(&mut self) {
+        let mut idx = 0usize;
+        let mut i = 0usize;
+        while i < self.head_len {
+            self.ordered[idx] = self.head[i];
+            idx += 1;
+            i += 1;
+        }
+        let start = if self.tail_len == SYSCALL_TRACE_TAIL {
+            self.tail_pos
+        } else {
+            0
+        };
+        let mut j = 0usize;
+        while j < self.tail_len {
+            let slot = (start + j) % SYSCALL_TRACE_TAIL;
+            self.ordered[idx] = self.tail[slot];
+            idx += 1;
+            j += 1;
+        }
+        self.ordered_len = idx;
+    }
+
+    fn entries(&self) -> &[SyscallTraceEntry] {
+        &self.ordered[..self.ordered_len]
+    }
+
+    const fn summary(&self) -> SyscallTraceSummary {
+        SyscallTraceSummary {
+            total_syscalls: self.total_syscalls,
+            unhandled_count: self.unhandled_count,
+            first_unhandled_nr: self.first_unhandled_nr,
+            head_len: self.head_len,
+            tail_len: self.tail_len,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CapUserHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CapUserData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+// Linux capability v3 constant (kept alongside `CapUserHeader`).
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+// Linux scheduling policy constants (`sched_*`).
+const SCHED_NORMAL: i32 = 0;
+const SCHED_FIFO: i32 = 1;
+const SCHED_RR: i32 = 2;
+const SCHED_MAX_POLICY: i32 = 6;
+const DEFAULT_CPU_COUNT: usize = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct SchedParam {
+    sched_priority: i32,
+}
+
+const _: () = assert!(size_of::<SchedParam>() == 4);
+
 /// Maximum number of concurrent pipes in [`PipeTable`].
 pub const MAX_PIPES: usize = 8;
 /// Ring buffer capacity in bytes for each pipe.
@@ -225,7 +418,8 @@ impl<D: BlockDevice> Ext4RoBackend<D> {
 impl<D: BlockDevice> ReadOnlyFsBackend for Ext4RoBackend<D> {
     fn stat_size(&mut self, path: &str) -> Option<u64> {
         let mut vol = Ext4Volume::mount(&mut self.dev, self.start_lba).ok()?;
-        let inode = vol.stat_path(path).ok()?;
+        let mut resolved = [0u8; EXT4_MAX_PATH_LEN];
+        let (_len, inode) = vol.resolve_path_follow(path, 8, &mut resolved).ok()?;
         if inode.is_file() {
             Some(inode.size)
         } else {
@@ -235,14 +429,17 @@ impl<D: BlockDevice> ReadOnlyFsBackend for Ext4RoBackend<D> {
 
     fn read_at(&mut self, path: &str, offset: u64, out: &mut [u8]) -> Result<usize, Errno> {
         let mut vol = Ext4Volume::mount(&mut self.dev, self.start_lba).map_err(storage_to_errno)?;
-        let inode = vol.stat_path(path).map_err(storage_to_errno)?;
+        let mut resolved = [0u8; EXT4_MAX_PATH_LEN];
+        let (_len, inode) = vol
+            .resolve_path_follow(path, 8, &mut resolved)
+            .map_err(storage_to_errno)?;
         if inode.is_dir() {
             return Err(Errno::EISDIR);
         }
         if !inode.is_file() {
             return Err(Errno::EINVAL);
         }
-        vol.read_file_by_path(path, offset, out)
+        vol.read_inode_range(&inode, offset, out)
             .map_err(storage_to_errno)
     }
 }
@@ -549,6 +746,19 @@ pub struct KernelSyscallRuntime {
     pub syscall_count: u64,
     /// Total number of syscalls blocked by `seccomp`.
     pub seccomp_denials: u64,
+    /// Number of online CPUs reported by `sched_getaffinity` (default `8`).
+    pub cpu_count: usize,
+    /// When `true`, callers (such as `init/traps.rs::on_svc`) should record
+    /// dispatched syscalls via [`Self::record_syscall_trace`]. Default `false`.
+    pub trace_enabled: bool,
+    /// Path reported by `readlinkat("/proc/self/exe", ...)`.
+    exec_path: String,
+    /// Process file-mode creation mask (`umask`).
+    umask: u32,
+    /// Process execution domain (`personality`).
+    personality: u32,
+    /// Lazily allocated compact syscall trace ring (keeps stack/base struct tiny).
+    trace: Option<Box<SyscallTraceBuffer>>,
     comm: [u8; 16],
     dumpable: usize,
     no_new_privs: bool,
@@ -604,6 +814,12 @@ impl KernelSyscallRuntime {
             selinux: SelinuxState::new(),
             syscall_count: 0,
             seccomp_denials: 0,
+            cpu_count: DEFAULT_CPU_COUNT,
+            trace_enabled: false,
+            exec_path: String::from("/system/bin/init"),
+            umask: 0o022,
+            personality: 0,
+            trace: None,
             comm,
             dumpable: 1,
             no_new_privs: false,
@@ -640,6 +856,44 @@ impl KernelSyscallRuntime {
     /// Detaches and returns the currently attached read-only filesystem backend, if any.
     pub fn take_ro_fs(&mut self) -> Option<Box<dyn ReadOnlyFsBackend + Send>> {
         self.ro_fs.take()
+    }
+
+    /// Configures the executable path reported by `readlinkat("/proc/self/exe", ...)`.
+    pub fn set_exec_path(&mut self, path: &str) {
+        self.exec_path.clear();
+        self.exec_path.push_str(path);
+    }
+
+    /// Clears the syscall trace ring buffer and resets summary counters.
+    pub fn reset_trace(&mut self) {
+        if let Some(ref mut trace) = self.trace {
+            trace.reset();
+        }
+    }
+
+    /// Records a completed syscall into the sticky-head + rolling-tail trace buffer.
+    pub fn record_syscall_trace(&mut self, nr: usize, args: [usize; 6], ret: isize) {
+        let trace = self
+            .trace
+            .get_or_insert_with(|| Box::new(SyscallTraceBuffer::new()));
+        trace.record(nr, args, ret);
+    }
+
+    /// Returns the ordered trace entries: first up to `32` bootstrap calls
+    /// followed by the most recent up to `32` calls.
+    pub fn trace_entries(&self) -> &[SyscallTraceEntry] {
+        match self.trace.as_deref() {
+            Some(trace) => trace.entries(),
+            None => &[],
+        }
+    }
+
+    /// Returns aggregate counters for the syscall trace buffer.
+    pub fn trace_summary(&self) -> SyscallTraceSummary {
+        match self.trace.as_deref() {
+            Some(trace) => trace.summary(),
+            None => SyscallTraceSummary::default(),
+        }
     }
 
     /// Returns the active `seccomp` mode (`0` disabled, `1` strict, `2` filter).

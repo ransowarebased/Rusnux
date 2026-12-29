@@ -186,6 +186,20 @@ pub trait SyscallHandler {
     fn sys_gettimeofday(&mut self, _tv: usize, _tz: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `sched_yield()`: yield the CPU to another runnable thread.
     fn sys_sched_yield(&mut self) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `sched_setparam(pid, param)`: set scheduling parameters for thread `pid`.
+    fn sys_sched_setparam(&mut self, _pid: i32, _param: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `sched_setscheduler(pid, policy, param)`: set scheduling policy and parameters.
+    fn sys_sched_setscheduler(&mut self, _pid: i32, _policy: i32, _param: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `sched_getscheduler(pid)`: query scheduling policy for thread `pid`.
+    fn sys_sched_getscheduler(&mut self, _pid: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `sched_getparam(pid, param)`: query scheduling parameters for thread `pid`.
+    fn sys_sched_getparam(&mut self, _pid: i32, _param: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `sched_get_priority_max(policy)`: return maximum static priority for `policy`.
+    fn sys_sched_get_priority_max(&mut self, _policy: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `sched_get_priority_min(policy)`: return minimum static priority for `policy`.
+    fn sys_sched_get_priority_min(&mut self, _policy: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `sched_rr_get_interval(pid, interval)`: query round-robin quantum for thread `pid`.
+    fn sys_sched_rr_get_interval(&mut self, _pid: i32, _interval: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `sched_getaffinity(pid, len, mask)`: read the CPU affinity mask of thread `pid`.
     fn sys_sched_getaffinity(&mut self, _pid: i32, _len: usize, _mask: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `sched_setaffinity(pid, len, mask)`: set the CPU affinity mask of thread `pid`.
@@ -389,9 +403,16 @@ pub fn dispatch_syscall<H: SyscallHandler + ?Sized>(
         SYS_CLOCK_GETTIME => handler.sys_clock_gettime(args[0] as i32, args[1]),
         SYS_CLOCK_GETRES => handler.sys_clock_getres(args[0] as i32, args[1]),
         SYS_GETTIMEOFDAY => handler.sys_gettimeofday(args[0], args[1]),
-        SYS_SCHED_YIELD => handler.sys_sched_yield(),
-        SYS_SCHED_GETAFFINITY => handler.sys_sched_getaffinity(args[0] as i32, args[1], args[2]),
+        SYS_SCHED_SETPARAM => handler.sys_sched_setparam(args[0] as i32, args[1]),
+        SYS_SCHED_SETSCHEDULER => handler.sys_sched_setscheduler(args[0] as i32, args[1] as i32, args[2]),
+        SYS_SCHED_GETSCHEDULER => handler.sys_sched_getscheduler(args[0] as i32),
+        SYS_SCHED_GETPARAM => handler.sys_sched_getparam(args[0] as i32, args[1]),
         SYS_SCHED_SETAFFINITY => handler.sys_sched_setaffinity(args[0] as i32, args[1], args[2]),
+        SYS_SCHED_GETAFFINITY => handler.sys_sched_getaffinity(args[0] as i32, args[1], args[2]),
+        SYS_SCHED_YIELD => handler.sys_sched_yield(),
+        SYS_SCHED_GET_PRIORITY_MAX => handler.sys_sched_get_priority_max(args[0] as i32),
+        SYS_SCHED_GET_PRIORITY_MIN => handler.sys_sched_get_priority_min(args[0] as i32),
+        SYS_SCHED_RR_GET_INTERVAL => handler.sys_sched_rr_get_interval(args[0] as i32, args[1]),
         SYS_KILL => handler.sys_kill(args[0] as i32, args[1] as i32),
         SYS_TGKILL => handler.sys_tgkill(args[0] as i32, args[1] as i32, args[2] as i32),
         SYS_SIGALTSTACK => handler.sys_sigaltstack(args[0], args[1]),
