@@ -1,0 +1,58 @@
+use super::{uaccess, KernelSyscallRuntime};
+use alloc::vec::Vec;
+use core::mem::size_of;
+use rusnux_linux_compat::errno::Errno;
+
+pub(super) fn sys_getgroups(
+    rt: &mut KernelSyscallRuntime,
+    size: i32,
+    list: usize,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    let n = rt.posix.groups.len();
+    if size == 0 {
+        return Ok(n);
+    }
+    if size < 0 || (size as usize) < n {
+        return Err(Errno::EINVAL);
+    }
+    if n > 0 {
+        if list == 0 {
+            return Err(Errno::EFAULT);
+        }
+        for (i, &gid) in rt.posix.groups.iter().enumerate() {
+            let dst = list
+                .checked_add(i.checked_mul(size_of::<u32>()).ok_or(Errno::EFAULT)?)
+                .ok_or(Errno::EFAULT)?;
+            uaccess::write_user_val(dst, gid)?;
+        }
+    }
+    Ok(n)
+}
+
+pub(super) fn sys_setgroups(
+    rt: &mut KernelSyscallRuntime,
+    size: i32,
+    list: usize,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if rt.euid != 0 {
+        return Err(Errno::EPERM);
+    }
+    if !(0..=64).contains(&size) {
+        return Err(Errno::EINVAL);
+    }
+    let n = size as usize;
+    if n > 0 && list == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let mut next = Vec::with_capacity(n);
+    for i in 0..n {
+        let src = list
+            .checked_add(i.checked_mul(size_of::<u32>()).ok_or(Errno::EFAULT)?)
+            .ok_or(Errno::EFAULT)?;
+        next.push(uaccess::read_user_val::<u32>(src)?);
+    }
+    rt.posix.groups = next;
+    Ok(0)
+}

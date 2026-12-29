@@ -20,7 +20,6 @@ pub mod log;
 pub use rusnux_mm as mm;
 #[path = "../drivers/char/random.rs"]
 pub mod rng;
-#[path = "syscall/mod.rs"]
 pub mod runtime;
 pub mod selftest;
 #[path = "sched/core.rs"]

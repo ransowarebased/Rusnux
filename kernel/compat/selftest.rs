@@ -1,4 +1,30 @@
-use super::*;
+use super::capability::{CapUserData, CapUserHeader, LINUX_CAPABILITY_VERSION_3};
+use super::sched::{SchedParam, SCHED_FIFO, SCHED_NORMAL, SCHED_RR};
+use super::seccomp::SockFprog;
+use super::{
+    init_vfs_mounts, KernelSyscallRuntime, ReadOnlyFsBackend, AF_UNIX, AT_EMPTY_PATH, AT_FDCWD,
+    DEFAULT_NOFILE_RLIMIT, DEFAULT_STACK_RLIMIT, DEFAULT_USER_BRK_BASE, FD_CLOEXEC,
+    F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, MAX_SYSCALL_TRACE, O_CLOEXEC, O_NONBLOCK,
+    PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_SECCOMP, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
+    RLIMIT_NOFILE, RLIMIT_STACK, SECCOMP_GET_ACTION_AVAIL, SECCOMP_MODE_FILTER,
+    SECCOMP_MODE_STRICT, SECCOMP_SET_MODE_FILTER, SECCOMP_SET_MODE_STRICT, SEEK_CUR, SEEK_END,
+    SEEK_SET, SOCK_CLOEXEC, SOCK_STREAM, SYSCALL_TRACE_HEAD,
+};
+use alloc::boxed::Box;
+use rusnux_arch_aarch64::mmu::PAGE_SIZE;
+use rusnux_ipc::ashmem::{
+    AshmemPin, ASHMEM_GET_NAME, ASHMEM_GET_PIN_STATUS, ASHMEM_GET_PROT_MASK, ASHMEM_GET_SIZE,
+    ASHMEM_NAME_LEN, ASHMEM_PIN, ASHMEM_SET_NAME, ASHMEM_SET_PROT_MASK, ASHMEM_SET_SIZE,
+    ASHMEM_UNPIN,
+};
+use rusnux_ipc::binder::{
+    BinderVersion, BinderWriteRead, BINDER_SET_CONTEXT_MGR, BINDER_SET_MAX_THREADS,
+    BINDER_THREAD_EXIT, BINDER_VERSION, BINDER_WRITE_READ,
+};
+use rusnux_linux_compat::dispatch::SyscallHandler;
+use rusnux_linux_compat::errno::Errno;
+use rusnux_linux_compat::types::{IoVec, MmapFlags, MmapProt, Rlimit, Stat as AbiStat, Timespec};
+use rusnux_security::seccomp::{SockFilter, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO};
 
 /// Self-test verifying Android 11 runtime syscall primitives (< 4 KiB stack):
 /// `pipe2` R/W + `EAGAIN` + `EPIPE`, `dup3`, `fcntl`, `memfd_create` + `ftruncate` + `lseek`,
@@ -11,7 +37,10 @@ pub fn selftest_runtime_android() -> bool {
     // 1. pipe2 R/W + EAGAIN + EPIPE
     let mut pfds = [-1i32; 2];
     if rt
-        .sys_pipe2(core::ptr::from_mut(&mut pfds) as usize, O_CLOEXEC | O_NONBLOCK)
+        .sys_pipe2(
+            core::ptr::from_mut(&mut pfds) as usize,
+            O_CLOEXEC | O_NONBLOCK,
+        )
         .is_err()
     {
         return false;
@@ -219,7 +248,7 @@ pub fn selftest_runtime_phase2() -> bool {
     use rusnux_ipc::binder::{BC_ENTER_LOOPER, BINDER_CURRENT_PROTOCOL_VERSION};
     use rusnux_linux_compat::dispatch::dispatch_syscall;
     use rusnux_linux_compat::syscall_nr::{SYS_GETPID, SYS_OPENAT};
-    use rusnux_security::seccomp::{BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, BPF_ABS};
+    use rusnux_security::seccomp::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W};
     use rusnux_security::selinux::SELINUX_STATUS_LEN;
 
     struct MockRoFs;
@@ -289,7 +318,11 @@ pub fn selftest_runtime_phase2() -> bool {
         read_consumed: 0,
         read_buffer: 0,
     };
-    if rt.sys_ioctl(bfd, BINDER_WRITE_READ, core::ptr::from_mut(&mut bwr) as usize) != Ok(0)
+    if rt.sys_ioctl(
+        bfd,
+        BINDER_WRITE_READ,
+        core::ptr::from_mut(&mut bwr) as usize,
+    ) != Ok(0)
         || bwr.write_consumed != enter_looper.len() as u64
     {
         return false;
@@ -345,12 +378,18 @@ pub fn selftest_runtime_phase2() -> bool {
     };
     if rt.sys_ioctl(afd, ASHMEM_UNPIN, core::ptr::from_ref(&pin) as usize)
         != Ok(ASHMEM_NOT_PURGED as usize)
-        || rt.sys_ioctl(afd, ASHMEM_GET_PIN_STATUS, core::ptr::from_ref(&pin) as usize)
-            != Ok(ASHMEM_IS_UNPINNED as usize)
+        || rt.sys_ioctl(
+            afd,
+            ASHMEM_GET_PIN_STATUS,
+            core::ptr::from_ref(&pin) as usize,
+        ) != Ok(ASHMEM_IS_UNPINNED as usize)
         || rt.sys_ioctl(afd, ASHMEM_PIN, core::ptr::from_ref(&pin) as usize)
             != Ok(ASHMEM_NOT_PURGED as usize)
-        || rt.sys_ioctl(afd, ASHMEM_GET_PIN_STATUS, core::ptr::from_ref(&pin) as usize)
-            != Ok(ASHMEM_IS_PINNED as usize)
+        || rt.sys_ioctl(
+            afd,
+            ASHMEM_GET_PIN_STATUS,
+            core::ptr::from_ref(&pin) as usize,
+        ) != Ok(ASHMEM_IS_PINNED as usize)
     {
         return false;
     }
@@ -394,9 +433,7 @@ pub fn selftest_runtime_phase2() -> bool {
         Ok(fd) => fd as i32,
         Err(_) => return false,
     };
-    if rt.sys_read(pvfd, sbuf.as_mut_ptr() as usize, sbuf.len()) != Ok(2)
-        || &sbuf[..2] != b"30"
-    {
+    if rt.sys_read(pvfd, sbuf.as_mut_ptr() as usize, sbuf.len()) != Ok(2) || &sbuf[..2] != b"30" {
         return false;
     }
     let _ = rt.sys_close(pvfd);
@@ -472,7 +509,10 @@ pub fn selftest_runtime_phase2() -> bool {
     let prog = [
         SockFilter::stmt(BPF_LD | BPF_W | BPF_ABS, 0),
         SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_GETPID as u32, 0, 1),
-        SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | Errno::EPERM.code() as u32),
+        SockFilter::stmt(
+            BPF_RET | BPF_K,
+            SECCOMP_RET_ERRNO | Errno::EPERM.code() as u32,
+        ),
         SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     ];
     let fprog = SockFprog {
@@ -524,9 +564,7 @@ pub fn selftest_runtime_phase2() -> bool {
 /// - `madvise`, `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`, `capget`, `getrlimit`, `prlimit64`
 /// - `umask` and `personality` via `sys_unhandled`
 pub fn selftest_runtime_phase3() -> bool {
-    use rusnux_linux_compat::syscall_nr::{
-        SYS_GETPID, SYS_PERSONALITY, SYS_UMASK,
-    };
+    use rusnux_linux_compat::syscall_nr::{SYS_GETPID, SYS_PERSONALITY, SYS_UMASK};
     use rusnux_linux_compat::types::KernelSigAction;
 
     struct MockLibFs;
@@ -740,12 +778,7 @@ pub fn selftest_runtime_phase3() -> bool {
     }
     let mut old_act = KernelSigAction::default();
     let mut old_mask = [0xAAu8; 8];
-    if rt.sys_rt_sigaction(
-        11,
-        0,
-        core::ptr::from_mut(&mut old_act) as usize,
-        8,
-    ) != Ok(0)
+    if rt.sys_rt_sigaction(11, 0, core::ptr::from_mut(&mut old_act) as usize, 8) != Ok(0)
         || rt.sys_rt_sigprocmask(0, 0, old_mask.as_mut_ptr() as usize, 8) != Ok(0)
         || old_mask != [0u8; 8]
         || rt.sys_sigaltstack(0, 0) != Ok(0)
@@ -772,7 +805,12 @@ pub fn selftest_runtime_phase3() -> bool {
         return false;
     }
     let mut rlim2 = Rlimit::default();
-    if rt.sys_prlimit64(0, RLIMIT_NOFILE, 0, core::ptr::from_mut(&mut rlim2) as usize) != Ok(0)
+    if rt.sys_prlimit64(
+        0,
+        RLIMIT_NOFILE,
+        0,
+        core::ptr::from_mut(&mut rlim2) as usize,
+    ) != Ok(0)
         || rlim2.rlim_cur != DEFAULT_NOFILE_RLIMIT
     {
         return false;

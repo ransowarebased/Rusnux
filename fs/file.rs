@@ -1,0 +1,195 @@
+use super::eventpoll::EpollEntry;
+use super::{KernelSyscallRuntime, FD_CLOEXEC, O_CLOEXEC};
+use alloc::string::String;
+use alloc::vec::Vec;
+use rusnux_ipc::binder::BinderDomain;
+use rusnux_linux_compat::errno::Errno;
+
+#[derive(Clone, Debug)]
+pub(super) struct FdEntry {
+    pub(super) kind: FdKind,
+    pub(super) fd_flags: i32,
+    pub(super) status_flags: i32,
+}
+
+impl FdEntry {
+    pub(super) fn new(kind: FdKind, fd_flags: i32, status_flags: i32) -> Self {
+        Self {
+            kind,
+            fd_flags,
+            status_flags,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum FdKind {
+    Stdin,
+    Stdout,
+    Stderr,
+    VfsFile { path: String, offset: u64 },
+    Epoll { entries: Vec<EpollEntry> },
+    PipeRead { id: usize },
+    PipeWrite { id: usize },
+    Memfd { id: usize, offset: usize },
+    UnixSock { id: usize },
+    NetlinkSock { id: usize },
+    InetSock { id: usize },
+    Binder { domain: BinderDomain, offset: usize },
+    Ashmem { id: usize, offset: usize },
+    SelinuxNode { name: String, offset: usize },
+    Ext4File { path: String, offset: u64 },
+    EventFd { id: usize },
+}
+
+pub(super) fn sys_dup(rt: &mut KernelSyscallRuntime, oldfd: i32) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if oldfd < 0 {
+        return Err(Errno::EBADF);
+    }
+    let Some(Some(old_entry)) = rt.fds.get(oldfd as usize) else {
+        return Err(Errno::EBADF);
+    };
+    let old_kind = old_entry.kind.clone();
+    let status_flags = old_entry.status_flags;
+    let new_kind = rt.clone_fd_ref(&old_kind);
+    match rt.alloc_fd_from(0, new_kind.clone(), 0, status_flags) {
+        Ok(fd) => Ok(fd as usize),
+        Err(e) => {
+            rt.drop_fd_kind(new_kind);
+            Err(e)
+        }
+    }
+}
+
+pub(super) fn sys_dup3(
+    rt: &mut KernelSyscallRuntime,
+    oldfd: i32,
+    newfd: i32,
+    flags: i32,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if oldfd < 0 || newfd < 0 || (newfd as usize) >= rt.fds.len() {
+        return Err(Errno::EBADF);
+    }
+    if oldfd == newfd || (flags & !O_CLOEXEC) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let Some(Some(old_entry)) = rt.fds.get(oldfd as usize) else {
+        return Err(Errno::EBADF);
+    };
+    let old_kind = old_entry.kind.clone();
+    let status_flags = old_entry.status_flags;
+    let fd_flags = if (flags & O_CLOEXEC) != 0 {
+        FD_CLOEXEC
+    } else {
+        0
+    };
+    let new_kind = rt.clone_fd_ref(&old_kind);
+    if let Some(prev) = rt.fds[newfd as usize].take() {
+        rt.drop_fd_kind(prev.kind);
+    }
+    rt.fds[newfd as usize] = Some(FdEntry::new(new_kind, fd_flags, status_flags));
+    Ok(newfd as usize)
+}
+
+impl KernelSyscallRuntime {
+    pub(super) fn alloc_fd(&mut self, kind: FdKind) -> Result<i32, Errno> {
+        self.alloc_fd_from(0, kind, 0, 0)
+    }
+
+    pub(super) fn alloc_fd_from(
+        &mut self,
+        min_fd: usize,
+        kind: FdKind,
+        fd_flags: i32,
+        status_flags: i32,
+    ) -> Result<i32, Errno> {
+        if min_fd >= self.fds.len() {
+            return Err(Errno::EINVAL);
+        }
+        for i in min_fd..self.fds.len() {
+            if self.fds[i].is_none() {
+                self.fds[i] = Some(FdEntry::new(kind, fd_flags, status_flags));
+                return Ok(i as i32);
+            }
+        }
+        Err(Errno::EMFILE)
+    }
+
+    pub(super) fn clone_fd_ref(&mut self, kind: &FdKind) -> FdKind {
+        match kind {
+            FdKind::PipeRead { id } => {
+                self.pipes.inc_reader(*id);
+                FdKind::PipeRead { id: *id }
+            }
+            FdKind::PipeWrite { id } => {
+                self.pipes.inc_writer(*id);
+                FdKind::PipeWrite { id: *id }
+            }
+            FdKind::Memfd { id, offset } => {
+                self.memfds.inc_ref(*id);
+                FdKind::Memfd {
+                    id: *id,
+                    offset: *offset,
+                }
+            }
+            FdKind::UnixSock { id } => {
+                self.unix_socks.inc_ref(*id);
+                FdKind::UnixSock { id: *id }
+            }
+            FdKind::NetlinkSock { id } => {
+                self.netlink_socks.inc_ref(*id);
+                FdKind::NetlinkSock { id: *id }
+            }
+            FdKind::InetSock { id } => {
+                self.inet_socks.inc_ref(*id);
+                FdKind::InetSock { id: *id }
+            }
+            FdKind::Binder { domain, offset } => {
+                let idx = Self::binder_index(*domain);
+                self.binders_open[idx] = self.binders_open[idx].saturating_add(1);
+                FdKind::Binder {
+                    domain: *domain,
+                    offset: *offset,
+                }
+            }
+            FdKind::Ashmem { id, offset } => {
+                self.ashmem.inc_ref(*id);
+                FdKind::Ashmem {
+                    id: *id,
+                    offset: *offset,
+                }
+            }
+            FdKind::EventFd { id } => {
+                self.posix.inc_eventfd(*id);
+                FdKind::EventFd { id: *id }
+            }
+            other => other.clone(),
+        }
+    }
+
+    pub(super) fn drop_fd_kind(&mut self, kind: FdKind) {
+        match kind {
+            FdKind::PipeRead { id } => self.pipes.close_reader(id),
+            FdKind::PipeWrite { id } => self.pipes.close_writer(id),
+            FdKind::Memfd { id, .. } => self.memfds.close(id),
+            FdKind::UnixSock { id } => self.unix_socks.close(id),
+            FdKind::NetlinkSock { id } => self.netlink_socks.close(id),
+            FdKind::InetSock { id } => self.inet_socks.close(id),
+            FdKind::Ashmem { id, .. } => self.ashmem.close(id),
+            FdKind::EventFd { id } => self.posix.close_eventfd(id),
+            FdKind::Binder { domain, .. } => {
+                let idx = Self::binder_index(domain);
+                self.binders_open[idx] = self.binders_open[idx].saturating_sub(1);
+                if self.binders_open[idx] == 0 {
+                    let pid = self.pid as i32;
+                    if let Some(ref mut ctx) = self.binders[idx] {
+                        let _ = ctx.unregister_process(pid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}

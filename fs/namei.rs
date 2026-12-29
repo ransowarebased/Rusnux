@@ -1,0 +1,189 @@
+use super::file::FdKind;
+use super::namespace::vfs_to_errno;
+use super::{KernelSyscallRuntime, AT_FDCWD, S_IFCHR, S_IFIFO, S_IFREG, S_IFSOCK};
+use crate::vfs::NodeKind;
+use alloc::string::String;
+use rusnux_linux_compat::errno::Errno;
+
+const AT_REMOVEDIR: i32 = 0x200;
+const RENAME_NOREPLACE: u32 = 1;
+const S_IFMT: u32 = 0o170_000;
+const S_IFDIR: u32 = 0o040_000;
+const S_IFBLK: u32 = 0o060_000;
+
+use alloc::string::ToString;
+
+pub(super) fn sys_mkdirat(
+    rt: &mut KernelSyscallRuntime,
+    dirfd: i32,
+    pathname: usize,
+    mode: u32,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    let path = rt.resolve_at(dirfd, pathname)?;
+    let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
+    if vfs.lstat(&path).is_ok() {
+        return Err(Errno::EEXIST);
+    }
+    vfs.mkdir(&path, (mode & 0o7777) & !rt.umask)
+        .map_err(vfs_to_errno)?;
+    Ok(0)
+}
+
+pub(super) fn sys_unlinkat(
+    rt: &mut KernelSyscallRuntime,
+    dirfd: i32,
+    pathname: usize,
+    flags: i32,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if (flags & !AT_REMOVEDIR) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let path = rt.resolve_at(dirfd, pathname)?;
+    let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
+    if (flags & AT_REMOVEDIR) != 0 {
+        vfs.rmdir(&path).map_err(vfs_to_errno)?;
+    } else {
+        vfs.unlink(&path).map_err(vfs_to_errno)?;
+    }
+    Ok(0)
+}
+
+pub(super) fn sys_renameat2(
+    rt: &mut KernelSyscallRuntime,
+    olddirfd: i32,
+    oldpath: usize,
+    newdirfd: i32,
+    newpath: usize,
+    flags: u32,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if (flags & !RENAME_NOREPLACE) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let old = rt.resolve_at(olddirfd, oldpath)?;
+    let new = rt.resolve_at(newdirfd, newpath)?;
+    let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
+    if (flags & RENAME_NOREPLACE) != 0 && vfs.lstat(&new).is_ok() {
+        return Err(Errno::EEXIST);
+    }
+    vfs.rename(&old, &new).map_err(vfs_to_errno)?;
+    Ok(0)
+}
+
+pub(super) fn sys_symlinkat(
+    rt: &mut KernelSyscallRuntime,
+    target: usize,
+    newdirfd: i32,
+    linkpath: usize,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    let tgt = rt.read_cstr(target, 256)?;
+    if tgt.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    let link = rt.resolve_at(newdirfd, linkpath)?;
+    let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
+    vfs.symlink(&tgt, &link).map_err(vfs_to_errno)?;
+    Ok(0)
+}
+
+pub(super) fn sys_linkat(
+    rt: &mut KernelSyscallRuntime,
+    olddirfd: i32,
+    oldpath: usize,
+    newdirfd: i32,
+    newpath: usize,
+    _flags: i32,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    let old = rt.resolve_at(olddirfd, oldpath)?;
+    let new = rt.resolve_at(newdirfd, newpath)?;
+    let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
+    vfs.link(&old, &new).map_err(vfs_to_errno)?;
+    Ok(0)
+}
+
+pub(super) fn sys_mknodat(
+    rt: &mut KernelSyscallRuntime,
+    dirfd: i32,
+    pathname: usize,
+    mode: u32,
+    dev: u64,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    let path = rt.resolve_at(dirfd, pathname)?;
+    let kind = match mode & S_IFMT {
+        0 | S_IFREG => NodeKind::Regular,
+        S_IFIFO => NodeKind::Fifo,
+        S_IFCHR => NodeKind::CharDevice,
+        S_IFBLK => NodeKind::BlockDevice,
+        S_IFSOCK => NodeKind::Socket,
+        S_IFDIR => NodeKind::Directory,
+        _ => return Err(Errno::EINVAL),
+    };
+    let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
+    vfs.mknod(&path, kind, (mode & 0o7777) & !rt.umask, dev)
+        .map_err(vfs_to_errno)?;
+    Ok(0)
+}
+
+impl KernelSyscallRuntime {
+    pub(super) fn absolute(&self, path: &str) -> String {
+        if path.is_empty() {
+            return String::new();
+        }
+        let mut out = if path.starts_with('/') {
+            String::new()
+        } else {
+            self.cwd.clone()
+        };
+        for component in path.split('/') {
+            match component {
+                "" | "." => (),
+                ".." => out.truncate(out.rfind('/').unwrap_or(0)),
+                name => {
+                    if out != "/" {
+                        out.push('/');
+                    }
+                    out.push_str(name);
+                }
+            }
+        }
+        if out.is_empty() {
+            "/".to_string()
+        } else {
+            out
+        }
+    }
+
+    /// Resolve relative *at paths against the caller's open directory.
+    pub(super) fn resolve_at(&self, dirfd: i32, pathname: usize) -> Result<String, Errno> {
+        let name = self.read_cstr(pathname, 1024)?;
+        if name.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        if dirfd == AT_FDCWD || name.starts_with('/') {
+            return Ok(self.absolute(&name));
+        }
+        let entry = self
+            .fds
+            .get(dirfd as usize)
+            .and_then(Option::as_ref)
+            .ok_or(Errno::EBADF)?;
+        let FdKind::VfsFile { path, .. } = &entry.kind else {
+            return Err(Errno::ENOTDIR);
+        };
+        let stat = self
+            .vfs
+            .as_ref()
+            .ok_or(Errno::ENOENT)?
+            .stat(path)
+            .map_err(vfs_to_errno)?;
+        if stat.kind != NodeKind::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        Ok(self.absolute(&alloc::format!("{path}/{name}")))
+    }
+}

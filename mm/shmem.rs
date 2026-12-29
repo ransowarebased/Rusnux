@@ -1,7 +1,7 @@
+use super::file::FdKind;
+use super::{KernelSyscallRuntime, FD_CLOEXEC, MAX_MEMFDS, MAX_MEMFD_SIZE};
 use alloc::vec::Vec;
 use rusnux_linux_compat::errno::Errno;
-
-use super::{MAX_MEMFDS, MAX_MEMFD_SIZE};
 
 struct MemfdEntry {
     data: Vec<u8>,
@@ -95,5 +95,23 @@ impl MemfdTable {
         }
         m.data[offset..end].copy_from_slice(data);
         Ok(data.len())
+    }
+}
+
+pub(super) fn sys_memfd_create(
+    rt: &mut KernelSyscallRuntime,
+    name: usize,
+    flags: u32,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    let _name = rt.read_cstr(name, 249)?;
+    let fd_flags = if (flags & 1) != 0 { FD_CLOEXEC } else { 0 };
+    let id = rt.memfds.create()?;
+    match rt.alloc_fd_from(0, FdKind::Memfd { id, offset: 0 }, fd_flags, 0) {
+        Ok(fd) => Ok(fd as usize),
+        Err(e) => {
+            rt.memfds.close(id);
+            Err(e)
+        }
     }
 }

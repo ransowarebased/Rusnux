@@ -1,7 +1,11 @@
+use super::file::FdKind;
+use super::{
+    uaccess, ByteRing, KernelSyscallRuntime, FD_CLOEXEC, MAX_PIPES, O_CLOEXEC, O_NONBLOCK,
+    PIPE_BUF_CAP,
+};
 use alloc::vec::Vec;
+use core::mem::size_of;
 use rusnux_linux_compat::errno::Errno;
-
-use super::{ByteRing, MAX_PIPES, PIPE_BUF_CAP};
 
 struct PipeEntry {
     ring: ByteRing,
@@ -177,4 +181,45 @@ impl PipeTable {
     pub fn writable(&self, id: usize) -> bool {
         matches!(self.slots.get(id), Some(Some(p)) if !p.ring.is_full() || p.readers == 0)
     }
+}
+
+pub(super) fn sys_pipe2(
+    rt: &mut KernelSyscallRuntime,
+    pipefd: usize,
+    flags: i32,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if pipefd == 0 {
+        return Err(Errno::EFAULT);
+    }
+    if (flags & !(O_CLOEXEC | O_NONBLOCK)) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    uaccess::validate_user_range(pipefd, size_of::<[i32; 2]>(), true)?;
+    let fd_flags = if (flags & O_CLOEXEC) != 0 {
+        FD_CLOEXEC
+    } else {
+        0
+    };
+    let status_flags = flags & O_NONBLOCK;
+    let pipe_id = rt.pipes.create()?;
+    let rfd = match rt.alloc_fd_from(0, FdKind::PipeRead { id: pipe_id }, fd_flags, status_flags) {
+        Ok(fd) => fd,
+        Err(e) => {
+            rt.pipes.close_reader(pipe_id);
+            rt.pipes.close_writer(pipe_id);
+            return Err(e);
+        }
+    };
+    let wfd = match rt.alloc_fd_from(0, FdKind::PipeWrite { id: pipe_id }, fd_flags, status_flags) {
+        Ok(fd) => fd,
+        Err(e) => {
+            rt.fds[rfd as usize] = None;
+            rt.pipes.close_reader(pipe_id);
+            rt.pipes.close_writer(pipe_id);
+            return Err(e);
+        }
+    };
+    uaccess::write_user_val(pipefd, [rfd, wfd])?;
+    Ok(0)
 }

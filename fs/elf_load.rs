@@ -1,8 +1,15 @@
-use super::*;
+use super::{
+    align_up_u64, KernelSyscallRuntime, DEFAULT_USER_BRK_BASE, DEFAULT_USER_STACK_PAGES,
+    DEFAULT_USER_STACK_TOP,
+};
 use crate::elf::{
     build_initial_stack, estimate_initial_stack_bytes, InitialStackLayout, InitialStackParams,
     ELF_PAGE_SIZE,
 };
+use crate::elf::{Elf64Image, PF_R, PF_W, PF_X};
+use alloc::vec::Vec;
+use rusnux_arch_aarch64::mmu::{PageFlags, PageTableAllocator, PageTableBuilder, PAGE_SIZE};
+use rusnux_arch_aarch64::usermode;
 
 /// Default load bias applied to `ET_DYN` main executables.
 pub const DEFAULT_EXE_LOAD_BIAS: u64 = 0x0040_0000;
@@ -135,7 +142,9 @@ pub unsafe fn load_elf_user_image<A: PageTableAllocator>(
                 .get(src_start..src_end)
                 .ok_or("ELF segment out of bounds")?;
             // SAFETY: The loader requires disjoint, writable backing for the mapped pages.
-            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), seg_start as *mut u8, src.len()) };
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr(), seg_start as *mut u8, src.len())
+            };
         }
 
         // Tighten final page permissions if segment is read-only.
@@ -195,7 +204,10 @@ pub unsafe fn load_elf_user_image<A: PageTableAllocator>(
 /// # Safety
 /// Every PA returned by `alloc_pa` must point to writable, 4 KiB-aligned RAM
 /// reachable via its identity-mapped physical address (or pre-MMU).
-pub unsafe fn load_elf_user_image_with_backing<A: PageTableAllocator, F: FnMut() -> Option<usize>>(
+pub unsafe fn load_elf_user_image_with_backing<
+    A: PageTableAllocator,
+    F: FnMut() -> Option<usize>,
+>(
     elf_bytes: &[u8],
     pt: &mut PageTableBuilder<'_, A>,
     stack_top: u64,
@@ -502,7 +514,13 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
 
     // SAFETY: Caller guarantees `alloc_pa` returns unique, writable, directly addressable frames.
     let (highest_exe_end, exe_pages) = unsafe {
-        map_elf_segments_with_backing(&exe_image, plan.exe_bytes, exe_load_bias, &[], &mut alloc_pa)
+        map_elf_segments_with_backing(
+            &exe_image,
+            plan.exe_bytes,
+            exe_load_bias,
+            &[],
+            &mut alloc_pa,
+        )
     }?;
 
     let (interp_base, interp_entry, interp_pages) = match interp_parsed {
@@ -636,7 +654,12 @@ pub unsafe fn run_elf_in_el0<A: PageTableAllocator>(
 ) -> Result<i32, &'static str> {
     // SAFETY: The loader requires disjoint, writable backing for the mapped pages.
     let loaded = unsafe {
-        load_elf_user_image(elf_bytes, pt, DEFAULT_USER_STACK_TOP, DEFAULT_USER_STACK_PAGES)
+        load_elf_user_image(
+            elf_bytes,
+            pt,
+            DEFAULT_USER_STACK_TOP,
+            DEFAULT_USER_STACK_PAGES,
+        )
     }?;
     let mmap_base = loaded.brk_base.saturating_add(0x10_0000);
     runtime.reset_for_process(loaded.brk_base, mmap_base);

@@ -30,7 +30,6 @@ extern "C" {
 }
 
 mod do_mounts;
-#[path = "../fs/exec.rs"]
 mod elf_files;
 mod exec;
 mod init_smoke;
