@@ -1,3 +1,34 @@
+What:        /sys (sysfs)
+Date:        December 2026
+Contact:     fs/sysfs/, drivers/base/
+Description: Filesystem type "sysfs". One entry per registered device under
+             /sys/devices, linked from /sys/class or /sys/bus. Userspace cannot
+             create or remove entries.
+Users:       init, ueventd, mdev, HALs.
+
+What:        /sys/dev/char/<major>:<minor>
+Date:        December 2026
+Contact:     drivers/base/core.rs
+Description: Link to the device directory that owns the character device
+             number. The directory's "dev" file holds "<major>:<minor>".
+Users:       ueventd, mdev.
+
+What:        /sys/devices/.../uevent
+Date:        December 2026
+Contact:     drivers/base/core.rs
+Description: Reading returns the device's event variables (MAJOR, MINOR,
+             DEVNAME, DEVMODE, and bus or Device Tree data). Writing an action
+             name ("add", "change", "remove", ...) sends that event again on
+             NETLINK_KOBJECT_UEVENT, multicast group 1. Messages carry no
+             SCM_CREDENTIALS yet.
+Users:       ueventd, mdev.
+
+What:        /sys/kernel/uevent_seqnum
+Date:        December 2026
+Contact:     drivers/base/core.rs
+Description: Sequence number of the latest device event.
+Users:       init, ueventd.
+
 What:        /sys/firmware/devicetree/base
 Date:        December 2026
 Contact:     fs/sysfs/, drivers/of/
@@ -17,8 +48,8 @@ Users:       init, libselinux, zygote, security services.
 What:        /sys/bus/platform/drivers
 Date:        December 2026
 Contact:     fs/sysfs/
-Description: Directory (0755). Registry of bound platform drivers. The exact
-             set of drivers depends on the active SoC/board configuration.
+Description: Directory (0755). Registry of bound platform drivers. Empty until
+             the driver core gains a driver binding model.
 Users:       ueventd, init, vendor HALs.
 
 What:        /sys/devices/platform/soc

@@ -772,7 +772,7 @@ pub(super) fn sys_ioctl(
             _ => Err(Errno::ENOTTY),
         },
         FdKind::VfsFile { path, .. } => {
-            if path == "/dev/tty" || path == "/dev/console" {
+            if rt.is_console_node(&path) {
                 return rt.tty_ioctl(fd, cmd, arg);
             }
             match cmd {

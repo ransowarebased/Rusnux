@@ -10,7 +10,7 @@ use rusnux_kernel_core::fdt::Fdt;
 use rusnux_kernel_core::mm::pmm::PhysRegion;
 use rusnux_kernel_core::runtime;
 use rusnux_kernel_core::vfs::{
-    normalize_path, DirEntry, Filesystem, NodeKind, Stat, TmpFs, Vfs, VfsError, VfsStatFs,
+    char_dev::mkdev, normalize_path, DirEntry, Filesystem, NodeKind, Stat, TmpFs, Vfs, VfsError, VfsStatFs,
     MAX_SYMLINK_DEPTH,
 };
 use rusnux_linux_compat::errno::Errno;
@@ -107,7 +107,13 @@ impl RamFs {
             entries.push(Entry {
                 path,
                 data,
-                stat: Stat::new(field(0)? as u64, kind, mode & 0o7777, 0, data.len() as u64),
+                stat: Stat::new(
+                    field(0)? as u64,
+                    kind,
+                    mode & 0o7777,
+                    mkdev(field(9)? as u32, field(10)? as u32),
+                    data.len() as u64,
+                ),
             });
             bytes = bytes.get(finish.next_multiple_of(4)..)?;
         }

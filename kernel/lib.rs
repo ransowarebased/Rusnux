@@ -4,7 +4,7 @@
 //!
 //! Provides physical/virtual memory management, coalescing heap allocator,
 //! multi-sink ring-buffered logging, read-only FDT/DTB parser, task &
-//! round-robin scheduler primitives, VFS (`devfs`, `procfs`, `sysfs`),
+//! round-robin scheduler primitives, VFS (`devtmpfs`, `procfs`, `sysfs`),
 //! ELF64 AArch64 loader/parser, console registry, and boot self-tests.
 
 extern crate alloc;
@@ -16,8 +16,12 @@ mod cred;
 pub mod elf;
 #[path = "../fs/binfmt_script.rs"]
 mod binfmt_script;
+#[path = "../drivers/base/core.rs"]
+pub mod device;
 #[path = "../drivers/of/fdt.rs"]
 pub mod fdt;
+#[path = "../drivers/of/kobj.rs"]
+pub mod of_kobj;
 #[path = "printk/printk.rs"]
 pub mod log;
 pub use rusnux_mm as mm;

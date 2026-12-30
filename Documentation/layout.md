@@ -46,6 +46,7 @@ as a unified multiplatform image (default) or without vendor/board crates:
 | MMC protocol and eMMC reads | [drivers/mmc/core](../drivers/mmc/core), [block.rs](../drivers/mmc/core/block.rs), [mmc.rs](../drivers/mmc/core/mmc.rs) |
 | SDHCI hardware and Qualcomm extensions | [sdhci.rs](../drivers/mmc/host/sdhci.rs), [sdhci-msm.rs](../drivers/mmc/host/sdhci-msm.rs) |
 | Filesystems, pstore and virtual nodes | [fs/vfs.rs](../fs/vfs.rs), [fs/pstore/ramoops.rs](../fs/pstore/ramoops.rs), [fs/proc](../fs/proc), [fs/sysfs](../fs/sysfs), [fs/ext4](../fs/ext4), [fs/f2fs](../fs/f2fs) |
+| Driver model, devtmpfs, character devices and uevents | [drivers/base](../drivers/base), [fs/char_dev.rs](../fs/char_dev.rs), [drivers/char/mem.rs](../drivers/char/mem.rs), [drivers/of/kobj.rs](../drivers/of/kobj.rs) |
 | Android IPC, buffer sharing and Qualcomm audio | [drivers/android/binder](../drivers/android/binder), [drivers/android](../drivers/android), [drivers/dma-buf](../drivers/dma-buf), [sound/soc/qcom](../sound/soc/qcom) |
 | Vendor-isolated drivers | [drivers/gpu/msm](../drivers/gpu/msm), [drivers/iommu/arm/arm-smmu](../drivers/iommu/arm/arm-smmu), [drivers/video/msm](../drivers/video/msm), [drivers/remoteproc/qcom](../drivers/remoteproc/qcom), [drivers/net/ipa/qcom](../drivers/net/ipa/qcom), [drivers/net/wireless/qcom](../drivers/net/wireless/qcom) |
 | ABI contracts and board docs | [Documentation/ABI](ABI/README), [Documentation/boards/sm6125-ginkgo](boards/sm6125-ginkgo/ginkgo-dt-map.md) |

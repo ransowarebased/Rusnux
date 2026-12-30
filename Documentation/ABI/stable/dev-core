@@ -1,3 +1,14 @@
+What:        /dev (devtmpfs)
+Date:        December 2026
+Contact:     drivers/base/devtmpfs.rs
+Description: Filesystem type "devtmpfs". The kernel creates and removes device
+             nodes (mode as listed below, root:root) as devices are registered.
+             Every mount shows the same instance; userspace may add nodes,
+             links and directories and change modes and labels. Opening a
+             character node is dispatched by its device number, not its name;
+             a number with no driver fails with ENXIO.
+Users:       init, ueventd, mdev.
+
 What:        /dev/null
 Date:        December 2026
 Contact:     kernel/vfs
@@ -23,8 +34,8 @@ Users:       C libraries (bionic/musl), OpenSSL, BoringSSL, init.
 What:        /dev/kmsg
 Date:        December 2026
 Contact:     kernel/log
-Description: Character special device (S_IFCHR), typical mode 0620 (or 0600 on
-             hardened distributions). Exposes the structured kernel log ring
+Description: Character special device (S_IFCHR), default mode 0644;
+             distributions may tighten it. Exposes the structured kernel log ring
              buffer for reading and userspace log injection.
 Users:       logd, systemd-journald, init, diagnostic tools.
 

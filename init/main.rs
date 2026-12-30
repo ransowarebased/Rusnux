@@ -354,6 +354,9 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         sysreg::read_sctlr_el1()
     );
 
+    // The DTB stays reserved and identity-mapped, so `sysfs` can borrow it.
+    rusnux_kernel_core::of_kobj::publish_firmware_tree(tree.as_bytes());
+
     // Initialize VFS mounts and global syscall runtime before smoke tests / EL0.
     {
         let mut rt = KernelSyscallRuntime::new();

@@ -41,6 +41,13 @@ fn caller(list: &[Process]) -> Option<&Process> {
     list.iter().find(|p| p.pid == pid).or_else(|| list.last())
 }
 
+/// Mount table of the last process that opened a `mounts` file.
+static MOUNTS: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
+
+pub(crate) fn update_mounts(mounts: String) {
+    *MOUNTS.lock() = mounts;
+}
+
 pub(crate) fn update_maps(pid: u64, maps: String) {
     if let Some(p) = PROCESSES.lock().iter_mut().find(|p| p.pid == pid) {
         p.maps = maps;
@@ -209,7 +216,6 @@ fn proc_sys_value(key: &str) -> Option<(u64, &'static str)> {
 /// - `/proc/self/*` and `/proc/<pid>/*`
 pub struct ProcFs {
     cmdline: String,
-    mounts: String,
     self_maps: String,
     version: String,
 }
@@ -219,7 +225,6 @@ impl ProcFs {
     pub fn new() -> Self {
         Self {
             cmdline: String::new(),
-            mounts: "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\ndevtmpfs /dev devtmpfs rw 0 0\nsysfs /sys sysfs rw 0 0\n".to_string(),
             self_maps: String::new(),
             version: "Rusnux 0.1.0 (aarch64-unknown-none)\n".to_string(),
         }
@@ -231,11 +236,6 @@ impl ProcFs {
         if !self.cmdline.ends_with('\n') {
             self.cmdline.push('\n');
         }
-    }
-
-    /// Sets the contents exposed by `/proc/mounts`.
-    pub fn set_mounts(&mut self, mounts: &str) {
-        self.mounts = mounts.to_string();
     }
 
     /// Sets the contents exposed by `/proc/self/maps`.
@@ -265,7 +265,7 @@ impl ProcFs {
         match clean {
             "version" => Ok(self.version.clone()),
             "cmdline" => Ok(self.cmdline.clone()),
-            "mounts" => Ok(self.mounts.clone()),
+            "mounts" => Ok(MOUNTS.lock().clone()),
             "filesystems" => Ok(render_filesystems()),
             "diskstats" => Ok(String::new()),
             "partitions" => Ok("major minor  #blocks  name\n\n".to_string()),
@@ -488,7 +488,7 @@ impl Filesystem for ProcFs {
                 NodeKind::Regular,
                 0o444,
                 0,
-                self.mounts.len() as u64,
+                MOUNTS.lock().len() as u64,
             )),
             "cpuinfo" => Ok(Stat::new(13, NodeKind::Regular, 0o444, 0, 0)),
             "meminfo" => Ok(Stat::new(14, NodeKind::Regular, 0o444, 0, 0)),

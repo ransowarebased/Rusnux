@@ -6,7 +6,8 @@ use super::{
     KernelSyscallRuntime, AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, FD_CLOEXEC, O_APPEND,
     O_CLOEXEC, O_NONBLOCK, O_RDONLY, SELINUX_FS_PREFIX,
 };
-use crate::vfs::{NodeKind, VfsError};
+use crate::vfs::char_dev::chrdev;
+use crate::vfs::{NodeKind, VfsError, ASHMEM_CHAR_RDEV};
 use alloc::string::String;
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
@@ -17,8 +18,10 @@ const O_WRONLY: i32 = 0o1;
 const O_CREAT: i32 = 0o100;
 const O_EXCL: i32 = 0o200;
 const O_TRUNC: i32 = 0o1_000;
-const O_DIRECTORY: i32 = 0o200_000;
-const O_NOFOLLOW: i32 = 0o400_000;
+// AArch64 values; other architectures put `O_DIRECT` and `O_LARGEFILE` here.
+const O_DIRECTORY: i32 = 0o40_000;
+const O_NOFOLLOW: i32 = 0o100_000;
+const O_PATH: i32 = 0o10_000_000;
 
 pub(super) fn sys_chdir(rt: &mut KernelSyscallRuntime, ptr: usize) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
@@ -49,6 +52,11 @@ pub(super) fn sys_openat(
     if path.starts_with("/proc/") && (path.ends_with("/maps") || path.ends_with("/smaps")) {
         crate::vfs::procfs::update_maps(rt.pid, rt.vmm.format_proc_maps());
     }
+    if path.starts_with("/proc/") && path.ends_with("/mounts") {
+        if let Some(vfs) = &rt.vfs {
+            crate::vfs::procfs::update_mounts(vfs.format_mounts());
+        }
+    }
     let fd_flags = if (flags & O_CLOEXEC) != 0 {
         FD_CLOEXEC
     } else {
@@ -77,18 +85,6 @@ pub(super) fn sys_openat(
             Ok(fd) => return Ok(fd as usize),
             Err(e) => {
                 crate::binder_file::binder_dec_open_and_maybe_unregister(instance_id, pid);
-                return Err(e);
-            }
-        }
-    }
-
-    if path == "/dev/ashmem" {
-        rt.mac_open(&path, true, read, write, append)?;
-        let id = rt.ashmem.create().map_err(ashmem_to_errno)?;
-        match rt.alloc_fd_from(0, FdKind::Ashmem { id, offset: 0 }, fd_flags, status_flags) {
-            Ok(fd) => return Ok(fd as usize),
-            Err(e) => {
-                let _ = rt.ashmem.close_with(id, crate::mm::pmm::pmm_free_frame);
                 return Err(e);
             }
         }
@@ -132,6 +128,20 @@ pub(super) fn sys_openat(
                     return Err(Errno::ENOTDIR);
                 }
                 rt.mac_open(&path, !nofollow, read, write, append)?;
+                // Device nodes are served by the driver their number names.
+                if (flags & O_PATH) == 0 {
+                    if st.kind == NodeKind::CharDevice && st.rdev == ASHMEM_CHAR_RDEV {
+                        return open_ashmem(rt, fd_flags, status_flags);
+                    }
+                    let has_driver = match st.kind {
+                        NodeKind::CharDevice => chrdev(st.rdev).is_some(),
+                        NodeKind::BlockDevice => false,
+                        _ => true,
+                    };
+                    if !has_driver {
+                        return Err(Errno::ENXIO);
+                    }
+                }
                 if (flags & O_TRUNC) != 0 && st.kind == NodeKind::Regular {
                     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
                     vfs.truncate(&path, 0).map_err(vfs_to_errno)?;
@@ -193,6 +203,22 @@ pub(super) fn sys_openat(
     Err(vfs_err.unwrap_or(Errno::ENOENT))
 }
 
+/// `/dev/ashmem` gives every open its own region.
+fn open_ashmem(
+    rt: &mut KernelSyscallRuntime,
+    fd_flags: i32,
+    status_flags: i32,
+) -> Result<usize, Errno> {
+    let id = rt.ashmem.create().map_err(ashmem_to_errno)?;
+    match rt.alloc_fd_from(0, FdKind::Ashmem { id, offset: 0 }, fd_flags, status_flags) {
+        Ok(fd) => Ok(fd as usize),
+        Err(e) => {
+            let _ = rt.ashmem.close_with(id, crate::mm::pmm::pmm_free_frame);
+            Err(e)
+        }
+    }
+}
+
 pub(super) fn sys_close(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     if fd < 0 || (fd as usize) >= rt.fds.len() {
@@ -245,9 +271,6 @@ pub(super) fn sys_faccessat(
         if vfs.stat(&path).is_ok() {
             return Ok(0);
         }
-    }
-    if path == "/dev/ashmem" {
-        return Ok(0);
     }
     if let Some(ref mut backend) = rt.ro_fs {
         if backend.stat_size(&path).is_some() {

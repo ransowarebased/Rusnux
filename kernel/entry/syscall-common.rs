@@ -4,6 +4,7 @@ use super::{KernelSyscallRuntime, SECCOMP_MODE_DISABLED};
 use rusnux_arch_aarch64::usermode;
 use rusnux_linux_compat::dispatch::SyscallTraceEvent;
 use rusnux_linux_compat::errno::Errno;
+use rusnux_net::netlink::NETLINK_KOBJECT_UEVENT;
 use rusnux_security::seccomp::{
     seccomp_ret_action, seccomp_ret_data, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_LOG,
     SECCOMP_RET_TRACE, SECCOMP_RET_TRAP, SECCOMP_RET_USER_NOTIF,
@@ -47,6 +48,15 @@ impl KernelSyscallRuntime {
 
     pub(super) fn leave_syscall(&mut self, _event: SyscallTraceEvent) {
         self.seccomp_blocked = None;
+        self.deliver_uevents();
+    }
+
+    /// Broadcasts queued device events to `NETLINK_KOBJECT_UEVENT` listeners.
+    fn deliver_uevents(&mut self) {
+        for msg in crate::device::take_uevents() {
+            self.netlink_socks
+                .broadcast(NETLINK_KOBJECT_UEVENT, 1, &msg);
+        }
     }
 
     /// Apply normal syscall entry policy before replacing the exception frame.

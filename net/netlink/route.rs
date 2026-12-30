@@ -466,7 +466,8 @@ struct NetlinkEntry {
     sndbuf: u32,
     passcred: bool,
     so_error: i32,
-    rx_queue: Vec<Vec<u8>>,
+    /// Queued `(multicast group, message)` pairs.
+    rx_queue: Vec<(u32, Vec<u8>)>,
 }
 
 /// Bounded in-kernel `AF_NETLINK` socket table supporting `NETLINK_ROUTE` dumps.
@@ -575,6 +576,21 @@ impl NetlinkSocketTable {
         Ok((entry.pid, entry.groups))
     }
 
+    /// Delivers a kernel multicast message to every `protocol` socket bound to
+    /// one of `groups`. A full receiver loses the message and reads `ENOBUFS`.
+    pub fn broadcast(&mut self, protocol: u32, groups: u32, msg: &[u8]) {
+        for entry in self.slots.iter_mut().flatten() {
+            if entry.protocol != protocol || (entry.groups & groups) == 0 {
+                continue;
+            }
+            if entry.rx_queue.len() < MAX_NETLINK_QUEUE {
+                entry.rx_queue.push((groups, msg.to_vec()));
+            } else {
+                entry.so_error = NetError::NoBufferSpace.errno();
+            }
+        }
+    }
+
     /// Submits a Netlink request frame on socket `id`. For `NETLINK_ROUTE`, replies
     /// are enqueued into the socket's receive queue immediately.
     pub fn send(&mut self, id: usize, data: &[u8]) -> Result<usize, NetError> {
@@ -594,7 +610,7 @@ impl NetlinkSocketTable {
         let mut reply = Vec::new();
         handle_rtnetlink_request(data, entry.pid, &mut reply)?;
         if !reply.is_empty() {
-            entry.rx_queue.push(reply);
+            entry.rx_queue.push((0, reply));
         }
         Ok(data.len())
     }
@@ -613,9 +629,10 @@ impl NetlinkSocketTable {
             return Err(NetError::BadFd);
         };
         let _ = (flags & MSG_DONTWAIT) != 0;
-        let Some(msg) = entry.rx_queue.first() else {
+        let Some((groups, msg)) = entry.rx_queue.first() else {
             return Err(NetError::WouldBlock);
         };
+        let groups = *groups;
         let full_len = msg.len();
         let copy_len = full_len.min(out.len());
         out[..copy_len].copy_from_slice(&msg[..copy_len]);
@@ -627,7 +644,7 @@ impl NetlinkSocketTable {
         } else {
             copy_len
         };
-        Ok((ret_len, 0, 0))
+        Ok((ret_len, 0, groups))
     }
 
     /// Updates a `SOL_SOCKET` or `SOL_NETLINK` option on socket `id`.
@@ -721,7 +738,7 @@ impl NetlinkSocketTable {
         let Some(Some(entry)) = self.slots.get(id) else {
             return Err(NetError::BadFd);
         };
-        Ok(entry.rx_queue.first().map_or(0, Vec::len))
+        Ok(entry.rx_queue.first().map_or(0, |(_, msg)| msg.len()))
     }
 
     /// Updates the non-blocking flag mirrored on Netlink socket `id`.

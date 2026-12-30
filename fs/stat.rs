@@ -116,7 +116,7 @@ pub(super) fn sys_readlinkat(
             Err(e) => return Err(vfs_to_errno(e)),
         }
     }
-    if crate::binder_file::binder_lookup_instance(&path).is_some() || path == "/dev/ashmem" {
+    if crate::binder_file::binder_lookup_instance(&path).is_some() {
         return Err(Errno::EINVAL);
     }
     if let Some(ref mut backend) = rt.ro_fs {
@@ -198,13 +198,6 @@ pub(super) fn sys_newfstatat(
             uaccess::write_user_val(statbuf, st)?;
             return Ok(0);
         }
-    }
-    if path == "/dev/ashmem" {
-        st.st_ino = 6000;
-        st.st_mode = 0o020_666;
-        st.st_rdev = crate::vfs::ASHMEM_CHAR_RDEV;
-        uaccess::write_user_val(statbuf, st)?;
-        return Ok(0);
     }
     if let Some(ref mut backend) = rt.ro_fs {
         if let Some(size) = backend.stat_size(&path) {
@@ -563,12 +556,6 @@ impl KernelSyscallRuntime {
                 st.st_ctime_nsec = vst.ctime_nsec as i64;
                 return Ok(st);
             }
-        }
-        if path == "/dev/ashmem" {
-            st.st_ino = 6000;
-            st.st_mode = 0o020_666;
-            st.st_rdev = crate::vfs::ASHMEM_CHAR_RDEV;
-            return Ok(st);
         }
         if let Some(ref mut backend) = self.ro_fs {
             if let Some(size) = backend.stat_size(&path) {

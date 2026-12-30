@@ -356,6 +356,11 @@ impl<'a> Fdt<'a> {
         })
     }
 
+    /// Returns the whole blob.
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.data
+    }
+
     /// Returns the total DTB size in bytes declared in the header.
     pub const fn totalsize(&self) -> usize {
         self.totalsize

@@ -1,7 +1,16 @@
-use super::{KernelSyscallRuntime, ReadOnlyFsBackend};
-use crate::vfs::{DevFs, ProcFs, SysFs, Vfs, VfsError};
+use super::file::FdKind;
+use super::{KernelSyscallRuntime, ReadOnlyFsBackend, AT_FDCWD};
+use crate::vfs::{devtmpfs, Filesystem, NodeKind, ProcFs, SysFs, TmpFs, Vfs, VfsError};
 use alloc::boxed::Box;
 use rusnux_linux_compat::errno::Errno;
+
+// `mount(2)` / `umount2(2)` flags.
+const MS_REMOUNT: usize = 32;
+const MS_BIND: usize = 4096;
+const MS_MOVE: usize = 8192;
+/// `MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED`.
+const MS_PROPAGATION: usize = 0xf << 17;
+const MNT_DETACH: i32 = 2;
 
 /// Constructs a default generic [`Vfs`] pre-mounted with core Unix/Linux
 /// `/dev` nodes (`devtmpfs`), `/proc`, and `/sys`.
@@ -10,31 +19,104 @@ use rusnux_linux_compat::errno::Errno;
 /// and vendor device nodes are registered separately by the active driver or
 /// boot profile (see [`init_vfs_mounts_with_android_ipc`]).
 pub fn init_vfs_mounts() -> Vfs {
-    let mut dev = DevFs::new();
-    dev.register_core_nodes();
-    mount_default_vfs(dev)
+    crate::device::driver_init();
+    mount_default_vfs()
 }
 
 /// Constructs a [`Vfs`] pre-mounted with core generic `/dev` nodes plus
 /// optional Android IPC nodes (`/dev/binderfs/{binder,hwbinder,vndbinder}` and
 /// `/dev/ashmem`), `/proc`, and `/sys`.
 pub fn init_vfs_mounts_with_android_ipc() -> Vfs {
-    let mut dev = DevFs::new();
-    dev.register_core_nodes();
-    dev.register_android_ipc_nodes();
-    mount_default_vfs(dev)
+    crate::device::android_ipc_init();
+    mount_default_vfs()
 }
 
-fn mount_default_vfs(dev: DevFs) -> Vfs {
+fn mount_default_vfs() -> Vfs {
     let mut vfs = Vfs::new();
-    let proc_fs = ProcFs::new();
-    let mut sys = SysFs::new();
-    sys.set_attr("kernel/name", "rusnux\n");
-    sys.set_attr("kernel/version", "0.1.0\n");
-    let _ = vfs.mount("/dev", Box::new(dev));
-    let _ = vfs.mount("/proc", Box::new(proc_fs));
-    let _ = vfs.mount("/sys", Box::new(sys));
+    let _ = vfs.mount("/dev", devtmpfs::system_fs());
+    let _ = vfs.mount("/proc", Box::new(ProcFs::new()));
+    let _ = vfs.mount("/sys", Box::new(SysFs::new()));
     vfs
+}
+
+/// A new instance of a pseudo filesystem userspace may mount by name.
+fn filesystem_by_name(name: &str) -> Option<Box<dyn Filesystem>> {
+    Some(match name {
+        "devtmpfs" => devtmpfs::system_fs(),
+        "sysfs" => Box::new(SysFs::new()),
+        "proc" => Box::new(ProcFs::new()),
+        "tmpfs" => Box::new(TmpFs::new()),
+        _ => return None,
+    })
+}
+
+pub(super) fn sys_mount(
+    rt: &mut KernelSyscallRuntime,
+    _source: usize,
+    target: usize,
+    fstype: usize,
+    flags: usize,
+    _data: usize,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if rt.euid != 0 {
+        return Err(Errno::EPERM);
+    }
+    // Bind, move and remount are not implemented.
+    if (flags & (MS_REMOUNT | MS_BIND | MS_MOVE)) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let target = rt.resolve_at(AT_FDCWD, target)?;
+    let st = rt
+        .vfs
+        .as_ref()
+        .ok_or(Errno::ENOENT)?
+        .stat(&target)
+        .map_err(vfs_to_errno)?;
+    if st.kind != NodeKind::Directory {
+        return Err(Errno::ENOTDIR);
+    }
+    // There is one mount namespace, so propagation changes have nothing to do.
+    if (flags & MS_PROPAGATION) != 0 {
+        return Ok(0);
+    }
+    let fstype = rt.read_cstr(fstype, 32)?;
+    rt.mac_path(&target, true, &["mounton"])?;
+    let fs = filesystem_by_name(&fstype).ok_or(Errno::ENODEV)?;
+    rt.vfs
+        .as_mut()
+        .ok_or(Errno::ENOENT)?
+        .mount_over(&target, fs)
+        .map_err(|_| Errno::EBUSY)?;
+    Ok(0)
+}
+
+pub(super) fn sys_umount2(
+    rt: &mut KernelSyscallRuntime,
+    target: usize,
+    flags: i32,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if rt.euid != 0 {
+        return Err(Errno::EPERM);
+    }
+    let target = rt.resolve_at(AT_FDCWD, target)?;
+    let inside = |path: &str| {
+        path.strip_prefix(target.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let busy = inside(&rt.cwd)
+        || rt.fds.iter().flatten().any(
+            |entry| matches!(&entry.kind, FdKind::VfsFile { path, .. } if inside(path)),
+        );
+    if busy && (flags & MNT_DETACH) == 0 {
+        return Err(Errno::EBUSY);
+    }
+    match rt.vfs.as_mut().ok_or(Errno::ENOENT)?.umount(&target) {
+        Ok(()) => Ok(0),
+        Err(VfsError::NotEmpty) => Err(Errno::EBUSY),
+        Err(e) => Err(vfs_to_errno(e)),
+    }
 }
 
 pub(super) fn vfs_to_errno(err: VfsError) -> Errno {
@@ -52,6 +134,7 @@ pub(super) fn vfs_to_errno(err: VfsError) -> Errno {
         VfsError::NotEmpty => Errno::ENOTEMPTY,
         VfsError::CrossDevice => Errno::EXDEV,
         VfsError::Loop => Errno::ELOOP,
+        VfsError::NoDevice => Errno::ENXIO,
     }
 }
 

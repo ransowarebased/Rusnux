@@ -11,13 +11,15 @@ use crate::mm::heap::LinkedListHeap;
 use crate::mm::pmm::FrameAllocator;
 use crate::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 use crate::task::Scheduler;
-use crate::vfs::{DevFs, NodeKind, ProcFs, SysFs, Vfs, VfsError};
+use crate::vfs::{DevTmpFs, Filesystem, NodeKind, ProcFs, SysFs, Vfs, VfsError};
 
 #[path = "futex/functional/futex_wait_wake.rs"]
 mod futex_wait_wake;
+#[path = "devices.rs"]
+mod devices;
 
 /// Total number of core self-tests executed by [`run_selftests`].
-pub const SELFTEST_COUNT: usize = 11;
+pub const SELFTEST_COUNT: usize = 14;
 
 /// Outcome of an individual boot-time self-test.
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +87,9 @@ pub fn run_selftests(dtb_ptr: Option<usize>) -> SelfTestSummary {
         test_runtime_syscalls(),
         test_devfs_core_char_devices(),
         test_devfs_binderfs_separation(),
+        devices::test_devtmpfs(),
+        devices::test_sysfs(),
+        devices::test_mount_and_uevent(),
     ];
 
     let mut passed = 0usize;
@@ -243,12 +248,11 @@ fn test_fdt_parser(dtb_ptr: Option<usize>) -> SelfTestResult {
 
 fn test_vfs_devfs_procfs() -> SelfTestResult {
     let mut vfs = Vfs::new();
-    let mut dev = DevFs::new();
+    let dev = DevTmpFs::private();
     dev.register_core_nodes();
     dev.register_android_ipc_nodes();
     let proc = ProcFs::new();
-    let mut sys = SysFs::new();
-    sys.set_attr("kernel/name", "rusnux\n");
+    let sys = SysFs::new();
 
     if vfs.mount("/dev", Box::new(dev)).is_err()
         || vfs.mount("/proc", Box::new(proc)).is_err()
@@ -261,7 +265,7 @@ fn test_vfs_devfs_procfs() -> SelfTestResult {
         || vfs.stat("/dev/binderfs/binder").is_err()
         || vfs.stat("/dev/ashmem").is_err()
     {
-        return SelfTestResult::fail("vfs", "missing devfs nodes");
+        return SelfTestResult::fail("vfs", "missing devtmpfs nodes");
     }
     let mut buf = [0u8; 64];
     match vfs.read("/proc/version", 0, &mut buf) {
@@ -269,7 +273,7 @@ fn test_vfs_devfs_procfs() -> SelfTestResult {
         _ => return SelfTestResult::fail("vfs", "/proc/version read failed"),
     }
     match vfs.read("/sys/kernel/name", 0, &mut buf) {
-        Ok(n) if n > 0 => SelfTestResult::pass("vfs", "devfs/procfs/sysfs ok"),
+        Ok(n) if n > 0 => SelfTestResult::pass("vfs", "devtmpfs/procfs/sysfs ok"),
         _ => SelfTestResult::fail("vfs", "/sys read failed"),
     }
 }
@@ -448,7 +452,7 @@ fn test_devfs_core_char_devices() -> SelfTestResult {
 fn test_devfs_binderfs_separation() -> SelfTestResult {
     // 1. Core-only /dev must provide standard Unix nodes and must not expose
     //    vendor or Android IPC nodes.
-    let mut core_dev = DevFs::new();
+    let core_dev = DevTmpFs::private();
     core_dev.register_core_nodes();
     let mut core_vfs = Vfs::new();
     if core_vfs.mount("/dev", Box::new(core_dev)).is_err() {
@@ -467,7 +471,7 @@ fn test_devfs_binderfs_separation() -> SelfTestResult {
 
     // 2. Kernel Android IPC registration exposes /dev/binderfs/* + /dev/ashmem,
     //    NOT legacy /dev/{binder,hwbinder,vndbinder} directly.
-    let mut dev = DevFs::new();
+    let dev = DevTmpFs::private();
     dev.register_core_nodes();
     dev.register_android_ipc_nodes();
     let mut ipc_vfs = Vfs::new();
@@ -496,10 +500,12 @@ fn test_devfs_binderfs_separation() -> SelfTestResult {
     }
 
     // 3. Userspace (init.rc / ueventd.rc) creates /dev/binder -> /dev/binderfs/binder.
-    let mut user_dev = DevFs::new();
+    let user_dev = DevTmpFs::private();
     user_dev.register_core_nodes();
     user_dev.register_android_ipc_nodes();
-    user_dev.register_symlink("binder", "/dev/binderfs/binder");
+    if user_dev.symlink("/dev/binderfs/binder", "binder").is_err() {
+        return SelfTestResult::fail("binderfs", "userspace symlink failed");
+    }
     let mut user_vfs = Vfs::new();
     if user_vfs.mount("/dev", Box::new(user_dev)).is_err() {
         return SelfTestResult::fail("binderfs", "userspace /dev mount failed");
@@ -548,7 +554,7 @@ fn test_devfs_binderfs_separation() -> SelfTestResult {
         }
     }
 
-    // 4. Syscall readlinkat must consult DevFs symlinks before virtual binder fallback.
+    // 4. Syscall readlinkat must consult devtmpfs symlinks before virtual binder fallback.
     use rusnux_linux_compat::dispatch::SyscallHandler;
     use rusnux_linux_compat::errno::Errno;
     let binder_link = b"/dev/binder\0";

@@ -86,6 +86,8 @@ impl SyscallHandler for KernelSyscallRuntime {
         );
         namei::sys_mkdirat(dirfd: i32, pathname: usize, mode: u32);
         namei::sys_mknodat(dirfd: i32, pathname: usize, mode: u32, dev: u64);
+        namespace::sys_mount(source: usize, target: usize, fstype: usize, flags: usize, data: usize);
+        namespace::sys_umount2(target: usize, flags: i32);
         namei::sys_renameat2(
             olddirfd: i32,
             oldpath: usize,

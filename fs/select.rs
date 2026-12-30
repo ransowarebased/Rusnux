@@ -1,5 +1,6 @@
 use super::file::FdKind;
 use super::{signal, task, uaccess, KernelSyscallRuntime, POLLERR, POLLHUP};
+use crate::vfs::{char_dev::mkdev, NodeKind};
 use core::mem::size_of;
 use rusnux_arch_aarch64::{timer, usermode};
 use rusnux_linux_compat::errno::Errno;
@@ -230,7 +231,7 @@ impl KernelSyscallRuntime {
                     rev |= POLLIN;
                 }
             }
-            FdKind::VfsFile { path, .. } if path == "/dev/tty" || path == "/dev/console" => {
+            FdKind::VfsFile { path, .. } if self.is_console_node(path) => {
                 if (requested & POLLIN) != 0 && (!self.serial_shell || self.stdin_has_byte()) {
                     rev |= POLLIN;
                 }
@@ -318,6 +319,17 @@ impl KernelSyscallRuntime {
             FdKind::Epoll { .. } | FdKind::Binder { .. } => {}
         }
         rev
+    }
+
+    /// Whether `path` names `/dev/tty` or `/dev/console`, under any name.
+    pub(super) fn is_console_node(&self, path: &str) -> bool {
+        self.vfs
+            .as_ref()
+            .and_then(|vfs| vfs.stat(path).ok())
+            .is_some_and(|st| {
+                st.kind == NodeKind::CharDevice
+                    && (st.rdev == mkdev(5, 0) || st.rdev == mkdev(5, 1))
+            })
     }
 
     pub(super) fn fd_bytes_available(&mut self, fd: i32) -> Option<usize> {

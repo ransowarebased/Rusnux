@@ -1,7 +1,9 @@
 //! Virtual File System (VFS) core traits, mount table, and built-in
-//! virtual filesystems (`devfs`, `procfs`, `sysfs`, `tmpfs`).
+//! virtual filesystems (`devtmpfs`, `procfs`, `sysfs`, `tmpfs`).
 
-pub mod devfs;
+pub mod char_dev;
+#[path = "../drivers/base/devtmpfs.rs"]
+pub mod devtmpfs;
 #[path = "proc/base.rs"]
 pub mod procfs;
 #[path = "sysfs/dir.rs"]
@@ -10,13 +12,17 @@ pub mod tmpfs;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-pub use devfs::{AshmemDevOps, DevFs, ASHMEM_CHAR_RDEV};
+pub use devtmpfs::DevTmpFs;
 pub use procfs::ProcFs;
 pub use sysfs::SysFs;
 pub use tmpfs::TmpFs;
+
+/// Character device number of `/dev/ashmem` (misc major 10, minor 4).
+pub const ASHMEM_CHAR_RDEV: u64 = char_dev::mkdev(10, 4);
 
 /// Maximum number of symlink expansions performed during path resolution.
 pub const MAX_SYMLINK_DEPTH: usize = 16;
@@ -50,6 +56,8 @@ pub enum VfsError {
     CrossDevice,
     /// Too many levels of symbolic links (`ELOOP`).
     Loop,
+    /// Device node without a driver (`ENXIO`).
+    NoDevice,
 }
 
 /// Classification of a VFS node.
@@ -93,9 +101,9 @@ impl OpenFlags {
     /// Use non-blocking I/O (`O_NONBLOCK`).
     pub const O_NONBLOCK: Self = Self(0o4000);
     /// Fail if the path is not a directory (`O_DIRECTORY`).
-    pub const O_DIRECTORY: Self = Self(0o200000);
+    pub const O_DIRECTORY: Self = Self(0o40000);
     /// Do not follow a trailing symbolic link (`O_NOFOLLOW`).
-    pub const O_NOFOLLOW: Self = Self(0o400000);
+    pub const O_NOFOLLOW: Self = Self(0o100000);
 }
 
 /// Inode metadata returned by [`Filesystem::lookup`] and [`FileOps::stat`].
@@ -218,21 +226,21 @@ pub trait FileOps: Send + Sync {
         Err(VfsError::NotSupported)
     }
 
-    /// Returns metadata for this node.
-    fn stat(&self) -> Result<Stat, VfsError>;
-
-    /// Enumerates child entries if this node represents a directory.
-    fn readdir(&self) -> Result<Vec<DirEntry>, VfsError> {
-        Err(VfsError::NotADirectory)
-    }
 }
 
-/// Lightweight handle to a resolved VFS inode.
-pub struct Inode {
-    /// Cached metadata for the inode.
-    pub stat: Stat,
-    /// Static file-operations vtable backing the inode.
-    pub ops: &'static dyn FileOps,
+/// Driver for the node at `rel` when it is a device special file.
+fn device_ops(fs: &dyn Filesystem, rel: &str) -> Result<Option<Arc<dyn FileOps>>, VfsError> {
+    // A failing lookup is reported by the filesystem's own operation.
+    let Ok(st) = fs.lookup(rel) else {
+        return Ok(None);
+    };
+    match st.kind {
+        NodeKind::CharDevice => char_dev::chrdev(st.rdev)
+            .map(Some)
+            .ok_or(VfsError::NoDevice),
+        NodeKind::BlockDevice => Err(VfsError::NoDevice),
+        _ => Ok(None),
+    }
 }
 
 /// Filesystem instance mounted into [`Vfs`].
@@ -390,6 +398,43 @@ impl Vfs {
         Ok(())
     }
 
+    /// Mounts `fs` on top of whatever is at `mount_path`, as `mount(2)` does.
+    /// Mounting the same filesystem type twice on one point is `AlreadyExists`.
+    pub(crate) fn mount_over(
+        &mut self,
+        mount_path: &str,
+        fs: Box<dyn Filesystem>,
+    ) -> Result<(), VfsError> {
+        let path = normalize_mount_path(mount_path);
+        let top = self.mounts.iter().rev().find(|m| m.path == path);
+        if top.is_some_and(|m| m.fs.fs_type() == fs.fs_type()) {
+            return Err(VfsError::AlreadyExists);
+        }
+        self.mounts.push(MountPoint { path, fs });
+        Ok(())
+    }
+
+    /// Removes the topmost filesystem mounted at `mount_path`. `NotEmpty` means
+    /// another filesystem is mounted below it.
+    pub(crate) fn umount(&mut self, mount_path: &str) -> Result<(), VfsError> {
+        let path = normalize_mount_path(mount_path);
+        let index = self
+            .mounts
+            .iter()
+            .rposition(|m| m.path == path)
+            .ok_or(VfsError::InvalidArg)?;
+        let below = |m: &MountPoint| {
+            m.path
+                .strip_prefix(path.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if path == "/" || self.mounts.iter().any(below) {
+            return Err(VfsError::NotEmpty);
+        }
+        self.mounts.remove(index);
+        Ok(())
+    }
+
     pub(crate) fn static_executable(&self, path: &str) -> Option<&'static [u8]> {
         let (mount, rel) = self.resolve_mount(path).ok()?;
         mount.fs.static_executable(rel)
@@ -407,12 +452,12 @@ impl Vfs {
                     best = Some((mp, rel));
                 }
             } else if abs_norm == mp.path {
-                if best.map(|(b, _)| mp.path.len() > b.path.len()).unwrap_or(true) {
+                if best.map(|(b, _)| mp.path.len() >= b.path.len()).unwrap_or(true) {
                     best = Some((mp, ""));
                 }
             } else if let Some(rest) = abs_norm.strip_prefix(mp.path.as_str()) {
                 if let Some(rel) = rest.strip_prefix('/') {
-                    if best.map(|(b, _)| mp.path.len() > b.path.len()).unwrap_or(true) {
+                    if best.map(|(b, _)| mp.path.len() >= b.path.len()).unwrap_or(true) {
                         best = Some((mp, rel));
                     }
                 }
@@ -537,7 +582,10 @@ impl Vfs {
     /// Reads bytes from absolute `path` at `offset` into `buf`.
     pub fn read(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         let (mp, rel) = self.resolve_follow(path, true)?;
-        mp.fs.read(&rel, offset, buf)
+        match device_ops(mp.fs.as_ref(), &rel)? {
+            Some(ops) => ops.read(offset, buf),
+            None => mp.fs.read(&rel, offset, buf),
+        }
     }
 
     /// Reads up to 4096 bytes from the beginning of `path` into an owned buffer.
@@ -551,13 +599,19 @@ impl Vfs {
     /// Writes `buf` to absolute `path` at `offset`.
     pub fn write(&self, path: &str, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
         let (mp, rel) = self.resolve_follow(path, true)?;
-        mp.fs.write(&rel, offset, buf)
+        match device_ops(mp.fs.as_ref(), &rel)? {
+            Some(ops) => ops.write(offset, buf),
+            None => mp.fs.write(&rel, offset, buf),
+        }
     }
 
     /// Dispatches an `ioctl` command to absolute `path`.
     pub fn ioctl(&self, path: &str, cmd: u32, arg: usize) -> Result<isize, VfsError> {
         let (mp, rel) = self.resolve_follow(path, true)?;
-        mp.fs.ioctl(&rel, cmd, arg)
+        match device_ops(mp.fs.as_ref(), &rel)? {
+            Some(ops) => ops.ioctl(cmd, arg),
+            None => mp.fs.ioctl(&rel, cmd, arg),
+        }
     }
 
     /// Lists entries in the directory at absolute `path`, synthesizing direct

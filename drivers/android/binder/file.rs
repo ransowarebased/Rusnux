@@ -1,4 +1,5 @@
 use super::KernelSyscallRuntime;
+use crate::device::{device_add, Device};
 use crate::mm::pmm::pmm_free_frame;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -13,15 +14,6 @@ use rusnux_linux_compat::errno::Errno;
 /// Total number of global Binder instances (`0=binder`, `1=hwbinder`, `2=vndbinder`, `3..16` dynamic).
 pub(crate) const MAX_BINDER_INSTANCES: usize = MAX_BINDERFS_INSTANCES;
 const MAX_WAKE_BATCH: usize = 32;
-
-/// Snapshot of a dynamically registered `binderfs` instance entry for `DevFs`.
-#[derive(Clone, Debug)]
-pub(crate) struct BinderInstanceInfo {
-    pub(crate) id: u32,
-    pub(crate) name: String,
-    pub(crate) major: u8,
-    pub(crate) minor: u8,
-}
 
 struct BinderGlobal {
     table: BinderfsTable<MAX_BINDER_INSTANCES>,
@@ -111,26 +103,6 @@ pub(crate) fn binder_lookup_instance(path: &str) -> Option<u32> {
         }
     }
     None
-}
-
-/// Lists all dynamically created `binderfs` instances (`3..MAX_BINDER_INSTANCES`).
-pub(crate) fn binder_instance_list() -> Vec<BinderInstanceInfo> {
-    let g = BINDER_GLOBAL.lock();
-    let mut out = Vec::new();
-    for idx in 3..MAX_BINDER_INSTANCES {
-        let tid = g.table_ids[idx];
-        if tid != 0 && g.contexts[idx].is_some() {
-            if let Some((name, major, minor)) = g.table.lookup_by_id(tid) {
-                out.push(BinderInstanceInfo {
-                    id: idx as u32,
-                    name: String::from(name),
-                    major,
-                    minor,
-                });
-            }
-        }
-    }
-    out
 }
 
 /// Executes `f` against the global [`BinderContext`] for `instance_id`.
@@ -250,7 +222,8 @@ pub(crate) fn binder_ctl_add_global(dev: &mut BinderfsDevice) -> Result<u32, Err
         .position(|&b| b == 0)
         .unwrap_or(dev.name.len());
     let name = core::str::from_utf8(&dev.name[..end]).map_err(|_| Errno::EINVAL)?;
-    if matches!(name, "binder" | "hwbinder" | "vndbinder") {
+    let name = String::from(name);
+    if matches!(name.as_str(), "binder" | "hwbinder" | "vndbinder") {
         return Err(Errno::EEXIST);
     }
     let mut g = BINDER_GLOBAL.lock();
@@ -260,6 +233,17 @@ pub(crate) fn binder_ctl_add_global(dev: &mut BinderfsDevice) -> Result<u32, Err
     let table_id = g.table.ctl_add_device(dev).map_err(binder_to_errno)?;
     g.table_ids[slot_idx] = table_id;
     g.contexts[slot_idx] = Some(Box::new(BinderContext::new(BinderDomain::Binder)));
+    drop(g);
+    let device = Device::virtual_device("binder", &name).with_node(
+        &alloc::format!("binderfs/{name}"),
+        dev.major.into(),
+        dev.minor.into(),
+        0o666,
+    );
+    // The instance stays usable through its path even if publishing fails.
+    if let Err(e) = device_add(device) {
+        crate::log_warn!("binder", "{}: {:?}", name, e);
+    }
     Ok(slot_idx as u32)
 }
 
