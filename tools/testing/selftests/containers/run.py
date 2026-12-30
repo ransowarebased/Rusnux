@@ -1,0 +1,85 @@
+"""Boot QEMU with `init.c` as /init and check the namespace/cgroup/BPF results.
+
+Run `scripts/build.ps1` first. Needs clang, ld.lld and qemu-system-aarch64.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[3]
+OUT = REPO / "out" / "containers"
+
+
+def tool(name: str, fallback: str) -> str:
+    return shutil.which(name) or fallback
+
+
+def pack_newc(entries) -> bytes:
+    buf = bytearray()
+    for name, mode, data in [*entries, ("TRAILER!!!", 0, b"")]:
+        raw = name.encode() + b"\0"
+        fields = (len(buf) + 1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(raw), 0)
+        buf.extend(("070701" + "".join(f"{x:08x}" for x in fields)).encode())
+        buf.extend(raw)
+        buf.extend(bytes(-len(buf) % 4))
+        buf.extend(data)
+        buf.extend(bytes(-len(buf) % 4))
+    return bytes(buf)
+
+
+def build() -> Path:
+    OUT.mkdir(parents=True, exist_ok=True)
+    obj, elf, cpio = OUT / "init.o", OUT / "init.elf", OUT / "init.cpio"
+    subprocess.run(
+        [tool("clang", r"D:\Programacao\LLVM\bin\clang.exe"),
+         "-target", "aarch64-none-elf", "-ffreestanding", "-nostdlib", "-fno-pic",
+         "-fno-builtin", "-mgeneral-regs-only", "-mstrict-align", "-O1",
+         "-Wall", "-Wextra", "-Wno-unused-parameter",
+         "-c", str(HERE / "init.c"), "-o", str(obj)],
+        check=True,
+    )
+    subprocess.run(
+        [tool("ld.lld", r"D:\Programacao\LLVM\bin\ld.lld.exe"),
+         "-static", "-z", "max-page-size=4096", "-T", str(HERE / "init.ld"),
+         str(obj), "-o", str(elf)],
+        check=True,
+    )
+    # The initramfs root is read only, so mount points ship in the archive.
+    dirs = [(d, 0o40755, b"") for d in (".", "mnt", "mnt2", "proc2", "acct")]
+    cpio.write_bytes(pack_newc([*dirs, ("init", 0o100755, elf.read_bytes())]))
+    return cpio
+
+
+def main() -> int:
+    cpio = build()
+    image = REPO / "out" / "rusnux.Image"
+    qemu = os.environ.get("QEMU_SYSTEM_AARCH64") or tool(
+        "qemu-system-aarch64", r"D:\Programacao\qemu\qemu-system-aarch64.exe")
+    status = 0
+    for machine in ("virt", "virt,gic-version=3"):
+        print(f"=== {machine} ===")
+        try:
+            run = subprocess.run(
+                [qemu, "-M", machine, "-cpu", "cortex-a53", "-m", "512M",
+                 "-nographic", "-no-reboot", "-kernel", str(image),
+                 "-initrd", str(cpio)],
+                capture_output=True, timeout=60,
+            )
+            output = run.stdout
+        except subprocess.TimeoutExpired as expired:
+            output = (expired.stdout or b"") + b"\n[containers] TIMEOUT\n"
+        text = output.decode("utf-8", "replace")
+        (OUT / f"{machine.split('=')[-1]}.log").write_text(text, encoding="utf-8")
+        print("\n".join(l for l in text.splitlines()
+                        if "[containers]" in l or "panic" in l.lower()))
+        if "[containers] ALL PASSED" not in text:
+            status = 1
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
