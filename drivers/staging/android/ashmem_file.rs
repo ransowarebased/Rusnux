@@ -26,7 +26,7 @@ pub(crate) struct AshmemFile {
 impl KernelSyscallRuntime {
     /// `/dev/ashmem` gives every open its own region.
     pub(super) fn open_ashmem(&mut self, fd_flags: i32, status_flags: i32) -> Result<usize, Errno> {
-        let id = self.ashmem.create().map_err(ashmem_to_errno)?;
+        let id = crate::file::ASHMEM.lock().create().map_err(ashmem_to_errno)?;
         let file = alloc_file(AshmemFile { id }, None, status_flags);
         self.fd_install(file, fd_flags).map(|fd| fd as usize)
     }
@@ -56,11 +56,12 @@ impl FileOperations<KernelSyscallRuntime> for AshmemFile {
     fn read_iter(
         &self,
         file: &File,
-        rt: &mut KernelSyscallRuntime,
+        _rt: &mut KernelSyscallRuntime,
         out: &mut [u8],
     ) -> Result<usize, Errno> {
         let off = file.pos() as usize;
-        let entry = rt.ashmem.get(self.id).ok_or(Errno::EBADF)?;
+        let ashmem = crate::file::ASHMEM.lock();
+        let entry = ashmem.get(self.id).ok_or(Errno::EBADF)?;
         let n = entry
             .read_at(off, out, copy_from_phys_page)
             .map_err(ashmem_to_errno)?;
@@ -71,11 +72,12 @@ impl FileOperations<KernelSyscallRuntime> for AshmemFile {
     fn write_iter(
         &self,
         file: &File,
-        rt: &mut KernelSyscallRuntime,
+        _rt: &mut KernelSyscallRuntime,
         data: &[u8],
     ) -> Result<usize, Errno> {
         let off = file.pos() as usize;
-        let entry = rt.ashmem.get_mut(self.id).ok_or(Errno::EBADF)?;
+        let mut ashmem = crate::file::ASHMEM.lock();
+        let entry = ashmem.get_mut(self.id).ok_or(Errno::EBADF)?;
         let region_size = entry.region.size();
         if region_size == 0 || off >= region_size {
             return Err(Errno::EINVAL);
@@ -101,12 +103,12 @@ impl FileOperations<KernelSyscallRuntime> for AshmemFile {
     fn llseek(
         &self,
         file: &File,
-        rt: &mut KernelSyscallRuntime,
+        _rt: &mut KernelSyscallRuntime,
         offset: isize,
         whence: i32,
     ) -> Result<usize, Errno> {
         generic_file_llseek(file, offset, whence, || {
-            let size = rt.ashmem.get(self.id).ok_or(Errno::EBADF)?.region.size();
+            let size = crate::file::ASHMEM.lock().get(self.id).ok_or(Errno::EBADF)?.region.size();
             Ok(size as isize)
         })
     }
@@ -121,10 +123,10 @@ impl FileOperations<KernelSyscallRuntime> for AshmemFile {
         let id = self.id;
         match cmd {
             ASHMEM_PURGE_ALL_CACHES => {
-                if rt.euid != 0 {
+                if rt.cred.euid != 0 {
                     return Err(Errno::EPERM);
                 }
-                Ok(rt.ashmem.purge_all_with(pmm_free_frame))
+                Ok(crate::file::ASHMEM.lock().purge_all_with(pmm_free_frame))
             }
             ASHMEM_SET_NAME => {
                 if arg == 0 {
@@ -132,7 +134,7 @@ impl FileOperations<KernelSyscallRuntime> for AshmemFile {
                 }
                 let mut buf = [0u8; ASHMEM_NAME_LEN];
                 let len = uaccess::copy_cstr_bytes_from_user(arg, &mut buf)?;
-                rt.ashmem
+                crate::file::ASHMEM.lock()
                     .ioctl(id, cmd, &mut AshmemIoctlArg::Name(&buf[..len]))
                     .map(|v| v as usize)
                     .map_err(ashmem_to_errno)
@@ -142,8 +144,8 @@ impl FileOperations<KernelSyscallRuntime> for AshmemFile {
                     return Err(Errno::EFAULT);
                 }
                 let mut buf = [0u8; ASHMEM_NAME_LEN];
-                let ret = rt
-                    .ashmem
+                let ret = crate::file::ASHMEM
+                    .lock()
                     .ioctl(id, cmd, &mut AshmemIoctlArg::NameOut(&mut buf))
                     .map_err(ashmem_to_errno)?;
                 uaccess::copy_to_user(arg, &buf)?;
@@ -151,25 +153,25 @@ impl FileOperations<KernelSyscallRuntime> for AshmemFile {
             }
             ASHMEM_SET_SIZE => {
                 // Android passes size by value in `arg`, not as a pointer.
-                rt.ashmem
+                crate::file::ASHMEM.lock()
                     .ioctl(id, cmd, &mut AshmemIoctlArg::Size(arg))
                     .map(|v| v as usize)
                     .map_err(ashmem_to_errno)
             }
-            ASHMEM_GET_SIZE => rt
-                .ashmem
+            ASHMEM_GET_SIZE => crate::file::ASHMEM
+                .lock()
                 .ioctl(id, cmd, &mut AshmemIoctlArg::None)
                 .map(|v| v as usize)
                 .map_err(ashmem_to_errno),
             ASHMEM_SET_PROT_MASK => {
                 // Android passes protection mask by value in `arg`, not as a pointer.
-                rt.ashmem
+                crate::file::ASHMEM.lock()
                     .ioctl(id, cmd, &mut AshmemIoctlArg::ProtMask(arg))
                     .map(|v| v as usize)
                     .map_err(ashmem_to_errno)
             }
-            ASHMEM_GET_PROT_MASK => rt
-                .ashmem
+            ASHMEM_GET_PROT_MASK => crate::file::ASHMEM
+                .lock()
                 .ioctl(id, cmd, &mut AshmemIoctlArg::None)
                 .map(|v| v as usize)
                 .map_err(ashmem_to_errno),
@@ -183,7 +185,7 @@ impl FileOperations<KernelSyscallRuntime> for AshmemFile {
                 } else {
                     uaccess::read_user_val::<AshmemPin>(arg)?
                 };
-                rt.ashmem
+                crate::file::ASHMEM.lock()
                     .ioctl(id, cmd, &mut AshmemIoctlArg::Pin(pin))
                     .map(|v| v as usize)
                     .map_err(ashmem_to_errno)
@@ -195,12 +197,13 @@ impl FileOperations<KernelSyscallRuntime> for AshmemFile {
     fn mmap(
         &self,
         _file: &File,
-        rt: &mut KernelSyscallRuntime,
+        _rt: &mut KernelSyscallRuntime,
         request: &MmapRequest,
         vma: &mut VmArea,
     ) -> Result<(), Errno> {
         let num_pages = (request.len as usize) / PAGE_SIZE;
-        let entry = rt.ashmem.get_mut(self.id).ok_or(Errno::EBADF)?;
+        let mut ashmem = crate::file::ASHMEM.lock();
+        let entry = ashmem.get_mut(self.id).ok_or(Errno::EBADF)?;
         let region_size = entry.region.size();
         if region_size == 0 {
             return Err(Errno::EINVAL);
@@ -224,10 +227,10 @@ impl FileOperations<KernelSyscallRuntime> for AshmemFile {
             let shared_pa = entry
                 .ensure_page(page_idx, pmm_alloc_frame_reclaim, zero_phys_page)
                 .map_err(ashmem_to_errno)? as usize;
-            map_shared_page_hw(rt.map_page_cb, page_va, shared_pa, request.flags)?;
+            map_shared_page_hw(crate::mmap::map_page_cb(), page_va, shared_pa, request.flags)?;
         }
         entry.inc_map();
-        finish_shared_map_hw(rt.map_page_cb, request.flags.executable);
+        finish_shared_map_hw(crate::mmap::map_page_cb(), request.flags.executable);
 
         if (prot_mask & MmapProt::READ) != 0 {
             vma.prot = vma.prot.union(VmProt::MAY_READ);
@@ -251,14 +254,14 @@ impl FileOperations<KernelSyscallRuntime> for AshmemFile {
     fn getattr(
         &self,
         _file: &File,
-        rt: &mut KernelSyscallRuntime,
+        _rt: &mut KernelSyscallRuntime,
         _fd: i32,
         stat: &mut Stat,
     ) -> Result<(), Errno> {
         stat.st_ino = 6000 + self.id as u64;
         stat.st_mode = 0o020_666; // S_IFCHR | 0666
         stat.st_rdev = crate::vfs::ASHMEM_CHAR_RDEV;
-        stat.st_size = rt.ashmem.get(self.id).ok_or(Errno::EBADF)?.region.size() as i64;
+        stat.st_size = crate::file::ASHMEM.lock().get(self.id).ok_or(Errno::EBADF)?.region.size() as i64;
         Ok(())
     }
 
@@ -270,7 +273,7 @@ impl FileOperations<KernelSyscallRuntime> for AshmemFile {
         rt.path_security("/dev/ashmem", false)
     }
 
-    fn release(&self, _file: &File, rt: &mut KernelSyscallRuntime, _put: &mut Vec<FileRef>) {
-        let _ = rt.ashmem.close_with(self.id, pmm_free_frame);
+    fn release(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _put: &mut Vec<FileRef>) {
+        let _ = crate::file::ASHMEM.lock().close_with(self.id, pmm_free_frame);
     }
 }

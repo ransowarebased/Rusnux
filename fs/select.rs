@@ -35,9 +35,9 @@ pub(super) fn sys_ppoll(
         return Err(Errno::EFAULT);
     }
     let saved_mask = if sigmask != 0 && sigsetsize == 8 {
-        let prev = rt.posix.sig_mask;
+        let prev = rt.sig_mask;
         let next: u64 = uaccess::read_user_val(sigmask)?;
-        rt.posix.sig_mask = next;
+        rt.sig_mask = next;
         Some(prev)
     } else {
         None
@@ -46,7 +46,7 @@ pub(super) fn sys_ppoll(
         let ts: Timespec = uaccess::read_user_val(tmo_p)?;
         if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
             if let Some(prev) = saved_mask {
-                rt.posix.sig_mask = prev;
+                rt.sig_mask = prev;
             }
             return Err(Errno::EINVAL);
         }
@@ -57,9 +57,9 @@ pub(super) fn sys_ppoll(
     } else {
         None
     };
-    let wait_enabled = rt.serial_shell && usermode::is_user_mode_active();
+    let wait_enabled = crate::tty_io::TTY.lock().serial_shell && usermode::is_user_mode_active();
     let other_runnable =
-        rt.scheduler.has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid);
+        crate::task::SCHEDULER.lock().has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid);
     let mut interrupted = false;
     let ready = loop {
         let mut ready = 0usize;
@@ -114,7 +114,7 @@ pub(super) fn sys_ppoll(
         core::hint::spin_loop();
     };
     if let Some(prev) = saved_mask {
-        rt.posix.sig_mask = prev;
+        rt.sig_mask = prev;
     }
     if interrupted {
         return Err(Errno::EINTR);
@@ -191,7 +191,7 @@ pub(super) fn sys_pselect6(
                 return Err(Errno::EINTR);
             }
             if rt.unwind_on_exit
-                && (rt.scheduler.has_runnable_other(rt.tid)
+                && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid)
                     || task::has_other_runnable_task(rt.tid))
             {
                 task::request_block(task::WaitRequest {

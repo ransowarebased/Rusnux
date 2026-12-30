@@ -5,12 +5,20 @@
 
 use super::{KernelSyscallRuntime, SECCOMP_MODE_DISABLED, SECCOMP_MODE_STRICT};
 use crate::log_info;
+use core::sync::atomic::{AtomicU64, Ordering};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_net::netlink::NETLINK_KOBJECT_UEVENT;
 use super::seccomp::{
     seccomp_ret_action, seccomp_ret_data, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_LOG,
     SECCOMP_RET_TRACE, SECCOMP_RET_TRAP, SECCOMP_RET_USER_NOTIF,
 };
+
+static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Number of syscalls entered since boot.
+pub(crate) fn syscall_count() -> u64 {
+    SYSCALL_COUNT.load(Ordering::Relaxed)
+}
 
 const SIGKILL: u32 = 9;
 const SIGSYS: u32 = 31;
@@ -32,8 +40,8 @@ impl KernelSyscallRuntime {
     /// Counts the call and applies the `seccomp` verdict. Every syscall passes
     /// through here exactly once before it is dispatched.
     pub(crate) fn enter_syscall(&mut self, nr: usize, args: [usize; 6]) -> SyscallEntry {
-        self.syscall_count = self.syscall_count.saturating_add(1);
-        if self.seccomp_mode == SECCOMP_MODE_DISABLED {
+        SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
+        if self.seccomp.mode == SECCOMP_MODE_DISABLED {
             return SyscallEntry::Run;
         }
         let verdict = self.evaluate_seccomp(nr, args);
@@ -59,7 +67,7 @@ impl KernelSyscallRuntime {
             // KILL_PROCESS, KILL_THREAD (processes have a single thread) and
             // unknown actions. Strict mode kills with SIGKILL.
             _ => {
-                let sig = if self.seccomp_mode == SECCOMP_MODE_STRICT {
+                let sig = if self.seccomp.mode == SECCOMP_MODE_STRICT {
                     SIGKILL
                 } else {
                     SIGSYS
@@ -68,7 +76,7 @@ impl KernelSyscallRuntime {
                 SyscallEntry::Kill(sig)
             }
         };
-        self.seccomp_denials = self.seccomp_denials.saturating_add(1);
+        self.seccomp.denials = self.seccomp.denials.saturating_add(1);
         entry
     }
 
@@ -78,9 +86,13 @@ impl KernelSyscallRuntime {
 
     /// Broadcasts queued device events to `NETLINK_KOBJECT_UEVENT` listeners.
     fn deliver_uevents(&mut self) {
-        for msg in crate::device::take_uevents() {
-            self.netlink_socks
-                .broadcast(NETLINK_KOBJECT_UEVENT, 1, &msg);
+        let msgs = crate::device::take_uevents();
+        if msgs.is_empty() {
+            return;
+        }
+        let mut netlink = crate::socket::NETLINK_SOCKS.lock();
+        for msg in msgs {
+            netlink.broadcast(NETLINK_KOBJECT_UEVENT, 1, &msg);
         }
     }
 }

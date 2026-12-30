@@ -25,7 +25,8 @@ pub(super) fn sys_mkdirat(
     }
     let label = rt.mac_create(&path, NodeKind::Directory, &[])?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
-    vfs.mkdir(&path, (mode & 0o7777) & !rt.umask)
+    let umask = rt.fs.lock().umask;
+    vfs.mkdir(&path, (mode & 0o7777) & !umask)
         .map_err(vfs_to_errno)?;
     rt.label_created(&path, label)?;
     Ok(0)
@@ -138,7 +139,8 @@ pub(super) fn sys_mknodat(
     }
     let label = rt.mac_create(&path, kind, &[])?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
-    vfs.mknod(&path, kind, (mode & 0o7777) & !rt.umask, dev)
+    let umask = rt.fs.lock().umask;
+    vfs.mknod(&path, kind, (mode & 0o7777) & !umask, dev)
         .map_err(vfs_to_errno)?;
     rt.label_created(&path, label)?;
     Ok(0)
@@ -152,7 +154,7 @@ impl KernelSyscallRuntime {
         let mut out = if path.starts_with('/') {
             String::new()
         } else {
-            self.cwd.clone()
+            self.fs.lock().cwd.clone()
         };
         for component in path.split('/') {
             match component {
@@ -182,12 +184,13 @@ impl KernelSyscallRuntime {
         if dirfd == AT_FDCWD || name.starts_with('/') {
             return Ok(self.absolute(&name));
         }
-        let path = self.fdget(dirfd)?.file.vfs_path().ok_or(Errno::ENOTDIR)?;
+        let file = self.fget(dirfd)?;
+        let path = file.vfs_path().ok_or(Errno::ENOTDIR)?;
         let stat = self
             .vfs
             .as_ref()
             .ok_or(Errno::ENOENT)?
-            .stat(path)
+            .stat(&path)
             .map_err(vfs_to_errno)?;
         if stat.kind != NodeKind::Directory {
             return Err(Errno::ENOTDIR);

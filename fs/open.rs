@@ -39,7 +39,7 @@ pub(super) fn sys_chdir(rt: &mut KernelSyscallRuntime, ptr: usize) -> Result<usi
         return Err(Errno::ENOTDIR);
     }
     rt.mac_path(&path, true, &["search"])?;
-    rt.cwd = path;
+    rt.fs.lock().cwd = path;
     Ok(0)
 }
 
@@ -52,7 +52,7 @@ pub(super) fn sys_openat(
 ) -> Result<usize, Errno> {
     let path = rt.resolve_at(dirfd, pathname)?;
     if path.starts_with("/proc/") && (path.ends_with("/maps") || path.ends_with("/smaps")) {
-        crate::vfs::procfs::update_maps(rt.pid, rt.vmm.format_proc_maps());
+        crate::vfs::procfs::update_maps(rt.pid, rt.mm.lock().vmm.format_proc_maps());
     }
     if path.starts_with("/proc/") && path.ends_with("/mounts") {
         if let Some(vfs) = &rt.vfs {
@@ -129,7 +129,7 @@ pub(super) fn sys_openat(
                 return install_vfs_file(rt, path, fd_flags, status_flags);
             }
             Err(VfsError::NotFound) if (flags & O_CREAT) != 0 => {
-                let create_mode = (mode & 0o7777) & !rt.umask;
+                let create_mode = (mode & 0o7777) & !rt.fs.lock().umask;
                 let excl = (flags & O_EXCL) != 0;
                 let perms: &[&str] = match (read, write) {
                     (true, true) => &["open", "read", "write"],
@@ -148,7 +148,11 @@ pub(super) fn sys_openat(
         None
     };
 
-    if let Some(found) = rt.ro_fs.as_mut().map(|fs| fs.stat_size(&path).is_some()) {
+    if let Some(found) = crate::ext4_file::RO_FS
+        .lock()
+        .as_mut()
+        .map(|fs| fs.stat_size(&path).is_some())
+    {
         let is_write = write || (flags & O_CREAT) != 0;
         if found {
             if is_write {
@@ -231,7 +235,7 @@ pub(super) fn sys_faccessat(
             return Ok(0);
         }
     }
-    if let Some(ref mut backend) = rt.ro_fs {
+    if let Some(ref mut backend) = *crate::ext4_file::RO_FS.lock() {
         if backend.stat_size(&path).is_some() {
             return Ok(0);
         }
@@ -285,12 +289,12 @@ pub(super) fn sys_fchdir(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize
         return Err(Errno::ENOTDIR);
     }
     rt.mac_fd(fd, &["search"])?;
-    rt.cwd = path;
+    rt.fs.lock().cwd = path;
     Ok(0)
 }
 
 pub(super) fn sys_chroot(rt: &mut KernelSyscallRuntime, ptr: usize) -> Result<usize, Errno> {
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     rt.mac_capable(super::CAP_SYS_CHROOT)?;
@@ -305,7 +309,7 @@ pub(super) fn sys_chroot(rt: &mut KernelSyscallRuntime, ptr: usize) -> Result<us
         return Err(Errno::ENOTDIR);
     }
     rt.mac_path(&path, true, &["search"])?;
-    rt.posix.root_dir = path;
+    rt.fs.lock().root_dir = path;
     Ok(0)
 }
 

@@ -19,10 +19,10 @@ const _: () = assert!(size_of::<SchedParam>() == 4);
 
 pub(super) fn sys_sched_yield(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
     if rt.unwind_on_exit
-        && (rt.scheduler.has_runnable_other(rt.tid)
+        && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid)
             || crate::task::has_other_runnable_task(rt.tid))
     {
-        rt.scheduler.set_need_resched(rt.tid);
+        crate::task::SCHEDULER.lock().set_need_resched(rt.tid);
     }
     Ok(0)
 }
@@ -107,7 +107,7 @@ pub(super) fn sys_sched_rr_get_interval(
 }
 
 pub(super) fn sys_sched_getaffinity(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     len: usize,
     mask: usize,
@@ -118,7 +118,7 @@ pub(super) fn sys_sched_getaffinity(
     if mask == 0 {
         return Err(Errno::EFAULT);
     }
-    let ncpus = rt.cpu_count.clamp(1, 64);
+    let ncpus = crate::runtime::DEFAULT_CPU_COUNT.clamp(1, 64);
     let cpu_mask: u64 = if ncpus >= 64 {
         u64::MAX
     } else {

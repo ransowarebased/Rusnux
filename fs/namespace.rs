@@ -169,7 +169,7 @@ pub(super) fn sys_mount(
     flags: usize,
     data: usize,
 ) -> Result<usize, Errno> {
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     rt.mac_capable(crate::CAP_SYS_ADMIN)?;
@@ -220,7 +220,7 @@ pub(super) fn sys_mount(
             "tmpfs" => Box::new(TmpFs::new()),
             "bpf" => crate::bpf_syscall::BpfFs::boxed(),
             "cgroup2" => {
-                let root = rt.namespaces.cgroup_root(rt.ns.cgroup);
+                let root = crate::nsproxy::NS_TABLES.lock().cgroup_root(rt.ns.cgroup);
                 CGROUPS.lock().init();
                 Box::new(CgroupFs { root, v2: true })
             }
@@ -261,7 +261,7 @@ pub(super) fn sys_umount2(
     target: usize,
     flags: i32,
 ) -> Result<usize, Errno> {
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     rt.mac_capable(crate::CAP_SYS_ADMIN)?;
@@ -270,9 +270,8 @@ pub(super) fn sys_umount2(
         path.strip_prefix(target.as_str())
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
-    let busy = inside(&rt.cwd)
-        || rt
-            .fds
+    let busy = inside(&rt.fs.lock().cwd)
+        || rt.files.lock().fds
             .iter()
             .flatten()
             .any(|entry| entry.file.vfs_path().is_some_and(inside));
@@ -345,11 +344,11 @@ impl KernelSyscallRuntime {
     /// Attaches a pluggable read-only filesystem backend used for `O_RDONLY` paths
     /// not served by `/dev`, `/proc`, `/sys`, or `/sys/fs/selinux`.
     pub fn attach_ro_fs(&mut self, backend: Box<dyn ReadOnlyFsBackend + Send>) {
-        self.ro_fs = Some(backend);
+        *crate::ext4_file::RO_FS.lock() = Some(backend);
     }
 
     /// Detaches and returns the currently attached read-only filesystem backend, if any.
     pub fn take_ro_fs(&mut self) -> Option<Box<dyn ReadOnlyFsBackend + Send>> {
-        self.ro_fs.take()
+        crate::ext4_file::RO_FS.lock().take()
     }
 }

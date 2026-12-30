@@ -8,11 +8,15 @@ use super::selinux_hooks::{ObjectSecurity, UNIX_OBJECT};
 use super::socket::{accept_flags, install_socket};
 use super::{scm, uaccess, KernelSyscallRuntime};
 use crate::fs::{FileOperations, POLLIN, POLLOUT};
+use crate::global::Global;
 use crate::net::{MsgHdr, ProtoOps, RecvMsg};
 use rusnux_linux_compat::types::Stat;
 use super::{
     ByteRing, MAX_ACCEPT_QUEUE, MAX_UNIX_PATH, MAX_UNIX_SOCKS, POLLHUP, UNIX_BUF_CAP,
 };
+
+/// Global `AF_UNIX` socket table. Drop the guard before dropping drained FDs.
+pub(crate) static UNIX_SOCKS: Global<UnixSocketTable> = Global::new(UnixSocketTable::new);
 
 const AF_UNIX: i32 = 1;
 const SOCK_STREAM: i32 = 1;
@@ -1118,8 +1122,8 @@ impl KernelSyscallRuntime {
             return Ok(());
         }
         let slot = match dest {
-            Some(path) => self.unix_socks.find_bound(path),
-            None => self.unix_socks.peer_slot(id),
+            Some(path) => crate::af_unix::UNIX_SOCKS.lock().find_bound(path),
+            None => crate::af_unix::UNIX_SOCKS.lock().peer_slot(id),
         };
         let Some(slot) = slot else { return Ok(()) };
         let target = self.object_security((UNIX_OBJECT, slot));
@@ -1128,7 +1132,7 @@ impl KernelSyscallRuntime {
 
     /// `read` of a socket: files that came with the data are closed.
     fn unix_read(&mut self, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
-        let (n, _, files) = self.unix_socks.recvfrom_with_fds(id, out, 0)?;
+        let (n, _, files) = crate::af_unix::UNIX_SOCKS.lock().recvfrom_with_fds(id, out, 0)?;
         for file in files {
             self.fput(file);
         }
@@ -1142,29 +1146,29 @@ pub(super) struct UnixSocket(usize);
 impl UnixSocket {
     /// A new socket labelled `label`.
     pub(super) fn create(
-        rt: &mut KernelSyscallRuntime,
+        _rt: &mut KernelSyscallRuntime,
         sock_type: i32,
         label: ObjectSecurity,
         nonblock: bool,
     ) -> Result<Self, Errno> {
-        let id = rt.unix_socks.create_with_type(sock_type)?;
-        rt.objects.insert((UNIX_OBJECT, id), label);
+        let id = crate::af_unix::UNIX_SOCKS.lock().create_with_type(sock_type)?;
+        crate::selinux_hooks::OBJECT_LABELS.lock().insert((UNIX_OBJECT, id), label);
         if nonblock {
-            let _ = rt.unix_socks.set_nonblock(id, true);
+            let _ = crate::af_unix::UNIX_SOCKS.lock().set_nonblock(id, true);
         }
         Ok(Self(id))
     }
 
     /// Two connected sockets, for `socketpair(2)`.
     pub(super) fn pair(
-        rt: &mut KernelSyscallRuntime,
+        _rt: &mut KernelSyscallRuntime,
         sock_type: i32,
         label: ObjectSecurity,
         nonblock: bool,
     ) -> Result<(Self, Self), Errno> {
-        let (a, b) = rt.unix_socks.create_pair_with_type(sock_type)?;
+        let (a, b) = crate::af_unix::UNIX_SOCKS.lock().create_pair_with_type(sock_type)?;
         for id in [a, b] {
-            rt.objects.insert(
+            crate::selinux_hooks::OBJECT_LABELS.lock().insert(
                 (UNIX_OBJECT, id),
                 ObjectSecurity {
                     peer: label.sid,
@@ -1173,8 +1177,8 @@ impl UnixSocket {
             );
         }
         if nonblock {
-            let _ = rt.unix_socks.set_nonblock(a, true);
-            let _ = rt.unix_socks.set_nonblock(b, true);
+            let _ = crate::af_unix::UNIX_SOCKS.lock().set_nonblock(a, true);
+            let _ = crate::af_unix::UNIX_SOCKS.lock().set_nonblock(b, true);
         }
         Ok((Self(a), Self(b)))
     }
@@ -1185,16 +1189,16 @@ impl FileOperations<KernelSyscallRuntime> for UnixSocket {
         read_to_user(buf, count, false, |chunk| rt.unix_read(self.0, chunk))
     }
 
-    fn write(&self, _file: &File, rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
-        write_from_user(buf, count, |chunk| rt.unix_socks.send(self.0, chunk))
+    fn write(&self, _file: &File, _rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
+        write_from_user(buf, count, |chunk| crate::af_unix::UNIX_SOCKS.lock().send(self.0, chunk))
     }
 
     fn read_iter(&self, _file: &File, rt: &mut KernelSyscallRuntime, out: &mut [u8]) -> Result<usize, Errno> {
         rt.unix_read(self.0, out)
     }
 
-    fn write_iter(&self, _file: &File, rt: &mut KernelSyscallRuntime, data: &[u8]) -> Result<usize, Errno> {
-        rt.unix_socks.send(self.0, data)
+    fn write_iter(&self, _file: &File, _rt: &mut KernelSyscallRuntime, data: &[u8]) -> Result<usize, Errno> {
+        crate::af_unix::UNIX_SOCKS.lock().send(self.0, data)
     }
 
     fn pread(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _pos: u64, _out: &mut [u8]) -> Result<usize, Errno> {
@@ -1209,9 +1213,9 @@ impl FileOperations<KernelSyscallRuntime> for UnixSocket {
         Err(Errno::ESPIPE)
     }
 
-    fn poll(&self, _file: &File, rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
+    fn poll(&self, _file: &File, _rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
         let mut events = 0;
-        if let Ok((r, w, hup)) = rt.unix_socks.poll_ready(self.0) {
+        if let Ok((r, w, hup)) = crate::af_unix::UNIX_SOCKS.lock().poll_ready(self.0) {
             if r && (requested & POLLIN) != 0 {
                 events |= POLLIN;
             }
@@ -1229,12 +1233,12 @@ impl FileOperations<KernelSyscallRuntime> for UnixSocket {
         rt.socket_ioctl(cmd, arg)
     }
 
-    fn bytes_available(&self, _file: &File, rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-        Ok(rt.unix_socks.bytes_available(self.0).unwrap_or(0))
+    fn bytes_available(&self, _file: &File, _rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
+        Ok(crate::af_unix::UNIX_SOCKS.lock().bytes_available(self.0).unwrap_or(0))
     }
 
-    fn fionbio(&self, _file: &File, rt: &mut KernelSyscallRuntime, nonblock: bool) {
-        let _ = rt.unix_socks.set_nonblock(self.0, nonblock);
+    fn fionbio(&self, _file: &File, _rt: &mut KernelSyscallRuntime, nonblock: bool) {
+        let _ = crate::af_unix::UNIX_SOCKS.lock().set_nonblock(self.0, nonblock);
     }
 
     fn getattr(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
@@ -1252,8 +1256,8 @@ impl FileOperations<KernelSyscallRuntime> for UnixSocket {
         Some(self)
     }
 
-    fn release(&self, _file: &File, rt: &mut KernelSyscallRuntime, put: &mut Vec<FileRef>) {
-        put.extend(rt.unix_socks.close_take_fds(self.0));
+    fn release(&self, _file: &File, _rt: &mut KernelSyscallRuntime, put: &mut Vec<FileRef>) {
+        put.extend(crate::af_unix::UNIX_SOCKS.lock().close_take_fds(self.0));
     }
 }
 
@@ -1264,12 +1268,12 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
 
     fn bind(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: u32) -> Result<usize, Errno> {
         let path = rt.read_sockaddr_un_path(addr, addrlen)?;
-        rt.unix_socks.bind(self.0, &path)?;
+        crate::af_unix::UNIX_SOCKS.lock().bind(self.0, &path)?;
         Ok(0)
     }
 
-    fn listen(&self, rt: &mut KernelSyscallRuntime, backlog: i32) -> Result<usize, Errno> {
-        rt.unix_socks.listen(self.0, backlog)?;
+    fn listen(&self, _rt: &mut KernelSyscallRuntime, backlog: i32) -> Result<usize, Errno> {
+        crate::af_unix::UNIX_SOCKS.lock().listen(self.0, backlog)?;
         Ok(0)
     }
 
@@ -1277,7 +1281,7 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
         let id = self.0;
         let path = rt.read_sockaddr_un_path(addr, addrlen)?;
         let client = rt.object_security((UNIX_OBJECT, id));
-        let target = rt.unix_socks.find_bound(&path);
+        let target = crate::af_unix::UNIX_SOCKS.lock().find_bound(&path);
         let server = target.map(|slot| rt.object_security((UNIX_OBJECT, slot)));
         let stream = client.class == "unix_stream_socket";
         if let Some(server) = server {
@@ -1285,9 +1289,9 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
                 rt.mac_allow(server.sid, client.class, &["connectto"])?;
             }
         }
-        rt.unix_socks.connect(id, &path)?;
+        crate::af_unix::UNIX_SOCKS.lock().connect(id, &path)?;
         if let Some(server) = server {
-            rt.objects.insert(
+            crate::selinux_hooks::OBJECT_LABELS.lock().insert(
                 (UNIX_OBJECT, id),
                 ObjectSecurity {
                     peer: server.sid,
@@ -1295,8 +1299,8 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
                 },
             );
             // The server end of a stream takes the listener's label.
-            if let Some(slot) = rt.unix_socks.peer_slot(id).filter(|_| stream) {
-                rt.objects.insert(
+            if let Some(slot) = crate::af_unix::UNIX_SOCKS.lock().peer_slot(id).filter(|_| stream) {
+                crate::selinux_hooks::OBJECT_LABELS.lock().insert(
                     (UNIX_OBJECT, slot),
                     ObjectSecurity {
                         peer: client.sid,
@@ -1310,9 +1314,9 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
 
     fn accept(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: usize, flags: i32) -> Result<usize, Errno> {
         let (fd_flags, status_flags) = accept_flags(flags);
-        let (conn_id, peer) = rt.unix_socks.accept_with_peer(self.0)?;
+        let (conn_id, peer) = crate::af_unix::UNIX_SOCKS.lock().accept_with_peer(self.0)?;
         if status_flags != 0 {
-            let _ = rt.unix_socks.set_nonblock(conn_id, true);
+            let _ = crate::af_unix::UNIX_SOCKS.lock().set_nonblock(conn_id, true);
         }
         if addr != 0 && addrlen != 0 {
             let _ = rt.write_sockaddr_un(addr, addrlen, peer.as_deref());
@@ -1338,20 +1342,19 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
         };
         rt.mac_unix_sendto(id, dest.as_deref())?;
         if len == 0 {
-            return rt.unix_socks.sendto(id, &[], dest.as_deref(), flags);
+            return crate::af_unix::UNIX_SOCKS.lock().sendto(id, &[], dest.as_deref(), flags);
         }
         uaccess::validate_user_range(buf, len, false)?;
         let mut data = alloc::vec![0u8; len.min(4096)];
         if len <= 4096 {
             uaccess::copy_from_user(buf, &mut data)?;
-            return rt.unix_socks.sendto(id, &data, dest.as_deref(), flags);
+            return crate::af_unix::UNIX_SOCKS.lock().sendto(id, &data, dest.as_deref(), flags);
         }
         let mut total = 0usize;
         while total < len {
             let take = (len - total).min(data.len());
             uaccess::copy_from_user(buf + total, &mut data[..take])?;
-            match rt
-                .unix_socks
+            match crate::af_unix::UNIX_SOCKS.lock()
                 .sendto(id, &data[..take], dest.as_deref(), flags)
             {
                 Ok(n) => {
@@ -1380,7 +1383,7 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
         }
         let mut tmp = alloc::vec![0u8; len.min(4096)];
         // Files sent along need `recvmsg`; here they are closed.
-        let (n, peer, files) = rt.unix_socks.recvfrom_with_fds(self.0, &mut tmp, flags)?;
+        let (n, peer, files) = crate::af_unix::UNIX_SOCKS.lock().recvfrom_with_fds(self.0, &mut tmp, flags)?;
         for file in files {
             rt.fput(file);
         }
@@ -1393,30 +1396,30 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
         Ok(n)
     }
 
-    fn shutdown(&self, rt: &mut KernelSyscallRuntime, how: i32) -> Result<usize, Errno> {
-        rt.unix_socks.shutdown(self.0, how)?;
+    fn shutdown(&self, _rt: &mut KernelSyscallRuntime, how: i32) -> Result<usize, Errno> {
+        crate::af_unix::UNIX_SOCKS.lock().shutdown(self.0, how)?;
         Ok(0)
     }
 
     fn getsockname(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: usize) -> Result<usize, Errno> {
-        let path = rt.unix_socks.getsockname(self.0)?;
+        let path = crate::af_unix::UNIX_SOCKS.lock().getsockname(self.0)?;
         rt.write_sockaddr_un(addr, addrlen, path.as_deref())?;
         Ok(0)
     }
 
     fn getpeername(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: usize) -> Result<usize, Errno> {
-        let peer = rt.unix_socks.getpeername(self.0)?;
+        let peer = crate::af_unix::UNIX_SOCKS.lock().getpeername(self.0)?;
         rt.write_sockaddr_un(addr, addrlen, peer.as_deref())?;
         Ok(0)
     }
 
-    fn setsockopt(&self, rt: &mut KernelSyscallRuntime, level: i32, optname: i32, value: &[u8]) -> Result<usize, Errno> {
-        rt.unix_socks.setsockopt(self.0, level, optname, value)?;
+    fn setsockopt(&self, _rt: &mut KernelSyscallRuntime, level: i32, optname: i32, value: &[u8]) -> Result<usize, Errno> {
+        crate::af_unix::UNIX_SOCKS.lock().setsockopt(self.0, level, optname, value)?;
         Ok(0)
     }
 
-    fn getsockopt(&self, rt: &mut KernelSyscallRuntime, level: i32, optname: i32, out: &mut [u8]) -> Result<usize, Errno> {
-        rt.unix_socks.getsockopt(self.0, level, optname, out)
+    fn getsockopt(&self, _rt: &mut KernelSyscallRuntime, level: i32, optname: i32, out: &mut [u8]) -> Result<usize, Errno> {
+        crate::af_unix::UNIX_SOCKS.lock().getsockopt(self.0, level, optname, out)
     }
 
     /// `SO_PEERSEC`: the context of the connected peer, NUL included.
@@ -1427,12 +1430,11 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
         optlen: usize,
         capacity: usize,
     ) -> Result<usize, Errno> {
-        if !rt.mac_active() || rt.unix_socks.peer_slot(self.0).is_none() {
+        if !rt.mac_active() || crate::af_unix::UNIX_SOCKS.lock().peer_slot(self.0).is_none() {
             return Err(Errno::EOPNOTSUPP);
         }
         let peer = rt.object_security((UNIX_OBJECT, self.0)).peer;
-        let context = rt
-            .selinux
+        let context = crate::selinux_hooks::SELINUX.lock()
             .sid_to_context(peer)
             .map_err(super::selinuxfs::selinux_to_errno)?;
         uaccess::write_user_val(optlen, context.len() as u32)?;
@@ -1457,7 +1459,7 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
                 None
             };
             rt.mac_unix_sendto(id, dest.as_deref())?;
-            rt.unix_socks
+            crate::af_unix::UNIX_SOCKS.lock()
                 .sendto_with_fds(id, data, dest.as_deref(), flags, &mut files)
         })();
         // Whatever was not queued is released.
@@ -1486,7 +1488,7 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
             flags: 0,
         };
         let mut tmp = alloc::vec![0u8; iov_len.min(8192)];
-        let (n, peer, files) = rt.unix_socks.recvfrom_with_fds(self.0, &mut tmp, flags)?;
+        let (n, peer, files) = crate::af_unix::UNIX_SOCKS.lock().recvfrom_with_fds(self.0, &mut tmp, flags)?;
         received.len = n;
         let copy_n = n.min(tmp.len());
         if copy_n > 0 {

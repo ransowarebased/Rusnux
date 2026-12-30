@@ -1,8 +1,14 @@
 //! The descriptor table, as in Linux `fs/file.c`: numbers naming open files,
 //! each with its own close-on-exec flag.
 use super::file_table::FileRef;
-use super::{KernelSyscallRuntime, FD_CLOEXEC, O_CLOEXEC};
+use super::{KernelSyscallRuntime, FD_CLOEXEC, MAX_ASHMEM, O_CLOEXEC};
+use crate::global::Global;
+use rusnux_drv_android::ashmem::AshmemRuntimeTable;
 use rusnux_linux_compat::errno::Errno;
+
+/// Global `/dev/ashmem` runtime region table.
+pub(crate) static ASHMEM: Global<AshmemRuntimeTable> =
+    Global::new(|| AshmemRuntimeTable::new(MAX_ASHMEM));
 
 #[derive(Clone)]
 pub(super) struct FdEntry {
@@ -20,18 +26,25 @@ pub(super) fn sys_close_range(
         return Err(Errno::EINVAL);
     }
     let cloexec_only = (flags & 4) != 0; // CLOSE_RANGE_CLOEXEC
-    let start = first as usize;
-    let end = (last as usize).min(rt.fds.len().saturating_sub(1));
-    if start <= end {
-        for fd in start..=end {
-            if cloexec_only {
-                if let Some(Some(entry)) = rt.fds.get_mut(fd) {
-                    entry.fd_flags |= FD_CLOEXEC;
+    let mut to_put = alloc::vec::Vec::new();
+    {
+        let mut files = rt.files.lock();
+        let start = first as usize;
+        let end = (last as usize).min(files.fds.len().saturating_sub(1));
+        if start <= end {
+            for fd in start..=end {
+                if cloexec_only {
+                    if let Some(Some(entry)) = files.fds.get_mut(fd) {
+                        entry.fd_flags |= FD_CLOEXEC;
+                    }
+                } else if let Some(entry) = files.fds.get_mut(fd).and_then(Option::take) {
+                    to_put.push(entry.file);
                 }
-            } else if let Some(entry) = rt.fds.get_mut(fd).and_then(Option::take) {
-                rt.fput(entry.file);
             }
         }
+    }
+    for file in to_put {
+        rt.fput(file);
     }
     Ok(0)
 }
@@ -47,7 +60,7 @@ pub(super) fn sys_dup3(
     newfd: i32,
     flags: i32,
 ) -> Result<usize, Errno> {
-    if oldfd < 0 || newfd < 0 || (newfd as usize) >= rt.fds.len() {
+    if oldfd < 0 || newfd < 0 || (newfd as usize) >= rt.files.lock().fds.len() {
         return Err(Errno::EBADF);
     }
     if oldfd == newfd || (flags & !O_CLOEXEC) != 0 {
@@ -59,25 +72,33 @@ pub(super) fn sys_dup3(
     } else {
         0
     };
-    if let Some(prev) = rt.fds[newfd as usize].take() {
+    let prev = {
+        let mut files = rt.files.lock();
+        let prev = files.fds[newfd as usize].take();
+        files.fds[newfd as usize] = Some(FdEntry { file, fd_flags });
+        prev
+    };
+    if let Some(prev) = prev {
         rt.fput(prev.file);
     }
-    rt.fds[newfd as usize] = Some(FdEntry { file, fd_flags });
     Ok(newfd as usize)
 }
 
 impl KernelSyscallRuntime {
-    /// The descriptor `fd`.
-    pub(super) fn fdget(&self, fd: i32) -> Result<&FdEntry, Errno> {
-        self.fds
+    /// A cloned descriptor entry for `fd`.
+    pub(super) fn fdget(&self, fd: i32) -> Result<FdEntry, Errno> {
+        self.files
+            .lock()
+            .fds
             .get(fd as usize)
             .and_then(Option::as_ref)
+            .cloned()
             .ok_or(Errno::EBADF)
     }
 
     /// A new reference to the file behind `fd`, to be dropped with `fput`.
     pub(super) fn fget(&self, fd: i32) -> Result<FileRef, Errno> {
-        self.fdget(fd).map(|entry| entry.file.clone())
+        self.fdget(fd).map(|entry| entry.file)
     }
 
     /// Runs `op` on the file behind `fd`, holding a reference meanwhile.
@@ -105,18 +126,21 @@ impl KernelSyscallRuntime {
         file: FileRef,
         fd_flags: i32,
     ) -> Result<i32, Errno> {
-        let free = self
-            .fds
-            .get(min_fd..)
-            .filter(|tail| !tail.is_empty())
-            .map(|tail| tail.iter().position(Option::is_none));
-        let error = match free {
-            Some(Some(i)) => {
-                self.fds[min_fd + i] = Some(FdEntry { file, fd_flags });
-                return Ok((min_fd + i) as i32);
+        let error = {
+            let mut files = self.files.lock();
+            let free = files
+                .fds
+                .get(min_fd..)
+                .filter(|tail| !tail.is_empty())
+                .map(|tail| tail.iter().position(Option::is_none));
+            match free {
+                Some(Some(i)) => {
+                    files.fds[min_fd + i] = Some(FdEntry { file, fd_flags });
+                    return Ok((min_fd + i) as i32);
+                }
+                Some(None) => Errno::EMFILE,
+                None => Errno::EINVAL,
             }
-            Some(None) => Errno::EMFILE,
-            None => Errno::EINVAL,
         };
         self.fput(file);
         Err(error)
@@ -125,6 +149,8 @@ impl KernelSyscallRuntime {
     /// Frees descriptor `fd` and drops its reference.
     pub(super) fn close_fd(&mut self, fd: i32) -> Result<(), Errno> {
         let entry = self
+            .files
+            .lock()
             .fds
             .get_mut(fd as usize)
             .and_then(Option::take)

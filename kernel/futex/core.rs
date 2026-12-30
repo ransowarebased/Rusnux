@@ -1,6 +1,7 @@
 //! Bounded futex wait queue keyed by private `(pid, uaddr)` or shared PA.
-//! The runtime lock serializes access.
+//! The queue is global and guarded by its own lock, a leaf in the lock order.
 
+use crate::global::Global;
 use crate::runtime::{KernelSyscallRuntime, MAX_FUTEX_WAITERS};
 use crate::task::TaskId;
 use rusnux_arch_aarch64::{barrier, irqflags, usermode};
@@ -22,12 +23,14 @@ struct Waiter {
     tid: TaskId,
 }
 
+pub(crate) static FUTEX_QUEUE: Global<FutexQueue> = Global::new(FutexQueue::new);
+
 pub(crate) struct FutexQueue {
     slots: [Option<Waiter>; MAX_FUTEX_WAITERS],
 }
 
 impl FutexQueue {
-    pub(crate) const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             slots: [None; MAX_FUTEX_WAITERS],
         }

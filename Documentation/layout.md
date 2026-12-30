@@ -342,6 +342,7 @@ file that only exists because Rust needs a module or crate root.
 | `arch/arm64/kernel/usermode.rs` | `entry.S` (`ret_to_user`) | First entry to EL0. |
 | `arch/arm64/mm/paging.rs` | `arch/arm64/mm/mmu.c` (`paging_init`) | `mmu.rs` belongs to the HAL crate, this to the kernel image. |
 | `arch/arm64/mm/user.rs` | `arch/arm64/mm/{pgd,context}.c` | Private EL0 address spaces over a fixed arena. |
+| `lib/global.rs` | none | Resettable global container (`Global<T>`) with documented lock order for boot self-test isolation. |
 | `lib/regio.rs` | none (closest: `drivers/base/regmap/`) | MMIO access trait shared by the GPU and display crates. |
 | `include/linux/console.rs` | `include/linux/console.h` | Also holds the registry (see below). |
 | `include/linux/sched.rs` | `include/linux/sched.h` | Also holds `KernelSyscallRuntime` (see below). |
@@ -378,19 +379,10 @@ difference. Arrows give the Linux destination.
 
 ### Structure
 
-- `include/linux/sched.rs`: `KernelSyscallRuntime` holds PID, credentials,
-  descriptors, VFS, SELinux policy, socket tables and scheduler state ->
-  `task_struct`, `cred`, `files_struct`, `mm_struct` and per-subsystem globals.
-- `kernel/lib.rs` (`rusnux-kernel-core`) compiles files of `fs/`, `mm/`, `net/`,
-  `ipc`-like code, `drivers/` and `security/` through `#[path]`, so they reach
-  into each other's private state -> subsystems with interfaces in
-  `include/linux/`. `init/main.rs` does the same with `arch/arm64/kernel/`,
-  `arch/arm64/mm/` and `kernel/{reboot,watchdog,time}`.
-- `include/uapi/lib.rs` compiles `arch/arm64/kernel/syscall.rs` and
-  `include/linux/syscalls.rs` -> dispatch is not UAPI.
-- `arch/arm64/boards/sm6125-ginkgo/lib.rs`: console, framebuffer drawing, USB
-  and SDCC clocks, GDSC, buttons, watchdog, reset -> `drivers/{tty,video,clk/qcom,
-  soc/qcom,input,watchdog,power/reset}` driven by device tree.
+- `kernel/lib.rs` (`rusnux-kernel-core`) still compiles syscall-layer files of
+  `fs/`, `mm/`, `net/`, `drivers/` and `security/` through `#[path]` (see
+  [crate-boundaries.md](crate-boundaries.md)). `init/main.rs` does the same
+  with `arch/arm64/kernel/`, `arch/arm64/mm/` and `kernel/{reboot,watchdog,time}`.
 
 ### syscalls, fs, mm, kernel
 

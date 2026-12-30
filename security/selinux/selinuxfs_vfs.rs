@@ -66,11 +66,12 @@ pub(super) fn selinuxfs_ino(rel: &str) -> u64 {
 impl KernelSyscallRuntime {
     /// `(st_mode, st_size)` of a node, `None` when it does not exist.
     pub(super) fn selinuxfs_attr(&self, rel: &str) -> Option<(u32, usize)> {
-        let directory = self.selinux.node_is_dir(rel)?;
+        let selinux = crate::selinux_hooks::SELINUX.lock();
+        let directory = selinux.node_is_dir(rel)?;
         let size = if directory {
             0
         } else {
-            self.selinux.read_node(rel).map_or(0, |data| data.len())
+            selinux.read_node(rel).map_or(0, |data| data.len())
         };
         Some((node_mode(rel, directory), size))
     }
@@ -81,7 +82,7 @@ impl KernelSyscallRuntime {
             return Ok(());
         }
         let node = format!("/{rel}");
-        let source = self.security.sid;
+        let source = self.cred.security.sid;
         if !rel.is_empty() {
             for (index, _) in node.match_indices('/') {
                 let dir = &node[..index.max(1)];
@@ -103,7 +104,10 @@ impl KernelSyscallRuntime {
         fd_flags: i32,
         status_flags: i32,
     ) -> Result<usize, Errno> {
-        let directory = self.selinux.node_is_dir(rel).ok_or(Errno::ENOENT)?;
+        let directory = crate::selinux_hooks::SELINUX
+            .lock()
+            .node_is_dir(rel)
+            .ok_or(Errno::ENOENT)?;
         if directory && write {
             return Err(Errno::EISDIR);
         }
@@ -137,10 +141,11 @@ impl KernelSyscallRuntime {
         if selinuxfs_is_transaction(name) && !reply.is_empty() {
             return Ok(reply.to_vec());
         }
-        if self.selinux.node_is_dir(name) == Some(true) {
+        let selinux = crate::selinux_hooks::SELINUX.lock();
+        if selinux.node_is_dir(name) == Some(true) {
             return Err(Errno::EISDIR);
         }
-        self.selinux.read_node(name).map_err(selinux_to_errno)
+        selinux.read_node(name).map_err(selinux_to_errno)
     }
 
     fn write_selinux_node(
@@ -157,11 +162,11 @@ impl KernelSyscallRuntime {
         }
         let perm = selinuxfs_write_permission(name).ok_or(Errno::EACCES)?;
         let transaction = selinuxfs_is_transaction(name);
-        if !transaction && self.euid != 0 {
+        if !transaction && self.cred.euid != 0 {
             return Err(Errno::EPERM);
         }
         if self.mac_active() {
-            let source = self.security.sid;
+            let source = self.cred.security.sid;
             self.avc_check(source, SECINITSID_SECURITY, "security", &[perm], None)?;
         }
         let limit = if name == "load" {
@@ -181,14 +186,14 @@ impl KernelSyscallRuntime {
         input.resize(count, 0);
         uaccess::copy_from_user(buf, &mut input)?;
         if !transaction {
-            let written = self
-                .selinux
+            let written = crate::selinux_hooks::SELINUX
+                .lock()
                 .write_node(name, &input)
                 .map_err(selinux_to_errno)?;
             self.selinux_status_changed();
             return Ok(written);
         }
-        let result = self.selinux.transaction(name, &input);
+        let result = crate::selinux_hooks::SELINUX.lock().transaction(name, &input);
         // Checks made by the server (`validatetrans`) may leave records.
         self.mac_audit(None);
         let result = result.map_err(selinux_to_errno)?;
@@ -199,7 +204,7 @@ impl KernelSyscallRuntime {
 
     /// Report a change of mode, policy or booleans to the log.
     fn selinux_status_changed(&mut self) {
-        let status = self.selinux.status();
+        let status = crate::selinux_hooks::SELINUX.lock().status();
         crate::log_info!(
             "selinux",
             "enforcing={} policyload={} seqno={}",
@@ -252,9 +257,9 @@ impl FileOperations<KernelSyscallRuntime> for SelinuxNode {
     }
 
     /// Directory positions of a node share its byte offset.
-    fn iterate_shared(&self, _file: &File, rt: &mut KernelSyscallRuntime) -> Result<Vec<DirEntry>, Errno> {
-        Ok(rt
-            .selinux
+    fn iterate_shared(&self, _file: &File, _rt: &mut KernelSyscallRuntime) -> Result<Vec<DirEntry>, Errno> {
+        Ok(crate::selinux_hooks::SELINUX
+            .lock()
             .list_dir(&self.name)
             .ok_or(Errno::ENOTDIR)?
             .into_iter()

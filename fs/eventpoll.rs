@@ -65,13 +65,11 @@ pub(super) fn sys_epoll_ctl(
     fd: i32,
     event: usize,
 ) -> Result<usize, Errno> {
-    if epfd < 0 || (epfd as usize) >= rt.fds.len() {
+    if epfd < 0 || (epfd as usize) >= rt.files.lock().fds.len() {
         return Err(Errno::EBADF);
     }
-    let Some(epoll) = rt.fds[epfd as usize]
-        .as_ref()
-        .and_then(|e| e.file.private::<EventPoll>())
-    else {
+    let file = rt.fget(epfd)?;
+    let Some(epoll) = file.private::<EventPoll>() else {
         return Err(Errno::EINVAL);
     };
     let mut entries = epoll.entries.lock();
@@ -132,9 +130,9 @@ pub(super) fn sys_epoll_pwait(
         return Err(Errno::EBADF);
     };
     let saved_mask = if sigmask != 0 && sigsetsize == 8 {
-        let prev = rt.posix.sig_mask;
+        let prev = rt.sig_mask;
         let next: u64 = uaccess::read_user_val(sigmask)?;
-        rt.posix.sig_mask = next;
+        rt.sig_mask = next;
         Some(prev)
     } else {
         None
@@ -195,7 +193,7 @@ pub(super) fn sys_epoll_pwait(
     }
 
     if let Some(prev) = saved_mask {
-        rt.posix.sig_mask = prev;
+        rt.sig_mask = prev;
     }
     if let Some(e) = err {
         return Err(e);
@@ -206,7 +204,8 @@ pub(super) fn sys_epoll_pwait(
 impl KernelSyscallRuntime {
     /// Copy of what `epfd` watches, if it is an epoll instance.
     fn epoll_entries(&self, epfd: i32) -> Option<Vec<EpollEntry>> {
-        let epoll = self.fdget(epfd).ok()?.file.private::<EventPoll>()?;
+        let file = self.fget(epfd).ok()?;
+        let epoll = file.private::<EventPoll>()?;
         let entries = epoll.entries.lock().clone();
         Some(entries)
     }

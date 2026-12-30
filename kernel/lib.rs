@@ -162,6 +162,8 @@ use mm::align_up as align_up_u64;
 
 #[path = "../init/init_task.rs"]
 mod init_task;
+#[path = "../lib/global.rs"]
+mod global;
 use rusnux_lib::kfifo::ByteRing;
 
 #[path = "../arch/arm64/include/asm/uaccess.rs"]

@@ -6,8 +6,13 @@ use crate::fs::{FileOperations, MmapRequest};
 use crate::mm::vmm::VmArea;
 use rusnux_fs::ext4::EXT4_MAX_PATH_LEN;
 use rusnux_fs::{BlockDevice, Ext4Volume, StorageError};
+use crate::global::Global;
+use alloc::boxed::Box;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Stat;
+
+/// Optional read-only filesystem backend shared by all tasks.
+pub(crate) static RO_FS: Global<Option<Box<dyn ReadOnlyFsBackend + Send>>> = Global::new(|| None);
 
 /// Pluggable read-only filesystem backend for paths not owned by `/dev`, `/proc`,
 /// `/sys`, or `/sys/fs/selinux` (for example `ext4` over `RomBlockDevice` or
@@ -89,14 +94,12 @@ impl<D: BlockDevice> ReadOnlyFsBackend for Ext4RoBackend<D> {
 /// file's `f_path`.
 pub(super) struct Ext4File;
 
-fn backend(
-    rt: &mut KernelSyscallRuntime,
-) -> Result<&mut (dyn ReadOnlyFsBackend + Send + 'static), Errno> {
-    rt.ro_fs.as_deref_mut().ok_or(Errno::ENOENT)
-}
-
-fn size(rt: &mut KernelSyscallRuntime, file: &File) -> Result<u64, Errno> {
-    backend(rt)?.stat_size(path(file)).ok_or(Errno::ENOENT)
+fn size(_rt: &mut KernelSyscallRuntime, file: &File) -> Result<u64, Errno> {
+    let mut ro = RO_FS.lock();
+    ro.as_deref_mut()
+        .ok_or(Errno::ENOENT)?
+        .stat_size(path(file))
+        .ok_or(Errno::ENOENT)
 }
 
 impl FileOperations<KernelSyscallRuntime> for Ext4File {
@@ -108,8 +111,12 @@ impl FileOperations<KernelSyscallRuntime> for Ext4File {
         Err(Errno::EROFS)
     }
 
-    fn read_iter(&self, file: &File, rt: &mut KernelSyscallRuntime, out: &mut [u8]) -> Result<usize, Errno> {
-        let n = backend(rt)?.read_at(path(file), file.pos(), out)?;
+    fn read_iter(&self, file: &File, _rt: &mut KernelSyscallRuntime, out: &mut [u8]) -> Result<usize, Errno> {
+        let mut ro = RO_FS.lock();
+        let n = ro
+            .as_deref_mut()
+            .ok_or(Errno::ENOENT)?
+            .read_at(path(file), file.pos(), out)?;
         file.advance(n);
         Ok(n)
     }
@@ -118,8 +125,12 @@ impl FileOperations<KernelSyscallRuntime> for Ext4File {
         Err(Errno::EROFS)
     }
 
-    fn pread(&self, file: &File, rt: &mut KernelSyscallRuntime, pos: u64, out: &mut [u8]) -> Result<usize, Errno> {
-        backend(rt)?.read_at(path(file), pos, out)
+    fn pread(&self, file: &File, _rt: &mut KernelSyscallRuntime, pos: u64, out: &mut [u8]) -> Result<usize, Errno> {
+        RO_FS
+            .lock()
+            .as_deref_mut()
+            .ok_or(Errno::ENOENT)?
+            .read_at(path(file), pos, out)
     }
 
     fn pwrite(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _pos: u64, _data: &[u8]) -> Result<usize, Errno> {

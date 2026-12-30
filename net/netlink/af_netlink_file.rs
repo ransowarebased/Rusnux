@@ -35,19 +35,18 @@ fn write_sockaddr_nl(addr: usize, addrlen: usize, raw: [u8; 12]) -> Result<(), E
 impl NetlinkSocket {
     /// A new socket labelled `label`.
     pub(super) fn create(
-        rt: &mut KernelSyscallRuntime,
+        _rt: &mut KernelSyscallRuntime,
         sock_type: i32,
         protocol: i32,
         label: ObjectSecurity,
         nonblock: bool,
     ) -> Result<Self, Errno> {
-        let id = rt
-            .netlink_socks
+        let id = crate::socket::NETLINK_SOCKS.lock()
             .create(sock_type, protocol as u32)
             .map_err(net_to_errno)?;
-        rt.objects.insert((NETLINK_OBJECT, id), label);
+        crate::selinux_hooks::OBJECT_LABELS.lock().insert((NETLINK_OBJECT, id), label);
         if nonblock {
-            let _ = rt.netlink_socks.set_nonblock(id, true);
+            let _ = crate::socket::NETLINK_SOCKS.lock().set_nonblock(id, true);
         }
         Ok(Self(id))
     }
@@ -56,7 +55,7 @@ impl NetlinkSocket {
         let mut data = alloc::vec![0u8; len.min(4096)];
         uaccess::copy_from_user(buf, &mut data)?;
         rt.mac_netlink_send(self.0, &data)?;
-        rt.netlink_socks.send(self.0, &data).map_err(net_to_errno)
+        crate::socket::NETLINK_SOCKS.lock().send(self.0, &data).map_err(net_to_errno)
     }
 }
 
@@ -69,9 +68,9 @@ impl FileOperations<KernelSyscallRuntime> for NetlinkSocket {
         self.send(rt, buf, count)
     }
 
-    fn poll(&self, _file: &File, rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
+    fn poll(&self, _file: &File, _rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
         let mut events = 0;
-        if let Ok((r, w, hup)) = rt.netlink_socks.poll_ready(self.0) {
+        if let Ok((r, w, hup)) = crate::socket::NETLINK_SOCKS.lock().poll_ready(self.0) {
             if r && (requested & POLLIN) != 0 {
                 events |= POLLIN;
             }
@@ -89,12 +88,12 @@ impl FileOperations<KernelSyscallRuntime> for NetlinkSocket {
         rt.socket_ioctl(cmd, arg)
     }
 
-    fn bytes_available(&self, _file: &File, rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-        Ok(rt.netlink_socks.bytes_available(self.0).unwrap_or(0))
+    fn bytes_available(&self, _file: &File, _rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
+        Ok(crate::socket::NETLINK_SOCKS.lock().bytes_available(self.0).unwrap_or(0))
     }
 
-    fn fionbio(&self, _file: &File, rt: &mut KernelSyscallRuntime, nonblock: bool) {
-        let _ = rt.netlink_socks.set_nonblock(self.0, nonblock);
+    fn fionbio(&self, _file: &File, _rt: &mut KernelSyscallRuntime, nonblock: bool) {
+        let _ = crate::socket::NETLINK_SOCKS.lock().set_nonblock(self.0, nonblock);
     }
 
     fn getattr(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
@@ -112,8 +111,8 @@ impl FileOperations<KernelSyscallRuntime> for NetlinkSocket {
         Some(self)
     }
 
-    fn release(&self, _file: &File, rt: &mut KernelSyscallRuntime, _put: &mut Vec<FileRef>) {
-        rt.netlink_socks.close(self.0);
+    fn release(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _put: &mut Vec<FileRef>) {
+        crate::socket::NETLINK_SOCKS.lock().close(self.0);
     }
 }
 
@@ -135,7 +134,7 @@ impl ProtoOps<KernelSyscallRuntime> for NetlinkSocket {
         let pid = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
         let groups = u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
         let effective_pid = if pid == 0 { rt.pid as u32 } else { pid };
-        rt.netlink_socks
+        crate::socket::NETLINK_SOCKS.lock()
             .bind(self.0, effective_pid, groups)
             .map_err(net_to_errno)?;
         Ok(0)
@@ -159,7 +158,7 @@ impl ProtoOps<KernelSyscallRuntime> for NetlinkSocket {
 
     fn recvfrom(
         &self,
-        rt: &mut KernelSyscallRuntime,
+        _rt: &mut KernelSyscallRuntime,
         buf: usize,
         len: usize,
         flags: i32,
@@ -168,8 +167,7 @@ impl ProtoOps<KernelSyscallRuntime> for NetlinkSocket {
     ) -> Result<usize, Errno> {
         uaccess::validate_user_range(buf, len, true)?;
         let mut tmp = alloc::vec![0u8; len.min(8192)];
-        let (n, pid, groups) = rt
-            .netlink_socks
+        let (n, pid, groups) = crate::socket::NETLINK_SOCKS.lock()
             .recv(self.0, &mut tmp, flags)
             .map_err(net_to_errno)?;
         let copy_n = n.min(tmp.len());
@@ -186,33 +184,33 @@ impl ProtoOps<KernelSyscallRuntime> for NetlinkSocket {
         Ok(0)
     }
 
-    fn getsockname(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: usize) -> Result<usize, Errno> {
-        let (pid, groups) = rt.netlink_socks.getsockname(self.0).map_err(net_to_errno)?;
+    fn getsockname(&self, _rt: &mut KernelSyscallRuntime, addr: usize, addrlen: usize) -> Result<usize, Errno> {
+        let (pid, groups) = crate::socket::NETLINK_SOCKS.lock().getsockname(self.0).map_err(net_to_errno)?;
         write_sockaddr_nl(addr, addrlen, sockaddr_nl(pid, groups))?;
         Ok(0)
     }
 
-    fn setsockopt(&self, rt: &mut KernelSyscallRuntime, level: i32, optname: i32, value: &[u8]) -> Result<usize, Errno> {
-        rt.netlink_socks
+    fn setsockopt(&self, _rt: &mut KernelSyscallRuntime, level: i32, optname: i32, value: &[u8]) -> Result<usize, Errno> {
+        crate::socket::NETLINK_SOCKS.lock()
             .setsockopt(self.0, level, optname, value)
             .map_err(net_to_errno)?;
         Ok(0)
     }
 
-    fn getsockopt(&self, rt: &mut KernelSyscallRuntime, level: i32, optname: i32, out: &mut [u8]) -> Result<usize, Errno> {
-        rt.netlink_socks
+    fn getsockopt(&self, _rt: &mut KernelSyscallRuntime, level: i32, optname: i32, out: &mut [u8]) -> Result<usize, Errno> {
+        crate::socket::NETLINK_SOCKS.lock()
             .getsockopt(self.0, level, optname, out)
             .map_err(net_to_errno)
     }
 
     fn sendmsg(&self, rt: &mut KernelSyscallRuntime, _msg: &MsgHdr, data: &[u8], _flags: i32) -> Result<usize, Errno> {
         rt.mac_netlink_send(self.0, data)?;
-        rt.netlink_socks.send(self.0, data).map_err(net_to_errno)
+        crate::socket::NETLINK_SOCKS.lock().send(self.0, data).map_err(net_to_errno)
     }
 
     fn recvmsg(
         &self,
-        rt: &mut KernelSyscallRuntime,
+        _rt: &mut KernelSyscallRuntime,
         msg: &MsgHdr,
         iov_base: usize,
         iov_len: usize,
@@ -225,8 +223,7 @@ impl ProtoOps<KernelSyscallRuntime> for NetlinkSocket {
             flags: 0,
         };
         let mut tmp = alloc::vec![0u8; iov_len.min(8192)];
-        let (n, pid, groups) = rt
-            .netlink_socks
+        let (n, pid, groups) = crate::socket::NETLINK_SOCKS.lock()
             .recv(self.0, &mut tmp, flags)
             .map_err(net_to_errno)?;
         received.len = n;

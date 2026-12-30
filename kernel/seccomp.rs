@@ -37,10 +37,10 @@ pub(super) fn sys_seccomp(
 ) -> Result<usize, Errno> {
     match op {
         SECCOMP_SET_MODE_STRICT => {
-            if flags != 0 || args != 0 || rt.seccomp_mode == SECCOMP_MODE_FILTER {
+            if flags != 0 || args != 0 || rt.seccomp.mode == SECCOMP_MODE_FILTER {
                 return Err(Errno::EINVAL);
             }
-            rt.seccomp_mode = SECCOMP_MODE_STRICT;
+            rt.seccomp.mode = SECCOMP_MODE_STRICT;
             Ok(0)
         }
         SECCOMP_SET_MODE_FILTER => rt.install_seccomp_filter(flags, args),
@@ -78,19 +78,19 @@ fn seccomp_to_errno(err: SeccompError) -> Errno {
 impl KernelSyscallRuntime {
     /// Returns the active `seccomp` mode (`0` disabled, `1` strict, `2` filter).
     pub const fn seccomp_mode(&self) -> u32 {
-        self.seccomp_mode
+        self.seccomp.mode
     }
 
     /// Evaluates active `seccomp` policy against `(nr, args)` without mutating state.
     pub fn evaluate_seccomp(&self, nr: usize, args: [usize; 6]) -> u32 {
-        match self.seccomp_mode {
+        match self.seccomp.mode {
             SECCOMP_MODE_STRICT => match nr {
                 // `exit_group` is not in Linux's strict-mode list.
                 SYS_READ | SYS_WRITE | SYS_EXIT | SYS_RT_SIGRETURN => SECCOMP_RET_ALLOW,
                 _ => SECCOMP_RET_KILL_THREAD,
             },
             SECCOMP_MODE_FILTER => {
-                let Some(ref stack) = self.seccomp_stack else {
+                let Some(ref stack) = self.seccomp.filter else {
                     return SECCOMP_RET_ALLOW;
                 };
                 let data = SeccompData {
@@ -117,13 +117,13 @@ impl KernelSyscallRuntime {
         flags: u32,
         fprog_ptr: usize,
     ) -> Result<usize, Errno> {
-        if self.seccomp_mode == SECCOMP_MODE_STRICT {
+        if self.seccomp.mode == SECCOMP_MODE_STRICT {
             return Err(Errno::EINVAL);
         }
         if (flags & !SECCOMP_KNOWN_FILTER_FLAGS) != 0 {
             return Err(Errno::EINVAL);
         }
-        if !self.no_new_privs && self.euid != 0 {
+        if !self.no_new_privs && self.cred.euid != 0 {
             return Err(Errno::EACCES);
         }
         if fprog_ptr == 0 {
@@ -145,11 +145,11 @@ impl KernelSyscallRuntime {
                 .ok_or(Errno::EFAULT)?;
             *slot = uaccess::read_user_val(addr)?;
         }
-        let stack = self.seccomp_stack.get_or_insert_with(|| {
+        let stack = self.seccomp.filter.get_or_insert_with(|| {
             Box::new(SeccompFilterStack::<MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS>::new())
         });
         stack.push_filter(&insns).map_err(seccomp_to_errno)?;
-        self.seccomp_mode = SECCOMP_MODE_FILTER;
+        self.seccomp.mode = SECCOMP_MODE_FILTER;
         Ok(0)
     }
 }
@@ -841,6 +841,7 @@ pub fn eval_program(insns: &[SockFilter], data: &SeccompData) -> Result<u32, Sec
 /// the strictest (lowest [`seccomp_action_rank`]) verdict wins while preserving
 /// its lower 16-bit data field (e.g. errno). On equal action rank, the more
 /// recently installed filter's verdict is kept.
+#[derive(Clone)]
 pub struct SeccompFilterStack<const MAX_FILTERS: usize = 8, const MAX_INSNS: usize = 64> {
     filters: [[SockFilter; MAX_INSNS]; MAX_FILTERS],
     lens: [usize; MAX_FILTERS],

@@ -85,12 +85,19 @@ pub(super) fn sys_readlinkat(
     bufsiz: usize,
 ) -> Result<usize, Errno> {
     let path = rt.resolve_at(dirfd, pathname)?;
-    let fd_path = path.strip_prefix("/proc/self/fd/")
+    let fd_path = path
+        .strip_prefix("/proc/self/fd/")
         .and_then(|n| n.parse::<usize>().ok())
-        .and_then(|fd| rt.fds.get(fd)?.as_ref())
-        .and_then(|entry| entry.file.f_path.as_ref())
-        .map(|path| path.name.as_str());
-    if let Some(target) = fd_path.or_else(|| (path == "/proc/self/exe").then_some(rt.exec_path.as_str())) {
+        .and_then(|fd| {
+            rt.files
+                .lock()
+                .fds
+                .get(fd)?
+                .as_ref()
+                .and_then(|entry| entry.file.f_path.as_ref())
+                .map(|p| p.name.clone())
+        });
+    if let Some(target) = fd_path.as_deref().or_else(|| (path == "/proc/self/exe").then_some(rt.exec_path.as_str())) {
         let target = target.as_bytes();
         let n = target.len().min(bufsiz);
         if n > 0 {
@@ -116,7 +123,7 @@ pub(super) fn sys_readlinkat(
         return Ok(n);
     }
     if let Some(node) = selinuxfs_rel(&path) {
-        return if rt.selinux.node_is_dir(node).is_some() {
+        return if crate::selinux_hooks::SELINUX.lock().node_is_dir(node).is_some() {
             Err(Errno::EINVAL)
         } else {
             Err(Errno::ENOENT)
@@ -142,7 +149,7 @@ pub(super) fn sys_readlinkat(
     if crate::binder_file::binder_lookup_instance(&path).is_some() {
         return Err(Errno::EINVAL);
     }
-    if let Some(ref mut backend) = rt.ro_fs {
+    if let Some(ref mut backend) = *crate::ext4_file::RO_FS.lock() {
         if backend.stat_size(&path).is_some() {
             return Err(Errno::EINVAL);
         }
@@ -207,7 +214,7 @@ pub(super) fn sys_newfstatat(
             return Ok(0);
         }
     }
-    if let Some(ref mut backend) = rt.ro_fs {
+    if let Some(ref mut backend) = *crate::ext4_file::RO_FS.lock() {
         if let Some(size) = backend.stat_size(&path) {
             st.st_ino = 8000;
             st.st_mode = 0o100_644;
@@ -349,7 +356,7 @@ impl KernelSyscallRuntime {
                 return Ok(st);
             }
         }
-        if let Some(ref mut backend) = self.ro_fs {
+        if let Some(ref mut backend) = *crate::ext4_file::RO_FS.lock() {
             if let Some(size) = backend.stat_size(&path) {
                 st.st_ino = 8000;
                 st.st_mode = 0o100_644;

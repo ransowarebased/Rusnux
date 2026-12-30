@@ -179,14 +179,17 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
         }
         let mmap_base = loaded.image.brk_base.saturating_add(0x0100_0000);
         rt.reset_for_process(loaded.image.brk_base, mmap_base);
-        rt.vmm = loaded.mappings.clone();
-        rt.vmm.va_limit = INIT_STACK_TOP;
+        {
+            let mut mm = rt.mm.lock();
+            mm.vmm = loaded.mappings.clone();
+            mm.vmm.va_limit = INIT_STACK_TOP;
+        }
         rusnux_kernel_core::vfs::procfs::publish_process(
             rt.pid, rt.ppid, plan.argv, files.path, &loaded,
         );
         rt.unwind_on_exit = true;
         rt.reset_trace();
-        rt.trace_enabled = true;
+        rt.set_trace_enabled(true);
     }
     // SAFETY: The image and stack are mapped and the runtime lock has been released.
     let (rc, reason, cpacr) = unsafe { process::run(&loaded, root_pa) };
@@ -207,7 +210,7 @@ fn finish(rc: i32, abort_reason: u8, cpacr_el1: u64) {
     {
         let mut guard = RUNTIME.lock();
         if let Some(ref mut rt) = *guard {
-            rt.trace_enabled = false;
+            rt.set_trace_enabled(false);
             let sum = rt.trace_summary();
             log_info!(
                 "el0-init",

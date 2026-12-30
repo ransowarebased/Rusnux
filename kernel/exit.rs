@@ -1,4 +1,4 @@
-use super::{itimer, signal, task, uaccess, KernelSyscallRuntime};
+use super::{itimer, task, uaccess, KernelSyscallRuntime};
 use crate::cgroupfs::CGROUPS;
 use crate::nsproxy;
 use crate::log_warn;
@@ -14,7 +14,7 @@ use rusnux_linux_compat::errno::Errno;
 fn on_process_exit(rt: &mut KernelSyscallRuntime, status: i32) {
     rt.exit_status = Some(status);
     binder_unregister_pid_all(rt.pid as i32);
-    signal::clear_sigactions_on_exit(rt.pid);
+    let _ = rt.pid;
     itimer::clear_itimers_on_exit(rt.pid);
     let _ = task::wake_child_exit(rt.ppid, rt.pid);
 }
@@ -152,7 +152,6 @@ impl RunQueue {
             let code = root_exit_code.unwrap_or((wait_status >> 8) & 0xff);
             rt.close_process_fds();
             binder_unregister_pid_all(exiting_pid as i32);
-            rt.clear_sigactions_on_exit(exiting_pid);
             rt.clear_itimers_on_exit(exiting_pid);
             procfs::remove_process(exiting_pid);
             rt.exit_status = Some(code);
@@ -161,14 +160,13 @@ impl RunQueue {
 
         rt.close_process_fds();
         binder_unregister_pid_all(exiting_pid as i32);
-        rt.clear_sigactions_on_exit(exiting_pid);
         rt.clear_itimers_on_exit(exiting_pid);
         procfs::remove_process(exiting_pid);
-        rt.scheduler.exit_current(wait_status);
+        crate::task::SCHEDULER.lock().exit_current(wait_status);
 
         let dead = self.tasks.remove(cur);
         CGROUPS.lock().exit(exiting_pid);
-        rt.namespaces.put_proxy(rt.ns);
+        nsproxy::NS_TABLES.lock().put_proxy(rt.ns);
         // The init of a pid namespace takes its whole namespace with it.
         let doomed = nsproxy::exit_process(exiting_pid);
         for task in self.tasks.iter_mut().filter(|t| doomed.contains(&t.pid)) {
@@ -178,7 +176,7 @@ impl RunQueue {
             {
                 task.woke_by_signal = true;
                 task.state = TaskState::Ready;
-                let _ = rt.scheduler.wake_by_id(task.sched_id);
+                let _ = crate::task::SCHEDULER.lock().wake_by_id(task.sched_id);
             }
         }
 
@@ -191,7 +189,7 @@ impl RunQueue {
                 parent.state = TaskState::Ready;
                 parent.wait_reason = WaitReason::None;
                 parent.wakeup_deadline_ns = None;
-                let _ = rt.scheduler.wake_by_id(parent.sched_id);
+                let _ = crate::task::SCHEDULER.lock().wake_by_id(parent.sched_id);
                 vfork_parent_idx = Some(pidx);
             }
         }
@@ -201,7 +199,7 @@ impl RunQueue {
         if let Some(parent) = self.tasks.iter_mut().find(|t| t.pid == exiting_ppid) {
             if let Some(parent_rt) = parent.runtime.as_mut() {
                 KernelSyscallRuntime::push_zombie_to(parent_rt, exiting_pid, wait_status);
-                if crate::signal::catches_sigchld(exiting_ppid) {
+                if crate::signal::catches_sigchld(parent_rt.sighand()) {
                     parent_rt.set_pending_signal(SIGCHLD);
                 }
             }
@@ -211,7 +209,7 @@ impl RunQueue {
                 if let WaitReason::WaitChild { target_pid } = parent.wait_reason {
                     if target_pid <= 0 || target_pid as u64 == exiting_pid {
                         parent.state = TaskState::Ready;
-                        let _ = rt.scheduler.wake_by_id(parent.sched_id);
+                        let _ = crate::task::SCHEDULER.lock().wake_by_id(parent.sched_id);
                     }
                 }
             }
@@ -272,7 +270,7 @@ impl RunQueue {
         self.active_idx = next_idx;
         let target_sid = self.tasks[next_idx].sched_id;
         for _ in 0..self.tasks.len().saturating_add(2) {
-            match rt.scheduler.pick_next() {
+            match crate::task::SCHEDULER.lock().pick_next() {
                 Some(id) if id == target_sid => break,
                 Some(_) => continue,
                 None => break,

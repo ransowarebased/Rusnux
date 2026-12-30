@@ -55,7 +55,7 @@ pub(super) fn sys_clock_settime(
     clockid: i32,
     tp: usize,
 ) -> Result<usize, Errno> {
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     rt.mac_capable(super::CAP_SYS_TIME)?;
@@ -103,7 +103,7 @@ pub(super) fn sys_clock_nanosleep(
             return Err(Errno::EINTR);
         }
         if rt.unwind_on_exit
-            && (rt.scheduler.has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
+            && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
         {
             task::request_block(task::WaitRequest {
                 reason: task::WaitReason::Sleep,

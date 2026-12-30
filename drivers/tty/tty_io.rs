@@ -4,6 +4,7 @@ use super::vfs_file::VfsFile;
 use super::{uaccess, KernelSyscallRuntime, ECHO, ICANON, ICRNL};
 use crate::console;
 use crate::fs::{FileOperations, MmapRequest, POLLIN, POLLOUT};
+use crate::global::Global;
 use crate::mm::vmm::VmArea;
 use crate::vfs::{char_dev::mkdev, DirEntry, NodeKind};
 use alloc::vec::Vec;
@@ -11,6 +12,29 @@ use core::mem::size_of;
 use rusnux_arch_aarch64::usermode;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Stat;
+
+/// Console/controlling TTY state shared across processes.
+pub(crate) struct TtyState {
+    pub(crate) termios: KernelTermios,
+    pub(crate) winsize: WinSize,
+    pub(crate) stdin_peek: Option<u8>,
+    pub(crate) serial_shell: bool,
+    pub(crate) tty_pgid: u64,
+}
+
+impl TtyState {
+    pub(crate) fn new() -> Self {
+        Self {
+            termios: KernelTermios::default(),
+            winsize: WinSize::default(),
+            stdin_peek: None,
+            serial_shell: false,
+            tty_pgid: 1,
+        }
+    }
+}
+
+pub(crate) static TTY: Global<TtyState> = Global::new(TtyState::new);
 
 // `ioctl` TTY / descriptor requests (Linux AArch64 ABI).
 const TCGETS: u32 = 0x5401;
@@ -112,18 +136,19 @@ impl KernelSyscallRuntime {
     }
 
     pub(super) fn stdin_has_byte(&mut self) -> bool {
-        if self.posix.stdin_peek.is_some() {
+        let mut tty = TTY.lock();
+        if tty.stdin_peek.is_some() {
             return true;
         }
         if let Some(b) = console::read_byte() {
-            self.posix.stdin_peek = Some(b);
+            tty.stdin_peek = Some(b);
             return true;
         }
         false
     }
 
     pub(super) fn stdin_next_byte(&mut self) -> Option<u8> {
-        self.posix.stdin_peek.take().or_else(console::read_byte)
+        TTY.lock().stdin_peek.take().or_else(console::read_byte)
     }
 
     pub(super) fn tty_ioctl(&mut self, cmd: u32, arg: usize) -> Result<usize, Errno> {
@@ -132,24 +157,26 @@ impl KernelSyscallRuntime {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                uaccess::write_user_val(arg, self.posix.termios)?;
+                let termios = TTY.lock().termios;
+                uaccess::write_user_val(arg, termios)?;
                 Ok(0)
             }
             TCSETS | TCSETSW | TCSETSF => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                self.posix.termios = uaccess::read_user_val(arg)?;
+                TTY.lock().termios = uaccess::read_user_val(arg)?;
                 Ok(0)
             }
             TCGETS2 => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
+                let base = TTY.lock().termios;
                 uaccess::write_user_val(
                     arg,
                     KernelTermios2 {
-                        base: self.posix.termios,
+                        base,
                         c_ispeed: 115_200,
                         c_ospeed: 115_200,
                     },
@@ -161,28 +188,30 @@ impl KernelSyscallRuntime {
                     return Err(Errno::EFAULT);
                 }
                 let t2: KernelTermios2 = uaccess::read_user_val(arg)?;
-                self.posix.termios = t2.base;
+                TTY.lock().termios = t2.base;
                 Ok(0)
             }
             TIOCGWINSZ => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                uaccess::write_user_val(arg, self.posix.winsize)?;
+                let winsize = TTY.lock().winsize;
+                uaccess::write_user_val(arg, winsize)?;
                 Ok(0)
             }
             TIOCSWINSZ => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                self.posix.winsize = uaccess::read_user_val(arg)?;
+                TTY.lock().winsize = uaccess::read_user_val(arg)?;
                 Ok(0)
             }
             TIOCGPGRP => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                uaccess::write_user_val(arg, self.posix.tty_pgid as i32)?;
+                let pgrp = TTY.lock().tty_pgid as i32;
+                uaccess::write_user_val(arg, pgrp)?;
                 Ok(0)
             }
             TIOCSPGRP => {
@@ -193,14 +222,15 @@ impl KernelSyscallRuntime {
                 if pgid < 0 {
                     return Err(Errno::EINVAL);
                 }
-                self.posix.tty_pgid = pgid as u64;
+                TTY.lock().tty_pgid = pgid as u64;
                 Ok(0)
             }
             TIOCGSID => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                uaccess::write_user_val(arg, self.posix.sid as i32)?;
+                let sid = self.signal.lock().sid as i32;
+                uaccess::write_user_val(arg, sid)?;
                 Ok(0)
             }
             TIOCSCTTY | TIOCNOTTY | TCFLSH | TCSBRK | TCXONC => Ok(0),
@@ -212,13 +242,13 @@ impl KernelSyscallRuntime {
 impl KernelSyscallRuntime {
     /// Line discipline of `read(2)`: fill `chunk` with console input.
     fn tty_read(&mut self, chunk: &mut [u8]) -> usize {
-        let icanon = (self.posix.termios.c_lflag & ICANON) != 0;
-        let echo = (self.posix.termios.c_lflag & ECHO) != 0;
-        let icrnl = (self.posix.termios.c_iflag & ICRNL) != 0;
+        let icanon = (crate::tty_io::TTY.lock().termios.c_lflag & ICANON) != 0;
+        let echo = (crate::tty_io::TTY.lock().termios.c_lflag & ECHO) != 0;
+        let icrnl = (crate::tty_io::TTY.lock().termios.c_iflag & ICRNL) != 0;
         let mut n = 0usize;
         while n < chunk.len() {
             if let Some(b) = self.stdin_next_byte() {
-                if self.serial_shell {
+                if crate::tty_io::TTY.lock().serial_shell {
                     if !icanon {
                         let out = if icrnl && b == 13 { 10 } else { b };
                         if echo {
@@ -228,9 +258,9 @@ impl KernelSyscallRuntime {
                         n += 1;
                         // Return immediately in raw/non-canonical mode once >=1 byte is read
                         // unless more bytes are already queued in UART FIFO.
-                        if self.posix.stdin_peek.is_none() {
+                        if crate::tty_io::TTY.lock().stdin_peek.is_none() {
                             if let Some(next) = console::read_byte() {
-                                self.posix.stdin_peek = Some(next);
+                                crate::tty_io::TTY.lock().stdin_peek = Some(next);
                             } else {
                                 break;
                             }
@@ -261,16 +291,16 @@ impl KernelSyscallRuntime {
                         _ => (),
                     }
                 }
-                chunk[n] = if self.serial_shell && icrnl && b == 13 {
+                chunk[n] = if crate::tty_io::TTY.lock().serial_shell && icrnl && b == 13 {
                     10
                 } else {
                     b
                 };
                 n += 1;
-                if self.serial_shell && (b == 10 || b == 13) {
+                if crate::tty_io::TTY.lock().serial_shell && (b == 10 || b == 13) {
                     break;
                 }
-            } else if usermode::is_user_mode_active() && self.serial_shell {
+            } else if usermode::is_user_mode_active() && crate::tty_io::TTY.lock().serial_shell {
                 if n > 0 && !icanon {
                     break;
                 }
@@ -283,7 +313,7 @@ impl KernelSyscallRuntime {
     }
 
     fn tty_input_ready(&mut self) -> bool {
-        !self.serial_shell || self.stdin_has_byte()
+        !crate::tty_io::TTY.lock().serial_shell || self.stdin_has_byte()
     }
 
     /// `stat` of standard input and output: the console node.
@@ -322,7 +352,7 @@ pub(super) struct ConsoleFile;
 impl FileOperations<KernelSyscallRuntime> for TtyInput {
     fn read(&self, _file: &File, rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
         // The serial console returns what one read gathered.
-        let one_shot = rt.serial_shell;
+        let one_shot = crate::tty_io::TTY.lock().serial_shell;
         read_to_user(buf, count, one_shot, |chunk| Ok(rt.tty_read(chunk)))
     }
 

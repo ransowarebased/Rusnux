@@ -32,8 +32,8 @@ impl KernelSyscallRuntime {
         flags: i32,
     ) -> Result<usize, Errno> {
         self.bpf_egress(id, data)?;
-        let meta = &self.inet_meta;
-        self.inet_socks
+        let meta = &crate::bpf_syscall::INET_META.lock();
+        crate::socket::INET_SOCKS.lock()
             .sendto_filtered(id, data, dest, flags, &mut |to, bytes| {
                 deliver_len(meta.get(&to), bytes)
             })
@@ -70,15 +70,14 @@ impl InetSocket {
         nonblock: bool,
     ) -> Result<Self, Errno> {
         rt.bpf_sock_create(domain, sock_type, protocol)?;
-        let id = rt
-            .inet_socks
+        let id = crate::socket::INET_SOCKS.lock()
             .create(domain as u16, sock_type, protocol)
             .map_err(net_to_errno)?;
-        rt.objects.insert((INET_OBJECT, id), label);
-        let cookie = rt.syscall_count;
+        crate::selinux_hooks::OBJECT_LABELS.lock().insert((INET_OBJECT, id), label);
+        let cookie = crate::entry::syscall_count();
         rt.init_inet_meta(id, cookie);
         if nonblock {
-            let _ = rt.inet_socks.set_nonblock(id, true);
+            let _ = crate::socket::INET_SOCKS.lock().set_nonblock(id, true);
         }
         Ok(Self(id))
     }
@@ -113,9 +112,9 @@ impl FileOperations<KernelSyscallRuntime> for InetSocket {
         self.send(rt, buf, count, 0, 0, 0)
     }
 
-    fn poll(&self, _file: &File, rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
+    fn poll(&self, _file: &File, _rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
         let mut events = 0;
-        if let Ok((r, w, hup)) = rt.inet_socks.poll_ready(self.0) {
+        if let Ok((r, w, hup)) = crate::socket::INET_SOCKS.lock().poll_ready(self.0) {
             if r && (requested & POLLIN) != 0 {
                 events |= POLLIN;
             }
@@ -133,12 +132,12 @@ impl FileOperations<KernelSyscallRuntime> for InetSocket {
         rt.socket_ioctl(cmd, arg)
     }
 
-    fn bytes_available(&self, _file: &File, rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-        Ok(rt.inet_socks.bytes_available(self.0).unwrap_or(0))
+    fn bytes_available(&self, _file: &File, _rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
+        Ok(crate::socket::INET_SOCKS.lock().bytes_available(self.0).unwrap_or(0))
     }
 
-    fn fionbio(&self, _file: &File, rt: &mut KernelSyscallRuntime, nonblock: bool) {
-        let _ = rt.inet_socks.set_nonblock(self.0, nonblock);
+    fn fionbio(&self, _file: &File, _rt: &mut KernelSyscallRuntime, nonblock: bool) {
+        let _ = crate::socket::INET_SOCKS.lock().set_nonblock(self.0, nonblock);
     }
 
     fn getattr(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
@@ -157,7 +156,7 @@ impl FileOperations<KernelSyscallRuntime> for InetSocket {
     }
 
     fn release(&self, _file: &File, rt: &mut KernelSyscallRuntime, _put: &mut Vec<FileRef>) {
-        rt.inet_socks.close(self.0);
+        crate::socket::INET_SOCKS.lock().close(self.0);
         rt.release_inet_meta(self.0);
     }
 }
@@ -167,37 +166,37 @@ impl ProtoOps<KernelSyscallRuntime> for InetSocket {
         (INET_OBJECT, self.0)
     }
 
-    fn bind(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: u32) -> Result<usize, Errno> {
+    fn bind(&self, _rt: &mut KernelSyscallRuntime, addr: usize, addrlen: u32) -> Result<usize, Errno> {
         let address = read_sockaddr_inet(addr, addrlen)?;
-        rt.inet_socks.bind(self.0, address).map_err(net_to_errno)?;
+        crate::socket::INET_SOCKS.lock().bind(self.0, address).map_err(net_to_errno)?;
         Ok(0)
     }
 
-    fn listen(&self, rt: &mut KernelSyscallRuntime, backlog: i32) -> Result<usize, Errno> {
-        rt.inet_socks.listen(self.0, backlog).map_err(net_to_errno)?;
+    fn listen(&self, _rt: &mut KernelSyscallRuntime, backlog: i32) -> Result<usize, Errno> {
+        crate::socket::INET_SOCKS.lock().listen(self.0, backlog).map_err(net_to_errno)?;
         Ok(0)
     }
 
-    fn connect(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: u32) -> Result<usize, Errno> {
+    fn connect(&self, _rt: &mut KernelSyscallRuntime, addr: usize, addrlen: u32) -> Result<usize, Errno> {
         let address = read_sockaddr_inet(addr, addrlen)?;
-        rt.inet_socks.connect(self.0, address).map_err(net_to_errno)?;
+        crate::socket::INET_SOCKS.lock().connect(self.0, address).map_err(net_to_errno)?;
         Ok(0)
     }
 
     fn accept(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: usize, flags: i32) -> Result<usize, Errno> {
         let (fd_flags, status_flags) = accept_flags(flags);
-        let (conn_id, peer) = rt.inet_socks.accept_with_peer(self.0).map_err(net_to_errno)?;
+        let (conn_id, peer) = crate::socket::INET_SOCKS.lock().accept_with_peer(self.0).map_err(net_to_errno)?;
         let label = rt.object_security((INET_OBJECT, self.0));
-        rt.objects.insert((INET_OBJECT, conn_id), label);
+        crate::selinux_hooks::OBJECT_LABELS.lock().insert((INET_OBJECT, conn_id), label);
         if status_flags != 0 {
-            let _ = rt.inet_socks.set_nonblock(conn_id, true);
+            let _ = crate::socket::INET_SOCKS.lock().set_nonblock(conn_id, true);
         }
         if addr != 0 && addrlen != 0 {
             if let Some(ia) = peer {
                 let _ = rt.write_sockaddr_inet(addr, addrlen, ia);
             }
         }
-        let cookie = rt.syscall_count;
+        let cookie = crate::entry::syscall_count();
         rt.init_inet_meta(conn_id, cookie);
         install_socket(rt, InetSocket(conn_id), fd_flags, status_flags)
     }
@@ -225,8 +224,7 @@ impl ProtoOps<KernelSyscallRuntime> for InetSocket {
     ) -> Result<usize, Errno> {
         uaccess::validate_user_range(buf, len, true)?;
         let mut tmp = alloc::vec![0u8; len.min(4096)];
-        let (n, peer) = rt
-            .inet_socks
+        let (n, peer) = crate::socket::INET_SOCKS.lock()
             .recvfrom(self.0, &mut tmp, flags)
             .map_err(net_to_errno)?;
         let copy_n = n.min(tmp.len());
@@ -241,19 +239,19 @@ impl ProtoOps<KernelSyscallRuntime> for InetSocket {
         Ok(n)
     }
 
-    fn shutdown(&self, rt: &mut KernelSyscallRuntime, how: i32) -> Result<usize, Errno> {
-        rt.inet_socks.shutdown(self.0, how).map_err(net_to_errno)?;
+    fn shutdown(&self, _rt: &mut KernelSyscallRuntime, how: i32) -> Result<usize, Errno> {
+        crate::socket::INET_SOCKS.lock().shutdown(self.0, how).map_err(net_to_errno)?;
         Ok(0)
     }
 
     fn getsockname(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: usize) -> Result<usize, Errno> {
-        let ia = rt.inet_socks.getsockname(self.0).map_err(net_to_errno)?;
+        let ia = crate::socket::INET_SOCKS.lock().getsockname(self.0).map_err(net_to_errno)?;
         rt.write_sockaddr_inet(addr, addrlen, ia)?;
         Ok(0)
     }
 
     fn getpeername(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: usize) -> Result<usize, Errno> {
-        let ia = rt.inet_socks.getpeername(self.0).map_err(net_to_errno)?;
+        let ia = crate::socket::INET_SOCKS.lock().getpeername(self.0).map_err(net_to_errno)?;
         rt.write_sockaddr_inet(addr, addrlen, ia)?;
         Ok(0)
     }
@@ -264,21 +262,21 @@ impl ProtoOps<KernelSyscallRuntime> for InetSocket {
         } else if level == SOL_SOCKET && optname == SO_DETACH_FILTER {
             rt.set_socket_filter(self.0, false, &[])?;
         } else {
-            rt.inet_socks
+            crate::socket::INET_SOCKS.lock()
                 .setsockopt(self.0, level, optname, value)
                 .map_err(net_to_errno)?;
         }
         Ok(0)
     }
 
-    fn getsockopt(&self, rt: &mut KernelSyscallRuntime, level: i32, optname: i32, out: &mut [u8]) -> Result<usize, Errno> {
+    fn getsockopt(&self, _rt: &mut KernelSyscallRuntime, level: i32, optname: i32, out: &mut [u8]) -> Result<usize, Errno> {
         if level == SOL_SOCKET && optname == SO_COOKIE {
-            let cookie = rt.inet_meta.get(&self.0).map_or(0, |m| m.cookie);
+            let cookie = crate::bpf_syscall::INET_META.lock().get(&self.0).map_or(0, |m| m.cookie);
             let n = out.len().min(8);
             out[..n].copy_from_slice(&cookie.to_ne_bytes()[..n]);
             return Ok(n);
         }
-        rt.inet_socks
+        crate::socket::INET_SOCKS.lock()
             .getsockopt(self.0, level, optname, out)
             .map_err(net_to_errno)
     }
@@ -295,7 +293,7 @@ impl ProtoOps<KernelSyscallRuntime> for InetSocket {
 
     fn recvmsg(
         &self,
-        rt: &mut KernelSyscallRuntime,
+        _rt: &mut KernelSyscallRuntime,
         msg: &MsgHdr,
         iov_base: usize,
         iov_len: usize,
@@ -308,8 +306,7 @@ impl ProtoOps<KernelSyscallRuntime> for InetSocket {
             flags: 0,
         };
         let mut tmp = alloc::vec![0u8; iov_len.min(8192)];
-        let (n, peer) = rt
-            .inet_socks
+        let (n, peer) = crate::socket::INET_SOCKS.lock()
             .recvfrom(self.0, &mut tmp, flags)
             .map_err(net_to_errno)?;
         received.len = n;

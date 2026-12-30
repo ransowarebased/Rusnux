@@ -18,13 +18,13 @@ pub(super) fn sys_ioctl(
     let _ = rt.fdget(fd)?;
     match cmd {
         FIOCLEX => {
-            if let Some(Some(entry)) = rt.fds.get_mut(fd as usize) {
+            if let Some(Some(entry)) = rt.files.lock().fds.get_mut(fd as usize) {
                 entry.fd_flags |= FD_CLOEXEC;
             }
             return Ok(0);
         }
         FIONCLEX => {
-            if let Some(Some(entry)) = rt.fds.get_mut(fd as usize) {
+            if let Some(Some(entry)) = rt.files.lock().fds.get_mut(fd as usize) {
                 entry.fd_flags &= !FD_CLOEXEC;
             }
             return Ok(0);

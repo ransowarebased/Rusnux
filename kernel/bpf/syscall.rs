@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 
 use rusnux_arch_aarch64::{timer, IrqSafeSpinLock};
 use rusnux_bpf::{Env, Insn, Map, ObjRef, ProgType, Registry, CTX_SIZE};
+use crate::global::Global;
 use rusnux_linux_compat::errno::Errno;
 
 use crate::cgroupfs::{CGROUP2_SUPER_MAGIC, CGROUPS};
@@ -21,6 +22,8 @@ use crate::vfs::{DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
 use crate::{log_info, uaccess, FD_CLOEXEC};
 
 pub(crate) static BPF: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Registry::new());
+/// BPF metadata for `AF_INET` sockets, keyed by socket slot ID.
+pub(crate) static INET_META: Global<BTreeMap<usize, SockMeta>> = Global::new(BTreeMap::new);
 
 pub(crate) const ATTACH_INGRESS: usize = 0;
 pub(crate) const ATTACH_EGRESS: usize = 1;
@@ -114,10 +117,10 @@ impl KernelSyscallRuntime {
     fn bpf_env(&self) -> KernelEnv {
         KernelEnv {
             pid_tgid: (self.pid << 32) | self.tid,
-            uid_gid: (u64::from(self.egid) << 32) | u64::from(self.euid),
+            uid_gid: (u64::from(self.cred.egid) << 32) | u64::from(self.cred.euid),
             cgroup: CGROUPS.lock().v2_node(self.pid),
             cookie: 0,
-            sock_uid: self.euid,
+            sock_uid: self.cred.euid,
         }
     }
 
@@ -140,7 +143,7 @@ impl KernelSyscallRuntime {
 
     /// Runs the egress programs of the sending socket's cgroup.
     pub(crate) fn bpf_egress(&self, sock: usize, data: &[u8]) -> Result<(), Errno> {
-        let Some(meta) = self.inet_meta.get(&sock).copied() else {
+        let Some(meta) = INET_META.lock().get(&sock).copied() else {
             return Ok(());
         };
         let mut env = self.bpf_env();
@@ -163,20 +166,20 @@ impl KernelSyscallRuntime {
         let meta = SockMeta {
             cookie,
             cgroup: CGROUPS.lock().v2_node(self.pid),
-            uid: self.euid,
+            uid: self.cred.euid,
             filter: None,
         };
-        if let Some(old) = self.inet_meta.insert(sock, meta).and_then(|m| m.filter) {
+        if let Some(old) = INET_META.lock().insert(sock, meta).and_then(|m| m.filter) {
             BPF.lock().put(ObjRef::Prog(old));
         }
     }
 
     /// Frees the BPF state of a socket slot once the socket is gone.
     pub(crate) fn release_inet_meta(&mut self, sock: usize) {
-        if self.inet_socks.is_open(sock) {
+        if crate::socket::INET_SOCKS.lock().is_open(sock) {
             return;
         }
-        if let Some(prog) = self.inet_meta.remove(&sock).and_then(|m| m.filter) {
+        if let Some(prog) = INET_META.lock().remove(&sock).and_then(|m| m.filter) {
             BPF.lock().put(ObjRef::Prog(prog));
         }
     }
@@ -202,8 +205,11 @@ impl KernelSyscallRuntime {
         } else {
             None
         };
-        let meta = self.inet_meta.entry(sock).or_default();
-        let old = core::mem::replace(&mut meta.filter, new);
+        let old = {
+            let mut metas = INET_META.lock();
+            let meta = metas.entry(sock).or_default();
+            core::mem::replace(&mut meta.filter, new)
+        };
         match old {
             Some(old) => BPF.lock().put(ObjRef::Prog(old)),
             None if !attach => return Err(Errno::ENOENT),
@@ -241,10 +247,11 @@ impl KernelSyscallRuntime {
 
     // The cgroup behind a directory fd of a cgroup2 mount.
     fn cgroup_fd(&self, fd: i32) -> Result<u64, Errno> {
-        let path = self.fdget(fd)?.file.vfs_path().ok_or(Errno::EBADF)?;
+        let file = self.fget(fd)?;
+        let path = file.vfs_path().ok_or(Errno::EBADF)?;
         let vfs = self.vfs.as_ref().ok_or(Errno::EBADF)?;
-        let magic = vfs.statfs(path).map_err(vfs_to_errno)?.fs_type;
-        let stat = vfs.stat(path).map_err(vfs_to_errno)?;
+        let magic = vfs.statfs(&path).map_err(vfs_to_errno)?.fs_type;
+        let stat = vfs.stat(&path).map_err(vfs_to_errno)?;
         if magic != CGROUP2_SUPER_MAGIC || stat.kind != NodeKind::Directory {
             return Err(Errno::EBADF);
         }
@@ -325,7 +332,7 @@ pub(super) fn sys_bpf(
     size: u32,
 ) -> Result<usize, Errno> {
     // Loading programs is privileged; there is no unprivileged mode.
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     if size > 4096 {
@@ -421,6 +428,8 @@ fn prog_load(rt: &mut KernelSyscallRuntime, attr: &Attr) -> Result<usize, Errno>
         .filter_map(|c| c.try_into().ok().map(Insn::from_bytes))
         .collect();
     let maps: BTreeMap<i32, u32> = rt
+        .files
+        .lock()
         .fds
         .iter()
         .enumerate()

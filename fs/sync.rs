@@ -7,7 +7,7 @@ pub(super) fn sys_sync(_rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
 }
 
 pub(super) fn sys_fsync(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize, Errno> {
-    if fd < 0 || rt.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+    if fd < 0 || rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref).is_none() {
         return Err(Errno::EBADF);
     }
     Ok(0)

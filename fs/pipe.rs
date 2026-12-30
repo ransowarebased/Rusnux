@@ -5,10 +5,14 @@ use super::{
     O_NONBLOCK, PIPE_BUF_CAP, POLLERR, POLLHUP,
 };
 use crate::fs::{FileOperations, POLLIN, POLLOUT};
+use crate::global::Global;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Stat;
+
+/// Global kernel pipe table. Always drop the guard before waking waiters.
+pub(crate) static PIPES: Global<PipeTable> = Global::new(PipeTable::new);
 
 struct PipeEntry {
     ring: ByteRing,
@@ -69,7 +73,8 @@ impl PipeTable {
     }
 
     /// Drops one reader reference and reclaims the slot when both counts reach zero.
-    pub fn close_reader(&mut self, id: usize) {
+    /// Returns `true` if writers should be woken after dropping any table lock.
+    fn close_reader_inner(&mut self, id: usize) -> bool {
         let mut wake_writers = false;
         let drop_slot = if let Some(Some(p)) = self.slots.get_mut(id) {
             p.readers = p.readers.saturating_sub(1);
@@ -81,13 +86,19 @@ impl PipeTable {
         if drop_slot {
             self.slots[id] = None;
         }
-        if wake_writers {
+        wake_writers
+    }
+
+    /// Drops one reader reference and reclaims the slot when both counts reach zero.
+    pub fn close_reader(&mut self, id: usize) {
+        if self.close_reader_inner(id) {
             let _ = crate::task::wake_pipe_waiters(id, true);
         }
     }
 
     /// Drops one writer reference and reclaims the slot when both counts reach zero.
-    pub fn close_writer(&mut self, id: usize) {
+    /// Returns `true` if readers should be woken after dropping any table lock.
+    fn close_writer_inner(&mut self, id: usize) -> bool {
         let mut wake_readers = false;
         let drop_slot = if let Some(Some(p)) = self.slots.get_mut(id) {
             p.writers = p.writers.saturating_sub(1);
@@ -99,13 +110,17 @@ impl PipeTable {
         if drop_slot {
             self.slots[id] = None;
         }
-        if wake_readers {
+        wake_readers
+    }
+
+    /// Drops one writer reference and reclaims the slot when both counts reach zero.
+    pub fn close_writer(&mut self, id: usize) {
+        if self.close_writer_inner(id) {
             let _ = crate::task::wake_pipe_waiters(id, false);
         }
     }
 
-    /// Reads buffered bytes from pipe `id`, returning `Ok(0)` on EOF or `EAGAIN` if empty with active writers.
-    pub fn read(&mut self, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
+    fn read_inner(&mut self, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
         let Some(Some(p)) = self.slots.get_mut(id) else {
             return Err(Errno::EBADF);
         };
@@ -121,14 +136,19 @@ impl PipeTable {
         }
         let n = p.ring.read(out);
         p.queued = p.queued.saturating_sub(n);
+        Ok(n)
+    }
+
+    /// Reads buffered bytes from pipe `id`, returning `Ok(0)` on EOF or `EAGAIN` if empty with active writers.
+    pub fn read(&mut self, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
+        let n = self.read_inner(id, out)?;
         if n > 0 {
             let _ = crate::task::wake_pipe_waiters(id, true);
         }
         Ok(n)
     }
 
-    /// Writes bytes into pipe `id`, returning `EPIPE` with no readers or `EAGAIN` when full.
-    pub fn write(&mut self, id: usize, data: &[u8]) -> Result<usize, Errno> {
+    fn write_inner(&mut self, id: usize, data: &[u8]) -> Result<usize, Errno> {
         let Some(Some(p)) = self.slots.get_mut(id) else {
             return Err(Errno::EBADF);
         };
@@ -143,6 +163,12 @@ impl PipeTable {
         }
         let n = p.ring.write(data);
         p.queued = p.queued.saturating_add(n);
+        Ok(n)
+    }
+
+    /// Writes bytes into pipe `id`, returning `EPIPE` with no readers or `EAGAIN` when full.
+    pub fn write(&mut self, id: usize, data: &[u8]) -> Result<usize, Errno> {
+        let n = self.write_inner(id, data)?;
         if n > 0 {
             let _ = crate::task::wake_pipe_waiters(id, false);
         }
@@ -202,6 +228,40 @@ impl PipeTable {
     }
 }
 
+/// Drops a read end on [`PIPES`] and wakes writers after releasing the lock.
+pub(crate) fn pipe_close_reader(id: usize) {
+    let wake = PIPES.lock().close_reader_inner(id);
+    if wake {
+        let _ = crate::task::wake_pipe_waiters(id, true);
+    }
+}
+
+/// Drops a write end on [`PIPES`] and wakes readers after releasing the lock.
+pub(crate) fn pipe_close_writer(id: usize) {
+    let wake = PIPES.lock().close_writer_inner(id);
+    if wake {
+        let _ = crate::task::wake_pipe_waiters(id, false);
+    }
+}
+
+/// Reads from pipe `id` on [`PIPES`] and wakes writers after releasing the lock.
+pub(crate) fn pipe_read(id: usize, out: &mut [u8]) -> Result<usize, Errno> {
+    let n = PIPES.lock().read_inner(id, out)?;
+    if n > 0 {
+        let _ = crate::task::wake_pipe_waiters(id, true);
+    }
+    Ok(n)
+}
+
+/// Writes to pipe `id` on [`PIPES`] and wakes readers after releasing the lock.
+pub(crate) fn pipe_write(id: usize, data: &[u8]) -> Result<usize, Errno> {
+    let n = PIPES.lock().write_inner(id, data)?;
+    if n > 0 {
+        let _ = crate::task::wake_pipe_waiters(id, false);
+    }
+    Ok(n)
+}
+
 pub(super) fn sys_pipe2(
     rt: &mut KernelSyscallRuntime,
     pipefd: usize,
@@ -220,7 +280,7 @@ pub(super) fn sys_pipe2(
         0
     };
     let status_flags = flags & O_NONBLOCK;
-    let id = rt.pipes.create()?;
+    let id = crate::pipe::PIPES.lock().create()?;
     let reader = alloc_file(PipeReader(id), None, status_flags);
     let writer = alloc_file(PipeWriter(id), None, status_flags);
     let rfd = match rt.fd_install(reader, fd_flags) {
@@ -248,7 +308,7 @@ struct PipeWriter(usize);
 
 impl KernelSyscallRuntime {
     fn wake_pipe(&mut self, id: usize, write: bool) {
-        let _ = self.scheduler.wake_matching(
+        let _ = crate::task::SCHEDULER.lock().wake_matching(
             |t| matches!(t.wait_reason, task::WaitReason::Pipe { id: wid, write: ww } if wid == id && ww == write),
         );
     }
@@ -265,7 +325,9 @@ impl KernelSyscallRuntime {
             return Errno::EINTR;
         }
         let reason = task::WaitReason::Pipe { id, write };
-        let _ = self.scheduler.block_task_with(self.tid, reason, None);
+        let _ = crate::task::SCHEDULER
+            .lock()
+            .block_task_with(self.tid, reason, None);
         task::request_block(task::WaitRequest {
             reason,
             deadline_ns: None,
@@ -274,7 +336,7 @@ impl KernelSyscallRuntime {
     }
 
     fn pipe_read(&mut self, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
-        let n = self.pipes.read(id, out)?;
+        let n = crate::pipe::PIPES.lock().read(id, out)?;
         if n > 0 {
             self.wake_pipe(id, true);
         }
@@ -282,7 +344,7 @@ impl KernelSyscallRuntime {
     }
 
     fn pipe_write(&mut self, id: usize, data: &[u8]) -> Result<usize, Errno> {
-        let n = self.pipes.write(id, data)?;
+        let n = crate::pipe::PIPES.lock().write(id, data)?;
         if n > 0 {
             self.wake_pipe(id, false);
         }
@@ -323,19 +385,19 @@ impl FileOperations<KernelSyscallRuntime> for PipeReader {
         Err(Errno::ESPIPE)
     }
 
-    fn poll(&self, _file: &File, rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
+    fn poll(&self, _file: &File, _rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
         let mut events = 0;
-        if (requested & POLLIN) != 0 && rt.pipes.readable(self.0) {
+        if (requested & POLLIN) != 0 && crate::pipe::PIPES.lock().readable(self.0) {
             events |= POLLIN;
         }
-        if rt.pipes.has_eof(self.0) {
+        if crate::pipe::PIPES.lock().has_eof(self.0) {
             events |= POLLHUP;
         }
         events
     }
 
-    fn bytes_available(&self, _file: &File, rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-        Ok(rt.pipes.bytes_available(self.0))
+    fn bytes_available(&self, _file: &File, _rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
+        Ok(crate::pipe::PIPES.lock().bytes_available(self.0))
     }
 
     fn getattr(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
@@ -344,7 +406,7 @@ impl FileOperations<KernelSyscallRuntime> for PipeReader {
     }
 
     fn release(&self, _file: &File, rt: &mut KernelSyscallRuntime, _put: &mut Vec<super::file_table::FileRef>) {
-        rt.pipes.close_reader(self.0);
+        crate::pipe::PIPES.lock().close_reader(self.0);
         rt.wake_pipe(self.0, true);
     }
 }
@@ -373,12 +435,12 @@ impl FileOperations<KernelSyscallRuntime> for PipeWriter {
         Err(Errno::ESPIPE)
     }
 
-    fn poll(&self, _file: &File, rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
+    fn poll(&self, _file: &File, _rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
         let mut events = 0;
-        if (requested & POLLOUT) != 0 && rt.pipes.writable(self.0) {
+        if (requested & POLLOUT) != 0 && crate::pipe::PIPES.lock().writable(self.0) {
             events |= POLLOUT;
         }
-        if rt.pipes.is_broken(self.0) {
+        if crate::pipe::PIPES.lock().is_broken(self.0) {
             events |= POLLERR;
         }
         events
@@ -390,7 +452,7 @@ impl FileOperations<KernelSyscallRuntime> for PipeWriter {
     }
 
     fn release(&self, _file: &File, rt: &mut KernelSyscallRuntime, _put: &mut Vec<super::file_table::FileRef>) {
-        rt.pipes.close_writer(self.0);
+        crate::pipe::PIPES.lock().close_writer(self.0);
         rt.wake_pipe(self.0, false);
     }
 }

@@ -35,6 +35,7 @@ use super::seccomp::{SockFilter, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO};
 /// `socketpair` bidirectional echo, `bind`/`listen`/`connect`/`accept4`, `getrandom`,
 /// `prctl` (`PR_SET_NAME`/`PR_GET_NAME`/`PR_SET_NO_NEW_PRIVS`/`PR_SET_VMA`), and `brk`.
 pub fn selftest_runtime_android() -> bool {
+    let _isolated = crate::init_task::isolate_subsystems();
     let mut rt = Box::new(KernelSyscallRuntime::new());
     rt.unwind_on_exit = false;
 
@@ -729,7 +730,7 @@ pub fn selftest_runtime_phase2() -> bool {
         Ok(fd) => fd as i32,
         Err(_) => return false,
     };
-    let ashmem_id = match rt.fds.get(afd as usize).and_then(Option::as_ref) {
+    let ashmem_id = match rt.files.lock().fds.get(afd as usize).and_then(Option::as_ref) {
         Some(entry) => match entry.file.private::<super::ashmem_file::AshmemFile>() {
             Some(f) => f.id,
             None => return false,
@@ -831,7 +832,7 @@ pub fn selftest_runtime_phase2() -> bool {
             Err(_) => return false,
         };
         let pa1 = LAST_MAP_PA.load(Ordering::Acquire);
-        if pa1 == 0 || rt.ashmem.get(ashmem_id).map(|e| e.map_count()) != Some(1) {
+        if pa1 == 0 || crate::file::ASHMEM.lock().get(ashmem_id).map(|e| e.map_count()) != Some(1) {
             return false;
         }
 
@@ -856,7 +857,7 @@ pub fn selftest_runtime_phase2() -> bool {
         let pa2 = LAST_MAP_PA.load(Ordering::Acquire);
         if va2 == va1
             || pa2 != pa1
-            || rt.ashmem.get(ashmem_id).map(|e| e.map_count()) != Some(2)
+            || crate::file::ASHMEM.lock().get(ashmem_id).map(|e| e.map_count()) != Some(2)
         {
             return false;
         }
@@ -880,9 +881,9 @@ pub fn selftest_runtime_phase2() -> bool {
         }
 
         if rt.sys_munmap(va1, PAGE_SIZE) != Ok(0)
-            || rt.ashmem.get(ashmem_id).map(|e| e.map_count()) != Some(1)
+            || crate::file::ASHMEM.lock().get(ashmem_id).map(|e| e.map_count()) != Some(1)
             || rt.sys_munmap(va2, PAGE_SIZE) != Ok(0)
-            || rt.ashmem.get(ashmem_id).map(|e| e.map_count()) != Some(0)
+            || crate::file::ASHMEM.lock().get(ashmem_id).map(|e| e.map_count()) != Some(0)
         {
             return false;
         }
@@ -921,8 +922,8 @@ pub fn selftest_runtime_phase2() -> bool {
     // 2b. Unpin + shrinker purge frees pages, returns ASHMEM_WAS_PURGED, and reads back zeroed.
     if rt.sys_ioctl(afd, ASHMEM_UNPIN, core::ptr::from_ref(&pin) as usize)
         != Ok(ASHMEM_NOT_PURGED as usize)
-        || rt.ashmem.count_reclaimable_pages() < 1
-        || rt.ashmem.shrink_unpinned(1, crate::mm::pmm::pmm_free_frame) < 1
+        || crate::file::ASHMEM.lock().count_reclaimable_pages() < 1
+        || crate::file::ASHMEM.lock().shrink_unpinned(1, crate::mm::pmm::pmm_free_frame) < 1
         || rt.sys_ioctl(afd, ASHMEM_PIN, core::ptr::from_ref(&pin) as usize)
             != Ok(rusnux_drv_android::ashmem::ASHMEM_WAS_PURGED as usize)
     {
@@ -982,8 +983,7 @@ pub fn selftest_runtime_phase2() -> bool {
         send_msg[40..48].copy_from_slice(&(send_cmsg.len() as u64).to_ne_bytes());
 
         if rt.sys_sendmsg(sv[0], send_msg.as_ptr() as usize, 0) != Ok(tag.len())
-            || rt
-                .fds
+            || rt.files.lock().fds
                 .get(afd as usize)
                 .and_then(Option::as_ref)
                 .map(|e| alloc::sync::Arc::strong_count(&e.file))
@@ -1021,8 +1021,7 @@ pub fn selftest_runtime_phase2() -> bool {
             || recv_fd < 3
             || recv_fd == afd
             || rt.sys_fcntl(recv_fd, F_GETFD, 0) != Ok(FD_CLOEXEC as usize)
-            || rt
-                .fds
+            || rt.files.lock().fds
                 .get(afd as usize)
                 .and_then(Option::as_ref)
                 .map(|e| alloc::sync::Arc::strong_count(&e.file))
@@ -1042,8 +1041,7 @@ pub fn selftest_runtime_phase2() -> bool {
 
         // Truncated control buffer sets MSG_CTRUNC and drops the unreceived FD ref cleanly.
         if rt.sys_sendmsg(sv[0], send_msg.as_ptr() as usize, 0) != Ok(tag.len())
-            || rt
-                .fds
+            || rt.files.lock().fds
                 .get(afd as usize)
                 .and_then(Option::as_ref)
                 .map(|e| alloc::sync::Arc::strong_count(&e.file))
@@ -1063,8 +1061,7 @@ pub fn selftest_runtime_phase2() -> bool {
         let trunc_flags = i32::from_ne_bytes(trunc_msg[48..52].try_into().unwrap_or([0; 4]));
         if trunc_clen != 0
             || (trunc_flags & MSG_CTRUNC) == 0
-            || rt
-                .fds
+            || rt.files.lock().fds
                 .get(afd as usize)
                 .and_then(Option::as_ref)
                 .map(|e| alloc::sync::Arc::strong_count(&e.file))
@@ -1075,8 +1072,7 @@ pub fn selftest_runtime_phase2() -> bool {
 
         // Closing original fd leaves receiver alive; closing receiver frees ashmem entry.
         let _ = rt.sys_close(afd);
-        if rt
-            .fds
+        if rt.files.lock().fds
             .get(recv_fd as usize)
             .and_then(Option::as_ref)
             .map(|e| alloc::sync::Arc::strong_count(&e.file))
@@ -1089,7 +1085,7 @@ pub fn selftest_runtime_phase2() -> bool {
             return false;
         }
         let _ = rt.sys_close(recv_fd);
-        if rt.ashmem.get(ashmem_id).is_some() {
+        if crate::file::ASHMEM.lock().get(ashmem_id).is_some() {
             return false;
         }
         let _ = rt.sys_close(sv[0]);
@@ -1226,7 +1222,7 @@ pub fn selftest_runtime_phase2() -> bool {
     if dispatch_syscall(&mut *rt, SYS_GETPID, [0; 6]) != Errno::EPERM.as_isize() {
         return false;
     }
-    if rt.seccomp_denials != 1 {
+    if rt.seccomp.denials != 1 {
         return false;
     }
 
@@ -1305,7 +1301,7 @@ pub fn selftest_runtime_phase2() -> bool {
     rt_deny.set_sig_mask(u64::MAX);
     if dispatch_syscall(&mut *rt_deny, SYS_GETPID, [7, 0, 0, 0, 0, 0]) != 7
         || rt_deny.take_next_pending_signal() != Some(31)
-        || rt_deny.seccomp_denials != 4
+        || rt_deny.seccomp.denials != 4
     {
         return false;
     }
@@ -1320,6 +1316,7 @@ pub fn selftest_runtime_phase2() -> bool {
 /// - `madvise`, `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`, `capget`, `getrlimit`, `prlimit64`
 /// - `umask` and `personality` via `sys_unhandled`
 pub fn selftest_runtime_phase3() -> bool {
+    let _isolated = crate::init_task::isolate_subsystems();
     use rusnux_linux_compat::syscall_nr::{SYS_GETPID, SYS_PERSONALITY, SYS_UMASK};
     use rusnux_linux_compat::types::KernelSigAction;
 

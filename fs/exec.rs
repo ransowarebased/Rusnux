@@ -1,5 +1,6 @@
 use super::namespace::vfs_to_errno;
-use super::{uaccess, KernelSyscallRuntime, FD_CLOEXEC};
+use super::{uaccess, ExecveHookFn, KernelSyscallRuntime, FD_CLOEXEC};
+use crate::global::Global;
 use crate::binfmt_script::parse_shebang;
 use crate::elf::Elf64Image;
 use crate::runtime::{DynamicLoadPlan, DEFAULT_EXE_LOAD_BIAS, RUNTIME};
@@ -53,10 +54,11 @@ pub(super) fn sys_execve(
     _envp: usize,
 ) -> Result<usize, Errno> {
     let path = rt.read_cstr(filename, 256)?;
-    if let Some(hook) = rt.execve_hook {
+    let hook = *EXECVE_HOOK.lock();
+    if let Some(hook) = hook {
         let next_sid = rt.mac_exec(&rt.absolute(&path))?;
         let code = hook(&path)?;
-        rt.security.exec(next_sid);
+        rt.cred_mut().security.exec(next_sid);
         return Ok(code as usize);
     }
     Err(Errno::ENOENT)
@@ -83,17 +85,24 @@ impl KernelSyscallRuntime {
 
     /// Install a new image and honor close-on-exec.
     pub fn commit_exec(&mut self, path: &str, brk: u64) {
-        for i in 0..self.fds.len() {
-            if self.fds[i]
-                .as_ref()
-                .is_some_and(|fd| fd.fd_flags & FD_CLOEXEC != 0)
-            {
-                if let Some(entry) = self.fds[i].take() {
-                    self.fput(entry.file);
+        let mut to_put = alloc::vec::Vec::new();
+        {
+            let mut files = self.files.lock();
+            for slot in files.fds.iter_mut() {
+                if slot
+                    .as_ref()
+                    .is_some_and(|fd| fd.fd_flags & FD_CLOEXEC != 0)
+                {
+                    if let Some(entry) = slot.take() {
+                        to_put.push(entry.file);
+                    }
                 }
             }
         }
-        self.serial_shell = true;
+        for file in to_put {
+            self.fput(file);
+        }
+        crate::tty_io::TTY.lock().serial_shell = true;
         self.set_exec_path(path);
         self.comm.fill(0);
         let name = path.rsplit('/').next().unwrap_or("").as_bytes();
@@ -102,7 +111,7 @@ impl KernelSyscallRuntime {
         self.clear_child_tid = 0;
         self.robust_list_head = 0;
         self.robust_list_len = 0;
-        self.posix.sig_altstack = rusnux_linux_compat::types::SigAltStack {
+        self.sig_altstack = rusnux_linux_compat::types::SigAltStack {
             ss_flags: crate::runtime::SS_DISABLE,
             ..Default::default()
         };
@@ -117,9 +126,11 @@ impl KernelSyscallRuntime {
 
     /// Registers an optional `execve` handler for launching follow-up binaries.
     pub fn set_execve_hook(&mut self, hook: fn(path: &str) -> Result<i32, Errno>) {
-        self.execve_hook = Some(hook);
+        *EXECVE_HOOK.lock() = Some(hook);
     }
 }
+
+pub(crate) static EXECVE_HOOK: Global<Option<ExecveHookFn>> = Global::new(|| None);
 
 fn read_owned(vfs: &Vfs, path: &str) -> Result<Vec<u8>, Errno> {
     const MAX_EXEC_BYTES: u64 = 4 * 1024 * 1024;
@@ -282,13 +293,17 @@ pub unsafe fn prepare_init(
         rt.unwind_on_exit = true;
         memory.activate()?;
         memory.install(rt, exec_path, &loaded);
-        rt.scheduler.set_timeslice(EL0_TIMESLICE_TICKS);
-        let id = rt.scheduler.spawn(
-            exec_path,
-            loaded.image.entry as usize,
-            loaded.image.stack_top as usize,
-        );
-        let _ = rt.scheduler.pick_next();
+        let id = {
+            let mut sched = crate::task::SCHEDULER.lock();
+            sched.set_timeslice(EL0_TIMESLICE_TICKS);
+            let id = sched.spawn(
+                exec_path,
+                loaded.image.entry as usize,
+                loaded.image.stack_top as usize,
+            );
+            let _ = sched.pick_next();
+            id
+        };
         id
     };
 
@@ -319,9 +334,9 @@ impl RunQueue {
         let env: Vec<_> = a.env.iter().map(String::as_str).collect();
         let argv: Vec<_> = exe.argv.iter().map(String::as_str).collect();
         let mut plan = exe.plan(&a.path, &argv, &env);
-        plan.uid = rt.uid;
-        plan.gid = rt.gid;
-        plan.effective_ids = (rt.euid, rt.egid);
+        plan.uid = rt.cred.uid;
+        plan.gid = rt.cred.gid;
+        plan.effective_ids = (rt.cred.euid, rt.cred.egid);
         let mut fresh = self.spare()?;
         let image = match fresh.load(&self.layout, &plan) {
             Ok(img) => img,
@@ -333,13 +348,16 @@ impl RunQueue {
         self.active_mem.sync_tables();
         fresh.activate()?;
         fresh.install(rt, &exe.path, &image);
-        rt.security.exec(next_sid);
-        if let Some(task) = rt.scheduler.get_mut(self.tasks[self.active_idx].sched_id) {
-            task.creds.selinux_sid = next_sid;
+        rt.cred_mut().security.exec(next_sid);
+        if let Some(task) = crate::task::SCHEDULER
+            .lock()
+            .get_mut(self.tasks[self.active_idx].sched_id)
+        {
+            task.creds.security.sid = next_sid;
         }
         rt.reset_sigactions_on_exec(rt.pid);
         procfs::publish_process(rt.pid, rt.ppid, &argv, &exe.path, &image);
-        procfs::set_task_security(rt.pid, rt.security);
+        procfs::set_task_security(rt.pid, rt.cred.security);
         let old_mem = core::mem::replace(&mut self.active_mem, fresh);
         if let Some(vparent_pid) = self.tasks[self.active_idx].vfork_parent_pid.take() {
             if let Some(parent) = self.tasks.iter_mut().find(|t| t.pid == vparent_pid) {
@@ -348,7 +366,7 @@ impl RunQueue {
                 parent.state = TaskState::Ready;
                 parent.wait_reason = WaitReason::None;
                 parent.wakeup_deadline_ns = None;
-                let _ = rt.scheduler.wake_by_id(parent.sched_id);
+                let _ = crate::task::SCHEDULER.lock().wake_by_id(parent.sched_id);
             } else {
                 self.spare.push(old_mem);
             }

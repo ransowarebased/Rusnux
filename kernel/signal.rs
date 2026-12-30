@@ -1,8 +1,8 @@
 use super::{task, uaccess, KernelSyscallRuntime};
+use crate::runtime::SighandStruct;
 use crate::signal_frame::setup_rt_frame;
 use crate::task::{RunQueue, TaskState};
-use alloc::boxed::Box;
-use alloc::vec::Vec;
+use alloc::sync::Arc;
 use rusnux_arch_aarch64::exceptions::TrapFrame;
 use rusnux_arch_aarch64::{usermode, IrqSafeSpinLock};
 use rusnux_linux_compat::errno::Errno;
@@ -53,90 +53,46 @@ pub(crate) enum SignalDisposition {
     },
 }
 
-static SIG_ACTIONS: IrqSafeSpinLock<Vec<(u64, Box<[KernelSigAction; 64]>)>> =
-    IrqSafeSpinLock::new(Vec::new());
-
-fn get_sigaction(pid: u64, sig: u32) -> KernelSigAction {
+fn get_sigaction(sighand: &Arc<IrqSafeSpinLock<SighandStruct>>, sig: u32) -> KernelSigAction {
     if !(1..=MAX_SIG).contains(&sig) {
         return KernelSigAction::default();
     }
-    let table = SIG_ACTIONS.lock();
-    table
-        .iter()
-        .find(|(p, _)| *p == pid)
-        .map(|(_, acts)| acts[(sig - 1) as usize])
-        .unwrap_or_default()
+    sighand.lock().actions[(sig - 1) as usize]
 }
 
-fn set_sigaction(pid: u64, sig: u32, act: KernelSigAction) {
+fn set_sigaction(
+    sighand: &Arc<IrqSafeSpinLock<SighandStruct>>,
+    sig: u32,
+    act: KernelSigAction,
+) {
     if !(1..=MAX_SIG).contains(&sig) {
         return;
     }
-    let mut table = SIG_ACTIONS.lock();
-    if let Some((_, acts)) = table.iter_mut().find(|(p, _)| *p == pid) {
-        acts[(sig - 1) as usize] = act;
-    } else {
-        let mut acts = Box::new([KernelSigAction::default(); 64]);
-        acts[(sig - 1) as usize] = act;
-        table.push((pid, acts));
-    }
+    sighand.lock().actions[(sig - 1) as usize] = act;
 }
 
-/// Returns `true` if `pid` installed a handler for `SIGCHLD`.
-pub(crate) fn catches_sigchld(pid: u64) -> bool {
-    !matches!(get_sigaction(pid, SIGCHLD).sa_handler, SIG_DFL | SIG_IGN)
+/// Returns `true` if `sighand` has a handler installed for `SIGCHLD`.
+pub(crate) fn catches_sigchld(sighand: &Arc<IrqSafeSpinLock<SighandStruct>>) -> bool {
+    !matches!(get_sigaction(sighand, SIGCHLD).sa_handler, SIG_DFL | SIG_IGN)
 }
 
 /// Returns `true` if `deliverable` holds only a `SIGCHLD` with `SA_RESTART`.
-pub(crate) fn restarts_syscall(pid: u64, deliverable: u64) -> bool {
+pub(crate) fn restarts_syscall(
+    sighand: &Arc<IrqSafeSpinLock<SighandStruct>>,
+    deliverable: u64,
+) -> bool {
     deliverable == 1u64 << (SIGCHLD - 1)
-        && get_sigaction(pid, SIGCHLD).sa_flags & SA_RESTART != 0
-}
-
-/// Copies installed signal actions from `parent_pid` to `child_pid` on `fork`/`clone`.
-pub(crate) fn copy_sigactions_on_fork(parent_pid: u64, child_pid: u64) {
-    if parent_pid == child_pid {
-        return;
-    }
-    let mut table = SIG_ACTIONS.lock();
-    let cloned = table
-        .iter()
-        .find(|(p, _)| *p == parent_pid)
-        .map(|(_, acts)| acts.clone());
-    if let Some(acts) = cloned {
-        if let Some((_, dst)) = table.iter_mut().find(|(p, _)| *p == child_pid) {
-            *dst = acts;
-        } else {
-            table.push((child_pid, acts));
-        }
-    }
-}
-
-/// Resets caught signal handlers to `SIG_DFL` on `execve`, preserving `SIG_IGN`.
-pub(crate) fn reset_sigactions_on_exec(pid: u64) {
-    let mut table = SIG_ACTIONS.lock();
-    if let Some((_, acts)) = table.iter_mut().find(|(p, _)| *p == pid) {
-        for act in acts.iter_mut() {
-            if act.sa_handler != SIG_DFL && act.sa_handler != SIG_IGN {
-                *act = KernelSigAction::default();
-            }
-        }
-    }
-}
-
-/// Clears installed signal actions for exiting `pid`.
-pub(crate) fn clear_sigactions_on_exit(pid: u64) {
-    SIG_ACTIONS.lock().retain(|(p, _)| *p != pid);
+        && get_sigaction(sighand, SIGCHLD).sa_flags & SA_RESTART != 0
 }
 
 /// Returns `true` if `rt` has any pending signal not blocked by `sig_mask`.
 pub(crate) fn has_unmasked_pending(rt: &KernelSyscallRuntime) -> bool {
-    (rt.posix.sig_pending & !rt.posix.sig_mask) != 0
+    (rt.sig_pending & !rt.sig_mask) != 0
 }
 
 /// Dequeues and returns the lowest-numbered unmasked pending signal (`1..=64`).
 pub(crate) fn take_next_pending_sig(rt: &mut KernelSyscallRuntime) -> Option<u32> {
-    let deliverable = rt.posix.sig_pending & !rt.posix.sig_mask;
+    let deliverable = rt.sig_pending & !rt.sig_mask;
     if deliverable == 0 {
         return None;
     }
@@ -146,7 +102,7 @@ pub(crate) fn take_next_pending_sig(rt: &mut KernelSyscallRuntime) -> Option<u32
     } else {
         deliverable.trailing_zeros()
     };
-    rt.posix.sig_pending &= !(1u64 << bit);
+    rt.sig_pending &= !(1u64 << bit);
     Some(bit + 1)
 }
 
@@ -161,7 +117,7 @@ pub(crate) fn build_signal_frame_info(rt: &KernelSyscallRuntime, sig: u32) -> Si
     if sig == SIGSTOP {
         return SignalDisposition::Stop(sig);
     }
-    let act = get_sigaction(rt.pid, sig);
+    let act = get_sigaction(&rt.sighand, sig);
     match act.sa_handler {
         SIG_IGN => SignalDisposition::Ignore,
         SIG_DFL => match sig {
@@ -196,12 +152,12 @@ pub(super) fn sys_rt_sigaction(
         return Err(Errno::EINVAL);
     }
     if oldact != 0 {
-        uaccess::write_user_val(oldact, get_sigaction(rt.pid, signum))?;
+        uaccess::write_user_val(oldact, get_sigaction(&rt.sighand, signum))?;
     }
     if act != 0 {
         let mut next: KernelSigAction = uaccess::read_user_val(act)?;
         next.sa_mask &= !UNBLOCKABLE_MASK;
-        set_sigaction(rt.pid, signum, next);
+        set_sigaction(&rt.sighand, signum, next);
     }
     Ok(0)
 }
@@ -216,13 +172,13 @@ pub(super) fn sys_rt_sigprocmask(
     if sigsetsize != 8 && sigsetsize != 0 {
         return Err(Errno::EINVAL);
     }
-    let prev = rt.posix.sig_mask;
+    let prev = rt.sig_mask;
     if set != 0 && sigsetsize == 8 {
         let val: u64 = uaccess::read_user_val(set)?;
         match how {
-            SIG_BLOCK => rt.posix.sig_mask = (prev | val) & !UNBLOCKABLE_MASK,
-            SIG_UNBLOCK => rt.posix.sig_mask = prev & !val,
-            SIG_SETMASK => rt.posix.sig_mask = val & !UNBLOCKABLE_MASK,
+            SIG_BLOCK => rt.sig_mask = (prev | val) & !UNBLOCKABLE_MASK,
+            SIG_UNBLOCK => rt.sig_mask = prev & !val,
+            SIG_SETMASK => rt.sig_mask = val & !UNBLOCKABLE_MASK,
             _ => return Err(Errno::EINVAL),
         }
     }
@@ -238,11 +194,11 @@ pub(super) fn sys_sigaltstack(
     old_ss: usize,
 ) -> Result<usize, Errno> {
     if old_ss != 0 {
-        uaccess::write_user_val(old_ss, rt.posix.sig_altstack)?;
+        uaccess::write_user_val(old_ss, rt.sig_altstack)?;
     }
     if ss != 0 {
         let next: SigAltStack = uaccess::read_user_val(ss)?;
-        rt.posix.sig_altstack = next;
+        rt.sig_altstack = next;
     }
     Ok(0)
 }
@@ -258,7 +214,7 @@ pub(super) fn sys_rt_sigpending(
     if set == 0 {
         return Err(Errno::EFAULT);
     }
-    uaccess::write_user_val(set, rt.posix.sig_pending & rt.posix.sig_mask)?;
+    uaccess::write_user_val(set, rt.sig_pending & rt.sig_mask)?;
     Ok(0)
 }
 
@@ -275,13 +231,13 @@ pub(super) fn sys_rt_sigsuspend(
     let el0 = usermode::is_user_mode_active();
     if el0 {
         // The temporary mask stays until the signal is delivered on the way out.
-        rt.posix.sig_suspend_saved = Some(rt.posix.sig_mask);
-        rt.posix.sig_mask = new_mask;
+        rt.sig_suspend_saved = Some(rt.sig_mask);
+        rt.sig_mask = new_mask;
     }
-    let deliverable = rt.posix.sig_pending & !new_mask;
+    let deliverable = rt.sig_pending & !new_mask;
     if deliverable == 0
         && el0
-        && (rt.scheduler.has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
+        && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
     {
         task::request_block(task::WaitRequest {
             reason: task::WaitReason::Sleep,
@@ -308,10 +264,10 @@ pub(super) fn sys_rt_sigtimedwait(
             return Err(Errno::EINVAL);
         }
     }
-    let matched = rt.posix.sig_pending & wait_set;
+    let matched = rt.sig_pending & wait_set;
     if matched != 0 {
         let bit = matched.trailing_zeros();
-        rt.posix.sig_pending &= !(1u64 << bit);
+        rt.sig_pending &= !(1u64 << bit);
         let sig = bit + 1;
         if info != 0 {
             let mut siginfo = [0u8; 128];
@@ -330,9 +286,9 @@ pub(super) fn sys_tkill(rt: &mut KernelSyscallRuntime, tid: i32, sig: i32) -> Re
     if tid != 0 && tid as u64 != rt.tid {
         return Err(Errno::ESRCH);
     }
-    rt.mac_signal(rt.security.sid, sig as u32)?;
+    rt.mac_signal(rt.cred.security.sid, sig as u32)?;
     if sig > 0 {
-        rt.posix.sig_pending |= 1u64 << ((sig - 1) as u32);
+        rt.sig_pending |= 1u64 << ((sig - 1) as u32);
     }
     Ok(0)
 }
@@ -340,12 +296,12 @@ pub(super) fn sys_tkill(rt: &mut KernelSyscallRuntime, tid: i32, sig: i32) -> Re
 impl KernelSyscallRuntime {
     /// Takes the mask `rt_sigsuspend` replaced, if one is waiting to be restored.
     pub(crate) fn take_suspend_mask(&mut self) -> Option<u64> {
-        self.posix.sig_suspend_saved.take()
+        self.sig_suspend_saved.take()
     }
 
     fn restore_suspend_mask(&mut self) {
         if let Some(mask) = self.take_suspend_mask() {
-            self.posix.sig_mask = mask;
+            self.sig_mask = mask;
         }
     }
 
@@ -353,11 +309,11 @@ impl KernelSyscallRuntime {
     /// either way the action falls back to the default.
     pub(crate) fn force_signal(&mut self, sig: u32) {
         let bit = 1u64 << (sig - 1);
-        if self.posix.sig_mask & bit != 0 || get_sigaction(self.pid, sig).sa_handler == SIG_IGN {
-            set_sigaction(self.pid, sig, KernelSigAction::default());
+        if self.sig_mask & bit != 0 || get_sigaction(&self.sighand, sig).sa_handler == SIG_IGN {
+            set_sigaction(&self.sighand, sig, KernelSigAction::default());
         }
-        self.posix.sig_mask &= !bit;
-        self.posix.sig_pending |= bit;
+        self.sig_mask &= !bit;
+        self.sig_pending |= bit;
     }
 
     /// Returns `true` if any pending signal is not masked.
@@ -386,19 +342,19 @@ impl KernelSyscallRuntime {
         }
     }
 
-    /// Copies signal actions from `parent_pid` to `child_pid` across `fork`/`clone`.
-    pub fn copy_sigactions_on_fork(&self, parent_pid: u64, child_pid: u64) {
-        copy_sigactions_on_fork(parent_pid, child_pid);
-    }
-
-    /// Resets caught signal handlers to `SIG_DFL` on `execve`, preserving `SIG_IGN`.
-    pub fn reset_sigactions_on_exec(&self, pid: u64) {
-        reset_sigactions_on_exec(pid);
-    }
-
-    /// Clears installed signal actions for exiting `pid`.
-    pub fn clear_sigactions_on_exit(&self, pid: u64) {
-        clear_sigactions_on_exit(pid);
+    /// Unshares `sighand` if needed and resets caught signal handlers to `SIG_DFL` on `execve`,
+    /// preserving `SIG_IGN`.
+    pub fn reset_sigactions_on_exec(&mut self, _pid: u64) {
+        if Arc::strong_count(&self.sighand) > 1 {
+            let cloned = self.sighand.lock().clone();
+            self.sighand = Arc::new(IrqSafeSpinLock::new(cloned));
+        }
+        let mut sh = self.sighand.lock();
+        for act in sh.actions.iter_mut() {
+            if act.sa_handler != SIG_DFL && act.sa_handler != SIG_IGN {
+                *act = KernelSigAction::default();
+            }
+        }
     }
 }
 
@@ -484,7 +440,7 @@ impl RunQueue {
         }
         if !is_broadcast && !is_zombie {
             let security = if is_self {
-                Some(rt.security)
+                Some(rt.cred.security)
             } else {
                 crate::vfs::procfs::task_security(&alloc::format!("{target_pid}"))
             };
@@ -522,7 +478,7 @@ impl RunQueue {
                 self.tasks[idx].woke_by_signal = true;
                 self.tasks[idx].state = TaskState::Ready;
                 let sid = self.tasks[idx].sched_id;
-                let _ = rt.scheduler.wake_by_id(sid);
+                let _ = crate::task::SCHEDULER.lock().wake_by_id(sid);
                 self.update_ready_count();
             }
         }

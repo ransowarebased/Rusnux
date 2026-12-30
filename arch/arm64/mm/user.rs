@@ -190,8 +190,11 @@ impl Space {
         img: &LoadedDynamicUserImage,
     ) {
         rt.commit_exec(path, img.image.brk_base);
-        rt.vmm = img.mappings.clone();
-        rt.vmm.va_limit = 0x0800_0000;
+        {
+            let mut mm = rt.mm.lock();
+            mm.vmm = img.mappings.clone();
+            mm.vmm.va_limit = 0x0800_0000;
+        }
         // SAFETY: Only the unused tail is handed to the active runtime.
         unsafe {
             rt.set_user_page_pool(self.heap, self.base + SIZE - self.heap);

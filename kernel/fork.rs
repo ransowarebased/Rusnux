@@ -1,22 +1,25 @@
 //! Process creation and saved per-task state. Open pipes stay in the shared kernel table.
-use super::file::FdEntry;
 use super::{nsproxy, uaccess, KernelSyscallRuntime, UserPagePool};
+use crate::global::Global;
 use crate::itimer::ItimerVal;
-use crate::mm::vmm::AddressSpace;
+use crate::runtime::{FilesStruct, FsStruct, MmStruct, Seccomp, SighandStruct, SignalStruct, UtsState};
 use crate::task::{RunQueue, TaskState, UserTask, WaitReason, MAX_TASKS};
 use crate::vfs::procfs;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg};
+use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg, IrqSafeSpinLock};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::SigAltStack;
 
-#[derive(Clone)]
-struct Identity {
-    // uid, euid, gid, egid, suid, sgid, fsuid, fsgid
-    ids: [u32; 8],
-    groups: Vec<u32>,
-    root_dir: String,
+/// Next process id to hand out; 1 is the initial process.
+pub(crate) static NEXT_PID: Global<u64> = Global::new(|| 2);
+
+fn alloc_pid() -> u64 {
+    let mut next = NEXT_PID.lock();
+    let pid = *next;
+    *next += 1;
+    pid
 }
 
 /// Saved syscall-visible state of a suspended or backgrounded process.
@@ -24,28 +27,27 @@ pub struct ParentState {
     pid: u64,
     tid: u64,
     ppid: u64,
-    security: rusnux_security::selinux::TaskSecurity,
-    fds: Vec<Option<FdEntry>>,
-    vmm: AddressSpace,
-    brk_base: u64,
-    brk_cur: u64,
-    mmap_cursor: u64,
-    pool: UserPagePool,
-    cwd: String,
+    cred: Arc<crate::cred::Cred>,
+    mm: Arc<IrqSafeSpinLock<MmStruct>>,
+    files: Arc<IrqSafeSpinLock<FilesStruct>>,
+    fs: Arc<IrqSafeSpinLock<FsStruct>>,
     path: String,
     comm: [u8; 16],
     clear_tid: usize,
     robust: (usize, usize),
     zombies: Vec<(u64, i32)>,
-    umask: u32,
     exit_status: Option<i32>,
+    nice: i32,
     sig_mask: u64,
     sig_pending: u64,
     sig_suspend_saved: Option<u64>,
     sig_altstack: SigAltStack,
-    itimers: [ItimerVal; 3],
+    signal: Arc<IrqSafeSpinLock<SignalStruct>>,
+    sighand: Arc<IrqSafeSpinLock<SighandStruct>>,
+    uts: UtsState,
     ns: crate::nsproxy::NsProxy,
-    identity: Identity,
+    no_new_privs: bool,
+    seccomp: Seccomp,
 }
 
 impl ParentState {
@@ -91,7 +93,11 @@ impl ParentState {
     /// Returns `false` if the pending signals let a blocked `read` or `wait4`
     /// restart after their handler (`SIGCHLD` with `SA_RESTART`).
     pub(crate) fn pending_signal_interrupts(&self) -> bool {
-        !crate::signal::restarts_syscall(self.pid, self.sig_pending & !self.sig_mask)
+        !crate::signal::restarts_syscall(&self.sighand, self.sig_pending & !self.sig_mask)
+    }
+
+    pub(crate) fn sighand(&self) -> &Arc<IrqSafeSpinLock<SighandStruct>> {
+        &self.sighand
     }
 }
 
@@ -112,12 +118,15 @@ pub(super) fn sys_clone(
     ctid: usize,
 ) -> Result<usize, Errno> {
     rt.mac_self("fork")?;
-    let child_pid = rt.next_child_pid;
-    rt.next_child_pid += 1;
-    let child_sid = rt.scheduler.spawn("clone-child", 0, stack);
-    if let Some(task) = rt.scheduler.get_mut(child_sid) {
-        task.creds.selinux_sid = rt.security.sid;
-    }
+    let child_pid = alloc_pid();
+    let _child_sid = {
+        let mut sched = crate::task::SCHEDULER.lock();
+        let child_sid = sched.spawn("clone-child", 0, stack);
+        if let Some(task) = sched.get_mut(child_sid) {
+            task.creds.security.sid = rt.cred.security.sid;
+        }
+        child_sid
+    };
     if ptid != 0 {
         uaccess::write_user_val(ptid, child_pid as u32)?;
     }
@@ -128,28 +137,6 @@ pub(super) fn sys_clone(
 }
 
 impl KernelSyscallRuntime {
-    fn identity(&self) -> Identity {
-        let posix = &self.posix;
-        Identity {
-            ids: [
-                self.uid, self.euid, self.gid, self.egid, posix.suid, posix.sgid, posix.fsuid,
-                posix.fsgid,
-            ],
-            groups: posix.groups.clone(),
-            root_dir: posix.root_dir.clone(),
-        }
-    }
-
-    fn set_identity(&mut self, identity: Identity) {
-        let posix = &mut self.posix;
-        [
-            self.uid, self.euid, self.gid, self.egid, posix.suid, posix.sgid, posix.fsuid,
-            posix.fsgid,
-        ] = identity.ids;
-        posix.groups = identity.groups;
-        posix.root_dir = identity.root_dir;
-    }
-
     /// Records the `CLONE_CHILD_CLEARTID` address on the active process.
     pub fn set_clear_child_tid(&mut self, addr: usize) {
         self.clear_child_tid = addr;
@@ -160,63 +147,95 @@ impl KernelSyscallRuntime {
         uaccess::write_user_val(addr, pid as u32)
     }
 
-    /// Save parent state and move the child's allocator into the copied address space.
+    /// Save parent state and move the child into a copied address space (plain `fork`).
     ///
     /// # Safety
     /// Both bases identify equal-sized, private identity-mapped arenas. The entire
     /// current user pool must be contained in the first and copied to the second.
     pub unsafe fn fork_process(&mut self, src: usize, dst: usize) -> ParentState {
-        let fds = self.fds.clone();
-        let pool = &self.fallback_pool;
-        let child_pool = UserPagePool {
-            start_pa: dst + (pool.start_pa - src),
-            next_pa: dst + (pool.next_pa - src),
-            end_pa: dst + (pool.end_pa - src),
-            // A vfork child (`src == dst`) shares the parent's arena, so it
-            // must not hand out pages the parent still lists as free.
-            free: if src == dst {
-                Vec::new()
-            } else {
-                pool.free.iter().map(|&pa| dst + (pa - src)).collect()
-            },
-        };
+        // SAFETY: Caller guarantees the arena contract for `(src, dst)`.
+        unsafe { self.fork_process_with_flags(src, dst, 0) }
+    }
+
+    /// Save parent state and share or copy `mm`, `fs`, `files`, `signal`, and
+    /// `sighand` according to Linux `clone(2)` flags.
+    ///
+    /// # Safety
+    /// When `CLONE_VM` is clear, both bases identify equal-sized, private
+    /// identity-mapped arenas with the current pool copied to the second.
+    pub unsafe fn fork_process_with_flags(
+        &mut self,
+        src: usize,
+        dst: usize,
+        flags: usize,
+    ) -> ParentState {
         let state = ParentState {
             pid: self.pid,
             tid: self.tid,
             ppid: self.ppid,
-            security: self.security,
-            fds,
-            vmm: self.vmm.clone(),
-            brk_base: self.brk_base,
-            brk_cur: self.brk_cur,
-            mmap_cursor: self.mmap_cursor,
-            pool: core::mem::replace(&mut self.fallback_pool, child_pool),
-            cwd: self.cwd.clone(),
+            cred: Arc::clone(&self.cred),
+            mm: Arc::clone(&self.mm),
+            files: Arc::clone(&self.files),
+            fs: Arc::clone(&self.fs),
             path: self.exec_path.clone(),
             comm: self.comm,
             clear_tid: self.clear_child_tid,
             robust: (self.robust_list_head, self.robust_list_len),
             zombies: core::mem::take(&mut self.zombies),
-            umask: self.umask,
             exit_status: self.exit_status,
-            sig_mask: self.posix.sig_mask,
-            sig_pending: self.posix.sig_pending,
-            sig_suspend_saved: self.posix.sig_suspend_saved.take(),
-            sig_altstack: self.posix.sig_altstack,
-            itimers: self.posix.itimers,
+            nice: self.nice,
+            sig_mask: self.sig_mask,
+            sig_pending: self.sig_pending,
+            sig_suspend_saved: self.sig_suspend_saved.take(),
+            sig_altstack: self.sig_altstack,
+            signal: Arc::clone(&self.signal),
+            sighand: Arc::clone(&self.sighand),
+            uts: self.uts.clone(),
             ns: self.ns,
-            identity: self.identity(),
+            no_new_privs: self.no_new_privs,
+            seccomp: self.seccomp.clone_for_fork(),
         };
-        self.namespaces.get_proxy(self.ns);
+
+        if (flags & CLONE_FILES) == 0 {
+            let fds = self.files.lock().fds.clone();
+            self.files = Arc::new(IrqSafeSpinLock::new(FilesStruct { fds }));
+        }
+        if (flags & CLONE_FS) == 0 {
+            let fs = self.fs.lock().clone();
+            self.fs = Arc::new(IrqSafeSpinLock::new(fs));
+        }
+        if (flags & CLONE_VM) == 0 {
+            let mut child_mm = self.mm.lock().clone();
+            let pool = &child_mm.fallback_pool;
+            child_mm.fallback_pool = UserPagePool {
+                start_pa: dst + (pool.start_pa - src),
+                next_pa: dst + (pool.next_pa - src),
+                end_pa: dst + (pool.end_pa - src),
+                free: if src == dst {
+                    Vec::new()
+                } else {
+                    pool.free.iter().map(|&pa| dst + (pa - src)).collect()
+                },
+            };
+            self.mm = Arc::new(IrqSafeSpinLock::new(child_mm));
+        }
+        if (flags & CLONE_THREAD) == 0 {
+            let mut child_sig = self.signal.lock().clone();
+            child_sig.itimers = [ItimerVal::default(); 3];
+            self.signal = Arc::new(IrqSafeSpinLock::new(child_sig));
+        }
+        if (flags & CLONE_SIGHAND) == 0 {
+            let child_sh = self.sighand.lock().clone();
+            self.sighand = Arc::new(IrqSafeSpinLock::new(child_sh));
+        }
+        nsproxy::NS_TABLES.lock().get_proxy(self.ns);
         self.ppid = self.pid;
-        self.pid = self.next_child_pid;
+        self.pid = alloc_pid();
         self.tid = self.pid;
-        self.next_child_pid += 1;
         self.clear_child_tid = 0;
         self.exit_status = None;
         // Pending signals are not inherited across fork(2).
-        self.posix.sig_pending = 0;
-        self.posix.itimers = [ItimerVal::default(); 3];
+        self.sig_pending = 0;
         state
     }
 
@@ -226,39 +245,38 @@ impl KernelSyscallRuntime {
         core::mem::swap(&mut self.pid, &mut other.pid);
         core::mem::swap(&mut self.tid, &mut other.tid);
         core::mem::swap(&mut self.ppid, &mut other.ppid);
-        core::mem::swap(&mut self.security, &mut other.security);
-        core::mem::swap(&mut self.fds, &mut other.fds);
-        core::mem::swap(&mut self.vmm, &mut other.vmm);
-        core::mem::swap(&mut self.brk_base, &mut other.brk_base);
-        core::mem::swap(&mut self.brk_cur, &mut other.brk_cur);
-        core::mem::swap(&mut self.mmap_cursor, &mut other.mmap_cursor);
-        core::mem::swap(&mut self.fallback_pool, &mut other.pool);
-        core::mem::swap(&mut self.cwd, &mut other.cwd);
+        core::mem::swap(&mut self.cred, &mut other.cred);
+        core::mem::swap(&mut self.mm, &mut other.mm);
+        core::mem::swap(&mut self.files, &mut other.files);
+        core::mem::swap(&mut self.fs, &mut other.fs);
         core::mem::swap(&mut self.exec_path, &mut other.path);
         core::mem::swap(&mut self.comm, &mut other.comm);
         core::mem::swap(&mut self.clear_child_tid, &mut other.clear_tid);
         core::mem::swap(&mut self.robust_list_head, &mut other.robust.0);
         core::mem::swap(&mut self.robust_list_len, &mut other.robust.1);
         core::mem::swap(&mut self.zombies, &mut other.zombies);
-        core::mem::swap(&mut self.umask, &mut other.umask);
         core::mem::swap(&mut self.exit_status, &mut other.exit_status);
-        core::mem::swap(&mut self.posix.sig_mask, &mut other.sig_mask);
-        core::mem::swap(&mut self.posix.sig_pending, &mut other.sig_pending);
-        core::mem::swap(
-            &mut self.posix.sig_suspend_saved,
-            &mut other.sig_suspend_saved,
-        );
-        core::mem::swap(&mut self.posix.sig_altstack, &mut other.sig_altstack);
-        core::mem::swap(&mut self.posix.itimers, &mut other.itimers);
+        core::mem::swap(&mut self.nice, &mut other.nice);
+        core::mem::swap(&mut self.sig_mask, &mut other.sig_mask);
+        core::mem::swap(&mut self.sig_pending, &mut other.sig_pending);
+        core::mem::swap(&mut self.sig_suspend_saved, &mut other.sig_suspend_saved);
+        core::mem::swap(&mut self.sig_altstack, &mut other.sig_altstack);
+        core::mem::swap(&mut self.signal, &mut other.signal);
+        core::mem::swap(&mut self.sighand, &mut other.sighand);
+        core::mem::swap(&mut self.uts, &mut other.uts);
         core::mem::swap(&mut self.ns, &mut other.ns);
-        let identity = self.identity();
-        self.set_identity(core::mem::replace(&mut other.identity, identity));
+        core::mem::swap(&mut self.no_new_privs, &mut other.no_new_privs);
+        core::mem::swap(&mut self.seccomp, &mut other.seccomp);
         self.switch_ns_data(other.ns, self.ns);
     }
 
-    /// Closes all open file descriptors belonging to the active process.
+    /// Closes all open file descriptors belonging to the active process if this
+    /// is the last task referencing its `files_struct`.
     pub fn close_process_fds(&mut self) {
-        let fds = core::mem::take(&mut self.fds);
+        if Arc::strong_count(&self.files) > 1 {
+            return;
+        }
+        let fds = core::mem::take(&mut self.files.lock().fds);
         for fd in fds.into_iter().flatten() {
             self.fput(fd.file);
         }
@@ -269,29 +287,28 @@ impl KernelSyscallRuntime {
         self.pid = state.pid;
         self.tid = state.tid;
         self.ppid = state.ppid;
-        self.security = state.security;
-        self.fds = state.fds;
-        self.vmm = state.vmm;
-        self.brk_base = state.brk_base;
-        self.brk_cur = state.brk_cur;
-        self.mmap_cursor = state.mmap_cursor;
-        self.fallback_pool = state.pool;
-        self.cwd = state.cwd;
+        self.cred = state.cred;
+        self.mm = state.mm;
+        self.files = state.files;
+        self.fs = state.fs;
         self.exec_path = state.path;
         self.comm = state.comm;
         self.clear_child_tid = state.clear_tid;
         (self.robust_list_head, self.robust_list_len) = state.robust;
         self.zombies = state.zombies;
-        self.umask = state.umask;
         self.exit_status = state.exit_status;
-        self.posix.sig_mask = state.sig_mask;
-        self.posix.sig_pending = state.sig_pending;
-        self.posix.sig_suspend_saved = state.sig_suspend_saved;
-        self.posix.sig_altstack = state.sig_altstack;
-        self.posix.itimers = state.itimers;
+        self.nice = state.nice;
+        self.sig_mask = state.sig_mask;
+        self.sig_pending = state.sig_pending;
+        self.sig_suspend_saved = state.sig_suspend_saved;
+        self.sig_altstack = state.sig_altstack;
+        self.signal = state.signal;
+        self.sighand = state.sighand;
+        self.uts = state.uts;
+        self.no_new_privs = state.no_new_privs;
+        self.seccomp = state.seccomp;
         let old = core::mem::replace(&mut self.ns, state.ns);
         self.switch_ns_data(old, state.ns);
-        self.set_identity(state.identity);
     }
 
     /// Appends a zombie `(child_pid, status)` entry to the active process.
@@ -306,58 +323,58 @@ impl KernelSyscallRuntime {
 
     /// Returns the active process's blocked signal mask.
     pub fn sig_mask(&self) -> u64 {
-        self.posix.sig_mask
+        self.sig_mask
     }
 
     /// Replaces the active process's blocked signal mask (preserving unblockable signals).
     pub fn set_sig_mask(&mut self, mask: u64) {
         let unblockable = (1u64 << 8) | (1u64 << 18);
-        self.posix.sig_mask = mask & !unblockable;
+        self.sig_mask = mask & !unblockable;
     }
 
     /// Marks signal `sig` (1..=64) pending on the active process.
     pub fn add_sig_pending(&mut self, sig: u32) {
         if (1..=64).contains(&sig) {
-            self.posix.sig_pending |= 1u64 << (sig - 1);
+            self.sig_pending |= 1u64 << (sig - 1);
         }
     }
 
     /// Close the child's descriptors, restore the parent and enqueue a wait status.
     pub fn reap_child(&mut self, state: ParentState, status: i32) -> u64 {
         let child = self.pid;
-        for fd in core::mem::replace(&mut self.fds, state.fds)
-            .into_iter()
-            .flatten()
-        {
-            self.fput(fd.file);
+        let outgoing_files = core::mem::replace(&mut self.files, state.files);
+        if Arc::strong_count(&outgoing_files) == 1 {
+            let fds = core::mem::take(&mut outgoing_files.lock().fds);
+            for fd in fds.into_iter().flatten() {
+                self.fput(fd.file);
+            }
         }
         self.pid = state.pid;
         self.tid = state.tid;
         self.ppid = state.ppid;
-        self.security = state.security;
-        self.vmm = state.vmm;
-        self.brk_base = state.brk_base;
-        self.brk_cur = state.brk_cur;
-        self.mmap_cursor = state.mmap_cursor;
-        self.fallback_pool = state.pool;
-        self.cwd = state.cwd;
+        self.cred = state.cred;
+        self.mm = state.mm;
+        self.fs = state.fs;
         self.exec_path = state.path;
         self.comm = state.comm;
         self.clear_child_tid = state.clear_tid;
         (self.robust_list_head, self.robust_list_len) = state.robust;
-        self.umask = state.umask;
         self.zombies = state.zombies;
         self.zombies.push((child, status));
         self.exit_status = None;
-        self.posix.sig_mask = state.sig_mask;
-        self.posix.sig_pending = state.sig_pending;
-        self.posix.sig_suspend_saved = state.sig_suspend_saved;
-        self.posix.sig_altstack = state.sig_altstack;
-        self.posix.itimers = state.itimers;
+        self.nice = state.nice;
+        self.sig_mask = state.sig_mask;
+        self.sig_pending = state.sig_pending;
+        self.sig_suspend_saved = state.sig_suspend_saved;
+        self.sig_altstack = state.sig_altstack;
+        self.signal = state.signal;
+        self.sighand = state.sighand;
+        self.uts = state.uts;
+        self.no_new_privs = state.no_new_privs;
+        self.seccomp = state.seccomp;
         let old = core::mem::replace(&mut self.ns, state.ns);
-        self.namespaces.put_proxy(old);
+        nsproxy::NS_TABLES.lock().put_proxy(old);
         self.switch_ns_data(old, state.ns);
-        self.set_identity(state.identity);
         child
     }
 }
@@ -419,13 +436,12 @@ impl RunQueue {
             let mut parent_frame = *frame;
             let parent_tls = sysreg::read_tpidr_el0();
             let base = self.active_mem.base;
-            // SAFETY: vfork shares the active Space with the parent until execve or _exit.
-            let parent_state = unsafe { rt.fork_process(base, base) };
+            // SAFETY: vfork shares the active Space and MmStruct with the parent until execve or _exit.
+            let parent_state = unsafe { rt.fork_process_with_flags(base, base, flags) };
             let child_pid = rt.pid;
             let parent_pid = rt.ppid;
             parent_frame.x[0] = child_pid;
             let parent_ns = rt.ns.pid;
-            rt.copy_sigactions_on_fork(parent_pid, child_pid);
             procfs::fork_process(child_pid, parent_pid);
             // Cannot fail: check_new_process() already validated the flags.
             rt.enter_child(parent_pid, flags)?;
@@ -457,25 +473,29 @@ impl RunQueue {
             self.tasks[parent_idx].wait_reason = WaitReason::WaitChild {
                 target_pid: child_pid as i32,
             };
-            let _ = rt.scheduler.block_task_with(
-                parent_sid,
-                WaitReason::WaitChild {
-                    target_pid: child_pid as i32,
-                },
-                None,
-            );
+            let child_sid = {
+                let mut sched = crate::task::SCHEDULER.lock();
+                let _ = sched.block_task_with(
+                    parent_sid,
+                    WaitReason::WaitChild {
+                        target_pid: child_pid as i32,
+                    },
+                    None,
+                );
 
-            let child_sid = rt.scheduler.spawn("vfork-child", 0, frame.sp_el0 as usize);
-            if let Some(task) = rt.scheduler.get_mut(child_sid) {
-                task.creds.selinux_sid = rt.security.sid;
-            }
-            for _ in 0..self.tasks.len().saturating_add(2) {
-                match rt.scheduler.pick_next() {
-                    Some(id) if id == child_sid => break,
-                    Some(_) => continue,
-                    None => break,
+                let child_sid = sched.spawn("vfork-child", 0, frame.sp_el0 as usize);
+                if let Some(task) = sched.get_mut(child_sid) {
+                    task.creds.security.sid = rt.cred.security.sid;
                 }
-            }
+                for _ in 0..self.tasks.len().saturating_add(2) {
+                    match sched.pick_next() {
+                        Some(id) if id == child_sid => break,
+                        Some(_) => continue,
+                        None => break,
+                    }
+                }
+                child_sid
+            };
 
             self.tasks.push(UserTask {
                 vfork_parent_pid: Some(parent_pid),
@@ -502,10 +522,9 @@ impl RunQueue {
         child_space.activate()?;
 
         // SAFETY: copy_to duplicated the active prefix including the current pool.
-        let mut other_state = unsafe { rt.fork_process(parent_base, child_base) };
+        let mut other_state = unsafe { rt.fork_process_with_flags(parent_base, child_base, flags) };
         let child_pid = rt.pid;
         let parent_pid = rt.ppid;
-        rt.copy_sigactions_on_fork(parent_pid, child_pid);
         procfs::fork_process(child_pid, parent_pid);
         // Cannot fail: check_new_process() already validated the flags.
         rt.enter_child(parent_pid, flags)?;
@@ -533,12 +552,14 @@ impl RunQueue {
             let _ = rt.write_user_pid(ptid, nsproxy::vpid(rt.ns.pid, child_pid));
         }
 
-        let child_sid = rt
-            .scheduler
-            .spawn("fork-child", 0, child_frame.sp_el0 as usize);
-        if let Some(task) = rt.scheduler.get_mut(child_sid) {
-            task.creds.selinux_sid = rt.security.sid;
-        }
+        let child_sid = {
+            let mut sched = crate::task::SCHEDULER.lock();
+            let child_sid = sched.spawn("fork-child", 0, child_frame.sp_el0 as usize);
+            if let Some(task) = sched.get_mut(child_sid) {
+                task.creds.security.sid = rt.cred.security.sid;
+            }
+            child_sid
+        };
 
         self.tasks.push(UserTask {
             memory: Some(child_space),

@@ -70,16 +70,16 @@ pub(crate) fn check_expired_itimers(rt: &mut KernelSyscallRuntime, now_ns: u64) 
     if now_ns < deadline {
         return None;
     }
-    let interval_ns = timeval_to_ns(rt.posix.itimers[ITIMER_REAL].it_interval);
+    let interval_ns = timeval_to_ns(rt.signal.lock().itimers[ITIMER_REAL].it_interval);
     if interval_ns > 0 {
         let next_dl = now_ns.saturating_add(interval_ns);
         set_deadline(rt.pid, ITIMER_REAL, Some(next_dl));
-        rt.posix.itimers[ITIMER_REAL].it_value = ns_to_timeval(interval_ns);
+        rt.signal.lock().itimers[ITIMER_REAL].it_value = ns_to_timeval(interval_ns);
     } else {
         set_deadline(rt.pid, ITIMER_REAL, None);
-        rt.posix.itimers[ITIMER_REAL].it_value = Timeval::default();
+        rt.signal.lock().itimers[ITIMER_REAL].it_value = Timeval::default();
     }
-    rt.posix.sig_pending |= 1u64 << (SIGALRM - 1);
+    rt.sig_pending |= 1u64 << (SIGALRM - 1);
     Some(SIGALRM)
 }
 
@@ -95,7 +95,7 @@ pub(super) fn sys_getitimer(
         return Err(Errno::EFAULT);
     }
     let idx = which as usize;
-    let mut val = rt.posix.itimers[idx];
+    let mut val = rt.signal.lock().itimers[idx];
     if let Some(dl) = get_deadline(rt.pid, idx) {
         val.it_value = ns_to_timeval(dl.saturating_sub(timer::uptime_ns()));
     }
@@ -114,7 +114,7 @@ pub(super) fn sys_setitimer(
     }
     let idx = which as usize;
     if old_value != 0 {
-        let mut prev = rt.posix.itimers[idx];
+        let mut prev = rt.signal.lock().itimers[idx];
         if let Some(dl) = get_deadline(rt.pid, idx) {
             prev.it_value = ns_to_timeval(dl.saturating_sub(timer::uptime_ns()));
         }
@@ -129,7 +129,7 @@ pub(super) fn sys_setitimer(
         {
             return Err(Errno::EINVAL);
         }
-        rt.posix.itimers[idx] = v;
+        rt.signal.lock().itimers[idx] = v;
         let val_ns = timeval_to_ns(v.it_value);
         let dl = if val_ns > 0 {
             Some(timer::uptime_ns().saturating_add(val_ns))

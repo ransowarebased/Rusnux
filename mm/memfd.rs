@@ -5,19 +5,22 @@ use super::{KernelSyscallRuntime, FD_CLOEXEC, MAX_MEMFDS, MAX_MEMFD_SIZE};
 use crate::fs::{FileOperations, MmapRequest};
 use crate::mm::vmm::VmArea;
 use alloc::vec::Vec;
+use crate::global::Global;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Stat;
+
+pub(crate) static MEMFDS: Global<MemfdTable> = Global::new(MemfdTable::new);
 
 struct MemfdEntry {
     data: Vec<u8>,
 }
 
-pub(super) struct MemfdTable {
+pub(crate) struct MemfdTable {
     slots: Vec<Option<MemfdEntry>>,
 }
 
 impl MemfdTable {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut slots = Vec::with_capacity(MAX_MEMFDS);
         for _ in 0..MAX_MEMFDS {
             slots.push(None);
@@ -25,7 +28,7 @@ impl MemfdTable {
         Self { slots }
     }
 
-    pub(super) fn create(&mut self) -> Result<usize, Errno> {
+    pub(crate) fn create(&mut self) -> Result<usize, Errno> {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(MemfdEntry { data: Vec::new() });
@@ -41,14 +44,14 @@ impl MemfdTable {
         }
     }
 
-    pub(super) fn size(&self, id: usize) -> Result<usize, Errno> {
+    pub(crate) fn size(&self, id: usize) -> Result<usize, Errno> {
         match self.slots.get(id) {
             Some(Some(m)) => Ok(m.data.len()),
             _ => Err(Errno::EBADF),
         }
     }
 
-    pub(super) fn truncate(&mut self, id: usize, new_len: usize) -> Result<(), Errno> {
+    pub(crate) fn truncate(&mut self, id: usize, new_len: usize) -> Result<(), Errno> {
         if new_len > MAX_MEMFD_SIZE {
             return Err(Errno::EINVAL);
         }
@@ -59,7 +62,7 @@ impl MemfdTable {
         Ok(())
     }
 
-    pub(super) fn read(&self, id: usize, offset: usize, out: &mut [u8]) -> Result<usize, Errno> {
+    pub(crate) fn read(&self, id: usize, offset: usize, out: &mut [u8]) -> Result<usize, Errno> {
         let Some(Some(m)) = self.slots.get(id) else {
             return Err(Errno::EBADF);
         };
@@ -71,7 +74,7 @@ impl MemfdTable {
         Ok(n)
     }
 
-    pub(super) fn write(&mut self, id: usize, offset: usize, data: &[u8]) -> Result<usize, Errno> {
+    pub(crate) fn write(&mut self, id: usize, offset: usize, data: &[u8]) -> Result<usize, Errno> {
         let Some(Some(m)) = self.slots.get_mut(id) else {
             return Err(Errno::EBADF);
         };
@@ -94,7 +97,7 @@ pub(super) fn sys_memfd_create(
 ) -> Result<usize, Errno> {
     let _name = rt.read_cstr(name, 249)?;
     let fd_flags = if (flags & 1) != 0 { FD_CLOEXEC } else { 0 };
-    let id = rt.memfds.create()?;
+    let id = MEMFDS.lock().create()?;
     rt.label_memfd(id);
     let file = alloc_file(MemfdFile(id), None, 0);
     rt.fd_install(file, fd_flags).map(|fd| fd as usize)
@@ -112,32 +115,32 @@ impl FileOperations<KernelSyscallRuntime> for MemfdFile {
         write_from_user(buf, count, |chunk| self.write_iter(file, rt, chunk))
     }
 
-    fn read_iter(&self, file: &File, rt: &mut KernelSyscallRuntime, out: &mut [u8]) -> Result<usize, Errno> {
-        let n = rt.memfds.read(self.0, file.pos() as usize, out)?;
+    fn read_iter(&self, file: &File, _rt: &mut KernelSyscallRuntime, out: &mut [u8]) -> Result<usize, Errno> {
+        let n = crate::memfd::MEMFDS.lock().read(self.0, file.pos() as usize, out)?;
         file.advance(n);
         Ok(n)
     }
 
-    fn write_iter(&self, file: &File, rt: &mut KernelSyscallRuntime, data: &[u8]) -> Result<usize, Errno> {
-        let n = rt.memfds.write(self.0, file.pos() as usize, data)?;
+    fn write_iter(&self, file: &File, _rt: &mut KernelSyscallRuntime, data: &[u8]) -> Result<usize, Errno> {
+        let n = crate::memfd::MEMFDS.lock().write(self.0, file.pos() as usize, data)?;
         file.advance(n);
         Ok(n)
     }
 
-    fn pread(&self, _file: &File, rt: &mut KernelSyscallRuntime, pos: u64, out: &mut [u8]) -> Result<usize, Errno> {
-        rt.memfds.read(self.0, pos as usize, out)
+    fn pread(&self, _file: &File, _rt: &mut KernelSyscallRuntime, pos: u64, out: &mut [u8]) -> Result<usize, Errno> {
+        crate::memfd::MEMFDS.lock().read(self.0, pos as usize, out)
     }
 
-    fn pwrite(&self, _file: &File, rt: &mut KernelSyscallRuntime, pos: u64, data: &[u8]) -> Result<usize, Errno> {
-        rt.memfds.write(self.0, pos as usize, data)
+    fn pwrite(&self, _file: &File, _rt: &mut KernelSyscallRuntime, pos: u64, data: &[u8]) -> Result<usize, Errno> {
+        crate::memfd::MEMFDS.lock().write(self.0, pos as usize, data)
     }
 
-    fn llseek(&self, file: &File, rt: &mut KernelSyscallRuntime, offset: isize, whence: i32) -> Result<usize, Errno> {
-        generic_file_llseek(file, offset, whence, || Ok(rt.memfds.size(self.0)? as isize))
+    fn llseek(&self, file: &File, _rt: &mut KernelSyscallRuntime, offset: isize, whence: i32) -> Result<usize, Errno> {
+        generic_file_llseek(file, offset, whence, || Ok(crate::memfd::MEMFDS.lock().size(self.0)? as isize))
     }
 
-    fn bytes_available(&self, file: &File, rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-        let size = rt.memfds.size(self.0).unwrap_or(0);
+    fn bytes_available(&self, file: &File, _rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
+        let size = crate::memfd::MEMFDS.lock().size(self.0).unwrap_or(0);
         Ok(size.saturating_sub(file.pos() as usize))
     }
 
@@ -145,23 +148,23 @@ impl FileOperations<KernelSyscallRuntime> for MemfdFile {
         rt.generic_file_mmap(file, request, vma)
     }
 
-    fn getattr(&self, _file: &File, rt: &mut KernelSyscallRuntime, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
+    fn getattr(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
         stat.st_ino = 3000 + self.0 as u64;
         stat.st_mode = 0o100_600; // S_IFREG | 0600
-        stat.st_size = rt.memfds.size(self.0)? as i64;
+        stat.st_size = crate::memfd::MEMFDS.lock().size(self.0)? as i64;
         Ok(())
     }
 
-    fn setsize(&self, _file: &File, rt: &mut KernelSyscallRuntime, _fd: i32, length: usize) -> Result<(), Errno> {
-        rt.memfds.truncate(self.0, length)
+    fn setsize(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _fd: i32, length: usize) -> Result<(), Errno> {
+        crate::memfd::MEMFDS.lock().truncate(self.0, length)
     }
 
-    fn fallocate(&self, _file: &File, rt: &mut KernelSyscallRuntime, _fd: i32, _mode: i32, offset: u64, len: u64) -> Result<(), Errno> {
+    fn fallocate(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _fd: i32, _mode: i32, offset: u64, len: u64) -> Result<(), Errno> {
         let end = (offset as usize)
             .checked_add(len as usize)
             .ok_or(Errno::EFBIG)?;
-        if end > rt.memfds.size(self.0)? {
-            rt.memfds.truncate(self.0, end)?;
+        if end > crate::memfd::MEMFDS.lock().size(self.0)? {
+            crate::memfd::MEMFDS.lock().truncate(self.0, end)?;
         }
         Ok(())
     }
@@ -171,7 +174,7 @@ impl FileOperations<KernelSyscallRuntime> for MemfdFile {
         Ok(Some((object.sid, object.class)))
     }
 
-    fn release(&self, _file: &File, rt: &mut KernelSyscallRuntime, _put: &mut Vec<FileRef>) {
-        rt.memfds.close(self.0);
+    fn release(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _put: &mut Vec<FileRef>) {
+        crate::memfd::MEMFDS.lock().close(self.0);
     }
 }

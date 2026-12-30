@@ -2,29 +2,21 @@
 //!
 //! These types are exported through the kernel runtime API.
 
-use rusnux_drv_android::ashmem::{AshmemError, AshmemRuntimeTable};
-use crate::eventfd::EventFdState;
 use crate::file::FdEntry;
-use crate::futex::FutexQueue;
 use crate::itimer::ItimerVal;
-use crate::memfd::MemfdTable;
 use crate::mm::vmm::AddressSpace;
-use crate::task::Scheduler;
 pub use crate::task::{WaitReason, WaitRequest};
-use crate::trace::SyscallTraceBuffer;
-use crate::tty_io::{KernelTermios, WinSize};
 use crate::vfs::Vfs;
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::mmu::PageFlags;
-use rusnux_arch_aarch64::TaskContext;
+use rusnux_arch_aarch64::{IrqSafeSpinLock, TaskContext};
+use rusnux_drv_android::ashmem::AshmemError;
 use rusnux_linux_compat::errno::Errno;
-use rusnux_linux_compat::types::{Rlimit, SigAltStack};
-use rusnux_net::inet::InetSocketTable;
-use rusnux_net::netlink::NetlinkSocketTable;
+use rusnux_linux_compat::types::{KernelSigAction, Rlimit, SigAltStack};
 use crate::seccomp::SeccompFilterStack;
-use rusnux_security::selinux::SelinuxState;
 
 pub use crate::binder_file::binder_unregister_pid_all;
 pub use crate::af_unix::UnixSocketTable;
@@ -129,35 +121,119 @@ pub(crate) const MAX_ACCEPT_QUEUE: usize = 4;
 /// into the active user page table.
 pub type MapPageFn = fn(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()>;
 
-type ExecveHookFn = fn(path: &str) -> Result<i32, Errno>;
+pub(crate) type ExecveHookFn = fn(path: &str) -> Result<i32, Errno>;
 
-pub(crate) struct PosixState {
-    pub(crate) suid: u32,
-    pub(crate) sgid: u32,
-    pub(crate) fsuid: u32,
-    pub(crate) fsgid: u32,
-    pub(crate) groups: Vec<u32>,
-    pub(crate) pgid: u64,
-    pub(crate) sid: u64,
-    pub(crate) tty_pgid: u64,
-    pub(crate) nice: i32,
-    pub(crate) hostname: String,
-    pub(crate) domainname: String,
-    pub(crate) root_dir: String,
-    pub(crate) rlimits: [Rlimit; RLIM_NLIMITS],
-    pub(crate) sig_mask: u64,
-    pub(crate) sig_pending: u64,
-    /// Mask to restore once `rt_sigsuspend` has delivered its signal.
-    pub(crate) sig_suspend_saved: Option<u64>,
-    pub(crate) sig_altstack: SigAltStack,
-    pub(crate) termios: KernelTermios,
-    pub(crate) winsize: WinSize,
-    pub(crate) itimers: [ItimerVal; 3],
-    pub(crate) eventfds: Vec<Option<EventFdState>>,
-    pub(crate) stdin_peek: Option<u8>,
+/// Per-task seccomp state (Linux `struct seccomp`).
+pub struct Seccomp {
+    /// Active seccomp mode (`0` disabled, `1` strict, `2` filter).
+    pub mode: u32,
+    /// Total number of syscalls blocked by `seccomp`.
+    pub denials: u64,
+    pub(crate) filter: Option<Box<SeccompFilterStack<MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS>>>,
 }
 
-/// Active process context + fd/epoll/futex state serving Linux AArch64 syscalls.
+impl Seccomp {
+    /// Creates a disabled seccomp state.
+    pub const fn disabled() -> Self {
+        Self {
+            mode: 0,
+            denials: 0,
+            filter: None,
+        }
+    }
+
+    /// Clones filter state for a child process.
+    pub(crate) fn clone_for_fork(&self) -> Self {
+        Self {
+            mode: self.mode,
+            denials: 0,
+            filter: self.filter.clone(),
+        }
+    }
+}
+
+/// Process address space descriptor (Linux `struct mm_struct`).
+#[derive(Clone, Debug)]
+pub struct MmStruct {
+    /// Virtual memory area tracker for this address space.
+    pub vmm: AddressSpace,
+    /// Initial page-aligned program break virtual address.
+    pub brk_base: u64,
+    /// Current program break virtual address.
+    pub brk_cur: u64,
+    /// Next candidate virtual address for non-fixed `mmap` allocations.
+    pub mmap_cursor: u64,
+    pub(crate) fallback_pool: UserPagePool,
+}
+
+impl MmStruct {
+    /// Creates an empty address space with default break and mmap cursors.
+    pub const fn new() -> Self {
+        Self {
+            vmm: AddressSpace::new_va39(),
+            brk_base: DEFAULT_USER_BRK_BASE,
+            brk_cur: DEFAULT_USER_BRK_BASE,
+            mmap_cursor: DEFAULT_USER_MMAP_BASE,
+            fallback_pool: UserPagePool::empty(),
+        }
+    }
+}
+
+/// Process filesystem context (Linux `struct fs_struct`), shared on `CLONE_FS`.
+#[derive(Clone, Debug)]
+pub(crate) struct FsStruct {
+    pub(crate) root_dir: String,
+    pub(crate) cwd: String,
+    pub(crate) umask: u32,
+}
+
+/// Process UTS namespace strings cached for the active process.
+#[derive(Clone, Debug)]
+pub(crate) struct UtsState {
+    pub(crate) hostname: String,
+    pub(crate) domainname: String,
+}
+
+/// Open file descriptor table wrapper (Linux `struct files_struct`), shared on `CLONE_FILES`.
+pub(crate) struct FilesStruct {
+    pub(crate) fds: Vec<Option<FdEntry>>,
+}
+
+/// Signal handler table (Linux `struct sighand_struct`), shared on `CLONE_SIGHAND`.
+pub(crate) struct SighandStruct {
+    pub(crate) actions: Box<[KernelSigAction; 64]>,
+}
+
+impl Clone for SighandStruct {
+    fn clone(&self) -> Self {
+        Self {
+            actions: self.actions.clone(),
+        }
+    }
+}
+
+impl SighandStruct {
+    pub(crate) fn new() -> Self {
+        Self {
+            actions: Box::new([KernelSigAction::default(); 64]),
+        }
+    }
+}
+
+/// Thread-group signal and resource state (Linux `struct signal_struct`).
+#[derive(Clone)]
+pub(crate) struct SignalStruct {
+    pub(crate) pgid: u64,
+    pub(crate) sid: u64,
+    pub(crate) rlimits: [Rlimit; RLIM_NLIMITS],
+    pub(crate) itimers: [ItimerVal; 3],
+}
+
+/// Active task descriptor and subsystem pointers serving Linux AArch64 syscalls
+/// (Linux `struct task_struct`).
+///
+/// The lightweight [`Task`] entry in `SCHEDULER` mirrors this task's identity
+/// and `cred.security.sid`.
 pub struct KernelSyscallRuntime {
     /// Process identifier (TGID) reported by `getpid`.
     pub pid: u64,
@@ -165,89 +241,55 @@ pub struct KernelSyscallRuntime {
     pub tid: u64,
     /// Parent process identifier reported by `getppid`.
     pub ppid: u64,
-    /// Real user ID.
-    pub uid: u32,
-    /// Effective user ID.
-    pub euid: u32,
-    /// Real group ID.
-    pub gid: u32,
-    /// Effective group ID.
-    pub egid: u32,
+    /// Task credentials, capabilities, supplementary groups and SELinux SIDs.
+    /// Shared via `Arc` and replaced copy-on-write on mutation.
+    pub cred: Arc<Cred>,
     /// Address registered via `set_tid_address` for child-exit clearing.
     pub clear_child_tid: usize,
     /// Userspace head pointer registered via `set_robust_list`.
     pub robust_list_head: usize,
     /// Length in bytes of the robust futex list head structure.
     pub robust_list_len: usize,
-    /// Initial page-aligned program break virtual address.
-    pub brk_base: u64,
-    /// Current program break virtual address.
-    pub brk_cur: u64,
-    /// Next candidate virtual address for non-fixed `mmap` allocations.
-    pub mmap_cursor: u64,
     /// Exit status recorded by `exit` or `exit_group`, once terminated.
     pub exit_status: Option<i32>,
     /// When `true`, `SYS_EXIT`/`SYS_EXIT_GROUP` unwinds via `usermode::exit_user_mode`.
     /// Set to `false` in unit/self-tests running purely in EL1.
     pub unwind_on_exit: bool,
-    /// Virtual memory area tracker for the active process.
-    pub vmm: AddressSpace,
-    /// Embedded round-robin scheduler instance.
-    pub scheduler: Scheduler,
-    /// Optional mounted VFS used to resolve `openat`/`fstat`/`read`/`write`/`ioctl`.
+    /// Process address space (Linux `struct mm_struct`), shared on `CLONE_VM`.
+    pub mm: Arc<IrqSafeSpinLock<MmStruct>>,
+    /// Optional mounted VFS for the active mount namespace.
     pub vfs: Option<Vfs>,
-    /// Linux `/sys/fs/selinux` policy and enforcement state.
-    pub selinux: SelinuxState,
-    /// Active task SIDs. Saved on task switch separately from the shared policy.
-    pub security: rusnux_security::selinux::TaskSecurity,
-    /// SELinux labels of sockets and memfds, shared by all tasks.
-    pub(crate) objects: crate::selinux_hooks::ObjectLabels,
-    /// Total number of syscalls observed via `on_syscall_enter`.
-    pub syscall_count: u64,
-    /// Total number of syscalls blocked by `seccomp`.
-    pub seccomp_denials: u64,
-    /// Number of online CPUs reported by `sched_getaffinity` (default `8`).
-    pub cpu_count: usize,
-    /// When `true`, callers (such as `arch/arm64/kernel/traps.rs::on_svc`) should record
-    /// dispatched syscalls via [`Self::record_syscall_trace`]. Default `false`.
-    pub trace_enabled: bool,
+    /// Per-task seccomp state (Linux `struct seccomp`).
+    pub seccomp: Seccomp,
     /// Path reported by `readlinkat("/proc/self/exe", ...)`.
     pub(crate) exec_path: String,
-    /// Process file-mode creation mask (`umask`).
-    pub(crate) umask: u32,
     /// Process execution domain (`personality`).
     pub(crate) personality: u32,
-    /// Lazily allocated compact syscall trace ring (keeps stack/base struct tiny).
-    pub(crate) trace: Option<Box<SyscallTraceBuffer>>,
     pub(crate) comm: [u8; 16],
     pub(crate) dumpable: usize,
     pub(crate) no_new_privs: bool,
-    pub(crate) seccomp_mode: u32,
-    pub(crate) seccomp_stack:
-        Option<Box<SeccompFilterStack<MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS>>>,
-    pub(crate) fds: Vec<Option<FdEntry>>,
-    pub(crate) pipes: PipeTable,
-    pub(crate) memfds: MemfdTable,
-    pub(crate) ashmem: AshmemRuntimeTable,
-    pub(crate) ro_fs: Option<Box<dyn ReadOnlyFsBackend + Send>>,
-    pub(crate) unix_socks: UnixSocketTable,
-    pub(crate) netlink_socks: NetlinkSocketTable,
-    pub(crate) inet_socks: InetSocketTable,
-    pub(crate) futex_waiters: FutexQueue,
-    pub(crate) map_page_cb: Option<MapPageFn>,
-    pub(crate) fallback_pool: UserPagePool,
-    pub(crate) serial_shell: bool,
-    pub(crate) cwd: String,
+    pub(crate) nice: i32,
+    /// Open file descriptor table (Linux `struct files_struct`), shared on `CLONE_FILES`.
+    pub(crate) files: Arc<IrqSafeSpinLock<FilesStruct>>,
+    /// Filesystem context (Linux `struct fs_struct`), shared on `CLONE_FS`.
+    pub(crate) fs: Arc<IrqSafeSpinLock<FsStruct>>,
     pub(crate) zombies: Vec<(u64, i32)>,
-    pub(crate) next_child_pid: u64,
-    pub(crate) execve_hook: Option<ExecveHookFn>,
-    pub(crate) posix: Box<PosixState>,
+    /// Per-thread blocked signal mask.
+    pub(crate) sig_mask: u64,
+    /// Per-thread pending signals.
+    pub(crate) sig_pending: u64,
+    /// Mask to restore once `rt_sigsuspend` has delivered its signal.
+    pub(crate) sig_suspend_saved: Option<u64>,
+    /// Per-thread alternate signal stack.
+    pub(crate) sig_altstack: SigAltStack,
+    /// Thread-group signal/rlimit/itimer state (Linux `struct signal_struct`).
+    pub(crate) signal: Arc<IrqSafeSpinLock<SignalStruct>>,
+    /// Signal handler table (Linux `struct sighand_struct`), shared on `CLONE_SIGHAND`.
+    pub(crate) sighand: Arc<IrqSafeSpinLock<SighandStruct>>,
+    /// Cached UTS namespace strings for the active process.
+    pub(crate) uts: UtsState,
     /// Namespaces of the active process.
     pub(crate) ns: crate::nsproxy::NsProxy,
-    /// Data of every other namespace.
-    pub(crate) namespaces: crate::nsproxy::NsTables,
-    /// BPF state of `AF_INET` sockets, by socket slot.
-    pub(crate) inet_meta: alloc::collections::BTreeMap<usize, crate::bpf_syscall::SockMeta>,
 }
 
 /// Maps an [`AshmemError`] from `rusnux-drv-android` to a Linux [`Errno`].
@@ -284,7 +326,7 @@ pub enum TaskState {
     /// Exited and awaiting parent reap/status collection.
     Zombie,
 }
-pub use crate::cred::Creds;
+pub use crate::cred::{Cred, Creds};
 
 /// Kernel/userspace schedulable task descriptor.
 #[derive(Clone, Debug)]

@@ -4,6 +4,14 @@ use super::af_inet::InetSocket;
 use super::af_netlink::NetlinkSocket;
 use super::af_unix::{UnixSocket, SOL_SOCKET};
 use super::file_table::{alloc_file, File, FileRef};
+use crate::global::Global;
+use rusnux_net::inet::InetSocketTable;
+use rusnux_net::netlink::NetlinkSocketTable;
+
+/// Global netlink socket table.
+pub(crate) static NETLINK_SOCKS: Global<NetlinkSocketTable> = Global::new(NetlinkSocketTable::new);
+/// Global `AF_INET`/`AF_INET6` socket table.
+pub(crate) static INET_SOCKS: Global<InetSocketTable> = Global::new(InetSocketTable::new);
 use super::{
     uaccess, KernelSyscallRuntime, AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, FD_CLOEXEC, SOCK_CLOEXEC,
 };

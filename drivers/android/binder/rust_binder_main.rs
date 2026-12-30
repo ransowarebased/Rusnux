@@ -698,7 +698,7 @@ fn binder_write_read(
         return Err(Errno::EFAULT);
     }
     let pid = rt.pid as i32;
-    let euid = rt.euid;
+    let euid = rt.cred.euid;
     let tid = rt.tid;
     let mut bwr: BinderWriteRead = uaccess::read_user_val(arg)?;
     if bwr.write_size > MAX_BINDER_RW_BUF as u64 || bwr.read_size > MAX_BINDER_RW_BUF as u64 {
@@ -1038,7 +1038,7 @@ impl FileOperations<KernelSyscallRuntime> for BinderFile {
             };
             zero_phys_page(pa);
             let page_va = (request.va as usize) + p * PAGE_SIZE;
-            if let Err(e) = map_shared_page_hw(rt.map_page_cb, page_va, pa as usize, binder_flags) {
+            if let Err(e) = map_shared_page_hw(crate::mmap::map_page_cb(), page_va, pa as usize, binder_flags) {
                 let _ = pmm_free_frame(pa);
                 for allocated in new_pas {
                     let _ = pmm_free_frame(allocated);
@@ -1076,7 +1076,7 @@ impl FileOperations<KernelSyscallRuntime> for BinderFile {
                 return Err(e);
             }
         }
-        finish_shared_map_hw(rt.map_page_cb, false);
+        finish_shared_map_hw(crate::mmap::map_page_cb(), false);
 
         vma.prot = vma.prot.union(VmProt::MAY_READ);
         vma.kind = VmKind::Binder;
@@ -1123,7 +1123,7 @@ impl KernelSyscallRuntime {
         status_flags: i32,
     ) -> Result<usize, Errno> {
         let owner_pid = self.pid as i32;
-        let euid = self.euid;
+        let euid = self.cred.euid;
         binder_open_instance(instance_id, owner_pid, euid)?;
         let file = alloc_file(
             BinderFile {
