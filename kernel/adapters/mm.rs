@@ -287,7 +287,7 @@ impl KernelSyscallRuntime {
         self.exit_status = None;
     }
 
-    pub(super) fn generic_file_mmap(
+    pub(crate) fn generic_file_mmap(
         &mut self,
         file: &File,
         request: &MmapRequest,

@@ -11,12 +11,14 @@ use rusnux_uapi::linux::seccomp::*;
 
 pub(crate) mod lib;
 
+pub(crate) mod adapters;
 pub(crate) mod capability;
 pub(crate) mod cred;
 pub(crate) mod entry;
 pub(crate) mod exec_domain;
 pub(crate) mod exit;
 pub(crate) mod fork;
+pub(crate) mod fs_runtime;
 pub(crate) mod futex;
 pub(crate) mod groups;
 pub(crate) mod nsproxy;

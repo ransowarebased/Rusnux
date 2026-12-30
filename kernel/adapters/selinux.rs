@@ -265,7 +265,7 @@ impl KernelSyscallRuntime {
     pub(crate) fn mac_exec(&mut self, path: &str) -> Result<u32, Errno> {
         hooks::mac_exec(self, path)
     }
-    pub(super) fn open_selinuxfs(
+    pub(crate) fn open_selinuxfs(
         &mut self,
         rel: &str,
         read: bool,
@@ -275,7 +275,7 @@ impl KernelSyscallRuntime {
     ) -> Result<usize, Errno> {
         selinuxfs::open_selinuxfs(self, rel, read, write, fd_flags, status_flags)
     }
-    pub(super) fn stat_selinuxfs(&mut self, rel: &str) -> Result<(u32, usize), Errno> {
+    pub(crate) fn stat_selinuxfs(&mut self, rel: &str) -> Result<(u32, usize), Errno> {
         selinuxfs::stat_selinuxfs(self, rel)
     }
 }

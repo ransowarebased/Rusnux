@@ -12,10 +12,10 @@ pub use kernel::lib::*;
 #[cfg_attr(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")), path = "arch/x86/kernel/signal.rs")]
 #[cfg_attr(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))), path = "arch/arm64/kernel/signal.rs")]
 mod arch_signal;
-#[path = "mm/memory.rs"]
-mod memory;
-#[path = "fs/runtime/mod.rs"]
-mod fs_runtime;
+pub(crate) use kernel::adapters::{
+    bpf_syscall, cgroupfs, memory, mm as mmap, net as socket, reset_keys, uaccess,
+};
+pub(crate) use kernel::fs_runtime;
 use fs_runtime::{
     char_dev, d_path, elf_load, eventfd, eventpoll, exec, file, file_table, namei, namespace, open,
     pipe, proc_namespaces as procns, read_write, readdir, select, stat, statfs, utimes, xattr,
@@ -119,8 +119,6 @@ pub(crate) use kernel::futex;
 pub(crate) use kernel::{
     cred, entry, exit, fork, itimer, nsproxy, ptrace, signal, sys, trace, user_entry, wait,
 };
-#[path = "drivers/input/misc/reset_keys.rs"]
-mod reset_keys;
 
 pub use exec::prepare_init;
 pub use exit::child_fault;
@@ -136,21 +134,11 @@ use stat_flags::*;
 
 use rusnux_lib::global;
 
-#[path = "lib/usercopy.rs"]
-mod uaccess;
 pub(crate) use rusnux_drv_android::ashmem::ashmem_file;
 pub(crate) use rusnux_fs::ext4_file;
 pub(crate) use rusnux_tty as tty_io;
 use rusnux_fs::fcntl;
 use rusnux_fs::ioctl;
-#[path = "kernel/bpf/syscall.rs"]
-mod bpf_syscall;
-#[path = "kernel/cgroup/cgroupfs.rs"]
-mod cgroupfs;
-#[path = "mm/runtime.rs"]
-mod mmap;
-#[path = "net/runtime.rs"]
-mod socket;
 pub(crate) use rusnux_security::selinux::hooks as selinux_hooks;
 pub(crate) use rusnux_security::selinux::selinuxfs_vfs as selinuxfs;
 pub(crate) use socket as af_unix;
@@ -174,8 +162,6 @@ mod binder_security {
         }
     }
 }
-#[path = "security/selinux/runtime.rs"]
-mod selinux_runtime;
 mod tty_runtime {
     use crate::vfs::NodeKind;
     use crate::{uaccess, KernelSyscallRuntime};

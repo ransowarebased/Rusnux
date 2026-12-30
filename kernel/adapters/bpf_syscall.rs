@@ -322,7 +322,7 @@ const BPF_F_NO_PREALLOC: u32 = 1;
 const BPF_F_ALLOW_OVERRIDE: u32 = 1;
 const BPF_F_ALLOW_MULTI: u32 = 2;
 
-pub(super) fn sys_bpf(
+pub(crate) fn sys_bpf(
     rt: &mut KernelSyscallRuntime,
     cmd: i32,
     uattr: usize,

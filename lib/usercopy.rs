@@ -6,37 +6,46 @@
 //! Kernel self-tests still check for null and overflow and may pass kernel
 //! stack, static, or heap buffers.
 
-use crate::KernelSyscallRuntime;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem::size_of;
 
 use rusnux_arch::mmu::{self, PAGE_SIZE, USER_VA_LIMIT};
 use rusnux_arch::usermode;
-use rusnux_linux_compat::errno::Errno;
+
+/// Errors returned by user-pointer validation and copy routines.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopyError {
+    /// Address is null, overflows, lies outside user space, or is inaccessible.
+    Fault,
+    /// Alignment or UTF-8 validation failed.
+    Invalid,
+    /// NUL-terminated string exceeded the requested maximum length.
+    NameTooLong,
+}
 
 /// Validates that `[addr, addr + len)` does not wrap, is non-null when
 /// `len > 0`, and (while user mode is active) lies within `USER_VA_LIMIT` with
 /// every spanned page accessible for user read (`write = false`) or user
 /// write (`write = true`).
-pub(super) fn validate_user_range(addr: usize, len: usize, write: bool) -> Result<(), Errno> {
+pub fn validate_user_range(addr: usize, len: usize, write: bool) -> Result<(), CopyError> {
     if len == 0 {
         return Ok(());
     }
     if addr == 0 {
-        return Err(Errno::EFAULT);
+        return Err(CopyError::Fault);
     }
-    let end = addr.checked_add(len).ok_or(Errno::EFAULT)?;
+    let end = addr.checked_add(len).ok_or(CopyError::Fault)?;
     if !usermode::is_user_mode_active() {
         return Ok(());
     }
     if end > USER_VA_LIMIT {
-        return Err(Errno::EFAULT);
+        return Err(CopyError::Fault);
     }
     let mut page = addr & !(PAGE_SIZE - 1);
     while page < end {
         if !mmu::user_page_ok(page, write) {
-            return Err(Errno::EFAULT);
+            return Err(CopyError::Fault);
         }
         match page.checked_add(PAGE_SIZE) {
             Some(next) => page = next,
@@ -47,7 +56,7 @@ pub(super) fn validate_user_range(addr: usize, len: usize, write: bool) -> Resul
 }
 
 /// Copies `dst.len()` bytes from user address `src` into kernel buffer `dst`.
-pub(super) fn copy_from_user(src: usize, dst: &mut [u8]) -> Result<(), Errno> {
+pub fn copy_from_user(src: usize, dst: &mut [u8]) -> Result<(), CopyError> {
     if dst.is_empty() {
         return Ok(());
     }
@@ -63,7 +72,7 @@ pub(super) fn copy_from_user(src: usize, dst: &mut [u8]) -> Result<(), Errno> {
 }
 
 /// Copies `src.len()` bytes from kernel buffer `src` into user address `dst`.
-pub(super) fn copy_to_user(dst: usize, src: &[u8]) -> Result<(), Errno> {
+pub fn copy_to_user(dst: usize, src: &[u8]) -> Result<(), CopyError> {
     if src.is_empty() {
         return Ok(());
     }
@@ -79,7 +88,7 @@ pub(super) fn copy_to_user(dst: usize, src: &[u8]) -> Result<(), Errno> {
 }
 
 /// Reads an unaligned `Copy` value of type `T` from user address `src`.
-pub(super) fn read_user_val<T: Copy>(src: usize) -> Result<T, Errno> {
+pub fn read_user_val<T: Copy>(src: usize) -> Result<T, CopyError> {
     validate_user_range(src, size_of::<T>(), false)?;
     // SAFETY: `validate_user_range` verified `src` is non-null, does not wrap,
     // and (in user mode) every page in `[src, src + size_of::<T>())` is user-readable.
@@ -89,7 +98,7 @@ pub(super) fn read_user_val<T: Copy>(src: usize) -> Result<T, Errno> {
 }
 
 /// Writes `val` (unaligned) to user address `dst`.
-pub(super) fn write_user_val<T: Copy>(dst: usize, val: T) -> Result<(), Errno> {
+pub fn write_user_val<T: Copy>(dst: usize, val: T) -> Result<(), CopyError> {
     validate_user_range(dst, size_of::<T>(), true)?;
     // SAFETY: `validate_user_range` verified `dst` is non-null, does not wrap,
     // and (in user mode) every page in `[dst, dst + size_of::<T>())` is user-writable.
@@ -100,9 +109,9 @@ pub(super) fn write_user_val<T: Copy>(dst: usize, val: T) -> Result<(), Errno> {
 }
 
 /// Performs a volatile aligned `u32` read from user address `src` (for `futex`).
-pub(super) fn read_user_u32_volatile(src: usize) -> Result<u32, Errno> {
+pub fn read_user_u32_volatile(src: usize) -> Result<u32, CopyError> {
     if (src & 3) != 0 {
-        return Err(Errno::EINVAL);
+        return Err(CopyError::Invalid);
     }
     validate_user_range(src, size_of::<u32>(), false)?;
     // SAFETY: `src` is 4-byte aligned, non-null, does not wrap, and (in user
@@ -112,29 +121,29 @@ pub(super) fn read_user_u32_volatile(src: usize) -> Result<u32, Errno> {
 
 /// Copies up to `dst.len()` bytes of a NUL-terminated string from `src` into
 /// `dst`, checking each newly entered page so short strings near a page
-/// boundary never trigger a spurious `EFAULT`.
+/// boundary never trigger a spurious fault.
 ///
 /// Returns the number of bytes copied before the NUL terminator (or `dst.len()`
 /// if no terminator was encountered within `dst.len()` bytes).
-pub(super) fn copy_cstr_bytes_from_user(src: usize, dst: &mut [u8]) -> Result<usize, Errno> {
+pub fn copy_cstr_bytes_from_user(src: usize, dst: &mut [u8]) -> Result<usize, CopyError> {
     if dst.is_empty() {
         return Ok(0);
     }
     if src == 0 {
-        return Err(Errno::EFAULT);
+        return Err(CopyError::Fault);
     }
     let check_mappings = usermode::is_user_mode_active();
     let mut last_checked_page: Option<usize> = None;
     for (i, slot) in dst.iter_mut().enumerate() {
-        let addr = src.checked_add(i).ok_or(Errno::EFAULT)?;
+        let addr = src.checked_add(i).ok_or(CopyError::Fault)?;
         if check_mappings {
             if addr >= USER_VA_LIMIT {
-                return Err(Errno::EFAULT);
+                return Err(CopyError::Fault);
             }
             let page = addr & !(PAGE_SIZE - 1);
             if last_checked_page != Some(page) {
                 if !mmu::user_page_ok(page, false) {
-                    return Err(Errno::EFAULT);
+                    return Err(CopyError::Fault);
                 }
                 last_checked_page = Some(page);
             }
@@ -152,23 +161,23 @@ pub(super) fn copy_cstr_bytes_from_user(src: usize, dst: &mut [u8]) -> Result<us
 
 /// Reads a NUL-terminated UTF-8 string of at most `max_len` bytes (excluding
 /// the terminator) from user address `src`, validating each entered page.
-pub(super) fn copy_cstr_from_user(src: usize, max_len: usize) -> Result<String, Errno> {
+pub fn copy_cstr_from_user(src: usize, max_len: usize) -> Result<String, CopyError> {
     if src == 0 {
-        return Err(Errno::EFAULT);
+        return Err(CopyError::Fault);
     }
     let check_mappings = usermode::is_user_mode_active();
     let mut last_checked_page: Option<usize> = None;
     let mut bytes = Vec::new();
     for i in 0..max_len {
-        let addr = src.checked_add(i).ok_or(Errno::EFAULT)?;
+        let addr = src.checked_add(i).ok_or(CopyError::Fault)?;
         if check_mappings {
             if addr >= USER_VA_LIMIT {
-                return Err(Errno::EFAULT);
+                return Err(CopyError::Fault);
             }
             let page = addr & !(PAGE_SIZE - 1);
             if last_checked_page != Some(page) {
                 if !mmu::user_page_ok(page, false) {
-                    return Err(Errno::EFAULT);
+                    return Err(CopyError::Fault);
                 }
                 last_checked_page = Some(page);
             }
@@ -179,15 +188,9 @@ pub(super) fn copy_cstr_from_user(src: usize, max_len: usize) -> Result<String, 
         if b == 0 {
             return core::str::from_utf8(&bytes)
                 .map(String::from)
-                .map_err(|_| Errno::EINVAL);
+                .map_err(|_| CopyError::Invalid);
         }
         bytes.push(b);
     }
-    Err(Errno::ENAMETOOLONG)
-}
-
-impl KernelSyscallRuntime {
-    pub(crate) fn read_cstr(&self, ptr: usize, max_len: usize) -> Result<String, Errno> {
-        copy_cstr_from_user(ptr, max_len)
-    }
+    Err(CopyError::NameTooLong)
 }

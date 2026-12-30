@@ -24,5 +24,6 @@ pub mod global;
 pub mod kfifo;
 pub mod once;
 pub mod regio;
+pub mod usercopy;
 
 use crypto::aes;

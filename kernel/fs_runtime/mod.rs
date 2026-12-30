@@ -1,6 +1,6 @@
 //! Filesystem runtime adapters compiled into `rusnux-kernel-core`.
 
-use super::{
+use crate::{
     selinux_hooks, selinuxfs, signal, task, tty_io, uaccess, ExecveHookFn, KernelSyscallRuntime,
     AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, CAP_CHOWN, CAP_MKNOD, CAP_SYS_CHROOT,
     FD_CLOEXEC, MAX_EPOLL_EVENTS, MAX_EVENTFDS, MAX_PIPES, O_APPEND, O_CLOEXEC, O_NONBLOCK,
