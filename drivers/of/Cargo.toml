@@ -8,5 +8,9 @@ license.workspace = true
 [lib]
 path = "lib.rs"
 
+[features]
+default = []
+alloc = []
+
 [lints]
 workspace = true
