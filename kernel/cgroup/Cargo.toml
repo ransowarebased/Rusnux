@@ -1,0 +1,12 @@
+[package]
+name = "rusnux-cgroup"
+version = "0.1.0"
+edition = "2021"
+description = "Cgroup v1/v2 hierarchy, accounting and limits for Rusnux"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
