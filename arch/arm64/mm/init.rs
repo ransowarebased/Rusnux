@@ -1,14 +1,72 @@
 //! Early ARM64 memory discovery and the live EL0 page-table callback.
 
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use rusnux_arch_aarch64::mmu::{
     PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits,
 };
 use rusnux_arch_aarch64::{barrier, tlbflush};
-use rusnux_kernel_core::fdt::{Fdt, MemRange, ReservedMemRange};
-use rusnux_kernel_core::mm::pmm::{PhysRegion, MAX_RAM_REGIONS, MAX_RESERVED_REGIONS, PMM};
-pub use rusnux_kernel_core::ROOT_PT_PA;
+use rusnux_of::fdt::{Fdt, MemRange, ReservedMemRange};
+
+/// Maximum RAM regions discovered from FDT (must match `rusnux_mm::pmm::MAX_RAM_REGIONS`).
+pub const MAX_RAM_REGIONS: usize = 16;
+/// Maximum reserved memory regions discovered from FDT (must match `rusnux_mm::pmm::MAX_RESERVED_REGIONS`).
+pub const MAX_RESERVED_REGIONS: usize = 64;
+
+/// Half-open physical address interval `[base, base + size)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhysRegion {
+    /// Starting physical byte address.
+    pub base: u64,
+    /// Length of the region in bytes.
+    pub size: u64,
+}
+
+impl PhysRegion {
+    /// Creates a physical region covering `[base, base + size)`.
+    pub const fn new(base: u64, size: u64) -> Self {
+        Self { base, size }
+    }
+
+    /// Returns the exclusive end address (saturating on `u64` overflow).
+    pub const fn end(&self) -> u64 {
+        self.base.saturating_add(self.size)
+    }
+
+    /// Returns `true` if `self` and `other` share at least one byte.
+    pub const fn overlaps(&self, other: &Self) -> bool {
+        self.base < other.end() && other.base < self.end()
+    }
+}
+
+static ROOT_PT_BINDING: AtomicPtr<AtomicUsize> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Binds the shared kernel root page-table physical address slot.
+pub fn register_root_pt(slot: &'static AtomicUsize) {
+    ROOT_PT_BINDING.store(core::ptr::from_ref(slot).cast_mut(), Ordering::Release);
+}
+
+/// Loads the active root page-table physical address, or `0` if unbound.
+#[inline]
+pub fn load_root_pt_pa() -> usize {
+    let ptr = ROOT_PT_BINDING.load(Ordering::Acquire);
+    if ptr.is_null() {
+        0
+    } else {
+        // SAFETY: `register_root_pt` accepts only `'static` references.
+        unsafe { (*ptr).load(Ordering::Acquire) }
+    }
+}
+
+/// Stores the active root page-table physical address into the bound slot.
+#[inline]
+pub fn store_root_pt_pa(root_pa: usize) {
+    let ptr = ROOT_PT_BINDING.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `register_root_pt` accepts only `'static` references.
+        unsafe { (*ptr).store(root_pa, Ordering::Release) };
+    }
+}
 
 extern "C" {
     static __image_start: u8;
@@ -115,23 +173,6 @@ impl BootMemory {
             reserved,
         })
     }
-
-    /// Initializes the global PMM from this memory snapshot.
-    pub fn init_pmm(&self) -> (u64, u64) {
-        let mut pmm = PMM.lock();
-        for r in &self.ram {
-            pmm.add_ram_region(r.base, r.size);
-        }
-        pmm.reserve_region(self.image.base, self.image.size);
-        if self.dtb.size != 0 {
-            pmm.reserve_region(self.dtb.base, self.dtb.size);
-        }
-        for r in &self.reserved {
-            pmm.reserve_region(r.base, r.size);
-        }
-        let stats = pmm.stats();
-        (stats.total_ram_bytes, stats.reserved_bytes)
-    }
 }
 
 /// Maps one user page into the active root page table and invalidates TLBs.
@@ -142,7 +183,7 @@ pub fn map_user_page_cb<A: PageTableAllocator + Default>(
     pa: usize,
     flags: PageFlags,
 ) -> Result<(), ()> {
-    let root_pa = ROOT_PT_PA.load(Ordering::Acquire);
+    let root_pa = load_root_pt_pa();
     if root_pa == 0 {
         return Err(());
     }

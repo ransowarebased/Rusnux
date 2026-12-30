@@ -1,15 +1,47 @@
 //! PMM-backed identity mappings for block-device boot.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicPtr, Ordering};
 use rusnux_arch_aarch64::mmu::{
     self, build_tcr_el1, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits,
     BLOCK_2M, MAIR_DEFAULT, PAGE_SIZE,
 };
 use rusnux_arch_aarch64::{barrier, sysreg, tlbflush};
-use rusnux_kernel_core::mm::pmm::{PhysRegion, PMM};
-use rusnux_kernel_core::{log_info, log_warn, platform_ops};
 
-use crate::init::{BootMemory, ROOT_PT_PA};
+use crate::init::{load_root_pt_pa, store_root_pt_pa, BootMemory, PhysRegion};
+
+/// Platform and PMM hooks registered by the kernel image at boot.
+pub struct PagingHooks {
+    /// Allocates a single 4 KiB physical frame from the global PMM.
+    pub alloc_frame: fn() -> Option<u64>,
+    /// Logs an informational message.
+    pub log_info: fn(&'static str, core::fmt::Arguments<'_>),
+    /// Logs a warning message.
+    pub log_warn: fn(&'static str, core::fmt::Arguments<'_>),
+    /// Notifies the platform layer that the early kernel MMU is now active.
+    pub notify_mmu_enabled: fn(),
+    /// Iterates MMIO ranges `(base, size)` to identity-map.
+    pub for_each_mmio: fn(&mut dyn FnMut(usize, usize)),
+    /// Iterates reserved non-cacheable ranges `(base, size)` to identity-map.
+    pub for_each_non_cacheable: fn(&mut dyn FnMut(usize, usize)),
+}
+
+static PAGING_HOOKS: AtomicPtr<PagingHooks> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Installs the immutable paging callbacks for the lifetime of the kernel.
+pub fn register_hooks(hooks: &'static PagingHooks) {
+    PAGING_HOOKS.store(core::ptr::from_ref(hooks).cast_mut(), Ordering::Release);
+}
+
+#[inline]
+fn hooks() -> Option<&'static PagingHooks> {
+    let ptr = PAGING_HOOKS.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `register_hooks` accepts only `'static` immutable hooks.
+        Some(unsafe { &*ptr })
+    }
+}
 
 /// Max 2 MiB DDR blocks identity-mapped (1 GiB cap keeps table count small and boot fast).
 const MAX_RAM_MAP_BYTES: u64 = 0x4000_0000;
@@ -29,9 +61,9 @@ pub struct PmmPtAlloc;
 
 impl PageTableAllocator for PmmPtAlloc {
     fn alloc_table(&mut self) -> Option<*mut TranslationTable> {
-        let pa = PMM.lock().alloc_frame()? as usize;
-        // SAFETY: `PMM` returns unique, 4 KiB-aligned usable DDR frames located inside
-        // the 2 MiB NormalWb identity-mapped window established before enabling MMU.
+        let pa = alloc_user_page_from_pmm()?;
+        // SAFETY: The frame allocator returns unique, 4 KiB-aligned usable DDR frames located
+        // inside the 2 MiB NormalWb identity-mapped window established before enabling MMU.
         unsafe {
             core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE);
         }
@@ -39,9 +71,9 @@ impl PageTableAllocator for PmmPtAlloc {
     }
 }
 
-/// Allocates a single physical frame from the global PMM for user mappings.
+/// Allocates a single physical frame from the registered PMM hook for user mappings.
 pub fn alloc_user_page_from_pmm() -> Option<usize> {
-    PMM.lock().alloc_frame().map(|pa| pa as usize)
+    hooks().and_then(|h| (h.alloc_frame)()).map(|pa| pa as usize)
 }
 
 /// Maps `[base, base + size)` rounded to 2 MiB blocks with `flags`.
@@ -76,7 +108,7 @@ impl Tables {
     /// Prepares identity-mapping tables or reuses the already active kernel root.
     pub fn prepare(memory: &BootMemory) -> Result<Self, &'static str> {
         if mmu::is_mmu_enabled() {
-            let root_pa = ROOT_PT_PA.load(Ordering::Acquire);
+            let root_pa = load_root_pt_pa();
             if root_pa == 0 {
                 return Err("no kernel-owned translation tables");
             }
@@ -102,17 +134,21 @@ impl Tables {
         if !unsafe { mmu::enable_mmu_el1(self.root_pa, tcr, MAIR_DEFAULT) } {
             return Err("enable_mmu_el1 returned false");
         }
-        ROOT_PT_PA.store(self.root_pa, Ordering::Release);
-        platform_ops::notify_mmu_enabled();
-        log_info!(
-            "mmu",
-            "{}ON ttbr0=0x{:x} wb2m={} nc2m={} sctlr=0x{:x}",
-            phase,
-            self.root_pa,
-            self.wb_blocks,
-            self.nc_blocks,
-            sysreg::read_sctlr_el1()
-        );
+        store_root_pt_pa(self.root_pa);
+        if let Some(h) = hooks() {
+            (h.notify_mmu_enabled)();
+            (h.log_info)(
+                "mmu",
+                format_args!(
+                    "{}ON ttbr0=0x{:x} wb2m={} nc2m={} sctlr=0x{:x}",
+                    phase,
+                    self.root_pa,
+                    self.wb_blocks,
+                    self.nc_blocks,
+                    sysreg::read_sctlr_el1()
+                ),
+            );
+        }
         Ok(())
     }
 }
@@ -121,7 +157,9 @@ impl Tables {
 pub fn enable_early_mmu(memory: &BootMemory) {
     if !mmu::is_mmu_enabled() {
         if let Err(e) = Tables::prepare(memory).and_then(|t| t.activate("early ")) {
-            log_warn!("mmu", "early setup failed: {}", e);
+            if let Some(h) = hooks() {
+                (h.log_warn)("mmu", format_args!("early setup failed: {}", e));
+            }
         }
     }
 }
@@ -137,11 +175,15 @@ fn build_page_tables(memory: &BootMemory) -> Result<Tables, &'static str> {
     let mut pt = unsafe { PageTableBuilder::new(root_ptr, VaBits::Bits39, &mut alloc) };
 
     let mut mmio_ok = true;
-    platform_ops::for_each_mmio(|base, size| {
-        if mmio_ok && map_2m_range(&mut pt, base as u64, size as u64, PageFlags::mmio()).is_err() {
-            mmio_ok = false;
-        }
-    });
+    if let Some(h) = hooks() {
+        (h.for_each_mmio)(&mut |base, size| {
+            if mmio_ok
+                && map_2m_range(&mut pt, base as u64, size as u64, PageFlags::mmio()).is_err()
+            {
+                mmio_ok = false;
+            }
+        });
+    }
     if !mmio_ok {
         return Err("MMIO map failed");
     }
@@ -171,15 +213,17 @@ fn build_page_tables(memory: &BootMemory) -> Result<Tables, &'static str> {
     }
     let mut nc_blocks = 0usize;
     let mut nc_ok = true;
-    platform_ops::for_each_non_cacheable(|base, size| {
-        if !nc_ok {
-            return;
-        }
-        match map_2m_range(&mut pt, base as u64, size as u64, PageFlags::normal_nc()) {
-            Ok(n) => nc_blocks += n,
-            Err(()) => nc_ok = false,
-        }
-    });
+    if let Some(h) = hooks() {
+        (h.for_each_non_cacheable)(&mut |base, size| {
+            if !nc_ok {
+                return;
+            }
+            match map_2m_range(&mut pt, base as u64, size as u64, PageFlags::normal_nc()) {
+                Ok(n) => nc_blocks += n,
+                Err(()) => nc_ok = false,
+            }
+        });
+    }
     if !nc_ok {
         return Err("non-cacheable map failed");
     }

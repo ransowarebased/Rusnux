@@ -192,7 +192,17 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
         rt.set_trace_enabled(true);
     }
     // SAFETY: The image and stack are mapped and the runtime lock has been released.
-    let (rc, reason, cpacr) = unsafe { process::run(&loaded, root_pa) };
+    let (rc, reason, cpacr) = unsafe {
+        process::run(
+            process::UserLaunchInfo {
+                entry: loaded.image.entry,
+                stack_top: loaded.image.stack_top,
+                interp_base: loaded.interp_base,
+                exe_load_bias: loaded.exe_load_bias,
+            },
+            root_pa,
+        )
+    };
     finish(rc, reason, cpacr);
     if reason != crate::watchdog::ABORT_NONE {
         return Err(crate::watchdog::abort_reason_str(reason));

@@ -1,11 +1,52 @@
 #![no_std]
-//! ARM64 exception handlers bound to the kernel syscall runtime.
+//! ARM64 exception handlers bound to the kernel syscall runtime via hooks.
 
+use core::sync::atomic::{AtomicPtr, Ordering};
 use rusnux_arch_aarch64::exceptions::{ExceptionSource, TrapFrame};
 use rusnux_arch_aarch64::usermode;
-use rusnux_kernel_core::runtime::RUNTIME;
-use rusnux_kernel_core::{kprintln, platform_ops, watchdog};
-use rusnux_linux_compat::dispatch::dispatch_syscall;
+
+/// Fallback return value (`-ENOSYS`) when no SVC dispatch hook is registered.
+const ENOSYS_ISIZE: isize = -38;
+
+/// Platform, logging, watchdog, and syscall hooks registered by the kernel image.
+pub struct TrapHooks {
+    /// Returns whether the boot CPU is the sole owner of the syscall runtime.
+    pub sole_runtime_owner: fn() -> bool,
+    /// Returns whether recoverable EL0 faults route to the child runner.
+    pub route_child_faults: fn() -> bool,
+    /// Services the early console transport.
+    pub poll_console: fn(),
+    /// Records a synchronous fault with the watchdog subsystem.
+    pub sync_fault: fn(),
+    /// Attempts to handle a recoverable EL0 child fault.
+    pub child_fault: fn(&mut TrapFrame) -> bool,
+    /// Records syscall entry with the watchdog and returns the syscall counter.
+    pub before_syscall: fn() -> usize,
+    /// Signals forward progress to the watchdog supervisor.
+    pub progress: fn(),
+    /// Prints a formatted diagnostic line for lower-EL exceptions.
+    pub print: fn(core::fmt::Arguments<'_>),
+    /// Dispatches an EL0 SVC using the kernel syscall runtime.
+    pub dispatch_svc: fn(&mut TrapFrame, sole_owner: bool) -> isize,
+}
+
+static TRAP_HOOKS: AtomicPtr<TrapHooks> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Installs the immutable ARM64 trap hooks for the lifetime of the kernel.
+pub fn register_hooks(hooks: &'static TrapHooks) {
+    TRAP_HOOKS.store(core::ptr::from_ref(hooks).cast_mut(), Ordering::Release);
+}
+
+#[inline]
+fn hooks() -> Option<&'static TrapHooks> {
+    let ptr = TRAP_HOOKS.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `register_hooks` accepts only `'static` immutable hooks.
+        Some(unsafe { &*ptr })
+    }
+}
 
 /// Synchronous exception handler registered with `exceptions::register_sync_handler`.
 pub fn on_sync_exception(frame: &mut TrapFrame, src: ExceptionSource) {
@@ -14,37 +55,37 @@ pub fn on_sync_exception(frame: &mut TrapFrame, src: ExceptionSource) {
     if src != ExceptionSource::Lower64Sync || !usermode::is_user_mode_active() {
         panic!("fatal synchronous kernel exception");
     }
-    kprintln!(
-        "[EXC] SYNC {:?}: ec=0x{:02x} iss=0x{:06x} elr=0x{:016x} far=0x{:016x} spsr=0x{:x} sp0=0x{:016x}",
-        src,
-        frame.ec(),
-        frame.iss(),
-        frame.elr,
-        frame.far,
-        frame.spsr,
-        frame.sp_el0
-    );
-    kprintln!(
-        "[EXC] x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x4=0x{:x} x5=0x{:x} x8=0x{:x} lr=0x{:x}",
-        frame.x[0],
-        frame.x[1],
-        frame.x[2],
-        frame.x[3],
-        frame.x[4],
-        frame.x[5],
-        frame.x[8],
-        frame.x[30]
-    );
-    kprintln!(
-        "[EXC] x6=0x{:x} x7=0x{:x} fp=0x{:x}",
-        frame.x[6],
-        frame.x[7],
-        frame.x[29]
-    );
-    if platform_ops::info().sole_runtime_owner {
-        watchdog::sync_fault();
-    } else if platform_ops::info().route_child_faults && rusnux_kernel_core::child_fault(frame) {
-        return;
+    if let Some(h) = hooks() {
+        (h.print)(format_args!(
+            "[EXC] SYNC {:?}: ec=0x{:02x} iss=0x{:06x} elr=0x{:016x} far=0x{:016x} spsr=0x{:x} sp0=0x{:016x}",
+            src,
+            frame.ec(),
+            frame.iss(),
+            frame.elr,
+            frame.far,
+            frame.spsr,
+            frame.sp_el0
+        ));
+        (h.print)(format_args!(
+            "[EXC] x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x4=0x{:x} x5=0x{:x} x8=0x{:x} lr=0x{:x}",
+            frame.x[0],
+            frame.x[1],
+            frame.x[2],
+            frame.x[3],
+            frame.x[4],
+            frame.x[5],
+            frame.x[8],
+            frame.x[30]
+        ));
+        (h.print)(format_args!(
+            "[EXC] x6=0x{:x} x7=0x{:x} fp=0x{:x}",
+            frame.x[6], frame.x[7], frame.x[29]
+        ));
+        if (h.sole_runtime_owner)() {
+            (h.sync_fault)();
+        } else if (h.route_child_faults)() && (h.child_fault)(frame) {
+            return;
+        }
     }
     // SAFETY: The lower EL vector and active return frame were checked above.
     unsafe { usermode::exit_user_mode(-1) };
@@ -62,55 +103,17 @@ pub fn on_fiq(_: &mut TrapFrame, _: ExceptionSource) {
 
 /// SVC dispatch handler registered with `exceptions::register_svc_handler`.
 pub fn on_svc(frame: &mut TrapFrame) -> isize {
-    let nr = frame.svc_nr();
-    let args = frame.svc_args();
-
-    let sc_idx = platform_ops::info()
-        .sole_runtime_owner
-        .then(watchdog::before_syscall);
-
-    let ret = {
-        // When the boot CPU is the sole runtime owner, a contended lock here
-        // would spin forever with IRQs masked inside the SVC.
-        let mut guard = if sc_idx.is_some() {
-            RUNTIME.try_lock().expect("recursive SVC runtime lock")
-        } else {
-            RUNTIME.lock()
-        };
-        let Some(ref mut rt) = *guard else {
-            return rusnux_linux_compat::errno::Errno::ENOSYS.as_isize();
-        };
-        // Defer the assembly unwind until both spinlocks have been released.
-        let unwind = rt.unwind_on_exit;
-        rt.unwind_on_exit = false;
-        let r = match rusnux_kernel_core::el0_syscall(frame, rt) {
-            Some(ret) => ret,
-            None => {
-                let dispatched = dispatch_syscall(rt, nr, args);
-                frame.set_return_val(dispatched);
-                dispatched
-            }
-        };
-        rt.unwind_on_exit = unwind;
-        if let Some(status) = rt.exit_status {
-            drop(guard);
-            // SAFETY: The active EL0 process requested exit and all runtime locks are released.
-            unsafe { usermode::exit_user_mode(status) };
-        }
-        if rt.trace_enabled() {
-            rt.record_syscall_trace(nr, args, r);
-        }
-        drop(guard);
-        r
+    let Some(h) = hooks() else {
+        return ENOSYS_ISIZE;
     };
-
+    let sc_idx = (h.sole_runtime_owner)().then(h.before_syscall);
+    let ret = (h.dispatch_svc)(frame, sc_idx.is_some());
     if let Some(idx) = sc_idx {
         // A completed syscall counts as progress. Timer IRQs alone never do.
-        watchdog::progress();
+        (h.progress)();
         if (idx & 0x0f) == 0 {
-            platform_ops::poll_console();
+            (h.poll_console)();
         }
     }
-
     ret
 }

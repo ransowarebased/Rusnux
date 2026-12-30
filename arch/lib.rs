@@ -46,3 +46,10 @@ pub use smp::{
 };
 pub use spinlock::{IrqSafeSpinLock, SpinLock};
 pub use usermode::{enter_user_mode, enter_user_mode_with_spsr, exit_user_mode, set_user_ttbr0};
+
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use rusnux_arm64_mm::{init as memory, paging};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use rusnux_arm64_process as process;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use rusnux_arm64_traps as traps;

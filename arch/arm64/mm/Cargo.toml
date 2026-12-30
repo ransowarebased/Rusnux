@@ -7,7 +7,7 @@ description = "ARM64 early memory discovery and PMM-backed identity paging"
 
 [dependencies]
 rusnux-arch-aarch64 = { path = ".." }
-rusnux-kernel-core = { path = "../../../kernel", default-features = false }
+rusnux-of = { path = "../../../drivers/of" }
 
 [lib]
 path = "lib.rs"

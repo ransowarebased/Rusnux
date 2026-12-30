@@ -7,8 +7,6 @@ description = "ARM64 synchronous, FIQ, SError, and SVC exception handlers"
 
 [dependencies]
 rusnux-arch-aarch64 = { path = ".." }
-rusnux-kernel-core = { path = "../../../kernel", default-features = false }
-rusnux-linux-compat = { path = "../../../kernel/compat" }
 
 [lib]
 path = "../kernel/traps.rs"

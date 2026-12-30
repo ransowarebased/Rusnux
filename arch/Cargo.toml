@@ -14,6 +14,9 @@ rusnux-uapi = { path = "../include/uapi" }
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
 rusnux-arch-aarch64 = { path = "arm64" }
+rusnux-arm64-mm = { path = "arm64/mm" }
+rusnux-arm64-process = { path = "arm64/process" }
+rusnux-arm64-traps = { path = "arm64/traps" }
 
 [target.'cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))'.dependencies]
 rusnux-arch-x86 = { path = "x86" }

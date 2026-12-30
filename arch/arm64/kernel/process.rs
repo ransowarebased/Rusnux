@@ -1,7 +1,7 @@
 #![no_std]
 //! Enter the first EL0 process with timer supervision and capture a stalled frame.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use rusnux_arch_aarch64::exceptions::TrapFrame;
 use rusnux_arch_aarch64::irq;
 use rusnux_arch_aarch64::mmu::{
@@ -10,18 +10,77 @@ use rusnux_arch_aarch64::mmu::{
 use rusnux_arch_aarch64::usermode;
 use rusnux_arch_aarch64::{barrier, cacheflush, tlbflush};
 use rusnux_arm64_mm::paging::PmmPtAlloc;
-use rusnux_kernel_core::runtime::{LoadedDynamicUserImage, RUNTIME};
-use rusnux_kernel_core::watchdog::{self, TimeoutFrameHooks};
-use rusnux_kernel_core::{log_info, log_warn, platform_ops};
 
-static TIMEOUT_FRAME_HOOKS: TimeoutFrameHooks = TimeoutFrameHooks {
-    save: save_timeout_frame,
-    clear: clear_timeout_frame,
-};
+/// Minimal dynamic ELF launch geometry passed to [`run`].
+#[derive(Clone, Copy, Debug)]
+pub struct UserLaunchInfo {
+    /// Entry point VA in EL0.
+    pub entry: u64,
+    /// Initial EL0 stack pointer.
+    pub stack_top: u64,
+    /// Base VA of the dynamic linker mapping.
+    pub interp_base: u64,
+    /// Base load bias of the main executable mapping.
+    pub exe_load_bias: u64,
+}
 
-/// Installs EL0 timeout-frame capture hooks into `rusnux_kernel_core::watchdog`.
+/// Watchdog, platform, logging, and runtime hooks registered by the kernel image.
+pub struct ProcessHooks {
+    /// Installs EL0 timeout-frame capture hooks into the watchdog subsystem.
+    pub install_timeout_frame_hooks: fn(),
+    /// Installs timer IRQ watchdog hooks.
+    pub install_irq_hooks: fn(),
+    /// Returns whether the platform monitors a hardware reset-button observer CPU.
+    pub has_button_observer: fn() -> bool,
+    /// Returns whether the platform runs the stuck-loop EL0 timeout probe.
+    pub probe_el0_timeout: fn() -> bool,
+    /// Returns whether all watchdog guard CPUs are live.
+    pub guards_live: fn() -> bool,
+    /// Signals forward progress to the watchdog supervisor.
+    pub progress: fn(),
+    /// Arms the EL0 watchdog timer for `timeout_ms` milliseconds.
+    pub begin_el0_watchdog: fn(timeout_ms: u64) -> bool,
+    /// Disarms the EL0 watchdog timer and returns its abort reason code.
+    pub end_el0_watchdog: fn() -> u8,
+    /// Takes the exit status recorded by the active syscall runtime, if any.
+    pub take_exit_status: fn() -> Option<i32>,
+    /// Logs an informational message.
+    pub log_info: fn(&'static str, core::fmt::Arguments<'_>),
+    /// Logs a warning message.
+    pub log_warn: fn(&'static str, core::fmt::Arguments<'_>),
+    /// Watchdog abort code meaning no abort occurred.
+    pub abort_none: u8,
+    /// Watchdog abort code for EL0 timer timeout.
+    pub abort_timer_timeout: u8,
+    /// Watchdog abort code for EL0 timer storm.
+    pub abort_timer_storm: u8,
+    /// Watchdog abort code when guard CPUs are unavailable.
+    pub abort_guard_unavailable: u8,
+}
+
+static PROCESS_HOOKS: AtomicPtr<ProcessHooks> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Installs the immutable EL0 process hooks for the lifetime of the kernel.
+pub fn register_hooks(hooks: &'static ProcessHooks) {
+    PROCESS_HOOKS.store(core::ptr::from_ref(hooks).cast_mut(), Ordering::Release);
+}
+
+#[inline]
+fn hooks() -> Option<&'static ProcessHooks> {
+    let ptr = PROCESS_HOOKS.load(Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `register_hooks` accepts only `'static` immutable hooks.
+        Some(unsafe { &*ptr })
+    }
+}
+
+/// Installs EL0 timeout-frame capture hooks via the registered kernel hook.
 pub fn install_timeout_frame_hooks() {
-    watchdog::register_timeout_frame_hooks(&TIMEOUT_FRAME_HOOKS);
+    if let Some(h) = hooks() {
+        (h.install_timeout_frame_hooks)();
+    }
 }
 
 /// Exercise the live GIC, EL0 transition and SYS_EXIT before attaching any
@@ -36,23 +95,25 @@ pub unsafe fn probe<A: PageTableAllocator>(
     gic: rusnux_arch_aarch64::Gic,
     ppis: (u32, u32),
 ) -> Result<(), &'static str> {
-    install_timeout_frame_hooks();
-    watchdog::install_irq_hooks();
+    let h = hooks().ok_or("process hooks unavailable")?;
+    (h.install_timeout_frame_hooks)();
+    (h.install_irq_hooks)();
     const CODE: usize = 0x0011_0000_0000;
     const STACK: usize = CODE + PAGE_SIZE;
     const STATUS: i32 = 73;
-    let info = platform_ops::info();
-    if info.has_button_observer && !watchdog::guards_live() {
+    if (h.has_button_observer)() && !(h.guards_live)() {
         return Err("reset or button CPU stopped");
     }
-    watchdog::progress();
+    (h.progress)();
     let ok = irq::probe(gic, ppis);
-    log_info!(
+    (h.log_info)(
         "recovery",
-        "virtual PPI={} ticks={} verified={}",
-        ppis.0,
-        irq::irq_tick_count(),
-        ok
+        format_args!(
+            "virtual PPI={} ticks={} verified={}",
+            ppis.0,
+            irq::irq_tick_count(),
+            ok
+        ),
     );
     if !ok {
         return Err("timer IRQ delivery failed");
@@ -79,7 +140,7 @@ pub unsafe fn probe<A: PageTableAllocator>(
     tlbflush::tlbi_vmalle1is();
     cacheflush::icache_inv_all();
     let enter = |entry: usize| {
-        if !watchdog::begin_el0_watchdog(400) {
+        if !(h.begin_el0_watchdog)(400) {
             return Err("probe timer arm failed");
         }
         // SAFETY: Fresh RX code and RW stack above, live EL1 root, no locks held.
@@ -91,22 +152,19 @@ pub unsafe fn probe<A: PageTableAllocator>(
                 usermode::SPSR_EL0T_IRQ_UNMASKED,
             )
         };
-        Ok((rc, watchdog::end_el0_watchdog()))
+        Ok((rc, (h.end_el0_watchdog)()))
     };
     let result = enter(CODE)?;
-    let status = RUNTIME
-        .lock()
-        .as_mut()
-        .and_then(|rt| rt.exit_status.take());
-    if result != (STATUS, watchdog::ABORT_NONE) || status != Some(STATUS) {
+    let status = (h.take_exit_status)();
+    if result != (STATUS, h.abort_none) || status != Some(STATUS) {
         return Err("EL0 exit probe failed");
     }
-    log_info!("recovery", "EL0 SYS_EXIT verified");
-    if info.probe_el0_timeout {
-        if enter(CODE + 12)? != (-3, watchdog::ABORT_TIMER_TIMEOUT) || irq::irq_tick_count() < 2 {
+    (h.log_info)("recovery", format_args!("EL0 SYS_EXIT verified"));
+    if (h.probe_el0_timeout)() {
+        if enter(CODE + 12)? != (-3, h.abort_timer_timeout) || irq::irq_tick_count() < 2 {
             return Err("EL0 timeout failed");
         }
-        log_info!("recovery", "EL0 timeout verified");
+        (h.log_info)("recovery", format_args!("EL0 timeout verified"));
     }
     Ok(())
 }
@@ -114,33 +172,36 @@ pub unsafe fn probe<A: PageTableAllocator>(
 /// # Safety
 /// The caller must install the user image, stack, live root and syscall runtime, and
 /// release all locks taken by the exception handlers before transferring control.
-pub unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i32, u8, u64) {
-    install_timeout_frame_hooks();
+pub unsafe fn run(loaded: UserLaunchInfo, root_pa: usize) -> (i32, u8, u64) {
+    let Some(h) = hooks() else {
+        return (-4, 0, 0);
+    };
+    (h.install_timeout_frame_hooks)();
     // No console I/O between the final timer check and eret. A slow USB
     // transfer can otherwise consume the whole first timer interval.
-    watchdog::progress();
-    if !watchdog::guards_live() || !watchdog::begin_el0_watchdog(5000) {
-        log_warn!(
+    (h.progress)();
+    if !(h.guards_live)() || !(h.begin_el0_watchdog)(5000) {
+        (h.log_warn)(
             "el0-init",
-            "skipped: reset CPU, buttons or timer unavailable"
+            format_args!("skipped: reset CPU, buttons or timer unavailable"),
         );
-        return (-4, watchdog::ABORT_GUARD_UNAVAILABLE, 0);
+        return (-4, h.abort_guard_unavailable, 0);
     }
     let rc = {
         // SAFETY: EL1 MMU is enabled, `RUNTIME` lock is dropped with `unwind_on_exit = true`,
         // virtual timer PPI watchdog is armed & verified clear with EOI-before-unwind, and
-        // `loaded.image.entry`/`loaded.image.stack_top` are mapped EL0-accessible outside MMIO/DDR.
+        // `loaded.entry`/`loaded.stack_top` are mapped EL0-accessible outside MMIO/DDR.
         unsafe {
             usermode::enter_user_mode_with_spsr(
-                loaded.image.entry,
-                loaded.image.stack_top,
+                loaded.entry,
+                loaded.stack_top,
                 0,
                 usermode::SPSR_EL0T_IRQ_UNMASKED,
             )
         }
     };
-    let abort_reason = watchdog::end_el0_watchdog();
-    watchdog::progress();
+    let abort_reason = (h.end_el0_watchdog)();
+    (h.progress)();
     let cpacr_el1: u64;
     // SAFETY: Reading `cpacr_el1` at EL1 is side-effect-free.
     unsafe {
@@ -148,29 +209,26 @@ pub unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i32, u8, 
     }
 
     if let Some(td) = irq::take_timer_storm_diag() {
-        log_info!(
+        (h.log_info)(
             "irq-d",
-            "id={} ctl={:x}->{:x} isp0=0x{:x} rapid={}",
-            td.intid,
-            td.ctl_pre,
-            td.ctl_post,
-            td.ispendr0,
-            td.rapid_count
+            format_args!(
+                "id={} ctl={:x}->{:x} isp0=0x{:x} rapid={}",
+                td.intid, td.ctl_pre, td.ctl_post, td.ispendr0, td.rapid_count
+            ),
         );
         if td.rapid_count > 0 {
-            log_info!(
+            (h.log_info)(
                 "irq-t",
-                "tval=0x{:x} cval=0x{:x} cnt=0x{:x}",
-                td.tval,
-                td.cval,
-                td.count
+                format_args!(
+                    "tval=0x{:x} cval=0x{:x} cnt=0x{:x}",
+                    td.tval, td.cval, td.count
+                ),
             );
         }
     }
 
     // Capture the stall before detaching the read-only backend.
-    if abort_reason == watchdog::ABORT_TIMER_TIMEOUT || abort_reason == watchdog::ABORT_TIMER_STORM
-    {
+    if abort_reason == h.abort_timer_timeout || abort_reason == h.abort_timer_storm {
         if let Some(snap) = take_el0_timeout_frame() {
             let rel =
                 if snap.elr >= loaded.interp_base && snap.elr < loaded.interp_base + 0x2000_0000 {
@@ -182,36 +240,31 @@ pub unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i32, u8, 
                 } else {
                     0
                 };
-            log_info!(
+            (h.log_info)(
                 "stall",
-                "elr=0x{:x} rel=0x{:x} spsr=0x{:x} sp0=0x{:x} esr=0x{:x} far=0x{:x}",
-                snap.elr,
-                rel,
-                snap.spsr,
-                snap.sp_el0,
-                snap.esr,
-                snap.far
+                format_args!(
+                    "elr=0x{:x} rel=0x{:x} spsr=0x{:x} sp0=0x{:x} esr=0x{:x} far=0x{:x}",
+                    snap.elr, rel, snap.spsr, snap.sp_el0, snap.esr, snap.far
+                ),
             );
-            log_info!(
+            (h.log_info)(
                 "stall-r",
-                "x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x4=0x{:x} x5=0x{:x} x8=0x{:x}",
-                snap.x[0],
-                snap.x[1],
-                snap.x[2],
-                snap.x[3],
-                snap.x[4],
-                snap.x[5],
-                snap.x[8]
+                format_args!(
+                    "x0=0x{:x} x1=0x{:x} x2=0x{:x} x3=0x{:x} x4=0x{:x} x5=0x{:x} x8=0x{:x}",
+                    snap.x[0], snap.x[1], snap.x[2], snap.x[3], snap.x[4], snap.x[5], snap.x[8]
+                ),
             );
-            log_info!(
+            (h.log_info)(
                 "stall-r2",
-                "x6=0x{:x} x7=0x{:x} fp=0x{:x} lr=0x{:x} ticks={} cpacr=0x{:x}",
-                snap.x[6],
-                snap.x[7],
-                snap.fp,
-                snap.lr,
-                irq::irq_tick_count(),
-                cpacr_el1
+                format_args!(
+                    "x6=0x{:x} x7=0x{:x} fp=0x{:x} lr=0x{:x} ticks={} cpacr=0x{:x}",
+                    snap.x[6],
+                    snap.x[7],
+                    snap.fp,
+                    snap.lr,
+                    irq::irq_tick_count(),
+                    cpacr_el1
+                ),
             );
             // Safely inspect up to 4 instruction words at `elr` via software page-table walk.
             let mut insns = [0u32; 4];
@@ -234,20 +287,25 @@ pub unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i32, u8, 
                 }
             }
             if valid[0] {
-                log_info!(
+                (h.log_info)(
                     "stall-i",
-                    "w0={:08x} w1={:08x} w2={:08x} w3={:08x} v={}{}{}{}",
-                    insns[0],
-                    insns[1],
-                    insns[2],
-                    insns[3],
-                    u8::from(valid[0]),
-                    u8::from(valid[1]),
-                    u8::from(valid[2]),
-                    u8::from(valid[3])
+                    format_args!(
+                        "w0={:08x} w1={:08x} w2={:08x} w3={:08x} v={}{}{}{}",
+                        insns[0],
+                        insns[1],
+                        insns[2],
+                        insns[3],
+                        u8::from(valid[0]),
+                        u8::from(valid[1]),
+                        u8::from(valid[2]),
+                        u8::from(valid[3])
+                    ),
                 );
             } else {
-                log_warn!("stall-i", "elr=0x{:x} unmapped in pt", snap.elr);
+                (h.log_warn)(
+                    "stall-i",
+                    format_args!("elr=0x{:x} unmapped in pt", snap.elr),
+                );
             }
         }
     }

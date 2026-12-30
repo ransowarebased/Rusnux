@@ -20,23 +20,136 @@ use rusnux_linux_compat::errno::Errno;
 use rusnux_kernel_selftests::kernel as selftest;
 use rusnux_kernel_core::{kprintln, log_info, log_warn};
 
-use rusnux_arch::{irq, psci_ctl as psci};
-use rusnux_kernel_core::{reboot, tick, watchdog};
+use rusnux_arch::{irq, paging, process, psci_ctl as psci, traps};
+use rusnux_kernel_core::{platform_ops, reboot, tick, watchdog};
 use rusnux_platform as platform;
 use rusnux_kernel_selftests::watchdog as watchdog_tests;
 
-/// ARM64 image-level early MM, process entry, and trap handlers.
-///
-/// These crates depend on `rusnux-kernel-core` (which depends on `rusnux-arch`),
-/// so they cannot be re-exported through `rusnux-arch` without introducing a
-/// dependency cycle. Keep them isolated behind this local module in the ARM64
-/// `init/` image crate.
-mod arch_entry {
-    pub(super) use rusnux_arm64_mm::{init as memory, paging};
-    pub(super) use rusnux_arm64_process as process;
-    pub(super) use rusnux_arm64_traps as traps;
+mod memory {
+    pub(crate) use rusnux_arch::memory::*;
+    pub(crate) use rusnux_kernel_core::ROOT_PT_PA;
 }
-use arch_entry::{memory, paging, process, traps};
+
+const _: () = assert!(
+    memory::MAX_RAM_REGIONS == rusnux_kernel_core::mm::pmm::MAX_RAM_REGIONS
+        && memory::MAX_RESERVED_REGIONS == rusnux_kernel_core::mm::pmm::MAX_RESERVED_REGIONS
+);
+
+fn log_info_hook(tag: &'static str, args: core::fmt::Arguments<'_>) {
+    log::log_fmt(LogLevel::Info, tag, args);
+}
+
+fn log_warn_hook(tag: &'static str, args: core::fmt::Arguments<'_>) {
+    log::log_fmt(LogLevel::Warn, tag, args);
+}
+
+fn trap_print_hook(args: core::fmt::Arguments<'_>) {
+    kprintln!("{}", args);
+}
+
+fn alloc_frame_hook() -> Option<u64> {
+    rusnux_kernel_core::mm::pmm::PMM.lock().alloc_frame()
+}
+
+fn take_exit_status_hook() -> Option<i32> {
+    RUNTIME
+        .lock()
+        .as_mut()
+        .and_then(|rt| rt.exit_status.take())
+}
+
+static TIMEOUT_FRAME_HOOKS: watchdog::TimeoutFrameHooks = watchdog::TimeoutFrameHooks {
+    save: process::save_timeout_frame,
+    clear: process::clear_timeout_frame,
+};
+
+fn install_timeout_frame_hooks() {
+    watchdog::register_timeout_frame_hooks(&TIMEOUT_FRAME_HOOKS);
+}
+
+fn for_each_mmio_hook(f: &mut dyn FnMut(usize, usize)) {
+    platform_ops::for_each_mmio(f);
+}
+
+fn for_each_nc_hook(f: &mut dyn FnMut(usize, usize)) {
+    platform_ops::for_each_non_cacheable(f);
+}
+
+fn dispatch_svc_hook(frame: &mut rusnux_arch::TrapFrame, sole_owner: bool) -> isize {
+    let nr = frame.svc_nr();
+    let args = frame.svc_args();
+    // When the boot CPU is the sole runtime owner, a contended lock here
+    // would spin forever with IRQs masked inside the SVC.
+    let mut guard = if sole_owner {
+        RUNTIME.try_lock().expect("recursive SVC runtime lock")
+    } else {
+        RUNTIME.lock()
+    };
+    let Some(ref mut rt) = *guard else {
+        return Errno::ENOSYS.as_isize();
+    };
+    // Defer the assembly unwind until both spinlocks have been released.
+    let unwind = rt.unwind_on_exit;
+    rt.unwind_on_exit = false;
+    let r = match rusnux_kernel_core::el0_syscall(frame, rt) {
+        Some(ret) => ret,
+        None => {
+            let dispatched = rusnux_linux_compat::dispatch::dispatch_syscall(rt, nr, args);
+            frame.set_return_val(dispatched);
+            dispatched
+        }
+    };
+    rt.unwind_on_exit = unwind;
+    if let Some(status) = rt.exit_status {
+        drop(guard);
+        // SAFETY: The active EL0 process requested exit and all runtime locks are released.
+        unsafe { rusnux_arch::usermode::exit_user_mode(status) };
+    }
+    if rt.trace_enabled() {
+        rt.record_syscall_trace(nr, args, r);
+    }
+    drop(guard);
+    r
+}
+
+static PAGING_HOOKS: paging::PagingHooks = paging::PagingHooks {
+    alloc_frame: alloc_frame_hook,
+    log_info: log_info_hook,
+    log_warn: log_warn_hook,
+    notify_mmu_enabled: platform_ops::notify_mmu_enabled,
+    for_each_mmio: for_each_mmio_hook,
+    for_each_non_cacheable: for_each_nc_hook,
+};
+
+static PROCESS_HOOKS: process::ProcessHooks = process::ProcessHooks {
+    install_timeout_frame_hooks,
+    install_irq_hooks: watchdog::install_irq_hooks,
+    has_button_observer: || platform_ops::info().has_button_observer,
+    probe_el0_timeout: || platform_ops::info().probe_el0_timeout,
+    guards_live: watchdog::guards_live,
+    progress: watchdog::progress,
+    begin_el0_watchdog: watchdog::begin_el0_watchdog,
+    end_el0_watchdog: watchdog::end_el0_watchdog,
+    take_exit_status: take_exit_status_hook,
+    log_info: log_info_hook,
+    log_warn: log_warn_hook,
+    abort_none: watchdog::ABORT_NONE,
+    abort_timer_timeout: watchdog::ABORT_TIMER_TIMEOUT,
+    abort_timer_storm: watchdog::ABORT_TIMER_STORM,
+    abort_guard_unavailable: watchdog::ABORT_GUARD_UNAVAILABLE,
+};
+
+static TRAP_HOOKS: traps::TrapHooks = traps::TrapHooks {
+    sole_runtime_owner: || platform_ops::info().sole_runtime_owner,
+    route_child_faults: || platform_ops::info().route_child_faults,
+    poll_console: platform_ops::poll_console,
+    sync_fault: watchdog::sync_fault,
+    child_fault: rusnux_kernel_core::child_fault,
+    before_syscall: watchdog::before_syscall,
+    progress: watchdog::progress,
+    print: trap_print_hook,
+    dispatch_svc: dispatch_svc_hook,
+};
 
 extern "C" {
     static __heap_start: u8;
@@ -72,10 +185,20 @@ fn run_init_process(
     let ram = platform::info().ram_window.ok_or(Errno::ENOMEM)?;
     let mut mmio = alloc::vec::Vec::new();
     platform::for_each_mmio(|base, len| mmio.push((base, len)));
+    extern "C" {
+        static __text_start: u8;
+        static __text_end: u8;
+    }
+    let text_start = core::ptr::addr_of!(__text_start) as usize;
+    let text_end = core::ptr::addr_of!(__text_end) as usize;
+    let text = text_end
+        .checked_sub(text_start)
+        .filter(|&len| len > 0)
+        .map(|len| (text_start, len));
     // SAFETY: The boot CPU uses the same platform windows as early paging.
     let init = unsafe {
         rusnux_kernel_core::prepare_init(
-            rusnux_kernel_core::UserLayout { ram, mmio },
+            rusnux_kernel_core::UserLayout { ram, mmio, text },
             initramfs::mount(fs)?,
             bytes,
             &[path],
@@ -181,6 +304,11 @@ fn kernel_init(memory: &memory::BootMemory, label: &str, args: &str) -> bool {
 /// self-tests, optional SMP and block-device boot, and finally powers off, resets, or parks in WFI.
 #[no_mangle]
 pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
+    memory::register_root_pt(&rusnux_kernel_core::ROOT_PT_PA);
+    paging::register_hooks(&PAGING_HOOKS);
+    process::register_hooks(&PROCESS_HOOKS);
+    traps::register_hooks(&TRAP_HOOKS);
+
     exceptions::register_sync_handler(traps::on_sync_exception);
     exceptions::register_irq_handler(irq::on_irq);
     exceptions::register_fiq_handler(traps::on_fiq);
@@ -313,7 +441,21 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         memory.reserved.push(r);
     }
     watchdog::progress();
-    let (total_ram, reserved_bytes) = memory.init_pmm();
+    let (total_ram, reserved_bytes) = {
+        let mut pmm = rusnux_kernel_core::mm::pmm::PMM.lock();
+        for r in &memory.ram {
+            pmm.add_ram_region(r.base, r.size);
+        }
+        pmm.reserve_region(memory.image.base, memory.image.size);
+        if memory.dtb.size != 0 {
+            pmm.reserve_region(memory.dtb.base, memory.dtb.size);
+        }
+        for r in &memory.reserved {
+            pmm.reserve_region(r.base, r.size);
+        }
+        let stats = pmm.stats();
+        (stats.total_ram_bytes, stats.reserved_bytes)
+    };
     if plat.supervised_boot {
         paging::enable_early_mmu(&memory);
         watchdog::progress();

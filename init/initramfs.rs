@@ -1,5 +1,5 @@
 //! Read-only newc root. File data borrows the firmware-reserved RAM disk.
-use crate::memory::BootMemory;
+use crate::memory::{BootMemory, PhysRegion};
 use alloc::{
     boxed::Box,
     format,
@@ -7,7 +7,6 @@ use alloc::{
     vec::Vec,
 };
 use rusnux_kernel_core::fdt::Fdt;
-use rusnux_kernel_core::mm::pmm::PhysRegion;
 use rusnux_kernel_core::runtime;
 use rusnux_kernel_core::vfs::{
     char_dev::mkdev, normalize_path, DirEntry, Filesystem, NodeKind, Stat, TmpFs, Vfs, VfsError, VfsStatFs,
