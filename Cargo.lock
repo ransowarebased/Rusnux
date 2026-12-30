@@ -368,6 +368,7 @@ dependencies = [
  "rusnux-lib",
  "rusnux-linux",
  "rusnux-mm",
+ "rusnux-net",
  "rusnux-of",
  "rusnux-security",
  "rusnux-uapi",

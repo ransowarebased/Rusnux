@@ -9,6 +9,8 @@ extern crate alloc;
 pub mod binfmt_elf;
 pub mod binfmt_script;
 pub use rusnux_lib::crypto::{aes, modes, sha1, sha256};
+pub mod d_path;
+pub mod elf_load;
 pub mod ext4;
 #[path = "ext4/file.rs"]
 pub mod ext4_file;
@@ -16,10 +18,17 @@ pub mod ext4_file;
 pub mod ext4_selftest;
 #[path = "f2fs/super.rs"]
 pub mod f2fs;
+pub mod file_table;
 #[path = "crypto/crypto.rs"]
 pub mod fscrypt;
 pub use rusnux_block::gpt;
 pub mod locks;
+#[path = "proc/attr.rs"]
+pub mod proc_attr;
+#[path = "proc/base.rs"]
+pub mod procfs;
+#[path = "proc/namespaces.rs"]
+pub mod procns;
 #[path = "pstore/ram.rs"]
 pub mod ramoops;
 pub mod sync;

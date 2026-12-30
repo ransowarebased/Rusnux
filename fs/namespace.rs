@@ -213,7 +213,7 @@ pub(super) fn sys_mount(
             rt.read_cstr(data, 256)?
         };
         let fs: Box<dyn Filesystem> = match kind.as_str() {
-            "proc" => Box::new(crate::procns::ProcView::new(
+            "proc" => Box::new(crate::procns::new_proc_view(
                 ProcFs::new(),
                 rt.ns.pid_children,
             )),
@@ -305,7 +305,7 @@ pub fn init_vfs_mounts_with_android_ipc() -> Vfs {
 
 fn mount_default_vfs() -> Vfs {
     let mut vfs = Vfs::new();
-    let proc_fs = crate::procns::ProcView::new(ProcFs::new(), crate::nsproxy::INIT_PID_NS);
+    let proc_fs = crate::procns::new_proc_view(ProcFs::new(), crate::nsproxy::INIT_PID_NS);
     let _ = vfs.mount("/dev", devtmpfs::system_fs());
     let _ = vfs.mount("/proc", Box::new(proc_fs));
     let _ = vfs.mount("/sys", Box::new(SysFs::new()));

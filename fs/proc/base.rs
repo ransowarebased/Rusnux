@@ -12,8 +12,8 @@ use rusnux_arch::{timer, IrqSafeSpinLock};
 use rusnux_net::loopback::{PROC_NET_ARP, PROC_NET_DEV, PROC_NET_IF_INET6, PROC_NET_ROUTE};
 use rusnux_security::selinux::{TaskSecurity, SECINITSID_KERNEL};
 
-use super::{read_slice_at, DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
-use crate::mm::pmm::PMM;
+use crate::vfs::{read_slice_at, DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
+use rusnux_mm::pmm::PMM;
 
 const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 
@@ -31,7 +31,7 @@ struct Process {
 }
 
 /// Entries of `/proc/<pid>/attr`.
-pub(crate) const ATTRS: [&str; 6] = [
+pub const ATTRS: [&str; 6] = [
     "current",
     "prev",
     "exec",
@@ -46,11 +46,11 @@ static PROCESSES: IrqSafeSpinLock<Vec<Process>> = IrqSafeSpinLock::new(Vec::new(
 // independently of the order in which siblings were published.
 static CALLER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
-pub(crate) fn current_caller() -> u64 {
+pub fn current_caller() -> u64 {
     CALLER.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) fn set_caller(pid: u64) {
+pub fn set_caller(pid: u64) {
     CALLER.store(pid, core::sync::atomic::Ordering::Relaxed);
 }
 
@@ -62,31 +62,31 @@ fn caller(list: &[Process]) -> Option<&Process> {
 /// Mount table of the last process that opened a `mounts` file.
 static MOUNTS: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
 
-pub(crate) fn update_mounts(mut mounts: String) {
+pub fn update_mounts(mut mounts: String) {
     // The syscall layer serves selinuxfs, so the VFS mount table lacks it.
     mounts.push_str("selinuxfs /sys/fs/selinux selinuxfs rw,relatime 0 0\n");
     *MOUNTS.lock() = mounts;
 }
 
-pub(crate) fn set_task_security(pid: u64, security: TaskSecurity) {
+pub fn set_task_security(pid: u64, security: TaskSecurity) {
     if let Some(p) = PROCESSES.lock().iter_mut().find(|p| p.pid == pid) {
         p.security = security;
     }
 }
 
 /// SELinux state of a task named by a `/proc` directory (`<pid>` or `self`).
-pub(crate) fn task_security(dir: &str) -> Option<TaskSecurity> {
+pub fn task_security(dir: &str) -> Option<TaskSecurity> {
     let list = PROCESSES.lock();
     let dir = if dir == "thread-self" { "self" } else { dir };
     process_for(&list, dir).map(|p| p.security)
 }
 
 /// Domain of a task named by a `/proc` directory.
-pub(crate) fn task_sid(dir: &str) -> Option<u32> {
+pub fn task_sid(dir: &str) -> Option<u32> {
     task_security(dir).map(|security| security.sid)
 }
 
-pub(crate) fn update_maps(pid: u64, maps: String) {
+pub fn update_maps(pid: u64, maps: String) {
     if let Some(p) = PROCESSES.lock().iter_mut().find(|p| p.pid == pid) {
         p.maps = maps;
     }
@@ -98,7 +98,7 @@ pub fn publish_process(
     parent: u64,
     argv: &[&str],
     exe: &str,
-    image: &crate::runtime::LoadedDynamicUserImage,
+    image: &crate::elf_load::LoadedDynamicUserImage,
 ) {
     let mut list = PROCESSES.lock();
     // A new image keeps the task's domain until `set_task_sid` says otherwise.

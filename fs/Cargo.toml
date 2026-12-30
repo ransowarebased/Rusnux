@@ -15,6 +15,7 @@ rusnux-dm = { path = "../drivers/md" }
 rusnux-lib = { path = "../lib", features = ["global"] }
 rusnux-linux = { path = "../include/linux", features = ["alloc"] }
 rusnux-mm = { path = "../mm" }
+rusnux-net = { path = "../net" }
 rusnux-of = { path = "../drivers/of" }
 rusnux-security = { path = "../security" }
 rusnux-uapi = { path = "../include/uapi" }

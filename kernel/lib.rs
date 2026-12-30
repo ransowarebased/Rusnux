@@ -124,10 +124,8 @@ pub mod selftest;
 pub mod task;
 pub mod vfs {
     pub use rusnux_drv_base::devtmpfs::{self, DevTmpFs};
+    pub use rusnux_fs::procfs::{self, ProcFs};
     pub use rusnux_fs::vfs::*;
-    #[path = "../../fs/proc/base.rs"]
-    pub mod procfs;
-    pub use procfs::ProcFs;
 }
 
 #[path = "entry/el0.rs"]
@@ -163,7 +161,6 @@ use seek::*;
 use socket_flags::*;
 use stat_flags::*;
 
-use mm::align_up as align_up_u64;
 
 #[path = "../init/init_task.rs"]
 mod init_task;
@@ -176,10 +173,9 @@ pub(crate) use rusnux_drv_android::ashmem::ashmem_file;
 #[path = "binder.rs"]
 mod binder_file;
 pub(crate) use rusnux_tty as tty_io;
-#[path = "../fs/d_path.rs"]
-mod d_path;
-#[path = "../fs/elf_load.rs"]
+#[path = "fs.rs"]
 mod elf_load;
+use elf_load::{d_path, file_table, proc_attr, procns};
 #[path = "../fs/eventfd.rs"]
 mod eventfd;
 #[path = "../fs/eventpoll.rs"]
@@ -190,8 +186,6 @@ mod exec;
 mod fcntl;
 #[path = "../fs/file.rs"]
 mod file;
-#[path = "../fs/file_table.rs"]
-mod file_table;
 #[path = "../fs/vfs_file.rs"]
 mod vfs_file;
 #[path = "../fs/ioctl.rs"]
@@ -205,8 +199,6 @@ mod nsproxy;
 mod cgroupfs;
 #[path = "bpf/syscall.rs"]
 mod bpf_syscall;
-#[path = "../fs/proc/namespaces.rs"]
-mod procns;
 #[path = "../fs/open.rs"]
 mod open;
 #[path = "../fs/pipe.rs"]
@@ -263,8 +255,6 @@ pub(crate) use socket as af_unix;
 pub(crate) use rusnux_security::selinux::hooks as selinux_hooks;
 pub(crate) use rusnux_security::selinux::selinuxfs_vfs as selinuxfs;
 mod security;
-#[path = "../fs/proc/attr.rs"]
-mod proc_attr;
 mod ptrace;
 
 use rusnux_linux::socket as socket_flags;

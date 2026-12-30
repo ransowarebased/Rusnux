@@ -1,19 +1,20 @@
-use super::{
-    align_up_u64, KernelSyscallRuntime, DEFAULT_USER_BRK_BASE, DEFAULT_USER_STACK_PAGES,
-    DEFAULT_USER_STACK_TOP,
+//! ELF64 user image loading and initial stack setup.
+
+use crate::binfmt_elf::{
+    build_initial_stack, estimate_initial_stack_bytes, Elf64Image, InitialStackLayout,
+    InitialStackParams, ELF_PAGE_SIZE, PF_R, PF_W, PF_X,
 };
-use crate::elf::{
-    build_initial_stack, estimate_initial_stack_bytes, InitialStackLayout, InitialStackParams,
-    ELF_PAGE_SIZE,
-};
-use crate::elf::{Elf64Image, PF_R, PF_W, PF_X};
-use crate::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 use alloc::vec::Vec;
-
 use rusnux_arch::mmu::{PageFlags, PageTableAllocator, PageTableBuilder, PAGE_SIZE};
-use rusnux_arch::usermode;
+use rusnux_mm::align_up as align_up_u64;
+use rusnux_mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 
-const VDSO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vdso.so"));
+/// Default initial program break virtual address (`6 MiB`).
+pub const DEFAULT_USER_BRK_BASE: u64 = 0x0060_0000;
+/// Default top virtual address of the initial EL0 stack (`8 MiB`).
+pub const DEFAULT_USER_STACK_TOP: u64 = 0x0080_0000;
+/// Default number of 4 KiB pages mapped for the initial EL0 stack.
+pub const DEFAULT_USER_STACK_PAGES: usize = 4;
 
 /// Default load bias applied to `ET_DYN` main executables.
 pub const DEFAULT_EXE_LOAD_BIAS: u64 = 0x0040_0000;
@@ -518,7 +519,11 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
     plan: &DynamicLoadPlan<'_>,
     pt: &mut PageTableBuilder<'_, A>,
     mut alloc_pa: F,
+    vdso_bytes: &[u8],
 ) -> Result<LoadedDynamicUserImage, &'static str> {
+    if vdso_bytes.is_empty() || vdso_bytes.len() > PAGE_SIZE {
+        return Err("invalid vDSO image size");
+    }
     if plan.stack_pages == 0 {
         return Err("user stack must have at least one page");
     }
@@ -646,7 +651,7 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
     // SAFETY: alloc_pa supplies an exclusive page. The build checks the image fits.
     unsafe {
         core::ptr::write_bytes(vdso_pa as *mut u8, 0, PAGE_SIZE);
-        core::ptr::copy_nonoverlapping(VDSO.as_ptr(), vdso_pa as *mut u8, VDSO.len());
+        core::ptr::copy_nonoverlapping(vdso_bytes.as_ptr(), vdso_pa as *mut u8, vdso_bytes.len());
     }
 
     let mut stack_pages_pa = Vec::new();
@@ -747,31 +752,4 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
         mappings,
         stack,
     })
-}
-
-/// Convenience helper: loads `elf_bytes` into EL0 pages via `pt`, resets
-/// `runtime`, runs it in EL0 via [`usermode::enter_user_mode`], and returns its exit code.
-///
-/// # Safety
-/// Same safety requirements as [`load_elf_user_image`] and [`usermode::enter_user_mode`].
-/// Caller must have already installed an `SVC` handler dispatching into `runtime`.
-pub unsafe fn run_elf_in_el0<A: PageTableAllocator>(
-    elf_bytes: &[u8],
-    pt: &mut PageTableBuilder<'_, A>,
-    runtime: &mut KernelSyscallRuntime,
-) -> Result<i32, &'static str> {
-    // SAFETY: The loader requires disjoint, writable backing for the mapped pages.
-    let loaded = unsafe {
-        load_elf_user_image(
-            elf_bytes,
-            pt,
-            DEFAULT_USER_STACK_TOP,
-            DEFAULT_USER_STACK_PAGES,
-        )
-    }?;
-    let mmap_base = loaded.brk_base.saturating_add(0x10_0000);
-    runtime.reset_for_process(loaded.brk_base, mmap_base);
-    runtime.unwind_on_exit = true;
-    // SAFETY: The caller guarantees executable user mappings and a valid stack.
-    Ok(unsafe { usermode::enter_user_mode(loaded.entry, loaded.stack_top, 0) })
 }
