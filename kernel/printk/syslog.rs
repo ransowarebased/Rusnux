@@ -1,15 +1,9 @@
-use super::KernelSyscallRuntime;
-use rusnux_linux_compat::errno::Errno;
-pub use rusnux_printk::*;
+//! Kernel `syslog(2)` control operations.
 
-pub(super) fn sys_syslog(
-    _rt: &mut KernelSyscallRuntime,
-    ty: i32,
-    _bufp: usize,
-    _len: i32,
-) -> Result<usize, Errno> {
+/// Handles `syslog(2)` control commands (currently `SYSLOG_ACTION_SIZE_BUFFER`).
+pub fn syslog(ty: i32, _bufp: usize, _len: i32) -> usize {
     if ty == 10 {
-        return Ok(LOG_RING_SIZE);
+        return crate::LOG_RING_SIZE;
     }
-    Ok(0)
+    0
 }

@@ -68,6 +68,7 @@ pub trait LogSink: Send {
 
 mod printk_ringbuffer;
 use printk_ringbuffer::RingBuffer;
+pub mod syslog;
 
 struct LogState {
     sinks: [Option<*mut dyn LogSink>; MAX_LOG_SINKS],
