@@ -4,52 +4,19 @@
 //! follow `asm-generic`; [`asm_x86`] holds the x86-64 ones. Both are always
 //! compiled and `rusnux-arch` selects the pair in use.
 
-/// Constants shared by every architecture using `asm-generic`.
-pub mod asm_generic {
-    pub use crate::{fcntl, ioctl, ioctls, poll, termbits};
-}
-#[path = "asm-generic/errno.rs"]
-pub mod errno;
-#[path = "asm-generic/fcntl.rs"]
-pub mod fcntl;
-#[path = "asm-generic/ioctl.rs"]
-pub mod ioctl;
-#[path = "asm-generic/ioctls.rs"]
-pub mod ioctls;
-#[path = "asm-generic/poll.rs"]
-pub mod poll;
-#[path = "asm-generic/termbits.rs"]
-pub mod termbits;
-#[path = "asm-generic/unistd.rs"]
-pub mod syscall_nr;
-/// x86-64 definitions from `include/uapi/asm-x86`.
-#[path = "asm-x86"]
+pub mod asm_generic;
+pub use asm_generic::{errno, fcntl, ioctl, ioctls, poll, termbits, unistd as syscall_nr};
+/// x86-64 definitions from `include/uapi/asm_x86`.
 pub mod asm_x86 {
     pub mod stat;
     pub mod unistd_64;
 }
-/// Constants from `include/uapi/linux`.
-pub mod linux {
-    /// Android UAPI headers (`include/uapi/linux/android`).
-    pub mod android {
-        pub mod binder;
-    }
-    #[allow(missing_docs)]
-    pub mod bpf;
-    pub mod capability;
-    pub mod sched;
-    pub mod fs;
-    pub mod msm_kgsl;
-    pub mod prctl;
-    pub mod seccomp;
-    pub mod stat;
-}
+pub mod linux;
 /// Sound UAPI headers (`include/uapi/sound`).
 pub mod sound {
     pub mod asound;
 }
-#[path = "linux/types.rs"]
-pub mod types;
+pub use linux::types;
 
 pub use errno::Errno;
 pub use syscall_nr::syscall_name;

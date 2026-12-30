@@ -4,7 +4,6 @@ use crate::seccomp;
 use crate::KernelSyscallRuntime;
 use rusnux_uapi::linux::seccomp::{SECCOMP_MODE_DISABLED, SECCOMP_MODE_STRICT};
 
-#[path = "syscall-common.rs"]
 pub(crate) mod syscall_common;
 pub(crate) mod user;
 

@@ -40,7 +40,7 @@ pub trait SdhciVendorOps: Sync {
     }
 }
 
-/// Board configuration for [`super::SdhciHost`] and its optional vendor extensions.
+/// Board configuration for [`super::sdhci::SdhciHost`] and its optional vendor extensions.
 #[derive(Clone, Copy)]
 pub struct SdhciProfile {
     /// Physical/MMIO base address of the controller aperture (`0` disables MMIO).

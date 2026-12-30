@@ -5,10 +5,9 @@ use crate::{signal, task, uaccess, KernelSyscallRuntime};
 
 pub(crate) mod hrtimer;
 pub(crate) mod itimer;
-#[path = "posix-timers.rs"]
 pub(crate) mod posix_timers;
-#[path = "tick-common.rs"]
-pub mod tick;
+pub mod tick_common;
+pub use tick_common as tick;
 // Matches the upstream `kernel/time/time.rs` filename without renaming or `#[path]`.
 #[allow(clippy::module_inception)]
 pub(crate) mod time;

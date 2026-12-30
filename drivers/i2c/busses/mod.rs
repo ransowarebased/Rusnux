@@ -1,4 +1,5 @@
 //! I2C bus host drivers.
 
-#[path = "i2c-qcom-geni.rs"]
-pub mod qcom_geni_i2c;
+pub mod i2c_qcom_geni;
+
+pub use i2c_qcom_geni as qcom_geni_i2c;

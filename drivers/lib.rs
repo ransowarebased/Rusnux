@@ -8,7 +8,7 @@ use rusnux_kernel_core::fdt::Fdt;
 
 mod base;
 pub mod clk;
-#[path = "usb/dwc3/dwc3-qcom.rs"]
+#[path = "usb/dwc3/dwc3_qcom.rs"]
 pub mod dwc3_qcom;
 #[path = "video/fbdev/mod.rs"]
 mod fbdev;
@@ -18,7 +18,7 @@ mod keyboard;
 mod phy;
 mod power;
 pub mod rtc;
-#[path = "mmc/host/sdhci-msm.rs"]
+#[path = "mmc/host/sdhci_msm.rs"]
 pub mod sdhci_msm;
 #[path = "tty/serial/mod.rs"]
 mod serial;

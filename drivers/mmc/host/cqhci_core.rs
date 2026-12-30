@@ -1,6 +1,6 @@
 //! Inspect and disable bootloader command queueing for polled PIO.
 
-use super::SdhciHost;
+use super::sdhci::SdhciHost;
 use core::ptr::{read_volatile, write_volatile};
 
 /// CQE Configuration register offset relative to `cmdq_base` (`#125`).

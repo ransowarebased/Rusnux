@@ -1,4 +1,5 @@
-use super::*;
+use super::sdhci::*;
+use crate::{core::card::SECTOR_SIZE, BlockDevice, StorageError};
 
 /// Hardware-free self-test (< 1 KiB stack) verifying `SdhciProfile`, command
 /// encoding, read-only write/erase rejection, `SdhciDiag`, and ADMA2 descriptors.

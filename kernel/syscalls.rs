@@ -1,7 +1,7 @@
 //! Typed binding between the Linux ABI and the subsystem implementations.
 //!
 //! The dispatcher owns register decoding and default ENOSYS handlers. Shared
-//! entry policy lives in `kernel/entry/syscall-common.rs`. Each binding forwards
+//! entry policy lives in `kernel/entry/syscall_common.rs`. Each binding forwards
 //! the named arguments in order.
 
 use super::{uaccess, KernelSyscallRuntime};

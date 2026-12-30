@@ -5,6 +5,6 @@ use rusnux_block::{BlockDevice, StorageError};
 use rusnux_drv_brd as ramdisk;
 use rusnux_lib::crypto::{sha1, sha256};
 
-// Hyphenated upstream filename retained without renaming.
-#[path = "dm-verity-target.rs"]
-pub mod verity;
+pub mod dm_verity_target;
+
+pub use dm_verity_target as verity;

@@ -6,8 +6,8 @@ extern crate std;
 
 use rusnux_lib::regio;
 
-// Hyphenated upstream filenames retained without renaming.
-#[path = "io-pgtable-arm.rs"]
-pub mod io_pgtable;
-#[path = "arm-smmu.rs"]
-pub mod smmu;
+pub mod arm_smmu;
+pub mod io_pgtable_arm;
+
+pub use arm_smmu as smmu;
+pub use io_pgtable_arm as io_pgtable;

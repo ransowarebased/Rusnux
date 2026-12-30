@@ -9,14 +9,11 @@
 
 use rusnux_asm::{barrier, cputype, io, smp};
 
-// Hyphenated upstream filenames retained without renaming.
-#[path = "irq-gic.rs"]
-mod v2;
-#[path = "irq-gic-v3.rs"]
-mod v3;
+mod irq_gic;
+mod irq_gic_v3;
 
-pub use v2::GicV2;
-pub use v3::{icc, GicV3, GICV3_REDIST_STRIDE_DEFAULT};
+pub use irq_gic::GicV2;
+pub use irq_gic_v3::{icc, GicV3, GICV3_REDIST_STRIDE_DEFAULT};
 
 /// Spurious interrupt ID returned when no pending interrupt is active.
 pub const SPURIOUS_IRQ_ID: u32 = 1023;

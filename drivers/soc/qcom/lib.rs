@@ -1,13 +1,12 @@
 #![no_std]
 //! Clean-room `no_std` Qualcomm subsystem remoteproc & modem IPC crate:
-//! - `peripheral-loader`: Peripheral Image Loader lifecycle state machine
+//! - `peripheral_loader`: Peripheral Image Loader lifecycle state machine
 //! - `qmi_encdec`: `QMUX` / `QMI` header encoder & decoder
 //! - `rpmsg/qcom_glink_native`: `GlinkChannel` and `SmdPacketHeader`
 
 pub mod apr;
-// Hyphenated upstream filename retained without renaming.
-#[path = "peripheral-loader.rs"]
-pub mod pil;
+pub mod peripheral_loader;
+pub use peripheral_loader as pil;
 pub mod qmi_encdec;
 pub use qmi_encdec as qmi;
 pub mod smcinvoke;

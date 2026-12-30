@@ -1,6 +1,6 @@
 //! Synopsys DesignWare USB3 (`snps,dwc3`) core controller driver (`drivers/usb/dwc3`).
 //
-// `dwc3-qcom.rs` is compiled by `rusnux-drivers`, not this crate.
+// `dwc3_qcom.rs` is compiled by `rusnux-drivers`, not this crate.
 
 pub mod core;
 mod ep0;

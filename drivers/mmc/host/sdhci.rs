@@ -21,22 +21,16 @@ use crate::core::{
     mmc_ops::MmcCommand,
 };
 
-// Hyphenated upstream filenames retained without renaming.
-#[path = "cqhci-core.rs"]
-mod cqhci;
-#[path = "sdhci-pltfm.rs"]
-mod pltfm;
-#[path = "sdhci-selftest.rs"]
-mod selftest;
+use super::{cqhci_core, sdhci_pltfm, sdhci_selftest};
 
 // Keep the original public paths for board code and diagnostic consumers.
 pub use crate::core::{block::MAX_MULTI_BLOCKS, card::CardState, mmc::*, mmc_ops::*};
-pub use cqhci::*;
-pub use pltfm::{
+pub use cqhci_core::*;
+pub use sdhci_pltfm::{
     SdhciProfile, SdhciVendorOps, VENDOR_REG_DLL_STATUS, VENDOR_REG_PWRCTL_STATUS,
     VENDOR_REG_VENDOR_SPEC,
 };
-pub use selftest::selftest_sdhci;
+pub use sdhci_selftest::selftest_sdhci;
 
 // Standard SDHCI register offsets (SD Host Controller Spec v4.20).
 /// Standard SDHCI register: SDMA System Address / Argument 2 (`0x00`).
@@ -480,9 +474,9 @@ impl SdhciDiag {
 
 /// Strictly read-only SDHCI v4/v5 host controller driver using polled PIO transfers.
 pub struct SdhciHost {
-    profile: SdhciProfile,
+    pub(super) profile: SdhciProfile,
     card: MmcCard,
-    diag: SdhciDiag,
+    pub(super) diag: SdhciDiag,
     poll_limit: u32,
     delay_fn: Option<fn(u64)>,
 }
