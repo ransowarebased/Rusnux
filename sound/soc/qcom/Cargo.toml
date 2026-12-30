@@ -7,6 +7,7 @@ description = "Clean-room no_std Qualcomm ASoC/ALSA PCM, ADSP FastRPC, APR, and 
 
 [dependencies]
 rusnux-drv-android = { path = "../../../drivers/android" }
+rusnux-uapi = { path = "../../../include/uapi" }
 
 [lib]
 path = "lib.rs"

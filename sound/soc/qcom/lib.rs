@@ -5,8 +5,7 @@
 //! - `apr`: Qualcomm APR packet header codec
 //! - `codecs`: Audio codec descriptor table
 
-#[path = "../../../include/uapi/sound/asound.rs"]
-pub mod alsa;
+pub use rusnux_uapi::sound::asound as alsa;
 #[path = "../../../drivers/soc/qcom/apr.rs"]
 pub mod apr;
 pub mod codecs;

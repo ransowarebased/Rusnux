@@ -10,8 +10,7 @@ extern crate alloc;
 #[path = "../staging/android/ashmem.rs"]
 pub mod ashmem;
 pub mod binder;
-#[path = "../../include/uapi/asm-generic/ioctl.rs"]
-pub mod ioctl;
+pub use rusnux_uapi::asm_generic::ioctl;
 
 pub use ashmem::{
     selftest_ashmem, AshmemError, AshmemIoctlArg, AshmemPin, AshmemRegion, AshmemTable,

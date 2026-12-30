@@ -1,6 +1,6 @@
 //! KGSL (`/dev/kgsl-3d0`) ioctl ABI constants, structs, and SM6125 Adreno 610 MMIO descriptor.
 
-use rusnux_drv_android::ioctl::{iow, iowr};
+use crate::asm_generic::ioctl::{iow, iowr};
 
 /// Magic ioctl type byte for KGSL (`/dev/kgsl-3d0`).
 pub const KGSL_IOC_TYPE: u8 = 0x09;

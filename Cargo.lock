@@ -86,6 +86,9 @@ dependencies = [
 [[package]]
 name = "rusnux-bpf"
 version = "0.1.0"
+dependencies = [
+ "rusnux-uapi",
+]
 
 [[package]]
 name = "rusnux-cgroup"
@@ -128,12 +131,16 @@ dependencies = [
 [[package]]
 name = "rusnux-drv-android"
 version = "0.1.0"
+dependencies = [
+ "rusnux-uapi",
+]
 
 [[package]]
 name = "rusnux-drv-audio"
 version = "0.1.0"
 dependencies = [
  "rusnux-drv-android",
+ "rusnux-uapi",
 ]
 
 [[package]]
@@ -171,6 +178,7 @@ dependencies = [
  "rusnux-drv-android",
  "rusnux-drv-iommu",
  "rusnux-lib",
+ "rusnux-uapi",
 ]
 
 [[package]]

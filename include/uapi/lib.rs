@@ -7,6 +7,7 @@
 pub mod asm_generic {
     #[path = "../asm-generic/fcntl.rs"]
     pub mod fcntl;
+    pub use crate::ioctl;
     #[path = "../asm-generic/ioctls.rs"]
     pub mod ioctls;
     #[path = "../asm-generic/poll.rs"]
@@ -16,14 +17,27 @@ pub mod asm_generic {
 }
 #[path = "asm-generic/errno.rs"]
 pub mod errno;
+#[path = "asm-generic/ioctl.rs"]
+pub mod ioctl;
 #[path = "asm-generic/unistd.rs"]
 pub mod syscall_nr;
 /// Constants from `include/uapi/linux`.
 pub mod linux {
+    /// Android UAPI headers (`include/uapi/linux/android`).
+    pub mod android {
+        pub mod binder;
+    }
+    #[allow(missing_docs)]
+    pub mod bpf;
     pub mod fs;
+    pub mod msm_kgsl;
     pub mod prctl;
     pub mod seccomp;
     pub mod stat;
+}
+/// Sound UAPI headers (`include/uapi/sound`).
+pub mod sound {
+    pub mod asound;
 }
 #[path = "linux/types.rs"]
 pub mod types;

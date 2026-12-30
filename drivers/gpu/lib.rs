@@ -13,8 +13,7 @@ extern crate std;
 pub mod a6xx;
 #[path = "msm/kgsl_gmu.rs"]
 pub mod gmu;
-#[path = "../../include/uapi/linux/msm_kgsl.rs"]
-pub mod kgsl;
+pub use rusnux_uapi::linux::msm_kgsl as kgsl;
 #[path = "msm/kgsl.rs"]
 pub mod kgsl_device;
 #[path = "msm/adreno_pm4types.rs"]

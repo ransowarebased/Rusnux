@@ -1,6 +1,6 @@
 //! ALSA PCM core traits and `SNDRV_PCM_IOCTL_*` ABI structs.
 
-use rusnux_drv_android::ioctl::{io, ior, iow, iowr};
+use crate::asm_generic::ioctl::{io, ior, iow, iowr};
 
 /// Ioctl type (magic) byte for ALSA PCM devices (`'A'`).
 pub const SNDRV_PCM_IOC_TYPE: u8 = b'A';
