@@ -6,9 +6,6 @@ license.workspace = true
 
 [dependencies]
 rusnux-drv-net = { path = "../drivers/net" }
-rusnux-linux = { path = "../include/linux" }
-
-[target.'cfg(target_arch = "aarch64")'.dependencies]
 rusnux-lib = { path = "../lib", features = ["global"] }
 rusnux-linux = { path = "../include/linux", features = ["alloc"] }
 rusnux-uapi = { path = "../include/uapi" }

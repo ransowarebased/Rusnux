@@ -9,8 +9,6 @@ description = "Clean-room no_std SELinux security server for rusnux"
 path = "lib.rs"
 
 [dependencies]
-
-[target.'cfg(target_arch = "aarch64")'.dependencies]
 rusnux-lib = { path = "../lib", features = ["global"] }
 rusnux-linux = { path = "../include/linux", features = ["alloc"] }
 rusnux-locking = { path = "../kernel/locking" }

@@ -2,14 +2,12 @@
 mod avc;
 #[path = "include/classmap.rs"]
 mod classmap;
-#[cfg(target_arch = "aarch64")]
 pub mod hooks;
 #[path = "include/objsec.rs"]
 mod objsec;
 #[path = "include/security.rs"]
 mod security;
 mod selinuxfs;
-#[cfg(target_arch = "aarch64")]
 pub mod selinuxfs_vfs;
 mod ss;
 #[path = "ss/status.rs"]

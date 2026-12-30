@@ -7,13 +7,10 @@
 
 extern crate alloc;
 
-#[cfg(target_arch = "aarch64")]
 #[path = "ipv4/af_inet_file.rs"]
 pub mod af_inet;
-#[cfg(target_arch = "aarch64")]
 #[path = "netlink/af_netlink_file.rs"]
 pub mod af_netlink;
-#[cfg(target_arch = "aarch64")]
 #[path = "unix/af_unix.rs"]
 pub mod af_unix;
 #[path = "ipv4/af_inet.rs"]
@@ -21,10 +18,8 @@ pub mod inet;
 pub use rusnux_drv_net::loopback;
 #[path = "core/rtnetlink.rs"]
 pub mod rtnetlink;
-#[cfg(target_arch = "aarch64")]
 #[path = "core/scm.rs"]
 pub mod scm;
-#[cfg(target_arch = "aarch64")]
 pub mod socket;
 #[path = "core/skbuff.rs"]
 pub mod netbuf;
