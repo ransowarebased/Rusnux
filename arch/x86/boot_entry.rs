@@ -1,7 +1,7 @@
-//! Standalone x86-64 UEFI bring-up binary root (`arch/x86/boot_entry.rs`).
+//! Standalone x86-64 UEFI bring-up binary root (`rusnux-boot-x86`, `BOOTX64`).
 //!
-//! Wiring `boot/efi.rs`, `entry`, `kernel`, and `mm` from `arch/x86/` keeps all
-//! module paths downward with zero cross-directory `../` `#[path]` directives.
+//! Packaged in `init/x86_64/Cargo.toml` outside `rusnux-arch-x86` to keep the
+//! architecture HAL acyclic so x86-64 boot images can link `rusnux-kernel-core`.
 #![no_std]
 #![no_main]
 

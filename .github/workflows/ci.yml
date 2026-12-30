@@ -40,8 +40,11 @@ jobs:
       - name: Check minimal ARM64 QEMU virt build
         run: cargo check -p rusnux --target aarch64-unknown-none --no-default-features --features mach-qemu-virt --locked
 
-      - name: Check x86-64 UEFI target
-        run: cargo check -p rusnux-arch-x86 --target x86_64-unknown-uefi --features uefi-boot --locked
+      - name: Check x86-64 HAL, core kernel, and UEFI boot image
+        run: |
+          cargo check -p rusnux-arch-x86 --target x86_64-unknown-uefi --locked
+          cargo check -p rusnux-kernel-core --target x86_64-unknown-uefi --locked
+          cargo check -p rusnux-boot-x86 --bin BOOTX64 --target x86_64-unknown-uefi --features uefi-boot --locked
 
       - name: Build workspace documentation
         run: cargo doc --workspace --locked --no-deps

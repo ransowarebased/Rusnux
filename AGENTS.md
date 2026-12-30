@@ -50,8 +50,8 @@ Cargo feature flags on `init` (all enabled by default for the unified image):
 
 ### x86-64
 
-The target is `x86_64-unknown-uefi` and the package is `rusnux-arch-x86`
-(binary `BOOTX64`). Use [`scripts/build-x86_64.ps1`](scripts/build-x86_64.ps1):
+The target is `x86_64-unknown-uefi` and the package is `rusnux-boot-x86`
+(binary `BOOTX64`, in `init/x86_64/`). Use [`scripts/build-x86_64.ps1`](scripts/build-x86_64.ps1):
 
 - no switches: firmware handoff only; `-Test` boots it in QEMU
 - `-Fixtures <cases.rs>`: RAM-only userspace suite (`userspace` feature)

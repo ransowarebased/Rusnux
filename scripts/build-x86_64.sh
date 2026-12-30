@@ -73,7 +73,7 @@ fi
 BOOT_DIR="${OUT_DIR}/esp/EFI/BOOT"
 mkdir -p "$BOOT_DIR"
 
-(cd "$REPO_ROOT" && cargo build --locked --release -p rusnux-arch-x86 --bin BOOTX64 --target x86_64-unknown-uefi --features "$FEATURES")
+(cd "$REPO_ROOT" && cargo build --locked --release -p rusnux-boot-x86 --bin BOOTX64 --target x86_64-unknown-uefi --features "$FEATURES")
 cp -f "${REPO_ROOT}/target/x86_64-unknown-uefi/release/BOOTX64.efi" "${BOOT_DIR}/BOOTX64.EFI"
 
 if [[ "$DO_TEST" -eq 0 ]]; then

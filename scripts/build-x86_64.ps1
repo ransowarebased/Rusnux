@@ -20,7 +20,7 @@ if ($Fixtures) {
 }
 $boot = New-Item -Force -ItemType Directory "$out\esp\EFI\BOOT"
 $featureArg = ($features -join ',')
-& cargo build --locked --release -p rusnux-arch-x86 --bin BOOTX64 --target x86_64-unknown-uefi --features $featureArg
+& cargo build --locked --release -p rusnux-boot-x86 --bin BOOTX64 --target x86_64-unknown-uefi --features $featureArg
 if ($LASTEXITCODE) { throw 'UEFI build failed' }
 Copy-Item "$root\target\x86_64-unknown-uefi\release\BOOTX64.efi" "$boot\BOOTX64.EFI" -Force
 if (!$Test) { return }

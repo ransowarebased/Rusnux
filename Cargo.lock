@@ -71,14 +71,7 @@ dependencies = [
 name = "rusnux-arch-x86"
 version = "0.1.0"
 dependencies = [
- "linked_list_allocator",
- "rusnux-ahci",
  "rusnux-asm-generic",
- "rusnux-block",
- "rusnux-fonts",
- "rusnux-isofs",
- "rusnux-overlayfs",
- "rusnux-uapi",
 ]
 
 [[package]]
@@ -157,6 +150,20 @@ dependencies = [
  "rusnux-fs",
  "rusnux-kernel-core",
  "rusnux-of",
+]
+
+[[package]]
+name = "rusnux-boot-x86"
+version = "0.1.0"
+dependencies = [
+ "linked_list_allocator",
+ "rusnux-ahci",
+ "rusnux-arch-x86",
+ "rusnux-block",
+ "rusnux-fonts",
+ "rusnux-isofs",
+ "rusnux-overlayfs",
+ "rusnux-uapi",
 ]
 
 [[package]]
