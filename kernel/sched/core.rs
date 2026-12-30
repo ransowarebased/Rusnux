@@ -1022,10 +1022,132 @@ pub fn on_timer_tick(frame: &mut TrapFrame) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    const SIGKILL: i32 = 9;
+    const SIGCHLD: u32 = 17;
+    const SIGCHLD_BIT: u64 = 1u64 << (SIGCHLD - 1);
+    const TEST_RAM_BASE: usize = 0x4000_0000;
+    const TEST_RAM_LEN: usize = 0x8000_0000; // 2 GiB synthetic range (never dereferenced)
+
+    static TEST_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+    static TEST_PMM_INIT: IrqSafeSpinLock<bool> = IrqSafeSpinLock::new(false);
+
+    struct SpyFd {
+        releases: Arc<AtomicUsize>,
+        released_pid: Arc<AtomicU64>,
+    }
+
+    impl crate::fs::FileOperations<KernelSyscallRuntime> for SpyFd {
+        fn getattr(
+            &self,
+            _file: &crate::fs::File<KernelSyscallRuntime>,
+            _cx: &mut KernelSyscallRuntime,
+            _request_mask: i32,
+            _stat: &mut rusnux_linux_compat::types::Stat,
+        ) -> Result<(), Errno> {
+            Err(Errno::EBADF)
+        }
+
+        fn release(
+            &self,
+            _file: &crate::fs::File<KernelSyscallRuntime>,
+            cx: &mut KernelSyscallRuntime,
+            _put: &mut Vec<crate::file_table::FileRef>,
+        ) {
+            self.releases.fetch_add(1, Ordering::SeqCst);
+            self.released_pid.store(cx.pid, Ordering::SeqCst);
+        }
+    }
+
+    fn ensure_test_pmm() {
+        let mut init = TEST_PMM_INIT.lock();
+        if !*init {
+            let ok = crate::mm::pmm::PMM
+                .lock()
+                .add_ram_region(TEST_RAM_BASE as u64, TEST_RAM_LEN as u64);
+            assert!(ok, "failed to register synthetic test RAM region");
+            *init = true;
+        }
+    }
+
+    fn test_layout() -> UserLayout {
+        UserLayout {
+            ram: (TEST_RAM_BASE, TEST_RAM_LEN),
+            mmio: Vec::new(),
+            text: None,
+        }
+    }
+
+    fn alloc_space(layout: &UserLayout) -> Space {
+        Space::allocate(layout).expect("allocate synthetic Space")
+    }
+
+    fn spawn_sched_task(name: &str) -> TaskId {
+        SCHEDULER.lock().spawn(name, 0, 0)
+    }
+
+    fn install_sigchld_handler(rt: &mut KernelSyscallRuntime) {
+        rt.sighand.lock().actions[(SIGCHLD - 1) as usize].sa_handler = 0x1000;
+    }
+
+    /// Forks a saved child `ParentState` off `parent_rt` while keeping `parent_rt`
+    /// representing the parent process.
+    fn fork_child_state(
+        parent_rt: &mut KernelSyscallRuntime,
+        flags: usize,
+        spy: Option<(Arc<AtomicUsize>, Arc<AtomicU64>)>,
+    ) -> (ParentState, u64) {
+        // SAFETY: `src == dst == 0` with an empty `fallback_pool` never dereferences memory.
+        let mut child_state = unsafe { parent_rt.fork_process_with_flags(0, 0, flags) };
+        let child_pid = parent_rt.pid;
+        let parent_pid = child_state.pid_value();
+        if let Some((releases, released_pid)) = spy {
+            let file = crate::file_table::alloc_file(
+                SpyFd {
+                    releases,
+                    released_pid,
+                },
+                None,
+                0,
+            );
+            parent_rt.files.lock().fds[3] = Some(crate::file::FdEntry { file, fd_flags: 0 });
+        }
+        nsproxy::register_process(child_pid, parent_rt.ns);
+        CGROUPS.lock().fork(parent_pid, child_pid);
+        // Swap so `parent_rt` is the parent again and `child_state` holds the child.
+        parent_rt.swap_process_state(&mut child_state);
+        (child_state, child_pid)
+    }
+
+    fn make_run_queue(
+        layout: UserLayout,
+        tasks: Vec<UserTask>,
+        active_idx: usize,
+        active_mem: Space,
+    ) -> RunQueue {
+        RunQueue {
+            layout,
+            tasks,
+            active_idx,
+            active_mem,
+            spare: Vec::new(),
+            trace: false,
+            preempt_enabled: false,
+            charged_until_ns: 0,
+        }
+    }
+
+    fn assert_sigkill_status(status: i32) {
+        assert_eq!(status, SIGKILL);
+        assert_eq!(status & 0x7f, SIGKILL); // WIFSIGNALED / WTERMSIG == SIGKILL
+        assert_ne!(status & 0xff, 0x7f); // not WIFSTOPPED (-1 bug)
+    }
 
     #[test]
     fn fail_task_records_signaled_status_and_clears_wait_state() {
-        const SIGKILL: i32 = 9;
+        let _guard = TEST_LOCK.lock();
         let mut sched = Scheduler::new();
         let id = sched.spawn("victim", 0, 0);
         assert!(sched.block_task_with(id, WaitReason::Sleep, Some(1234)));
@@ -1033,9 +1155,7 @@ mod tests {
 
         let task = sched.get(id).expect("task descriptor retained");
         assert_eq!(task.state, TaskState::Zombie);
-        assert_eq!(task.exit_code, SIGKILL);
-        assert_eq!(task.exit_code & 0x7f, SIGKILL); // WIFSIGNALED / WTERMSIG == SIGKILL
-        assert_ne!(task.exit_code & 0xff, 0x7f); // not WIFSTOPPED (old -1 bug)
+        assert_sigkill_status(task.exit_code);
         assert_eq!(task.wait_reason, WaitReason::None);
         assert_eq!(task.wakeup_deadline_ns, None);
         assert!(!task.need_resched);
@@ -1066,5 +1186,437 @@ mod tests {
         vfork.vfork_waiting = true;
         wake_wait_child(&mut vfork, 42);
         assert_eq!(vfork.state, TaskState::Blocked);
+    }
+
+    #[test]
+    fn quarantine_task_active_parent_adjusts_active_idx_and_reclaims_child() {
+        let _guard = TEST_LOCK.lock();
+        ensure_test_pmm();
+        let layout = test_layout();
+
+        for child_before_active in [true, false] {
+            let mut parent_rt = KernelSyscallRuntime::new();
+            let parent_pid = parent_rt.pid;
+            install_sigchld_handler(&mut parent_rt);
+            // Install a spy FD on parent to ensure quarantining child never closes parent's FDs.
+            let parent_releases = Arc::new(AtomicUsize::new(0));
+            let parent_released_pid = Arc::new(AtomicU64::new(0));
+            parent_rt.files.lock().fds[3] = Some(crate::file::FdEntry {
+                file: crate::file_table::alloc_file(
+                    SpyFd {
+                        releases: Arc::clone(&parent_releases),
+                        released_pid: Arc::clone(&parent_released_pid),
+                    },
+                    None,
+                    0,
+                ),
+                fd_flags: 0,
+            });
+
+            let child_releases = Arc::new(AtomicUsize::new(0));
+            let child_released_pid = Arc::new(AtomicU64::new(0));
+            let (child_state, child_pid) = fork_child_state(
+                &mut parent_rt,
+                0,
+                Some((Arc::clone(&child_releases), Arc::clone(&child_released_pid))),
+            );
+
+            let parent_sid = spawn_sched_task("parent");
+            let child_sid = spawn_sched_task("child");
+            let parent_mem = alloc_space(&layout);
+            let child_mem = alloc_space(&layout);
+            let child_mem_base = child_mem.base;
+
+            let parent_task = UserTask::new(
+                parent_pid,
+                0,
+                parent_sid,
+                TrapFrame::empty_user(),
+                0,
+                TaskState::Running,
+            );
+            let mut child_task = UserTask::new(
+                child_pid,
+                parent_pid,
+                child_sid,
+                TrapFrame::empty_user(),
+                0,
+                TaskState::Ready,
+            );
+            child_task.memory = Some(child_mem);
+            child_task.runtime = Some(child_state);
+
+            let (tasks, active_idx, victim_idx) = if child_before_active {
+                (alloc::vec![child_task, parent_task], 1, 0)
+            } else {
+                (alloc::vec![parent_task, child_task], 0, 1)
+            };
+            let mut rq = make_run_queue(layout_clone(&layout), tasks, active_idx, parent_mem);
+
+            rq.quarantine_task(&mut parent_rt, true, victim_idx, "unit test");
+
+            assert_eq!(rq.tasks.len(), 1);
+            assert_eq!(rq.active_idx, 0);
+            assert_eq!(rq.tasks[rq.active_idx].pid, parent_pid);
+            assert_eq!(parent_rt.pid, parent_pid);
+
+            assert_eq!(rq.spare.len(), 1);
+            assert_eq!(rq.spare[0].base, child_mem_base);
+
+            assert_eq!(parent_rt.zombies.len(), 1);
+            assert_eq!(parent_rt.zombies[0].0, child_pid);
+            assert_sigkill_status(parent_rt.zombies[0].1);
+            assert_ne!(parent_rt.sig_pending & SIGCHLD_BIT, 0);
+
+            assert_eq!(child_releases.load(Ordering::SeqCst), 1);
+            assert_eq!(child_released_pid.load(Ordering::SeqCst), child_pid);
+            assert_eq!(parent_releases.load(Ordering::SeqCst), 0);
+            assert!(parent_rt.files.lock().fds[0].is_some());
+            assert!(parent_rt.files.lock().fds[3].is_some());
+
+            let sched = SCHEDULER.lock();
+            let victim = sched.get(child_sid).expect("victim descriptor retained");
+            assert_eq!(victim.state, TaskState::Zombie);
+            assert_sigkill_status(victim.exit_code);
+        }
+    }
+
+    fn layout_clone(layout: &UserLayout) -> UserLayout {
+        UserLayout {
+            ram: layout.ram,
+            mmio: layout.mmio.clone(),
+            text: layout.text,
+        }
+    }
+
+    #[test]
+    fn quarantine_task_wakes_inactive_parent_blocked_in_wait_child() {
+        let _guard = TEST_LOCK.lock();
+        ensure_test_pmm();
+        let layout = test_layout();
+
+        let mut active_rt = KernelSyscallRuntime::new();
+        let active_pid = active_rt.pid;
+
+        let (mut parent_state, parent_pid) = fork_child_state(&mut active_rt, 0, None);
+        // Install SIGCHLD handler on the inactive parent.
+        parent_state.sighand().lock().actions[(SIGCHLD - 1) as usize].sa_handler = 0x2000;
+
+        // Fork grandchild from parent_state by swapping into active_rt briefly.
+        let child_releases = Arc::new(AtomicUsize::new(0));
+        let child_released_pid = Arc::new(AtomicU64::new(0));
+        active_rt.swap_process_state(&mut parent_state);
+        let (child_state, child_pid) = fork_child_state(
+            &mut active_rt,
+            0,
+            Some((Arc::clone(&child_releases), Arc::clone(&child_released_pid))),
+        );
+        active_rt.swap_process_state(&mut parent_state);
+
+        let active_sid = spawn_sched_task("init");
+        let parent_sid = spawn_sched_task("waiter-parent");
+        let child_sid = spawn_sched_task("bad-child");
+        assert!(SCHEDULER.lock().block_task_with(
+            parent_sid,
+            WaitReason::WaitChild {
+                target_pid: child_pid as i32
+            },
+            None,
+        ));
+
+        let active_task = UserTask::new(
+            active_pid,
+            0,
+            active_sid,
+            TrapFrame::empty_user(),
+            0,
+            TaskState::Running,
+        );
+        let mut parent_task = UserTask::new(
+            parent_pid,
+            active_pid,
+            parent_sid,
+            TrapFrame::empty_user(),
+            0,
+            TaskState::Blocked,
+        );
+        parent_task.wait_reason = WaitReason::WaitChild {
+            target_pid: child_pid as i32,
+        };
+        parent_task.memory = Some(alloc_space(&layout));
+        parent_task.runtime = Some(parent_state);
+
+        let mut child_task = UserTask::new(
+            child_pid,
+            parent_pid,
+            child_sid,
+            TrapFrame::empty_user(),
+            0,
+            TaskState::Ready,
+        );
+        let child_mem = alloc_space(&layout);
+        let child_mem_base = child_mem.base;
+        child_task.memory = Some(child_mem);
+        child_task.runtime = Some(child_state);
+
+        let mut rq = make_run_queue(
+            layout,
+            alloc::vec![active_task, parent_task, child_task],
+            0,
+            alloc_space(&test_layout()),
+        );
+
+        rq.quarantine_task(&mut active_rt, true, 2, "inactive parent wait4");
+
+        assert_eq!(rq.tasks.len(), 2);
+        assert_eq!(rq.active_idx, 0);
+        assert_eq!(rq.spare.len(), 1);
+        assert_eq!(rq.spare[0].base, child_mem_base);
+        assert_eq!(child_releases.load(Ordering::SeqCst), 1);
+        assert_eq!(child_released_pid.load(Ordering::SeqCst), child_pid);
+        assert!(active_rt.zombies.is_empty());
+
+        let parent = &mut rq.tasks[1];
+        assert_eq!(parent.pid, parent_pid);
+        assert_eq!(parent.state, TaskState::Ready);
+        assert_eq!(
+            parent.wait_reason,
+            WaitReason::WaitChild {
+                target_pid: child_pid as i32
+            }
+        );
+
+        let mut saved_parent = parent.runtime.take().expect("parent runtime retained");
+        assert!(saved_parent.has_zombie(child_pid));
+        assert!(saved_parent.has_unmasked_pending_signal());
+        active_rt.swap_process_state(&mut saved_parent);
+        assert_eq!(active_rt.zombies.len(), 1);
+        assert_eq!(active_rt.zombies[0].0, child_pid);
+        assert_sigkill_status(active_rt.zombies[0].1);
+        assert_ne!(active_rt.sig_pending & SIGCHLD_BIT, 0);
+        active_rt.swap_process_state(&mut saved_parent);
+
+        let sched = SCHEDULER.lock();
+        assert_eq!(sched.get(parent_sid).expect("parent sched").state, TaskState::Ready);
+        let victim = sched.get(child_sid).expect("child sched");
+        assert_eq!(victim.state, TaskState::Zombie);
+        assert_sigkill_status(victim.exit_code);
+    }
+
+    #[test]
+    fn quarantine_task_returns_vfork_memory_and_wakes_parent() {
+        let _guard = TEST_LOCK.lock();
+        ensure_test_pmm();
+        let layout = test_layout();
+
+        let mut active_rt = KernelSyscallRuntime::new();
+        let active_pid = active_rt.pid;
+
+        let (mut parent_state, parent_pid) = fork_child_state(&mut active_rt, 0, None);
+        parent_state.sighand().lock().actions[(SIGCHLD - 1) as usize].sa_handler = 0x3000;
+
+        active_rt.swap_process_state(&mut parent_state);
+        // Simulate vfork child sharing files (CLONE_FILES).
+        let (child_state, child_pid) =
+            fork_child_state(&mut active_rt, nsproxy::CLONE_FILES, None);
+        active_rt.swap_process_state(&mut parent_state);
+
+        let active_sid = spawn_sched_task("init");
+        let parent_sid = spawn_sched_task("vfork-parent");
+        let child_sid = spawn_sched_task("vfork-child");
+        assert!(SCHEDULER
+            .lock()
+            .block_task_with(parent_sid, WaitReason::None, Some(99_999)));
+
+        let active_task = UserTask::new(
+            active_pid,
+            0,
+            active_sid,
+            TrapFrame::empty_user(),
+            0,
+            TaskState::Running,
+        );
+        let mut parent_task = UserTask::new(
+            parent_pid,
+            active_pid,
+            parent_sid,
+            TrapFrame::empty_user(),
+            0,
+            TaskState::Blocked,
+        );
+        parent_task.vfork_waiting = true;
+        parent_task.wakeup_deadline_ns = Some(99_999);
+        parent_task.memory = None; // lent to vfork child
+        parent_task.runtime = Some(parent_state);
+
+        let mut child_task = UserTask::new(
+            child_pid,
+            parent_pid,
+            child_sid,
+            TrapFrame::empty_user(),
+            0,
+            TaskState::Ready,
+        );
+        let shared_mem = alloc_space(&layout);
+        let shared_mem_base = shared_mem.base;
+        child_task.memory = Some(shared_mem);
+        child_task.runtime = Some(child_state);
+        child_task.vfork_parent_pid = Some(parent_pid);
+
+        let mut rq = make_run_queue(
+            layout,
+            alloc::vec![active_task, parent_task, child_task],
+            0,
+            alloc_space(&test_layout()),
+        );
+
+        rq.quarantine_task(&mut active_rt, true, 2, "vfork child failure");
+
+        assert_eq!(rq.tasks.len(), 2);
+        assert!(rq.spare.is_empty(), "vfork Space must return to parent, not spare");
+
+        let parent = &mut rq.tasks[1];
+        assert_eq!(parent.pid, parent_pid);
+        assert!(!parent.vfork_waiting);
+        assert_eq!(parent.state, TaskState::Ready);
+        assert_eq!(parent.wait_reason, WaitReason::None);
+        assert_eq!(parent.wakeup_deadline_ns, None);
+        assert_eq!(
+            parent.memory.as_ref().expect("vfork Space restored").base,
+            shared_mem_base
+        );
+
+        let mut saved_parent = parent.runtime.take().expect("parent runtime retained");
+        // Shared CLONE_FILES table must not have been wiped when vfork child was quarantined.
+        active_rt.swap_process_state(&mut saved_parent);
+        assert!(active_rt.files.lock().fds[0].is_some());
+        assert_eq!(active_rt.zombies.len(), 1);
+        assert_eq!(active_rt.zombies[0].0, child_pid);
+        assert_sigkill_status(active_rt.zombies[0].1);
+        assert_ne!(active_rt.sig_pending & SIGCHLD_BIT, 0);
+        active_rt.swap_process_state(&mut saved_parent);
+
+        let sched = SCHEDULER.lock();
+        assert_eq!(sched.get(parent_sid).expect("parent sched").state, TaskState::Ready);
+        let victim = sched.get(child_sid).expect("child sched");
+        assert_eq!(victim.state, TaskState::Zombie);
+        assert_sigkill_status(victim.exit_code);
+    }
+
+    #[test]
+    fn quarantine_task_orphaned_child_reclaims_memory_and_fds() {
+        let _guard = TEST_LOCK.lock();
+        ensure_test_pmm();
+        let layout = test_layout();
+
+        let mut active_rt = KernelSyscallRuntime::new();
+        let active_pid = active_rt.pid;
+
+        let child_releases = Arc::new(AtomicUsize::new(0));
+        let child_released_pid = Arc::new(AtomicU64::new(0));
+        let (child_state, child_pid) = fork_child_state(
+            &mut active_rt,
+            0,
+            Some((Arc::clone(&child_releases), Arc::clone(&child_released_pid))),
+        );
+
+        let active_sid = spawn_sched_task("init");
+        let child_sid = spawn_sched_task("orphan");
+        let dead_ppid = 999_999;
+
+        let active_task = UserTask::new(
+            active_pid,
+            0,
+            active_sid,
+            TrapFrame::empty_user(),
+            0,
+            TaskState::Running,
+        );
+        let mut orphan_task = UserTask::new(
+            child_pid,
+            dead_ppid,
+            child_sid,
+            TrapFrame::empty_user(),
+            0,
+            TaskState::Ready,
+        );
+        let orphan_mem = alloc_space(&layout);
+        let orphan_mem_base = orphan_mem.base;
+        orphan_task.memory = Some(orphan_mem);
+        orphan_task.runtime = Some(child_state);
+
+        let mut rq = make_run_queue(
+            layout,
+            alloc::vec![active_task, orphan_task],
+            0,
+            alloc_space(&test_layout()),
+        );
+
+        rq.quarantine_task(&mut active_rt, true, 1, "orphaned task");
+
+        assert_eq!(rq.tasks.len(), 1);
+        assert_eq!(rq.active_idx, 0);
+        assert_eq!(rq.spare.len(), 1);
+        assert_eq!(rq.spare[0].base, orphan_mem_base);
+        assert_eq!(child_releases.load(Ordering::SeqCst), 1);
+        assert_eq!(child_released_pid.load(Ordering::SeqCst), child_pid);
+        assert!(active_rt.zombies.is_empty());
+
+        let sched = SCHEDULER.lock();
+        let victim = sched.get(child_sid).expect("orphan sched descriptor retained");
+        assert_eq!(victim.state, TaskState::Zombie);
+        assert_sigkill_status(victim.exit_code);
+    }
+
+    #[test]
+    fn quarantine_task_rejects_invalid_and_active_indices() {
+        let _guard = TEST_LOCK.lock();
+        ensure_test_pmm();
+        let layout = test_layout();
+
+        let mut active_rt = KernelSyscallRuntime::new();
+        let active_pid = active_rt.pid;
+        let active_sid = spawn_sched_task("active");
+        let peer_sid = spawn_sched_task("peer");
+
+        let active_task = UserTask::new(
+            active_pid,
+            0,
+            active_sid,
+            TrapFrame::empty_user(),
+            0,
+            TaskState::Running,
+        );
+        let mut peer_task = UserTask::new(
+            active_pid + 100,
+            active_pid,
+            peer_sid,
+            TrapFrame::empty_user(),
+            0,
+            TaskState::Ready,
+        );
+        peer_task.memory = Some(alloc_space(&layout));
+
+        let mut rq = make_run_queue(
+            layout,
+            alloc::vec![active_task, peer_task],
+            0,
+            alloc_space(&test_layout()),
+        );
+
+        // Out-of-bounds index.
+        rq.quarantine_task(&mut active_rt, true, 2, "oob");
+        rq.quarantine_task(&mut active_rt, true, 99, "oob-far");
+        // Live active index.
+        rq.quarantine_task(&mut active_rt, true, 0, "live-active");
+
+        assert_eq!(rq.tasks.len(), 2);
+        assert_eq!(rq.active_idx, 0);
+        assert!(rq.spare.is_empty());
+        assert!(active_rt.zombies.is_empty());
+        assert_eq!(
+            SCHEDULER.lock().get(active_sid).expect("active sched").state,
+            TaskState::Ready
+        );
     }
 }
