@@ -10,7 +10,7 @@ use rusnux_linux_compat::syscall_nr::{
     SYS_UMOUNT2, SYS_UNLINKAT, SYS_WRITE,
 };
 
-use super::SelfTestResult;
+use super::kernel::SelfTestResult;
 use rusnux_kernel_core::device::{device_add, device_del, Device};
 use rusnux_kernel_core::runtime::{init_vfs_mounts, KernelSyscallRuntime, AT_FDCWD};
 use rusnux_kernel_core::vfs::char_dev::mkdev;

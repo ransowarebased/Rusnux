@@ -8,5 +8,4 @@ pub(crate) mod mmc;
 pub(crate) mod mmc_ops;
 
 #[cfg(test)]
-#[path = "mmc_test.rs"]
-mod tests;
+mod mmc_test;

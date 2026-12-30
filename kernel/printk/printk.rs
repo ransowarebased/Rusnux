@@ -66,7 +66,6 @@ pub trait LogSink: Send {
     fn flush(&mut self) {}
 }
 
-#[path = "printk_ringbuffer.rs"]
 mod printk_ringbuffer;
 use printk_ringbuffer::RingBuffer;
 

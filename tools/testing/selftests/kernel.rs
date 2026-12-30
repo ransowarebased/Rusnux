@@ -15,8 +15,7 @@ use rusnux_kernel_core::vfs::{DevTmpFs, Filesystem, NodeKind, ProcFs, SysFs, Vfs
 
 #[path = "futex/functional/futex_wait_wake.rs"]
 mod futex_wait_wake;
-#[path = "devices.rs"]
-mod devices;
+use crate::devices;
 
 /// Total number of core self-tests executed by [`run_selftests`].
 pub const SELFTEST_COUNT: usize = 15;
@@ -33,7 +32,7 @@ pub struct SelfTestResult {
 }
 
 impl SelfTestResult {
-    const fn pass(name: &'static str, detail: &'static str) -> Self {
+    pub(crate) const fn pass(name: &'static str, detail: &'static str) -> Self {
         Self {
             name,
             passed: true,
@@ -41,7 +40,7 @@ impl SelfTestResult {
         }
     }
 
-    const fn fail(name: &'static str, detail: &'static str) -> Self {
+    pub(crate) const fn fail(name: &'static str, detail: &'static str) -> Self {
         Self {
             name,
             passed: false,

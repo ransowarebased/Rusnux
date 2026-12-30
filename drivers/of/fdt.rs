@@ -4,8 +4,7 @@
 //! iteratively (zero recursion) to extract nodes, properties, `reg`, `ranges`,
 //! `interrupts`, `memory`, `reserved-memory`, `chosen/bootargs`, and `psci/method`.
 
-#[path = "address.rs"]
-pub mod address;
+pub use crate::address;
 
 /// Big-endian magic value (`0xd00dfeed`) identifying a Flattened Device Tree header.
 pub const FDT_MAGIC: u32 = 0xd00d_feed;
@@ -16,7 +15,7 @@ const FDT_PROP: u32 = 3;
 const FDT_NOP: u32 = 4;
 const FDT_END: u32 = 9;
 
-const MAX_DEPTH: usize = 16;
+pub(crate) const MAX_DEPTH: usize = 16;
 
 /// Errors returned when validating or parsing an FDT blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

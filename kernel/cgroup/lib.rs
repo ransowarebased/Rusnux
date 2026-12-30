@@ -8,7 +8,8 @@
 
 extern crate alloc;
 
-#[path = "cgroup.rs"]
 mod cgroup;
+#[cfg(test)]
+mod tests;
 
 pub use cgroup::*;

@@ -9,9 +9,6 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-#[cfg(test)]
-mod tests;
-
 /// CPU bandwidth controller bit.
 pub const CPU: u8 = 1;
 /// CPU accounting controller bit (v1 only).

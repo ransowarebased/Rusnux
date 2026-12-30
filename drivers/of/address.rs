@@ -1,5 +1,5 @@
 //! Translate resources on active buses before any device accesses.
-use super::{Fdt, FdtNode, MemRange, MAX_DEPTH};
+use super::fdt::{Fdt, FdtNode, MemRange, MAX_DEPTH};
 
 fn cells(raw: &mut &[u8], count: u32) -> Option<u64> {
     if !(1..=2).contains(&count) {
