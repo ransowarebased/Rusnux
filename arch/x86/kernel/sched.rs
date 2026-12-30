@@ -2,7 +2,7 @@
 //! arguments until an endpoint, child or signal changes their outcome.
 use super::*;
 use crate::mm::SLOTS;
-use rusnux_uapi::types::CloneFlags;
+use rusnux_uapi::{asm_x86::unistd_64 as x86_nr, types::CloneFlags};
 struct Scheduler {
     tasks: [Task; SLOTS],
     io: Io,
@@ -20,7 +20,7 @@ impl Scheduler {
             | CloneFlags::CSIGNAL;
         let [nr, flags, stack, _, ctid, ..] = args;
         let cflags = flags as u64;
-        if nr == 56 && (cflags & !ALLOWED_CLONE_FLAGS != 0 || stack != 0) {
+        if nr == x86_nr::SYS_CLONE && (cflags & !ALLOWED_CLONE_FLAGS != 0 || stack != 0) {
             return Err(Errno::EINVAL.as_isize());
         }
         let j = self
@@ -39,7 +39,7 @@ impl Scheduler {
         child.reg.clear_tid = 0;
         child.signals.fork();
         child.ctx.regs[0] = 0;
-        if nr == 56 {
+        if nr == x86_nr::SYS_CLONE {
             if cflags & CloneFlags::CLONE_CHILD_SETTID != 0
                 && child.vm.put(ctid, &(pid as u32).to_le_bytes()).is_err()
             {
@@ -162,25 +162,25 @@ impl Scheduler {
         let args: [usize; 7] = s.ctx.regs[..7].try_into().unwrap();
         let [nr, a, b, c, d, ..] = args;
         let rc = match nr {
-            60 | 231 => {
+            x86_nr::SYS_EXIT | x86_nr::SYS_EXIT_GROUP => {
                 self.finish(i, (a & 255) << 8);
                 return;
             }
-            56..=58 => self.fork(i, args),
-            59 => match t.exec(&mut self.io, a, b, c) {
+            x86_nr::SYS_CLONE..=x86_nr::SYS_VFORK => self.fork(i, args),
+            x86_nr::SYS_EXECVE => match t.exec(&mut self.io, a, b, c) {
                 Ok(()) => return,
                 Err(e) => Err(e),
             },
-            61 => self.wait(i, a, b, c, d),
-            62 | 200 => self.send(i, a as i32, b),
-            234 => self.send(i, b as i32, c),
-            15 => {
+            x86_nr::SYS_WAIT4 => self.wait(i, a, b, c, d),
+            x86_nr::SYS_KILL | x86_nr::SYS_TKILL => self.send(i, a as i32, b),
+            x86_nr::SYS_TGKILL => self.send(i, b as i32, c),
+            x86_nr::SYS_RT_SIGRETURN => {
                 if !s.signals.restore(&mut s.ctx) {
                     self.finish(i, 11)
                 }
                 return;
             }
-            109 => {
+            x86_nr::SYS_SETPGID => {
                 let pid = if a == 0 { s.pid } else { a };
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.live() && t.pid == pid) {
                     task.group = if b == 0 { pid } else { b };

@@ -18,8 +18,9 @@ const COUNT: usize = FDS * crate::mm::SLOTS;
 pub(super) const MAX_PATH: usize = 4096;
 const LIMIT: usize = 8 << 20;
 
-// Flags shared with `syscall.rs` (x86-64 ABI values; `O_DIRECTORY`/`O_NOFOLLOW`
-// differ from AArch64 and stay arch-local).
+// Flags shared with `syscall.rs` (x86-64 ABI values; cannot reuse
+// `rusnux_fs::open` because it currently hardcodes AArch64 `O_DIRECTORY` /
+// `O_NOFOLLOW` / `O_PATH` values).
 pub(super) const O_ACCMODE: usize = 3;
 pub(super) const O_CREAT: usize = 0x40;
 pub(super) const O_EXCL: usize = 0x80;
@@ -371,10 +372,6 @@ impl Files {
 }
 
 pub(super) fn put_stat(vm: &mut Space, dst: usize, st: Stat, extended: bool) -> Result<usize> {
-    let bytes = vm
-        .user(dst, if extended { 256 } else { 144 }, true)
-        .ok_or(Errno::EFAULT.as_isize())?;
-    bytes.fill(0);
     let blocks = st.size.div_ceil(512);
     let dev: u32 = if rusnux_overlayfs::is_snapshot(st.ino) {
         2
@@ -382,6 +379,8 @@ pub(super) fn put_stat(vm: &mut Space, dst: usize, st: Stat, extended: bool) -> 
         1
     };
     if extended {
+        let bytes = vm.user(dst, 256, true).ok_or(Errno::EFAULT.as_isize())?;
+        bytes.fill(0);
         // Linux `struct statx` layout (identical on x86-64 and AArch64).
         bytes[..4].copy_from_slice(&0x7ffu32.to_le_bytes());
         bytes[4..8].copy_from_slice(&4096u32.to_le_bytes());
@@ -396,20 +395,27 @@ pub(super) fn put_stat(vm: &mut Space, dst: usize, st: Stat, extended: bool) -> 
             bytes[i..i + 8].copy_from_slice(&u64::from(st.mtime).to_le_bytes());
         }
         bytes[140..144].copy_from_slice(&dev.to_le_bytes());
+        Ok(0)
     } else {
-        // x86-64 `struct stat` (144 bytes; differs from asm-generic 128-byte layout).
-        bytes[..8].copy_from_slice(&u64::from(dev).to_le_bytes());
-        bytes[8..16].copy_from_slice(&st.ino.to_le_bytes());
-        bytes[16..24].copy_from_slice(&1u64.to_le_bytes());
-        bytes[24..28].copy_from_slice(&st.mode.to_le_bytes());
-        bytes[28..32].copy_from_slice(&st.uid.to_le_bytes());
-        bytes[32..36].copy_from_slice(&st.gid.to_le_bytes());
-        bytes[48..56].copy_from_slice(&st.size.to_le_bytes());
-        bytes[56..64].copy_from_slice(&4096u64.to_le_bytes());
-        bytes[64..72].copy_from_slice(&blocks.to_le_bytes());
-        for i in [72, 88, 104] {
-            bytes[i..i + 8].copy_from_slice(&u64::from(st.mtime).to_le_bytes());
-        }
+        let mtime = i64::from(st.mtime);
+        abi::write_stat(
+            vm,
+            dst,
+            rusnux_uapi::types::Stat {
+                st_dev: u64::from(dev),
+                st_ino: st.ino,
+                st_mode: st.mode,
+                st_nlink: 1,
+                st_uid: st.uid,
+                st_gid: st.gid,
+                st_size: st.size as i64,
+                st_blksize: 4096,
+                st_blocks: blocks as i64,
+                st_atime: mtime,
+                st_mtime: mtime,
+                st_ctime: mtime,
+                ..rusnux_uapi::types::Stat::default()
+            },
+        )
     }
-    Ok(0)
 }

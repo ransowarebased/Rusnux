@@ -26,11 +26,12 @@ use crate::{
 #[cfg(feature = "disk-root")]
 use files::{file, Cwd, Files};
 #[cfg(feature = "disk-root")]
-use rusnux_uapi::types::FutexOp;
+use rusnux_uapi::types::{FutexOp, Rlimit};
 use rusnux_uapi::{
+    asm_x86::unistd_64 as x86_nr,
     errno::Errno,
     fcntl,
-    types::{MmapFlags, MmapProt, UTS_FIELD_LEN},
+    types::{MmapFlags, MmapProt, UtsName, UTS_FIELD_LEN},
 };
 
 #[cfg(not(feature = "disk-root"))]
@@ -222,51 +223,55 @@ impl Task {
         let ebadf = Errno::EBADF.as_isize();
         let wx = MmapProt::WRITE | MmapProt::EXEC;
         match nr {
-            3 => self.close(a),
-            7 => self.poll_fds(io, clock, a, b, c as i32),
+            x86_nr::SYS_CLOSE => self.close(a),
+            x86_nr::SYS_POLL => self.poll_fds(io, clock, a, b, c as i32),
             #[cfg(feature = "disk-root")]
-            96 => clock.gettimeofday(&mut self.vm, a, b),
+            x86_nr::SYS_GETTIMEOFDAY => clock.gettimeofday(&mut self.vm, a, b),
             #[cfg(feature = "disk-root")]
-            52 if self.fd(a) == NONE => Err(ebadf),
+            x86_nr::SYS_GETPEERNAME if self.fd(a) == NONE => Err(ebadf),
             #[cfg(feature = "disk-root")]
-            52 => Err(Errno::ENOTSOCK.as_isize()),
+            x86_nr::SYS_GETPEERNAME => Err(Errno::ENOTSOCK.as_isize()),
             #[cfg(feature = "disk-root")]
-            41 => Err(Errno::EAFNOSUPPORT.as_isize()), // No socket family is registered on this target yet.
+            x86_nr::SYS_SOCKET => Err(Errno::EAFNOSUPPORT.as_isize()), // No socket family is registered on this target yet.
             #[cfg(feature = "disk-root")]
-            157 if a == 23 && b <= 40 => Ok(0), // execve grants no file capabilities.
+            x86_nr::SYS_PRCTL if a == 23 && b <= 40 => Ok(0), // execve grants no file capabilities.
             #[cfg(feature = "disk-root")]
-            157 => Err(einval),
+            x86_nr::SYS_PRCTL => Err(einval),
             #[cfg(feature = "disk-root")]
-            302 if (a == 0 || a == self.pid) && matches!(b, 4 | 6 | 7) && c == 0 => {
+            x86_nr::SYS_PRLIMIT64 if (a == 0 || a == self.pid) && matches!(b, 4 | 6 | 7) && c == 0 => {
                 let limit = match b {
                     4 => 0,
-                    6 => crate::mm::SLOTS,
-                    _ => FDS,
+                    6 => crate::mm::SLOTS as u64,
+                    _ => FDS as u64,
                 };
                 if d != 0 {
+                    let rlim = Rlimit {
+                        rlim_cur: limit,
+                        rlim_max: limit,
+                    };
                     let limits = self.vm.user(d, 16, true).ok_or(fault)?;
-                    limits[..8].copy_from_slice(&limit.to_le_bytes());
-                    limits[8..].copy_from_slice(&limit.to_le_bytes());
+                    limits[..8].copy_from_slice(&rlim.rlim_cur.to_le_bytes());
+                    limits[8..].copy_from_slice(&rlim.rlim_max.to_le_bytes());
                 }
                 Ok(0)
             }
-            130 => self.state.signals.suspend(&mut self.vm, a, b),
-            13 => self.state.signals.action(&mut self.vm, a, b, c, d),
-            14 => self.state.signals.mask(&mut self.vm, a, b, c, d),
-            228 => clock.read(&mut self.vm, a, b),
-            273 => {
+            x86_nr::SYS_RT_SIGSUSPEND => self.state.signals.suspend(&mut self.vm, a, b),
+            x86_nr::SYS_RT_SIGACTION => self.state.signals.action(&mut self.vm, a, b, c, d),
+            x86_nr::SYS_RT_SIGPROCMASK => self.state.signals.mask(&mut self.vm, a, b, c, d),
+            x86_nr::SYS_CLOCK_GETTIME => clock.read(&mut self.vm, a, b),
+            x86_nr::SYS_SET_ROBUST_LIST => {
                 if b != 24 {
                     return Err(einval);
                 }
                 self.reg.robust = a;
                 Ok(0)
             }
-            274 if a == 0 || a == self.pid => {
+            x86_nr::SYS_GET_ROBUST_LIST if a == 0 || a == self.pid => {
                 self.vm.put(b, &self.state.reg.robust.to_le_bytes())?;
                 self.vm.put(c, &24usize.to_le_bytes())?;
                 Ok(0)
             }
-            318 => {
+            x86_nr::SYS_GETRANDOM => {
                 if c & !7 != 0 || c & 6 == 6 {
                     return Err(einval);
                 }
@@ -275,14 +280,16 @@ impl Task {
                 }
                 abi::random(self.vm.user(a, b.min(4096), true).ok_or(fault)?)
             }
-            334 => self.state.reg.register(&mut self.vm, a, b, c, d),
-            22 | 293 => io.pipe(self, a, if nr == 293 { b } else { 0 }),
-            32 => self.dup(a, 0, false, false),
-            33 => self.dup(a, b, true, false),
-            292 if a != b && c & !(fcntl::O_CLOEXEC as usize) == 0 => {
+            x86_nr::SYS_RSEQ => self.state.reg.register(&mut self.vm, a, b, c, d),
+            x86_nr::SYS_PIPE | x86_nr::SYS_PIPE2 => {
+                io.pipe(self, a, if nr == x86_nr::SYS_PIPE2 { b } else { 0 })
+            }
+            x86_nr::SYS_DUP => self.dup(a, 0, false, false),
+            x86_nr::SYS_DUP2 => self.dup(a, b, true, false),
+            x86_nr::SYS_DUP3 if a != b && c & !(fcntl::O_CLOEXEC as usize) == 0 => {
                 self.dup(a, b, true, c != 0)
             }
-            72 if self.fd(a) != NONE => match b as i32 {
+            x86_nr::SYS_FCNTL if self.fd(a) != NONE => match b as i32 {
                 0 | fcntl::F_DUPFD_CLOEXEC => {
                     self.dup(a, c, false, b as i32 == fcntl::F_DUPFD_CLOEXEC)
                 }
@@ -298,21 +305,25 @@ impl Task {
                 }),
                 _ => Err(einval),
             },
-            72 => Err(ebadf),
-            16 if self.fd(a) < 3 => io.ioctl(&mut self.vm, b, c),
-            0 if self.fd(a) != LIB => io.read(self.fd(a), self.vm.user(b, c, true).ok_or(fault)?),
-            24 => Ok(0),
-            218 => {
+            x86_nr::SYS_FCNTL => Err(ebadf),
+            x86_nr::SYS_IOCTL if self.fd(a) < 3 => io.ioctl(&mut self.vm, b, c),
+            x86_nr::SYS_READ if self.fd(a) != LIB => {
+                io.read(self.fd(a), self.vm.user(b, c, true).ok_or(fault)?)
+            }
+            x86_nr::SYS_SCHED_YIELD => Ok(0),
+            x86_nr::SYS_SET_TID_ADDRESS => {
                 self.reg.clear_tid = a;
                 Ok(self.pid)
             }
-            39 | 186 => Ok(self.pid),
-            110 => Ok(self.parent),
-            111 => Ok(self.group),
-            121 if a == 0 || a == self.pid => Ok(self.group),
-            102 | 104 | 107 | 108 => Ok(0),
+            x86_nr::SYS_GETPID | x86_nr::SYS_GETTID => Ok(self.pid),
+            x86_nr::SYS_GETPPID => Ok(self.parent),
+            x86_nr::SYS_GETPGRP => Ok(self.group),
+            x86_nr::SYS_GETPGID if a == 0 || a == self.pid => Ok(self.group),
+            x86_nr::SYS_GETUID | x86_nr::SYS_GETGID | x86_nr::SYS_GETEUID | x86_nr::SYS_GETEGID => {
+                Ok(0)
+            }
             #[cfg(not(feature = "disk-root"))]
-            79 => {
+            x86_nr::SYS_GETCWD => {
                 if b < 2 {
                     return Err(Errno::ERANGE.as_isize());
                 }
@@ -322,23 +333,29 @@ impl Task {
                     .copy_from_slice(b"/\0");
                 Ok(2)
             }
-            63 => {
-                let uts = self.vm.user(a, UTS_FIELD_LEN * 6, true).ok_or(fault)?;
-                uts.fill(0);
-                for (field, s) in uts.chunks_mut(UTS_FIELD_LEN).zip([
-                    "Rusnux",
-                    "localhost",
-                    "0.1",
-                    "x86 bring-up",
-                    "x86_64",
-                    "localdomain",
+            x86_nr::SYS_UNAME => {
+                let mut uts = UtsName::default();
+                UtsName::copy_field(&mut uts.sysname, "Rusnux");
+                UtsName::copy_field(&mut uts.nodename, "localhost");
+                UtsName::copy_field(&mut uts.release, "0.1");
+                UtsName::copy_field(&mut uts.version, "x86 bring-up");
+                UtsName::copy_field(&mut uts.machine, "x86_64");
+                UtsName::copy_field(&mut uts.domainname, "localdomain");
+                let dst = self.vm.user(a, UTS_FIELD_LEN * 6, true).ok_or(fault)?;
+                for (slot, field) in dst.chunks_exact_mut(UTS_FIELD_LEN).zip([
+                    &uts.sysname,
+                    &uts.nodename,
+                    &uts.release,
+                    &uts.version,
+                    &uts.machine,
+                    &uts.domainname,
                 ]) {
-                    field[..s.len()].copy_from_slice(s.as_bytes());
+                    slot.copy_from_slice(field);
                 }
                 Ok(0)
             }
-            1 => self.write(io, a, b, c),
-            20 => {
+            x86_nr::SYS_WRITE => self.write(io, a, b, c),
+            x86_nr::SYS_WRITEV => {
                 if c > 64 {
                     return Err(einval);
                 }
@@ -363,7 +380,7 @@ impl Task {
                 }
                 Ok(total)
             }
-            12 => {
+            x86_nr::SYS_BRK => {
                 if (HEAP..=POOL).contains(&a) {
                     if a > self.brk {
                         self.vm
@@ -374,13 +391,13 @@ impl Task {
                 }
                 Ok(self.brk)
             }
-            158 if a == 0x1002 && (BASE..END).contains(&b) => {
+            x86_nr::SYS_ARCH_PRCTL if a == 0x1002 && (BASE..END).contains(&b) => {
                 self.fs = b;
                 Ok(0)
             }
             #[cfg(not(feature = "disk-root"))]
-            257 | 2 => {
-                let path = if nr == 257 { b } else { a };
+            x86_nr::SYS_OPENAT | x86_nr::SYS_OPEN => {
+                let path = if nr == x86_nr::SYS_OPENAT { b } else { a };
                 let mut buf = [0; 256];
                 let mut len = 0;
                 for ch in &mut buf {
@@ -419,15 +436,16 @@ impl Task {
                 if obj == LIB {
                     self.offset = Some(0);
                 }
-                if (if nr == 257 { c } else { b }) & (fcntl::O_CLOEXEC as usize) != 0 {
+                if (if nr == x86_nr::SYS_OPENAT { c } else { b }) & (fcntl::O_CLOEXEC as usize) != 0
+                {
                     self.cloexec |= 1 << fd;
                 }
                 Ok(fd)
             }
             #[cfg(not(feature = "disk-root"))]
-            0 | 17 if self.fd(a) == LIB => {
+            x86_nr::SYS_READ | x86_nr::SYS_PREAD64 if self.fd(a) == LIB => {
                 let pos = self.state.offset.as_mut().ok_or(ebadf)?;
-                let at = if nr == 17 { d } else { *pos };
+                let at = if nr == x86_nr::SYS_PREAD64 { d } else { *pos };
                 let n = c.min(LIBC.len().saturating_sub(at));
                 if n != 0 {
                     self.vm
@@ -435,19 +453,22 @@ impl Task {
                         .ok_or(fault)?
                         .copy_from_slice(&LIBC[at..at + n]);
                 }
-                if nr == 0 {
+                if nr == x86_nr::SYS_READ {
                     *pos += n;
                 }
                 Ok(n)
             }
 
             // sendfile requires an input backed by a regular file.
-            40 if self.fd(b) == NONE || self.fd(a) == NONE => Err(ebadf),
-            40 if self.fd(b) != LIB => Err(einval),
+            x86_nr::SYS_SENDFILE if self.fd(b) == NONE || self.fd(a) == NONE => Err(ebadf),
+            x86_nr::SYS_SENDFILE if self.fd(b) != LIB => Err(einval),
             #[cfg(not(feature = "disk-root"))]
-            4 | 6 | 262 if nr != 262 || self.vm.user(b, 1, false).ok_or(fault)?[0] != 0 => {
+            x86_nr::SYS_STAT | x86_nr::SYS_LSTAT | x86_nr::SYS_NEWFSTATAT
+                if nr != x86_nr::SYS_NEWFSTATAT
+                    || self.vm.user(b, 1, false).ok_or(fault)?[0] != 0 =>
+            {
                 let mut buf = [0; 256];
-                let name = self.string(if nr == 262 { b } else { a }, &mut buf)?;
+                let name = self.string(if nr == x86_nr::SYS_NEWFSTATAT { b } else { a }, &mut buf)?;
                 let (ino, mode, size) = if name == "/" || name == "/bin" || name == "/usr/bin" {
                     (1usize, 0o40755u32, 0usize)
                 } else if let Some((i, (_, file))) =
@@ -457,44 +478,47 @@ impl Task {
                 } else {
                     return Err(Errno::ENOENT.as_isize());
                 };
-                let stat = self
-                    .vm
-                    .user(if nr == 262 { c } else { b }, 144, true)
-                    .ok_or(fault)?;
-                stat.fill(0);
-                stat[..8].copy_from_slice(&1u64.to_le_bytes());
-                stat[8..16].copy_from_slice(&ino.to_le_bytes());
-                stat[16..24].copy_from_slice(&1u64.to_le_bytes());
-                stat[24..28].copy_from_slice(&mode.to_le_bytes());
-                stat[48..56].copy_from_slice(&size.to_le_bytes());
-                Ok(0)
+                abi::write_stat(
+                    &mut self.vm,
+                    if nr == x86_nr::SYS_NEWFSTATAT { c } else { b },
+                    rusnux_uapi::types::Stat {
+                        st_dev: 1,
+                        st_ino: ino as u64,
+                        st_mode: mode,
+                        st_nlink: 1,
+                        st_size: size as i64,
+                        ..rusnux_uapi::types::Stat::default()
+                    },
+                )
             }
-            5 | 262 => {
-                if nr == 262 && self.vm.user(b, 1, false).ok_or(fault)?[0] != 0 {
+            x86_nr::SYS_FSTAT | x86_nr::SYS_NEWFSTATAT => {
+                if nr == x86_nr::SYS_NEWFSTATAT && self.vm.user(b, 1, false).ok_or(fault)?[0] != 0 {
                     return Err(Errno::ENOENT.as_isize());
                 }
-                let dest = if nr == 5 { b } else { c };
+                let dest = if nr == x86_nr::SYS_FSTAT { b } else { c };
                 let obj = self.fd(a);
-                let stat = self.vm.user(dest, 144, true).ok_or(fault)?;
-                stat.fill(0);
-                stat[0..8].copy_from_slice(&1u64.to_le_bytes());
-                stat[8..16].copy_from_slice(&(a + 1).to_le_bytes());
-                stat[16..24].copy_from_slice(&1u64.to_le_bytes());
-                let mode: u32 = match obj {
+                let (mode, size): (u32, i64) = match obj {
                     #[cfg(not(feature = "disk-root"))]
-                    LIB => {
-                        stat[48..56].copy_from_slice(&LIBC.len().to_le_bytes());
-                        0o100444
-                    }
-                    0..=2 | NULL => 0o20600,
+                    LIB => (0o100444, LIBC.len() as i64),
+                    0..=2 | NULL => (0o20600, 0),
                     NONE => return Err(ebadf),
-                    _ => 0o10600,
+                    _ => (0o10600, 0),
                 };
-                stat[24..28].copy_from_slice(&mode.to_le_bytes());
-                stat[56..64].copy_from_slice(&4096u64.to_le_bytes());
-                Ok(0)
+                abi::write_stat(
+                    &mut self.vm,
+                    dest,
+                    rusnux_uapi::types::Stat {
+                        st_dev: 1,
+                        st_ino: (a + 1) as u64,
+                        st_mode: mode,
+                        st_nlink: 1,
+                        st_size: size,
+                        st_blksize: 4096,
+                        ..rusnux_uapi::types::Stat::default()
+                    },
+                )
             }
-            9 => {
+            x86_nr::SYS_MMAP => {
                 let enomem = Errno::ENOMEM.as_isize();
                 let len = b.checked_next_multiple_of(PAGE).ok_or(enomem)?;
                 let fixed = (d as u32) & MmapFlags::FIXED != 0;
@@ -547,17 +571,17 @@ impl Task {
                 self.next = self.next.max(end);
                 Ok(addr)
             }
-            10 | 11 => {
-                if a % PAGE != 0 || (nr == 10 && (c as u32) & wx == wx) {
+            x86_nr::SYS_MPROTECT | x86_nr::SYS_MUNMAP => {
+                if a % PAGE != 0 || (nr == x86_nr::SYS_MPROTECT && (c as u32) & wx == wx) {
                     return Err(einval);
                 }
                 self.vm
-                    .map(a, b, if nr == 11 { 0 } else { c })
+                    .map(a, b, if nr == x86_nr::SYS_MUNMAP { 0 } else { c })
                     .ok_or(einval)?;
                 Ok(0)
             }
             #[cfg(not(feature = "disk-root"))]
-            21 => {
+            x86_nr::SYS_ACCESS => {
                 let mut buf = [0; 256];
                 let path = self.string(a, &mut buf)?;
                 if PROGRAMS.iter().any(|(p, _)| *p == path) {
@@ -571,9 +595,9 @@ impl Task {
                 }
             }
 
-            16 => Err(Errno::ENOTTY.as_isize()),
+            x86_nr::SYS_IOCTL => Err(Errno::ENOTTY.as_isize()),
             #[cfg(feature = "disk-root")]
-            202 if (b as u32) & !FutexOp::PRIVATE_FLAG == FutexOp::WAKE => {
+            x86_nr::SYS_FUTEX if (b as u32) & !FutexOp::PRIVATE_FLAG == FutexOp::WAKE => {
                 // No other task shares this mm. A private wake has no waiters.
                 if a & 3 != 0 {
                     return Err(einval);
@@ -581,7 +605,7 @@ impl Task {
                 self.vm.get::<4>(a)?;
                 Ok(0)
             }
-            302 if b == 3 && c == 0 && d != 0 => {
+            x86_nr::SYS_PRLIMIT64 if b == 3 && c == 0 && d != 0 => {
                 self.vm
                     .user(d, 16, true)
                     .ok_or(fault)?

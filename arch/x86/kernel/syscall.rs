@@ -7,7 +7,7 @@ use super::files::{
 use super::*;
 use alloc::{format, string::String};
 use rusnux_overlayfs::{Open, Stat, DIR, FILE, LINK};
-use rusnux_uapi::{errno::Errno, fcntl};
+use rusnux_uapi::{asm_x86::unistd_64 as nr, errno::Errno, fcntl, types::StatFs};
 
 pub(super) const AT_FDCWD: usize = fcntl::AT_FDCWD as isize as usize;
 const AT_SYMLINK_NOFOLLOW: usize = fcntl::AT_SYMLINK_NOFOLLOW as usize;
@@ -16,67 +16,10 @@ const AT_EMPTY_PATH: usize = fcntl::AT_EMPTY_PATH as usize;
 const RENAME_NOREPLACE: usize = 1;
 const UTIME_NOW: i64 = 0x3fff_ffff;
 const UTIME_OMIT: i64 = 0x3fff_fffe;
-const OVERLAYFS_SUPER_MAGIC: usize = 0x794c_7630;
-const PROC_SUPER_MAGIC: usize = 0x9fa0;
-
-/// x86-64 Linux syscall numbers handled by [`Task::file_call`].
-/// These differ from the `asm-generic`/AArch64 numbers in `rusnux_uapi::syscall_nr`.
-mod nr {
-    pub(super) const WRITE: usize = 1;
-    pub(super) const OPEN: usize = 2;
-    pub(super) const CLOSE: usize = 3;
-    pub(super) const STAT: usize = 4;
-    pub(super) const FSTAT: usize = 5;
-    pub(super) const LSTAT: usize = 6;
-    pub(super) const LSEEK: usize = 8;
-    pub(super) const PREAD64: usize = 17;
-    pub(super) const PWRITE64: usize = 18;
-    pub(super) const WRITEV: usize = 20;
-    pub(super) const ACCESS: usize = 21;
-    pub(super) const FCNTL: usize = 72;
-    pub(super) const FSYNC: usize = 74;
-    pub(super) const FDATASYNC: usize = 75;
-    pub(super) const TRUNCATE: usize = 76;
-    pub(super) const FTRUNCATE: usize = 77;
-    pub(super) const GETCWD: usize = 79;
-    pub(super) const CHDIR: usize = 80;
-    pub(super) const FCHDIR: usize = 81;
-    pub(super) const RENAME: usize = 82;
-    pub(super) const MKDIR: usize = 83;
-    pub(super) const RMDIR: usize = 84;
-    pub(super) const CREAT: usize = 85;
-    pub(super) const UNLINK: usize = 87;
-    pub(super) const SYMLINK: usize = 88;
-    pub(super) const READLINK: usize = 89;
-    pub(super) const CHMOD: usize = 90;
-    pub(super) const FCHMOD: usize = 91;
-    pub(super) const UMASK: usize = 95;
-    pub(super) const STATFS: usize = 137;
-    pub(super) const FSTATFS: usize = 138;
-    pub(super) const SYNC: usize = 162;
-    pub(super) const GETXATTR_START: usize = 191;
-    pub(super) const LGETXATTR: usize = 192;
-    pub(super) const FGETXATTR: usize = 193;
-    pub(super) const LLISTXATTR: usize = 195;
-    pub(super) const FLISTXATTR: usize = 196;
-    pub(super) const GETXATTR_END: usize = 196;
-    pub(super) const GETDENTS64: usize = 217;
-    pub(super) const FADVISE64: usize = 221;
-    pub(super) const OPENAT: usize = 257;
-    pub(super) const MKDIRAT: usize = 258;
-    pub(super) const NEWFSTATAT: usize = 262;
-    pub(super) const UNLINKAT: usize = 263;
-    pub(super) const RENAMEAT: usize = 264;
-    pub(super) const SYMLINKAT: usize = 266;
-    pub(super) const READLINKAT: usize = 267;
-    pub(super) const FCHMODAT: usize = 268;
-    pub(super) const FACCESSAT: usize = 269;
-    pub(super) const UTIMENSAT: usize = 280;
-    pub(super) const RENAMEAT2: usize = 316;
-    pub(super) const STATX: usize = 332;
-    pub(super) const FACCESSAT2: usize = 439;
-    pub(super) const FCHMODAT2: usize = 452;
-}
+const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
+const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+// Not yet listed in `rusnux_uapi::asm_x86::unistd_64` (which stops at 440).
+const SYS_FCHMODAT2: usize = 452;
 
 impl Task {
     pub(super) fn absolute(&self, fs: &Files, fd: usize, name: &str) -> Result<String> {
@@ -210,30 +153,30 @@ impl Task {
         let einval = Errno::EINVAL.as_isize();
         if matches!(
             call,
-            nr::WRITE
-                | nr::OPEN
-                | nr::PWRITE64
-                | nr::WRITEV
-                | nr::TRUNCATE
-                | nr::FTRUNCATE
-                | nr::RENAME
-                | nr::MKDIR
-                | nr::CREAT
-                | nr::SYMLINK
-                | nr::OPENAT
-                | nr::MKDIRAT
-                | nr::RENAMEAT
-                | nr::SYMLINKAT
-                | nr::UTIMENSAT
-                | nr::RENAMEAT2
+            nr::SYS_WRITE
+                | nr::SYS_OPEN
+                | nr::SYS_PWRITE64
+                | nr::SYS_WRITEV
+                | nr::SYS_TRUNCATE
+                | nr::SYS_FTRUNCATE
+                | nr::SYS_RENAME
+                | nr::SYS_MKDIR
+                | nr::SYS_CREAT
+                | nr::SYS_SYMLINK
+                | nr::SYS_OPENAT
+                | nr::SYS_MKDIRAT
+                | nr::SYS_RENAMEAT
+                | nr::SYS_SYMLINKAT
+                | nr::SYS_UTIMENSAT
+                | nr::SYS_RENAMEAT2
         ) {
             fs.root.set_time(clock.seconds());
         }
         let result = match call {
-            nr::OPEN | nr::CREAT | nr::OPENAT => {
+            nr::SYS_OPEN | nr::SYS_CREAT | nr::SYS_OPENAT => {
                 let (dir, addr, flags, mode) = match call {
-                    nr::OPENAT => (a, b, c, d),
-                    nr::CREAT => (AT_FDCWD, a, 1 | O_CREAT | O_TRUNC, b),
+                    nr::SYS_OPENAT => (a, b, c, d),
+                    nr::SYS_CREAT => (AT_FDCWD, a, 1 | O_CREAT | O_TRUNC, b),
                     _ => (AT_FDCWD, a, b, c),
                 };
                 let path = self.pathname(fs, dir, addr)?;
@@ -253,7 +196,7 @@ impl Task {
                 }
                 Ok(fd)
             }
-            nr::CLOSE if file(obj) => {
+            nr::SYS_CLOSE if file(obj) => {
                 let flush = fs.get(obj)?.writable();
                 self.close(a)?;
                 if flush {
@@ -261,15 +204,15 @@ impl Task {
                 }
                 Ok(0)
             }
-            nr::STAT | nr::FSTAT | nr::LSTAT | nr::NEWFSTATAT | nr::STATX => {
+            nr::SYS_STAT | nr::SYS_FSTAT | nr::SYS_LSTAT | nr::SYS_NEWFSTATAT | nr::SYS_STATX => {
                 let (dir, path, flags, dst) = match call {
-                    nr::FSTAT => (a, 0, AT_EMPTY_PATH, b),
-                    nr::NEWFSTATAT => (a, b, d, c),
-                    nr::STATX => (a, b, c, e),
+                    nr::SYS_FSTAT => (a, 0, AT_EMPTY_PATH, b),
+                    nr::SYS_NEWFSTATAT => (a, b, d, c),
+                    nr::SYS_STATX => (a, b, c, e),
                     _ => (
                         AT_FDCWD,
                         a,
-                        if call == nr::LSTAT {
+                        if call == nr::SYS_LSTAT {
                             AT_SYMLINK_NOFOLLOW
                         } else {
                             0
@@ -278,24 +221,24 @@ impl Task {
                     ),
                 };
                 let st = self.stat_at(fs, dir, path, flags)?;
-                put_stat(&mut self.vm, dst, st, call == nr::STATX)
+                put_stat(&mut self.vm, dst, st, call == nr::SYS_STATX)
             }
-            nr::LSEEK if file(obj) => fs.seek(obj, b, c),
-            nr::LSEEK if obj == NULL => Ok(0),
-            nr::LSEEK => Err(if obj == NONE {
+            nr::SYS_LSEEK if file(obj) => fs.seek(obj, b, c),
+            nr::SYS_LSEEK if obj == NULL => Ok(0),
+            nr::SYS_LSEEK => Err(if obj == NONE {
                 Errno::EBADF
             } else {
                 Errno::ESPIPE
             }
             .as_isize()),
-            nr::PREAD64 if file(obj) => {
+            nr::SYS_PREAD64 if file(obj) => {
                 fs.read(obj, self.vm.user(b, c, true).ok_or(fault)?, Some(d))
             }
-            nr::PWRITE64 if file(obj) => {
+            nr::SYS_PWRITE64 if file(obj) => {
                 fs.write(obj, self.vm.user(b, c, false).ok_or(fault)?, Some(d))
             }
-            nr::ACCESS | nr::FACCESSAT | nr::FACCESSAT2 => {
-                let (dir, path, mode) = if call == nr::ACCESS {
+            nr::SYS_ACCESS | nr::SYS_FACCESSAT | nr::SYS_FACCESSAT2 => {
+                let (dir, path, mode) = if call == nr::SYS_ACCESS {
                     (AT_FDCWD, a, b)
                 } else {
                     (a, b, c)
@@ -303,7 +246,8 @@ impl Task {
                 if mode & !7 != 0 {
                     return Err(einval);
                 }
-                let st = self.stat_at(fs, dir, path, if call == nr::FACCESSAT2 { d } else { 0 })?;
+                let st =
+                    self.stat_at(fs, dir, path, if call == nr::SYS_FACCESSAT2 { d } else { 0 })?;
                 if mode & 2 != 0 && rusnux_overlayfs::is_snapshot(st.ino) {
                     return Err(Errno::EROFS.as_isize());
                 }
@@ -312,19 +256,19 @@ impl Task {
                 }
                 Ok(0)
             }
-            nr::FCNTL if file(obj) && b == fcntl::F_GETFL as usize => Ok(fs.get(obj)?.flags),
-            nr::FCNTL if file(obj) && b == fcntl::F_SETFL as usize => {
+            nr::SYS_FCNTL if file(obj) && b == fcntl::F_GETFL as usize => Ok(fs.get(obj)?.flags),
+            nr::SYS_FCNTL if file(obj) && b == fcntl::F_SETFL as usize => {
                 let desc = fs.get_mut(obj)?;
                 let mask = O_APPEND | O_NONBLOCK;
                 desc.flags = (desc.flags & !mask) | (c & mask);
                 Ok(0)
             }
-            nr::FSYNC | nr::FDATASYNC => {
+            nr::SYS_FSYNC | nr::SYS_FDATASYNC => {
                 fs.get(obj)?;
                 fs.sync()
             }
-            nr::TRUNCATE | nr::FTRUNCATE => {
-                let node = if call == nr::TRUNCATE {
+            nr::SYS_TRUNCATE | nr::SYS_FTRUNCATE => {
+                let node = if call == nr::SYS_TRUNCATE {
                     let path = self.pathname(fs, AT_FDCWD, a)?;
                     fs.root
                         .open(
@@ -345,7 +289,7 @@ impl Task {
                 fs.root.truncate(&node, b).map_err(overlay_errno)?;
                 fs.sync()
             }
-            nr::GETCWD => {
+            nr::SYS_GETCWD => {
                 let len = self.cwd.len;
                 if b <= len {
                     return Err(Errno::ERANGE.as_isize());
@@ -355,8 +299,8 @@ impl Task {
                 buf[len] = 0;
                 Ok(len + 1)
             }
-            nr::CHDIR | nr::FCHDIR => {
-                let node = if call == nr::CHDIR {
+            nr::SYS_CHDIR | nr::SYS_FCHDIR => {
+                let node = if call == nr::SYS_CHDIR {
                     let path = self.pathname(fs, AT_FDCWD, a)?;
                     fs.root.lookup(&path, true).map_err(overlay_errno)?
                 } else {
@@ -367,11 +311,11 @@ impl Task {
                 }
                 self.cwd.set(node.path())
             }
-            nr::RENAME | nr::RENAMEAT | nr::RENAMEAT2 => {
-                if call == nr::RENAMEAT2 && e & !RENAME_NOREPLACE != 0 {
+            nr::SYS_RENAME | nr::SYS_RENAMEAT | nr::SYS_RENAMEAT2 => {
+                if call == nr::SYS_RENAMEAT2 && e & !RENAME_NOREPLACE != 0 {
                     return Err(einval);
                 }
-                let (dir1, p1, dir2, p2) = if call == nr::RENAME {
+                let (dir1, p1, dir2, p2) = if call == nr::SYS_RENAME {
                     (AT_FDCWD, a, AT_FDCWD, b)
                 } else {
                     (a, b, c, d)
@@ -379,12 +323,12 @@ impl Task {
                 let from = self.pathname(fs, dir1, p1)?;
                 let to = self.pathname(fs, dir2, p2)?;
                 fs.root
-                    .rename(&from, &to, call == nr::RENAMEAT2 && e == RENAME_NOREPLACE)
+                    .rename(&from, &to, call == nr::SYS_RENAMEAT2 && e == RENAME_NOREPLACE)
                     .map_err(overlay_errno)?;
                 fs.sync()
             }
-            nr::MKDIR | nr::MKDIRAT => {
-                let (dir, addr, mode) = if call == nr::MKDIR {
+            nr::SYS_MKDIR | nr::SYS_MKDIRAT => {
+                let (dir, addr, mode) = if call == nr::SYS_MKDIR {
                     (AT_FDCWD, a, b)
                 } else {
                     (a, b, c)
@@ -395,11 +339,11 @@ impl Task {
                     .map_err(overlay_errno)?;
                 fs.sync()
             }
-            nr::RMDIR | nr::UNLINK | nr::UNLINKAT => {
-                if call == nr::UNLINKAT && c & !AT_REMOVEDIR != 0 {
+            nr::SYS_RMDIR | nr::SYS_UNLINK | nr::SYS_UNLINKAT => {
+                if call == nr::SYS_UNLINKAT && c & !AT_REMOVEDIR != 0 {
                     return Err(einval);
                 }
-                let path = if call == nr::UNLINKAT {
+                let path = if call == nr::SYS_UNLINKAT {
                     self.pathname(fs, a, b)?
                 } else {
                     self.pathname(fs, AT_FDCWD, a)?
@@ -407,13 +351,13 @@ impl Task {
                 fs.root
                     .unlink(
                         &path,
-                        call == nr::RMDIR || (call == nr::UNLINKAT && c == AT_REMOVEDIR),
+                        call == nr::SYS_RMDIR || (call == nr::SYS_UNLINKAT && c == AT_REMOVEDIR),
                     )
                     .map_err(overlay_errno)?;
                 fs.sync()
             }
-            nr::SYMLINK | nr::SYMLINKAT => {
-                let (dir, p) = if call == nr::SYMLINK {
+            nr::SYS_SYMLINK | nr::SYS_SYMLINKAT => {
+                let (dir, p) = if call == nr::SYS_SYMLINK {
                     (AT_FDCWD, b)
                 } else {
                     (b, c)
@@ -424,8 +368,8 @@ impl Task {
                 fs.root.symlink(&path, target).map_err(overlay_errno)?;
                 fs.sync()
             }
-            nr::READLINK | nr::READLINKAT => {
-                let (dir, p, out, size) = if call == nr::READLINK {
+            nr::SYS_READLINK | nr::SYS_READLINKAT => {
+                let (dir, p, out, size) = if call == nr::SYS_READLINK {
                     (AT_FDCWD, a, b, c)
                 } else {
                     (a, b, c, d)
@@ -433,7 +377,7 @@ impl Task {
                 if size == 0 {
                     return Err(einval);
                 }
-                let n = if call == nr::READLINKAT && self.vm.get::<1>(p)?[0] == 0 {
+                let n = if call == nr::SYS_READLINKAT && self.vm.get::<1>(p)?[0] == 0 {
                     fs.get(self.fd(dir))?.node.clone()
                 } else {
                     let path = self.pathname(fs, dir, p)?;
@@ -447,19 +391,19 @@ impl Task {
                 self.vm.put(out, &target.as_bytes()[..count])?;
                 Ok(count)
             }
-            nr::CHMOD | nr::FCHMOD | nr::FCHMODAT | nr::FCHMODAT2 => {
-                if call == nr::FCHMODAT2 && d & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+            nr::SYS_CHMOD | nr::SYS_FCHMOD | nr::SYS_FCHMODAT | SYS_FCHMODAT2 => {
+                if call == SYS_FCHMODAT2 && d & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
                     return Err(einval);
                 }
                 let (fd, p, mode, flags) = match call {
-                    nr::CHMOD => (AT_FDCWD, a, b, 0),
-                    nr::FCHMOD => (a, 0, b, AT_EMPTY_PATH),
-                    nr::FCHMODAT => (a, b, c, 0),
+                    nr::SYS_CHMOD => (AT_FDCWD, a, b, 0),
+                    nr::SYS_FCHMOD => (a, 0, b, AT_EMPTY_PATH),
+                    nr::SYS_FCHMODAT => (a, b, c, 0),
                     _ => (a, b, c, d),
                 };
                 self.change_metadata(fs, fd, p, flags, Some(mode as u32), None)
             }
-            nr::UTIMENSAT => {
+            nr::SYS_UTIMENSAT => {
                 if d & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
                     return Err(einval);
                 }
@@ -491,47 +435,57 @@ impl Task {
                     time,
                 )
             }
-            nr::UMASK => {
+            nr::SYS_UMASK => {
                 let old = self.umask;
                 self.umask = (a as u32) & 0o777;
                 Ok(old as usize)
             }
-            nr::STATFS | nr::FSTATFS => {
-                let readonly = if call == nr::STATFS {
+            nr::SYS_STATFS | nr::SYS_FSTATFS => {
+                let readonly = if call == nr::SYS_STATFS {
                     rusnux_overlayfs::is_snapshot(self.stat_at(fs, AT_FDCWD, a, 0)?.ino)
                 } else {
                     fs.get(obj)?.node.read_only()
                 };
                 let (capacity, used, items, taken) = fs.root.usage();
-                let free = (capacity - used) / 512;
-                let data = self.vm.user(b, 120, true).ok_or(fault)?;
-                data.fill(0);
-                let fields = if readonly {
-                    [PROC_SUPER_MAGIC, 4096, 0, 0, 0, 0, 0, 2, 255, 4096, 1]
+                let free = ((capacity - used) / 512) as u64;
+                let statfs = if readonly {
+                    StatFs {
+                        f_type: PROC_SUPER_MAGIC,
+                        f_bsize: 4096,
+                        f_fsid: [2, 0],
+                        f_namelen: 255,
+                        f_frsize: 4096,
+                        f_flags: 1,
+                        ..StatFs::default()
+                    }
                 } else {
-                    [
-                        OVERLAYFS_SUPER_MAGIC,
-                        512,
-                        capacity / 512,
-                        free,
-                        free,
-                        items,
-                        items - taken,
-                        1,
-                        255,
-                        512,
-                        0,
-                    ]
+                    StatFs {
+                        f_type: OVERLAYFS_SUPER_MAGIC,
+                        f_bsize: 512,
+                        f_blocks: (capacity / 512) as u64,
+                        f_bfree: free,
+                        f_bavail: free,
+                        f_files: items as u64,
+                        f_ffree: (items - taken) as u64,
+                        f_fsid: [1, 0],
+                        f_namelen: 255,
+                        f_frsize: 512,
+                        ..StatFs::default()
+                    }
                 };
-                for (slot, value) in data.chunks_exact_mut(8).zip(fields) {
-                    slot.copy_from_slice(&value.to_le_bytes());
-                }
+                let size = core::mem::size_of::<StatFs>();
+                let data = self.vm.user(b, size, true).ok_or(fault)?;
+                // SAFETY: `StatFs` is `#[repr(C)]` with no implicit padding (120 bytes).
+                let src = unsafe {
+                    core::slice::from_raw_parts(core::ptr::from_ref::<StatFs>(&statfs).cast::<u8>(), size)
+                };
+                data.copy_from_slice(src);
                 Ok(0)
             }
-            nr::SYNC => fs.sync(),
-            nr::GETXATTR_START..=nr::GETXATTR_END => {
+            nr::SYS_SYNC => fs.sync(),
+            nr::SYS_GETXATTR..=nr::SYS_FLISTXATTR => {
                 match call {
-                    nr::FGETXATTR | nr::FLISTXATTR => {
+                    nr::SYS_FGETXATTR | nr::SYS_FLISTXATTR => {
                         fs.get(obj)?;
                     }
                     _ => {
@@ -539,7 +493,7 @@ impl Task {
                             fs,
                             AT_FDCWD,
                             a,
-                            if matches!(call, nr::LGETXATTR | nr::LLISTXATTR) {
+                            if matches!(call, nr::SYS_LGETXATTR | nr::SYS_LLISTXATTR) {
                                 AT_SYMLINK_NOFOLLOW
                             } else {
                                 0
@@ -550,7 +504,7 @@ impl Task {
                 // This root exposes no extended attributes.
                 Err(Errno::EOPNOTSUPP.as_isize())
             }
-            nr::FADVISE64 => {
+            nr::SYS_FADVISE64 => {
                 if obj == NONE {
                     return Err(Errno::EBADF.as_isize());
                 }
@@ -565,7 +519,7 @@ impl Task {
                 }
                 Ok(0)
             }
-            nr::GETDENTS64 => fs.dents(obj, self.vm.user(b, c, true).ok_or(fault)?),
+            nr::SYS_GETDENTS64 => fs.dents(obj, self.vm.user(b, c, true).ok_or(fault)?),
             _ => return Ok(None),
         };
         result.map(Some)

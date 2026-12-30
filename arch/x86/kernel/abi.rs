@@ -65,9 +65,13 @@ impl Clock {
     ) -> Result<usize, isize> {
         let ns = self.ns();
         if tv != 0 {
+            let val = rusnux_uapi::types::Timeval {
+                tv_sec: (self.epoch + ns / 1_000_000_000) as i64,
+                tv_usec: (ns / 1000 % 1_000_000) as i64,
+            };
             let buf = vm.user(tv, 16, true).ok_or(Errno::EFAULT.as_isize())?;
-            buf[..8].copy_from_slice(&(self.epoch + ns / 1_000_000_000).to_le_bytes());
-            buf[8..].copy_from_slice(&(ns / 1000 % 1_000_000).to_le_bytes());
+            buf[..8].copy_from_slice(&val.tv_sec.to_le_bytes());
+            buf[8..].copy_from_slice(&val.tv_usec.to_le_bytes());
         }
         if tz != 0 {
             vm.put(tz, &[0; 8])?
@@ -86,12 +90,37 @@ impl Clock {
             _ => return Err(Errno::EINVAL.as_isize()),
         };
         let ns = self.ns();
+        let val = rusnux_uapi::types::Timespec {
+            tv_sec: (epoch + ns / 1_000_000_000) as i64,
+            tv_nsec: (ns % 1_000_000_000) as i64,
+        };
         let mut ts = [0; 16];
-        ts[..8].copy_from_slice(&(epoch + ns / 1_000_000_000).to_le_bytes());
-        ts[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
+        ts[..8].copy_from_slice(&val.tv_sec.to_le_bytes());
+        ts[8..].copy_from_slice(&val.tv_nsec.to_le_bytes());
         vm.put(p, &ts)?;
         Ok(0)
     }
+}
+
+/// Converts a kernel-internal [`rusnux_uapi::types::Stat`] into the 144-byte
+/// x86-64 `struct stat` ABI layout and copies it into user memory.
+pub(super) fn write_stat(
+    vm: &mut Space,
+    dst: usize,
+    st: rusnux_uapi::types::Stat,
+) -> Result<usize, isize> {
+    use rusnux_uapi::asm_x86::stat::Stat as X86Stat;
+    const STAT_SIZE: usize = core::mem::size_of::<X86Stat>();
+    const _: () = assert!(STAT_SIZE == 144);
+    let x86 = X86Stat::from(st);
+    let dst_bytes = vm.user(dst, STAT_SIZE, true).ok_or(Errno::EFAULT.as_isize())?;
+    // SAFETY: `X86Stat` is `#[repr(C)]` with explicit padding covering all
+    // 144 bytes (verified by compile-time assertions in `rusnux_uapi::asm_x86::stat`).
+    let src = unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref::<X86Stat>(&x86).cast::<u8>(), STAT_SIZE)
+    };
+    dst_bytes.copy_from_slice(src);
+    Ok(0)
 }
 
 pub(crate) fn random(dst: &mut [u8]) -> Result<usize, isize> {
