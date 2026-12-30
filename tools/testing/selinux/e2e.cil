@@ -111,6 +111,10 @@
 (roletype object_r secret_t)
 (type passed_t)
 (roletype object_r passed_t)
+(type quiet_t)
+(roletype object_r quiet_t)
+(type watched_t)
+(roletype object_r watched_t)
 (type kept_dir_t)
 (roletype object_r kept_dir_t)
 (type app_data_t)
@@ -126,7 +130,7 @@
 (type other_exec_t)
 (roletype object_r other_exec_t)
 (typeattribute every_type)
-(typeattributeset every_type (kernel_t app_t app_sub_t svc_t security_t unlabeled_t file_t rootfs_t tmpfs_t device_t ashmem_t proc_t proc_secret_t sysfs_t sysfs_secret_t selinuxfs_t binder_device_t public_t secret_t passed_t kept_dir_t app_data_t app_moved_t app_created_t readonly_dir_t probe_exec_t other_exec_t))
+(typeattributeset every_type (kernel_t app_t app_sub_t svc_t security_t unlabeled_t file_t rootfs_t tmpfs_t device_t ashmem_t proc_t proc_secret_t sysfs_t sysfs_secret_t selinuxfs_t binder_device_t public_t secret_t passed_t quiet_t watched_t kept_dir_t app_data_t app_moved_t app_created_t readonly_dir_t probe_exec_t other_exec_t))
 
 (sidcontext kernel (u r kernel_t (low low)))
 (sidcontext security (u object_r security_t (low low)))
@@ -216,6 +220,11 @@
 (allow app_t kept_dir_t (dir (search getattr read open)))
 (allow app_t kept_dir_t (file (read open getattr)))
 (allow app_t app_created_t (file (create read open write getattr)))
+
+; Audit rules: a refusal that is not logged, and an access that is.
+(dontaudit app_t quiet_t (file (read open getattr)))
+(allow app_t watched_t (file (read open getattr)))
+(auditallow app_t watched_t (file (read)))
 
 ; Process.
 (allow app_t app_t (process (fork setcurrent setfscreate getattr signull signal sigchld sigkill)))

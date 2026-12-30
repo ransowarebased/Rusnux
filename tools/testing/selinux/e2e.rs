@@ -658,6 +658,9 @@ fn probe(harness: isize) {
     run!("write-public", try_open(b"/tmp/e2e/public\0", O_WRONLY));
     run!("read-secret", try_open(b"/tmp/e2e/secret\0", O_RDONLY));
 
+    run!("dontaudit-denied", try_open(b"/tmp/e2e/quiet\0", O_RDONLY));
+    run!("auditallow-read", try_open(b"/tmp/e2e/watched\0", O_RDONLY));
+
     run!(
         "rename-allowed",
         errno(sys!(
@@ -957,6 +960,8 @@ fn setup() {
         b"passed\n",
         b"u:object_r:passed_t:s0\0",
     );
+    create(b"/tmp/e2e/quiet\0", b"x", b"u:object_r:quiet_t:s0\0");
+    create(b"/tmp/e2e/watched\0", b"x", b"u:object_r:watched_t:s0\0");
     copy(b"/init\0", b"/tmp/e2e/probe\0");
     must(
         "label probe",

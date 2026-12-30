@@ -78,12 +78,19 @@ DENIED = {
     "ashmem-exec-denied": (EACCES, 0, "execute", "ashmem_t", "chr_file"),
 }
 
+# Audit rules: (errno in enforcing, errno in permissive, records expected).
+# `dontaudit` refuses in silence; `auditallow` logs an access it grants.
+AUDITED = {
+    "dontaudit-denied": (EACCES, 0, None),
+    "auditallow-read": (0, 0, ("granted", "watched_t")),
+}
+
 # Weakened policy -> the case that must fail; no other one may.
 CONTROLS = {"extra-allow": "read-secret", "drop-allow": "write-public"}
 
 AVC = re.compile(
-    r"avc: +denied +\{ (?P<perms>[^}]*?) \} .*?scontext=(?P<source>\S+) "
-    r"tcontext=(?P<target>\S+) tclass=(?P<cls>\S+) permissive=(?P<permissive>[01])"
+    r"avc: +(?P<verdict>denied|granted) +\{ (?P<perms>[^}]*?) \} .*?scontext=(?P<source>\S+) "
+    r"tcontext=(?P<target>\S+) tclass=(?P<cls>\S+)(?: permissive=(?P<permissive>[01]))?"
 )
 
 
@@ -190,13 +197,22 @@ def check(log):
             elif not any(matches(record, denied, permissive) for record, _ in records):
                 seen = records[0][1] if records else "none"
                 failures[mode, name] = f"missing record (saw: {seen})"
+        for name, (enforced, allowed, record) in AUDITED.items():
+            result, records = results.get(name, (None, []))
+            expected = enforced if mode == "enforcing" else allowed
+            seen = [(r["verdict"], r["target"].split(":")[2]) for r, _ in records]
+            if result != expected:
+                failures[mode, name] = f"result {result}, expected {expected}"
+            elif seen != ([record] if record else []):
+                failures[mode, name] = f"records {seen}, expected {record}"
     return failures
 
 
 def matches(record, denied, permissive):
     _, _, perms, target, cls = denied
     return (
-        record["source"] == "u:r:app_t:s0"
+        record["verdict"] == "denied"
+        and record["source"] == "u:r:app_t:s0"
         and record["target"].split(":")[2] == target
         and record["cls"] == cls
         and record["permissive"] == permissive
@@ -206,7 +222,7 @@ def matches(record, denied, permissive):
 
 def report(log):
     runs = parse(log)
-    for name in [*ALLOWED, *DENIED]:
+    for name in [*ALLOWED, *DENIED, *AUDITED]:
         cells = []
         for mode in ("enforcing", "permissive"):
             result = runs.get(mode, {}).get(name, ("?", []))[0]
@@ -215,7 +231,7 @@ def report(log):
     for mode in ("enforcing", "permissive"):
         print(f"--- avc records, {mode} ---")
         for name, (_, records) in runs.get(mode, {}).items():
-            if name in DENIED and records:
+            if (name in DENIED or name in AUDITED) and records:
                 print(f"  [{name}] {records[-1][1]}")
 
 
@@ -284,7 +300,9 @@ def main():
     if failures:
         print(log[-8000:])
         sys.exit(f"{len(failures)} check(s) failed")
-    print(f"PASS {len(ALLOWED)} allowed and {len(DENIED)} denied cases, both modes")
+    print(
+        f"PASS {len(ALLOWED)} allowed, {len(DENIED)} denied and {len(AUDITED)} audit-rule cases, both modes"
+    )
 
     if args.no_controls:
         return
