@@ -33,13 +33,13 @@ as a unified multiplatform image (default) or without vendor/board crates:
 
 [rusnux.rs](../rusnux.rs) is the integration crate root. It registers task-bound
 modules from each subsystem and exports the [kernel API](../kernel/lib.rs).
-The [architecture runtime](../arch/runtime.rs) owns signal frames and user page
-tables. [Memory](../mm/runtime.rs) and [network](../net/runtime.rs) implement
+Signal frames live in `arch/*/kernel/signal.rs`, selected by [rusnux.rs](../rusnux.rs),
+and private address spaces in [mm/memory.rs](../mm/memory.rs). [Memory](../mm/runtime.rs) and [network](../net/runtime.rs) implement
 the services that their syscall handlers need from the calling task.
 
 | Directory | Contents |
 | --- | --- |
-| `arch/` | architecture facade (`lib.rs`), userspace ABI selection, task runtime |
+| `arch/` | architecture facade (`lib.rs`), userspace ABI selection |
 | `arch/arm64/` | `kernel/` (head, entry, traps, irq, process, signal, sys, syscall, smp, setup, devtree, vDSO), `mm/`, `include/asm/`, `boards/` |
 | `arch/x86/` | `boot/` (EFI), `entry/`, `kernel/` (scheduler, system calls, ELF, signals, console), `mm/`, `pci/` |
 | `block/` | block device trait, `bio` byte reads, `ioprio`, `partitions/efi` |
@@ -73,7 +73,7 @@ the services that their syscall handlers need from the calling task.
 | SELinux policy server, AVC and selinuxfs | [security/selinux](../security/selinux), policy parsing in [ss](../security/selinux/ss) |
 | SELinux task and inode hooks, xattrs and tests | [hooks.rs](../security/selinux/hooks.rs), [xattr.rs](../fs/xattr.rs), [selinuxfs_vfs.rs](../security/selinux/selinuxfs_vfs.rs), [policy and unit tests](../tools/testing/selftests/selinux), [syscall tests](../tools/testing/selftests/syscalls/selinux.rs), [EL0 enforcement proof](../tools/testing/run-selinux.ps1) |
 | Device Tree and ARM64 setup | [devtree.rs](../arch/arm64/kernel/devtree.rs), [setup.rs](../arch/arm64/kernel/setup.rs), [board code](../arch/arm64/boards), [vmlinux.lds](../arch/arm64/kernel/vmlinux.lds) |
-| Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/exec.rs](../fs/exec.rs), [user_space.rs](../arch/arm64/mm/user_space.rs) |
+| Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/exec.rs](../fs/exec.rs), [mm/memory.rs](../mm/memory.rs) |
 | Tasks, scheduling and waits | [kernel/sched/core.rs](../kernel/sched/core.rs), [kernel/sched/wait.rs](../kernel/sched/wait.rs), [kernel/cred.rs](../kernel/cred.rs), [kernel/printk](../kernel/printk) |
 | Page allocation, heap, process address spaces | [mm](../mm) |
 | Linux syscall numbers, layouts and dispatch | [unistd.rs](../include/uapi/asm-generic/unistd.rs), [include/uapi](../include/uapi), [include/linux/syscalls.rs](../include/linux/syscalls.rs) |
@@ -110,7 +110,7 @@ to the syscall handler and transfer helpers in [fs/read_write.rs](../fs/read_wri
 | --- | --- |
 | Identity, resource limits, groups, capabilities | [kernel/sys.rs](../kernel/sys.rs), [groups.rs](../kernel/groups.rs), [capability.rs](../kernel/capability.rs) |
 | Process creation, image replacement, exit and wait | [kernel/fork.rs](../kernel/fork.rs), [fs/exec.rs](../fs/exec.rs), [kernel/exit.rs](../kernel/exit.rs) |
-| Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), [signal frames](../arch/arm64/kernel/signal_frame.rs), [futex](../kernel/futex/) |
+| Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), signal frames ([ARM64](../arch/arm64/kernel/signal.rs), [x86-64](../arch/x86/kernel/signal.rs)), [futex](../kernel/futex/) |
 | Clocks, sleep and interval timers | [posix-timers.rs](../kernel/time/posix-timers.rs), [hrtimer.rs](../kernel/time/hrtimer.rs), [itimer.rs](../kernel/time/itimer.rs) |
 | Syscall filters and tracing | [kernel/seccomp.rs](../kernel/seccomp.rs), [kernel/trace/trace_syscalls.rs](../kernel/trace/trace_syscalls.rs) |
 | Namespaces, cgroups and BPF | [nsproxy.rs](../kernel/nsproxy.rs), [kernel/cgroup](../kernel/cgroup), [kernel/bpf](../kernel/bpf) |
@@ -185,7 +185,7 @@ via `SdhciProfile::msm_v5_emmc`. Reads still use polling and PIO.
 
 For an initramfs boot, `run_init_process` in [init/main.rs](../init/main.rs)
 starts `rdinit=` or the first available init candidate as PID 1. The [scheduler](../kernel/sched/core.rs)
-tracks up to 16 EL0 tasks on the boot CPU. A private [address space](../arch/arm64/mm/user_space.rs)
+tracks up to 16 EL0 tasks on the boot CPU. A private [address space](../mm/memory.rs)
 uses a 16 MiB arena with its own translation tables. A `vfork` child borrows
 the parent's address space until exec or exit. [execve](../fs/exec.rs)
 uses the VFS to borrow immutable executable bytes or read the file, resolves
@@ -390,7 +390,8 @@ file that only exists because Rust needs a module or crate root.
 | `arch/arm64/kernel/devtree.rs` | `arch/arm/kernel/devtree.c` | arm64 does machine matching in `setup.c`; kept apart because `tools/testing/check-dtb.rs` compiles it alone. |
 | `arch/arm64/kernel/usermode.rs` | `entry.S` (`ret_to_user`) | First entry to EL0. |
 | `arch/arm64/mm/paging.rs` | `arch/arm64/mm/mmu.c` (`paging_init`) | `mmu.rs` belongs to the HAL crate, this to the kernel image. |
-| `arch/arm64/mm/user_space.rs` | `arch/arm64/mm/{pgd,context}.c` | Private EL0 address spaces over a fixed arena (uses `rusnux-arch` MMU helpers). |
+| `mm/memory.rs` | `mm/memory.c` | Compiled into `rusnux-kernel-core`: private user address spaces over a fixed arena. |
+| `arch/*/include/asm/{mmu_context,pgalloc}.rs` | `include/asm/{mmu_context,pgalloc}.h` | Compiled into the HAL crates; arm64 keeps `pgd_alloc` in `mm/pgd.rs`, x86 in `mm/pgtable.rs`. |
 | `lib/global.rs` | none | Resettable global container (`Global<T>`) with documented lock order for boot self-test isolation. |
 | `lib/regio.rs` | none (closest: `drivers/base/regmap/`) | MMIO access trait shared by the GPU and display crates. |
 | `include/linux/console.rs` | `include/linux/console.h` | Also holds the registry (see below). |

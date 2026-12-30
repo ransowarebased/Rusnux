@@ -3,7 +3,7 @@ use crate::entry::SyscallEntry;
 use crate::log_info;
 use crate::nsproxy;
 use crate::runtime::KernelSyscallRuntime;
-use crate::signal_frame;
+use crate::arch_signal;
 use crate::task::{self, RunQueue, WaitReason, WaitRequest, RUN_QUEUE};
 use rusnux_arch::{exceptions::TrapFrame, timer};
 use rusnux_linux_compat::{errno::Errno, syscall_nr::*};
@@ -33,7 +33,7 @@ pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opt
     }
 
     if nr == SYS_RT_SIGRETURN {
-        return Some(match signal_frame::rt_sigreturn(rt, frame) {
+        return Some(match arch_signal::rt_sigreturn(rt, frame) {
             Ok(result) => {
                 if runner.trace {
                     log_info!("svc", "pid={} rt_sigreturn() -> {}", pid, result);

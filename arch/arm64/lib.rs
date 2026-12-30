@@ -15,6 +15,12 @@ pub mod exceptions;
 pub use rusnux_drv_irqchip as gic;
 #[path = "mm/mmu.rs"]
 pub mod mmu;
+#[path = "include/asm/mmu_context.rs"]
+pub mod mmu_context;
+#[path = "include/asm/pgalloc.rs"]
+pub mod pgalloc;
+#[path = "mm/pgd.rs"]
+pub mod pgd;
 pub use rusnux_asm_generic::once;
 pub use rusnux_arm_smccc as smccc;
 pub use rusnux_drv_psci as psci;

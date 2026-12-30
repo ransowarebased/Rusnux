@@ -29,8 +29,8 @@ pub mod abi;
 
 pub use backend::{
     arch_timer, barrier, boot, cacheflush, context, cputype, exceptions, gic, io, irq, irqflags,
-    mmu, once, page, power, processor, psci, psci_ctl, smccc, smp, spinlock, sync, sysreg, timer,
-    tlbflush, usermode,
+    mmu, mmu_context, once, page, pgalloc, power, processor, psci, psci_ctl, smccc, smp, spinlock,
+    sync, sysreg, timer, tlbflush, usermode,
 };
 
 pub use boot::BootInfo;

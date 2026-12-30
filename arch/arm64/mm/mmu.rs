@@ -34,9 +34,9 @@ pub const MAIR_IDX_NORMAL_WB: u64 = 2;
 /// - Attr2 (bits `[23:16]`): Normal Inner/Outer Write-Back RW-Allocate (`0xFF`)
 pub const MAIR_DEFAULT: u64 = (0x44 << 8) | (0xFF << 16);
 
-const DESC_VALID: u64 = 1 << 0;
-const DESC_TABLE_OR_PAGE: u64 = 1 << 1;
-const DESC_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+pub(crate) const DESC_VALID: u64 = 1 << 0;
+pub(crate) const DESC_TABLE_OR_PAGE: u64 = 1 << 1;
+pub(crate) const DESC_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 
 const ATTR_AF: u64 = 1 << 10;
 const ATTR_NG: u64 = 1 << 11;
@@ -353,7 +353,7 @@ pub trait PageTableAllocator {
 pub struct PageTableBuilder<'a, A: PageTableAllocator> {
     root: *mut TranslationTable,
     va_bits: VaBits,
-    alloc: &'a mut A,
+    pub(crate) alloc: &'a mut A,
 }
 
 impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
@@ -384,24 +384,6 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
             Err(MmuError::AddressOutOfRange)
         } else {
             Ok(())
-        }
-    }
-
-    fn next_or_alloc(&mut self, table: *mut TranslationTable, idx: usize) -> Result<*mut TranslationTable, MmuError> {
-        // SAFETY: Per `PageTableBuilder::new`, `table` is valid, 4 KiB-aligned, uniquely owned,
-        // and any allocated or linked child table is identity-mapped and writable.
-        unsafe {
-            let desc = (*table).entries[idx];
-            if desc.is_valid() {
-                if !desc.is_table() {
-                    return Err(MmuError::ConflictWithBlock);
-                }
-                return Ok(desc.addr() as *mut TranslationTable);
-            }
-            let next = self.alloc.alloc_table().ok_or(MmuError::OutOfTableMemory)?;
-            (*next).zero();
-            (*table).entries[idx] = PageDesc::table(next as usize);
-            Ok(next)
         }
     }
 
@@ -646,57 +628,6 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
         }
     }
 
-    fn split_or_alloc_l2(
-        &mut self,
-        l1: *mut TranslationTable,
-        l1_idx: usize,
-    ) -> Result<*mut TranslationTable, MmuError> {
-        // SAFETY: `l1` is a valid, uniquely owned table and `alloc_table` returns a valid
-        // identity-mapped 4 KiB-aligned table.
-        unsafe {
-            let desc = (*l1).entries[l1_idx];
-            if !desc.is_valid() || desc.is_table() {
-                return self.next_or_alloc(l1, l1_idx);
-            }
-            // Split 1 GiB block into 512 × 2 MiB blocks preserving attributes.
-            let base_pa = desc.addr();
-            let attrs = desc.0 & !DESC_ADDR_MASK & !(DESC_VALID | DESC_TABLE_OR_PAGE);
-            let l2 = self.alloc.alloc_table().ok_or(MmuError::OutOfTableMemory)?;
-            for i in 0..ENTRIES_PER_TABLE {
-                let pa = base_pa + i * BLOCK_2M;
-                (*l2).entries[i] = PageDesc(((pa as u64) & DESC_ADDR_MASK) | attrs | DESC_VALID);
-            }
-            (*l1).entries[l1_idx] = PageDesc::table(l2 as usize);
-            Ok(l2)
-        }
-    }
-
-    fn split_or_alloc_l3(
-        &mut self,
-        l2: *mut TranslationTable,
-        l2_idx: usize,
-    ) -> Result<*mut TranslationTable, MmuError> {
-        // SAFETY: `l2` is a valid, uniquely owned table and `alloc_table` returns a valid
-        // identity-mapped 4 KiB-aligned table.
-        unsafe {
-            let desc = (*l2).entries[l2_idx];
-            if !desc.is_valid() || desc.is_table() {
-                return self.next_or_alloc(l2, l2_idx);
-            }
-            // Split 2 MiB block into 512 × 4 KiB pages preserving attributes.
-            let base_pa = desc.addr();
-            let attrs = desc.0 & !DESC_ADDR_MASK & !(DESC_VALID | DESC_TABLE_OR_PAGE);
-            let l3 = self.alloc.alloc_table().ok_or(MmuError::OutOfTableMemory)?;
-            for i in 0..ENTRIES_PER_TABLE {
-                let pa = base_pa + i * PAGE_SIZE;
-                (*l3).entries[i] =
-                    PageDesc(((pa as u64) & DESC_ADDR_MASK) | attrs | DESC_TABLE_OR_PAGE | DESC_VALID);
-            }
-            (*l2).entries[l2_idx] = PageDesc::table(l3 as usize);
-            Ok(l3)
-        }
-    }
-
     /// Identity-maps `[base, base + size)` with explicit `flags`.
     pub fn identity_map_range(
         &mut self,
@@ -903,27 +834,6 @@ pub unsafe fn rebase_user_tables(
             }
         }
     }
-}
-
-/// Activates a user page-table root at `root_pa` (switches `TTBR0_EL1` if paging is
-/// already enabled, otherwise enables EL1 stage-1 paging with 39-bit VA).
-///
-/// # Safety
-/// `root_pa` must reference a valid identity-mapped 4 KiB-aligned translation table tree.
-pub unsafe fn activate_user_root(root_pa: usize) -> bool {
-    // SAFETY: Caller guarantees valid kernel RAM/MMIO identity mappings at `root_pa`.
-    let ok = unsafe {
-        if is_mmu_enabled() {
-            crate::usermode::set_user_ttbr0(root_pa as u64, 0);
-            true
-        } else {
-            enable_mmu_el1(root_pa, build_tcr_el1(VaBits::Bits39, 40), MAIR_DEFAULT)
-        }
-    };
-    if ok {
-        cacheflush::icache_inv_all();
-    }
-    ok
 }
 
 /// Checks via Stage-1 EL0 read translation (`AT S1E0R`) whether `va` is mapped

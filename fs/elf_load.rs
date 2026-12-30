@@ -506,6 +506,9 @@ fn record_segments(
 /// 16-byte-aligned Linux AArch64 initial stack (`argc`, `argv`, `envp`, `auxv`),
 /// and cleans D-cache, I-cache, and TLB.
 ///
+/// An empty `vdso_bytes` (no vDSO on this architecture) maps none and omits
+/// `AT_SYSINFO_EHDR`.
+///
 /// When `plan.interp_bytes` is `Some(_)`, [`LoadedUserImage::entry`] is set to
 /// the interpreter's relocated entry point while the main executable's real
 /// entry point is placed in `AT_ENTRY` (and returned in
@@ -523,7 +526,7 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
     mut alloc_pa: F,
     vdso_bytes: &[u8],
 ) -> Result<LoadedDynamicUserImage, &'static str> {
-    if vdso_bytes.is_empty() || vdso_bytes.len() > PAGE_SIZE {
+    if vdso_bytes.len() > PAGE_SIZE {
         return Err("invalid vDSO image size");
     }
     if plan.stack_pages == 0 {
@@ -624,15 +627,18 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
     if mappings.areas().iter().any(|a| a.overlaps(vdso, stack_top)) {
         return Err("ELF overlaps vDSO or stack");
     }
-    mappings
-        .add_area(VmArea::new(
-            vdso,
-            vdso + ELF_PAGE_SIZE,
-            VmProt::rx().union(VmProt::USER),
-            VmKind::Kernel,
-            "[vdso]",
-        ))
-        .map_err(|_| "invalid vDSO address")?;
+    let has_vdso = !vdso_bytes.is_empty();
+    if has_vdso {
+        mappings
+            .add_area(VmArea::new(
+                vdso,
+                vdso + ELF_PAGE_SIZE,
+                VmProt::rx().union(VmProt::USER),
+                VmKind::Kernel,
+                "[vdso]",
+            ))
+            .map_err(|_| "invalid vDSO address")?;
+    }
     mappings
         .add_area(VmArea::new(
             stack_base,
@@ -649,12 +655,17 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
             }
         }
     }
-    let vdso_pa = alloc_pa().ok_or("out of physical pages for vDSO")?;
-    // SAFETY: alloc_pa supplies an exclusive page. The build checks the image fits.
-    unsafe {
-        core::ptr::write_bytes(vdso_pa as *mut u8, 0, PAGE_SIZE);
-        core::ptr::copy_nonoverlapping(vdso_bytes.as_ptr(), vdso_pa as *mut u8, vdso_bytes.len());
-    }
+    let vdso_pa = if has_vdso {
+        let pa = alloc_pa().ok_or("out of physical pages for vDSO")?;
+        // SAFETY: alloc_pa supplies an exclusive page. The length was checked above.
+        unsafe {
+            core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE);
+            core::ptr::copy_nonoverlapping(vdso_bytes.as_ptr(), pa as *mut u8, vdso_bytes.len());
+        }
+        Some(pa)
+    } else {
+        None
+    };
 
     let mut stack_pages_pa = Vec::new();
     stack_pages_pa
@@ -674,7 +685,7 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
     let params = InitialStackParams {
         load_bias: exe_load_bias,
         interp_base,
-        vdso,
+        vdso: if has_vdso { vdso } else { 0 },
         page_size: ELF_PAGE_SIZE,
         uid: u64::from(plan.uid),
         euid: u64::from(plan.effective_ids.0),
@@ -718,9 +729,11 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
     }
 
     // Flush D-cache and install final page-table entries for exe, interp, and stack.
-    rusnux_arch::cacheflush::clean_inv_dcache_range(vdso_pa, PAGE_SIZE);
-    pt.map_user_page(vdso as usize, vdso_pa, PageFlags::user_rx())
-        .map_err(|_| "failed to map vDSO")?;
+    if let Some(pa) = vdso_pa {
+        rusnux_arch::cacheflush::clean_inv_dcache_range(pa, PAGE_SIZE);
+        pt.map_user_page(vdso as usize, pa, PageFlags::user_rx())
+            .map_err(|_| "failed to map vDSO")?;
+    }
     for p in exe_pages.iter().chain(interp_pages.iter()) {
         rusnux_arch::cacheflush::clean_inv_dcache_range(p.pa, PAGE_SIZE);
         pt.map_user_page(p.va, p.pa, p.flags)
@@ -735,7 +748,8 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
     rusnux_arch::cacheflush::icache_inv_all();
     rusnux_arch::tlbflush::tlb_flush_all();
 
-    let mapped_pages = exe_pages.len() + interp_pages.len() + stack_pages_pa.len() + 1;
+    let mapped_pages =
+        exe_pages.len() + interp_pages.len() + stack_pages_pa.len() + usize::from(has_vdso);
     let brk_base = align_up_u64(highest_exe_end.max(DEFAULT_USER_BRK_BASE), PAGE_SIZE as u64);
     let entry = interp_entry.unwrap_or(exe_entry);
 

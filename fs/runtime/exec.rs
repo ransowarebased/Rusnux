@@ -4,7 +4,7 @@ use super::{uaccess, ExecveHookFn, KernelSyscallRuntime, FD_CLOEXEC};
 use crate::global::Global;
 use crate::runtime::RUNTIME;
 use crate::task::{InitImage, RunQueue, TaskState, WaitReason, USER_TIMESLICE_TICKS};
-use crate::user_mm::{Space, UserLayout};
+use crate::memory::{Space, UserLayout};
 use crate::vfs::{procfs, Vfs};
 use alloc::borrow::Cow;
 use alloc::string::String;

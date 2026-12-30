@@ -1,6 +1,6 @@
 use super::{task, uaccess, KernelSyscallRuntime};
 use crate::runtime::SighandStruct;
-use crate::signal_frame::setup_rt_frame;
+use crate::arch_signal::setup_rt_frame;
 use crate::task::{RunQueue, TaskState};
 use alloc::sync::Arc;
 use rusnux_arch::exceptions::TrapFrame;

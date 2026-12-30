@@ -1,12 +1,13 @@
-//! Private ARM64 user page-table roots for the single-core initramfs process runner.
+//! Private user address spaces for the single-core process runner (Linux `mm/memory.c`).
 //! Keep pages in a bounded contiguous arena so fork can rebase its own tables.
+//! Architecture differences sit behind `rusnux_arch::{mmu, mmu_context, pgalloc}`.
 use crate::mm::pmm::PMM;
 use crate::runtime::{self, DynamicLoadPlan, KernelSyscallRuntime, LoadedDynamicUserImage};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use rusnux_arch::mmu::{
     self, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
 };
-use rusnux_arch::{barrier, cacheflush, tlbflush};
+use rusnux_arch::{barrier, cacheflush, mmu_context, pgalloc, tlbflush};
 use rusnux_linux_compat::errno::Errno;
 
 /// Physical address of the active user page-table root, shared with the boot mappings.
@@ -22,6 +23,8 @@ pub struct UserLayout {
 
 const SIZE: usize = 32 * 1024 * 1024;
 const TABLES: usize = 128;
+/// Exclusive end of the user window holding images, stacks and mappings.
+const USER_END: usize = 0x0800_0000;
 static USED: AtomicUsize = AtomicUsize::new(0);
 
 struct Alloc {
@@ -43,7 +46,7 @@ impl PageTableAllocator for Alloc {
 
 fn map(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()> {
     let base = ROOT_PT_PA.load(Ordering::Acquire);
-    if !(PAGE_SIZE..0x0800_0000).contains(&va)
+    if !(PAGE_SIZE..USER_END).contains(&va)
         || (va & (PAGE_SIZE - 1)) != 0
         || (pa & (PAGE_SIZE - 1)) != 0
     {
@@ -72,7 +75,7 @@ fn map(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()> {
 }
 
 fn unmap_at(base: usize, count: usize, va: usize) -> Result<Option<usize>, ()> {
-    if !(PAGE_SIZE..0x0800_0000).contains(&va) || (va & (PAGE_SIZE - 1)) != 0 {
+    if !(PAGE_SIZE..USER_END).contains(&va) || (va & (PAGE_SIZE - 1)) != 0 {
         return Err(());
     }
     let mut a = Alloc { base, count };
@@ -86,7 +89,7 @@ fn unmap_at(base: usize, count: usize, va: usize) -> Result<Option<usize>, ()> {
 }
 
 fn protect_at(base: usize, count: usize, va: usize, flags: PageFlags) -> Result<bool, ()> {
-    if !(PAGE_SIZE..0x0800_0000).contains(&va) || (va & (PAGE_SIZE - 1)) != 0 {
+    if !(PAGE_SIZE..USER_END).contains(&va) || (va & (PAGE_SIZE - 1)) != 0 {
         return Err(());
     }
     let mut a = Alloc { base, count };
@@ -147,11 +150,15 @@ impl Space {
         layout: &UserLayout,
         plan: &DynamicLoadPlan<'_>,
     ) -> Result<LoadedDynamicUserImage, Errno> {
+        let mut windows = layout.mmio.iter().chain(core::iter::once(&layout.ram));
+        if !windows.all(|&(base, len)| pgalloc::kernel_window_ok(base, len, USER_END)) {
+            return Err(Errno::EINVAL);
+        }
         let mut alloc = Alloc {
             base: self.base,
             count: 0,
         };
-        let root = alloc.alloc_table().ok_or(Errno::ENOMEM)?;
+        let root = pgalloc::pgd_alloc(&mut alloc).ok_or(Errno::ENOMEM)?;
         // SAFETY: This is a fresh root in an inactive arena.
         let mut pt = unsafe { PageTableBuilder::new(root, VaBits::Bits39, &mut alloc) };
         for &(base, len) in &layout.mmio {
@@ -193,7 +200,7 @@ impl Space {
         {
             let mut mm = rt.mm.lock();
             mm.vmm = img.mappings.clone();
-            mm.vmm.va_limit = 0x0800_0000;
+            mm.vmm.va_limit = USER_END as u64;
         }
         // SAFETY: Only the unused tail is handed to the active runtime.
         unsafe {
@@ -204,13 +211,13 @@ impl Space {
         rt.set_protect_page_cb(protect);
     }
 
-    /// Unmaps a single 4 KiB L3 user page from this address space.
+    /// Unmaps a single 4 KiB user page from this address space.
     #[allow(dead_code)]
     pub(crate) fn unmap(&self, va: usize) -> Result<Option<usize>, ()> {
         unmap_at(self.base, self.tables, va)
     }
 
-    /// Updates permissions on an existing 4 KiB L3 user page in this address space.
+    /// Updates permissions on an existing 4 KiB user page in this address space.
     #[allow(dead_code)]
     pub(crate) fn protect(&self, va: usize, writable: bool, executable: bool) -> Result<bool, ()> {
         protect_at(
@@ -267,7 +274,7 @@ impl Space {
 
     pub(crate) fn activate(&self) -> Result<(), Errno> {
         // SAFETY: Every constructed root has identical kernel RAM and MMIO mappings.
-        if !unsafe { mmu::activate_user_root(self.base) } {
+        if !unsafe { mmu_context::switch_mm(self.base) } {
             return Err(Errno::EIO);
         }
         ROOT_PT_PA.store(self.base, Ordering::Release);

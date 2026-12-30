@@ -2,6 +2,7 @@
 //! builder for loading static and dynamic AArch64 userspace executables.
 
 use alloc::vec::Vec;
+use rusnux_arch::abi::ELF_MACHINE;
 use rusnux_uapi::types::AuxvType;
 
 /// Four-byte ELF identification magic (`\x7fELF`).
@@ -161,7 +162,7 @@ pub enum ElfError {
     UnsupportedVersion,
     /// `e_type` is neither [`ET_EXEC`] nor [`ET_DYN`].
     UnsupportedType(u16),
-    /// `e_machine` is not [`EM_AARCH64`].
+    /// `e_machine` is not the machine of the selected userspace ABI.
     UnsupportedArch(u16),
     /// Program header entry size is invalid or the table overflows the input buffer.
     BadPhdrTable,
@@ -491,7 +492,7 @@ impl<'a> Elf64Image<'a> {
         if header.e_type != ET_EXEC && header.e_type != ET_DYN {
             return Err(ElfError::UnsupportedType(header.e_type));
         }
-        if header.e_machine != EM_AARCH64 {
+        if header.e_machine != ELF_MACHINE {
             return Err(ElfError::UnsupportedArch(header.e_machine));
         }
         let ph_size = core::mem::size_of::<Elf64Phdr>();
@@ -1505,7 +1506,7 @@ fn write_ehdr(buf: &mut [u8], e_type: u16, e_entry: u64, e_phoff: u64, e_phnum: 
     buf[5] = ELFDATA2LSB;
     buf[6] = EV_CURRENT;
     buf[16..18].copy_from_slice(&e_type.to_le_bytes());
-    buf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+    buf[18..20].copy_from_slice(&ELF_MACHINE.to_le_bytes());
     buf[20..24].copy_from_slice(&1u32.to_le_bytes());
     buf[24..32].copy_from_slice(&e_entry.to_le_bytes());
     buf[32..40].copy_from_slice(&e_phoff.to_le_bytes());

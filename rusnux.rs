@@ -8,8 +8,13 @@ extern crate alloc;
 mod api;
 pub use api::*;
 
-#[path = "arch/runtime.rs"]
-mod arch_runtime;
+// Per-architecture objects, the role of Linux `arch/$(SRCARCH)/Makefile`.
+// Hosted tests use the AArch64 ABI.
+#[cfg_attr(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")), path = "arch/x86/kernel/signal.rs")]
+#[cfg_attr(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))), path = "arch/arm64/kernel/signal.rs")]
+mod arch_signal;
+#[path = "mm/memory.rs"]
+mod memory;
 #[path = "kernel/cred.rs"]
 mod cred;
 #[path = "fs/runtime/mod.rs"]
@@ -33,7 +38,6 @@ pub mod selftest;
 pub mod task;
 #[path = "kernel/entry/user.rs"]
 mod user_entry;
-use arch_runtime::{signal_frame, user_mm};
 #[path = "kernel/sched/wait.rs"]
 mod wait;
 
@@ -51,7 +55,7 @@ pub mod watchdog;
 pub use exec::prepare_init;
 pub use exit::child_fault;
 pub use user_entry::{user_syscall, user_syscall as el0_syscall};
-pub use user_mm::{UserLayout, ROOT_PT_PA};
+pub use memory::{UserLayout, ROOT_PT_PA};
 
 // The syscall implementations share process state inside this crate.
 // Keep the public runtime API stable for the boot and board crates.

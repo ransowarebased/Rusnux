@@ -1298,13 +1298,31 @@ pub mod mmu {
         _old_end: usize,
     ) {
     }
+}
 
-    /// Activates a user page-table root (stub returns `false` on fallback).
+/// Address-space switch fallback.
+pub mod mmu_context {
+    /// Switches the user address space (stub returns `false` on fallback).
     ///
     /// # Safety
     /// Matches the architecture contract.
-    pub unsafe fn activate_user_root(_root_pa: usize) -> bool {
+    pub unsafe fn switch_mm(_root_pa: usize) -> bool {
         false
+    }
+}
+
+/// Page-table page allocation fallback.
+pub mod pgalloc {
+    use crate::mmu::{PageTableAllocator, TranslationTable};
+
+    /// Allocates the root table of a user address space.
+    pub fn pgd_alloc<A: PageTableAllocator>(alloc: &mut A) -> Option<*mut TranslationTable> {
+        alloc.alloc_table()
+    }
+
+    /// Whether a kernel identity window may coexist with user mappings below `user_end`.
+    pub const fn kernel_window_ok(_base: usize, _len: usize, _user_end: usize) -> bool {
+        true
     }
 }
 

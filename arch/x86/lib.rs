@@ -192,24 +192,39 @@ pub mod cacheflush {
     }
 }
 
-/// x86_64 TLB invalidation stubs.
+/// x86_64 TLB invalidation (no-ops behind a fence on hosted builds).
 pub mod tlbflush {
-    /// Invalidates all non-global TLB entries (TODO: reload `CR3` when kernel owns paging).
+    /// Invalidates all non-global TLB entries by reloading `CR3`.
     #[inline(always)]
     pub fn tlbi_vmalle1is() {
-        crate::barrier::mb();
+        tlbi_vmalle1();
     }
 
-    /// Invalidates local TLB entries (TODO: reload `CR3`).
+    /// Invalidates the local TLB by reloading `CR3`.
     #[inline(always)]
     pub fn tlbi_vmalle1() {
+        #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+        // SAFETY: Rewriting the current `CR3` at ring 0 changes no mapping.
+        unsafe {
+            core::arch::asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags));
+        }
+        #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
         crate::barrier::mb();
     }
 
-    /// Invalidates a single virtual page (TODO: `invlpg` when kernel owns paging).
+    /// Invalidates the translation of one virtual address (`invlpg`).
     #[inline(always)]
-    pub fn tlbi_vaae1is(_va: usize) {
-        crate::barrier::mb();
+    pub fn tlbi_vaae1is(va: usize) {
+        #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+        // SAFETY: `invlpg` at ring 0 only discards cached translations.
+        unsafe {
+            core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+        }
+        #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
+        {
+            let _ = va;
+            crate::barrier::mb();
+        }
     }
 
     /// Generic alias for full TLB flush.
@@ -468,9 +483,34 @@ pub mod power {
 }
 
 pub use rusnux_asm_generic::{
-    arch_timer, boot, context, cputype, exceptions, gic, irq, mmu, once, page, processor, psci,
-    psci_ctl, smccc, smp, sysreg, timer, usermode,
+    arch_timer, boot, context, cputype, gic, once, processor, psci, psci_ctl, smccc, smp, sysreg,
+    timer, usermode,
 };
+
+/// x86-64 IRQ hook contract (the hooks take the x86-64 trap frame).
+#[path = "kernel/irq.rs"]
+pub mod irq;
+
+/// x86-64 four-level page tables.
+#[path = "mm/pgtable.rs"]
+pub mod mmu;
+
+/// x86-64 page-table page allocation helpers.
+#[path = "include/asm/pgalloc.rs"]
+pub mod pgalloc;
+
+/// x86-64 address-space switch.
+#[path = "include/asm/mmu_context.rs"]
+pub mod mmu_context;
+
+/// x86-64 trap frame (`pt_regs`) and syscall register convention.
+#[path = "include/asm/ptrace.rs"]
+pub mod exceptions;
+
+/// Page constants and flag re-exports.
+pub mod page {
+    pub use crate::mmu::{MemAttr, PageFlags, PAGE_SHIFT, PAGE_SIZE};
+}
 
 pub use boot::BootInfo;
 pub use context::TaskContext;

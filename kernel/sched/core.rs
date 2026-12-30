@@ -1,7 +1,7 @@
 //! Task representation, POSIX credentials, and round-robin scheduler.
 
 use crate::runtime::{KernelSyscallRuntime, ParentState, RUNTIME};
-use crate::user_mm::{Space, UserLayout};
+use crate::memory::{Space, UserLayout};
 use crate::vfs::procfs;
 use crate::wait::{apply_wakeup_result, wake_hook, wake_tid_hook};
 use alloc::collections::VecDeque;
