@@ -6,7 +6,7 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use crate::dwc3::{Dwc3Glue, Dwc3GlueOps};
+use rusnux_drv_usb::{Dwc3Glue, Dwc3GlueOps};
 
 const UTMI_MUX_SETTLE_SPINS: u32 = 500;
 const QSCRATCH_SETTLE_SPINS: u32 = 10_000;
@@ -213,4 +213,19 @@ impl Dwc3GlueOps for QscratchOps {
         // SAFETY: Forwarded from `Dwc3GlueOps::assert_vbus`.
         unsafe { p.assert_vbus() };
     }
+}
+
+/// Checks the SM6125 `QSCRATCH` register layout. No MMIO is touched.
+pub fn selftest_dwc3_qcom() -> bool {
+    let q = QscratchProfile::sm6125(0x1000);
+    q.base == 0x1000
+        && q.general_cfg_off == 0x08
+        && q.hs_phy_ctrl_off == 0x10
+        && q.ram1_off == 0x28
+        && q.general_cfg_set_bits == 0x06
+        && q.ram1_set_bits == 0x18
+        && q.utmi_mux_bit == 0x100
+        && q.utmi_mux_cfg_bits == 0x009
+        && q.vbus_valid_bit == 0x0010_0000
+        && q.sw_sessvld_sel_bit == 0
 }

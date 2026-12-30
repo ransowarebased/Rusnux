@@ -9,6 +9,7 @@ dependencies = [
  "rusnux-arch-aarch64",
  "rusnux-board-qemu-virt",
  "rusnux-board-sm6125-ginkgo",
+ "rusnux-drivers",
  "rusnux-drv-audio",
  "rusnux-drv-bus",
  "rusnux-drv-console",
@@ -39,6 +40,7 @@ name = "rusnux-board-qemu-virt"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
+ "rusnux-drivers",
  "rusnux-drv-console",
  "rusnux-kernel-core",
 ]
@@ -48,6 +50,7 @@ name = "rusnux-board-sm6125-ginkgo"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
+ "rusnux-drivers",
  "rusnux-drv-audio",
  "rusnux-drv-bus",
  "rusnux-drv-console",
@@ -69,6 +72,18 @@ version = "0.1.0"
 [[package]]
 name = "rusnux-cgroup"
 version = "0.1.0"
+
+[[package]]
+name = "rusnux-drivers"
+version = "0.1.0"
+dependencies = [
+ "rusnux-drv-bus",
+ "rusnux-drv-console",
+ "rusnux-drv-display",
+ "rusnux-drv-input",
+ "rusnux-drv-storage",
+ "rusnux-drv-usb",
+]
 
 [[package]]
 name = "rusnux-drv-audio"

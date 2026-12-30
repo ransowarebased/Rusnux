@@ -1,0 +1,20 @@
+[package]
+name = "rusnux-drivers"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Hardware drivers, laid out like the Linux drivers/ tree"
+
+[dependencies]
+rusnux-drv-bus = { path = "bus" }
+rusnux-drv-console = { path = "tty/serial" }
+rusnux-drv-display = { path = "video" }
+rusnux-drv-input = { path = "input" }
+rusnux-drv-storage = { path = "mmc" }
+rusnux-drv-usb = { path = "usb" }
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

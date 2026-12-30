@@ -1,7 +1,10 @@
-//! Qualcomm register layout and board profiles.
+//! Qualcomm SDHCI (`sdhci-msm`) register layout and host profile.
 
-use super::{SdhciHost, SdhciProfile, SdhciVendorOps};
 use core::ptr::{read_volatile, write_volatile};
+use rusnux_drv_storage::{
+    SdhciProfile, SdhciVendorOps, VENDOR_REG_DLL_STATUS, VENDOR_REG_PWRCTL_STATUS,
+    VENDOR_REG_VENDOR_SPEC,
+};
 
 /// Verified `sdhci_msm_offset_mci_removed` (v5) profile extracted from SM6125 / `ginkgo`
 /// `work/stock_boot/Image` (`Documentation/re-ida-findings.md` & `@dt-re` #110).
@@ -72,23 +75,17 @@ impl SdhciMsmVendorRegs {
 /// Static Qualcomm v5 MCI-removed register layout implementing [`SdhciVendorOps`].
 pub static MSM_V5_VENDOR_REGS: SdhciMsmVendorRegs = SdhciMsmVendorRegs::v5_mci_removed();
 
-const VENDOR_REG_DLL_STATUS: u32 = 0;
-const VENDOR_REG_VENDOR_SPEC: u32 = 1;
-const VENDOR_REG_PWRCTL_STATUS: u32 = 2;
-
-impl SdhciProfile {
-    /// Bind a Qualcomm v5 eMMC host to its translated HC and CQHCI windows and SPI.
-    pub const fn msm_v5_emmc(base: usize, queue: usize, spi_irq: u32) -> Self {
-        Self {
-            base,
-            sdhci_off: 0,
-            cmdq_base: Some(queue),
-            spi_irq,
-            default_rca: 1,
-            high_capacity: true,
-            reuse_bootloader_init: true,
-            vendor_ops: Some(&MSM_V5_VENDOR_REGS),
-        }
+/// Bind a Qualcomm v5 eMMC host to its translated HC and CQHCI windows and SPI.
+pub const fn msm_v5_emmc(base: usize, queue: usize, spi_irq: u32) -> SdhciProfile {
+    SdhciProfile {
+        base,
+        sdhci_off: 0,
+        cmdq_base: Some(queue),
+        spi_irq,
+        default_rca: 1,
+        high_capacity: true,
+        reuse_bootloader_init: true,
+        vendor_ops: Some(&MSM_V5_VENDOR_REGS),
     }
 }
 
@@ -161,63 +158,13 @@ impl SdhciVendorOps for SdhciMsmVendorRegs {
     }
 }
 
-impl SdhciHost {
-    /// Creates a host at MMIO `base` with an attached static vendor hook implementation.
-    ///
-    /// # Safety
-    /// If `base != 0`, `base` (covering both the standard SDHCI frame and every
-    /// register accessed by `vendor_ops`) must map valid, aligned, read/write device
-    /// MMIO for the lifetime of this host, with exclusive access.
-    pub const unsafe fn with_vendor_profile(
-        base: usize,
-        vendor_ops: &'static dyn SdhciVendorOps,
-    ) -> Self {
-        // SAFETY: Forwarded from this function's `# Safety` contract.
-        unsafe {
-            Self::from_profile(SdhciProfile {
-                base,
-                sdhci_off: 0x000,
-                cmdq_base: None,
-                spi_irq: 0,
-                default_rca: 1,
-                high_capacity: true,
-                reuse_bootloader_init: true,
-                vendor_ops: Some(vendor_ops),
-            })
-        }
-    }
-
-    /// Installs or clears the vendor hook implementation.
-    pub fn set_vendor_ops(&mut self, ops: Option<&'static dyn SdhciVendorOps>) {
-        self.profile.vendor_ops = ops;
-    }
-
-    /// Returns the attached vendor hook implementation, if any.
-    pub const fn vendor_ops(&self) -> Option<&'static dyn SdhciVendorOps> {
-        self.profile.vendor_ops
-    }
-
-    /// Read the vendor `DLL_STATUS` register if a vendor hook is attached.
-    pub fn read_vendor_dll_status(&self) -> Option<u32> {
-        // SAFETY: Caller contract requires `self.profile.base` to map readable vendor MMIO.
-        self.profile
-            .vendor_ops
-            .and_then(|ops| unsafe { ops.read_vendor_reg(self.profile.base, VENDOR_REG_DLL_STATUS) })
-    }
-
-    /// Read the vendor `VENDOR_SPEC` register if a vendor hook is attached.
-    pub fn read_vendor_spec(&self) -> Option<u32> {
-        // SAFETY: Caller contract requires `self.profile.base` to map readable vendor MMIO.
-        self.profile
-            .vendor_ops
-            .and_then(|ops| unsafe { ops.read_vendor_reg(self.profile.base, VENDOR_REG_VENDOR_SPEC) })
-    }
-
-    /// Read the vendor `PWRCTL_STATUS` register if a vendor hook is attached.
-    pub fn read_vendor_pwrctl_status(&self) -> Option<u32> {
-        // SAFETY: Caller contract requires `self.profile.base` to map readable vendor MMIO.
-        self.profile.vendor_ops.and_then(|ops| unsafe {
-            ops.read_vendor_reg(self.profile.base, VENDOR_REG_PWRCTL_STATUS)
-        })
-    }
+/// Checks that the Qualcomm host profile preserves the caller-supplied resources.
+pub fn selftest_sdhci_msm() -> bool {
+    // Synthetic addresses. No MMIO is touched.
+    let profile = msm_v5_emmc(0x1000, 0x3000, 37);
+    profile.base == 0x1000
+        && profile.cmdq_base == Some(0x3000)
+        && profile.spi_irq == 37
+        && profile.reuse_bootloader_init
+        && profile.vendor_ops.is_some()
 }

@@ -5,6 +5,7 @@ members = [
     "arch/arm64/boards/qemu-virt",
     "arch/arm64/boards/sm6125-ginkgo",
     "block",
+    "drivers",
     "drivers/bus",
     "drivers/dma-buf",
     "drivers/firmware/qcom",

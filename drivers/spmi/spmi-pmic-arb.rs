@@ -2,8 +2,7 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use crate::BusError;
-use super::SpmiBus;
+use rusnux_drv_bus::{BusError, SpmiBus};
 
 /// Verified size of the SM6125 SPMI PMIC Arbiter `core` MMIO window (DTB #8).
 pub const SM6125_SPMI_CORE_SIZE: usize = 0x1100;

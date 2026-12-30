@@ -5,8 +5,7 @@
 
 use core::fmt;
 
-use crate::font8x8::{glyph_8x8, FONT_HEIGHT, FONT_WIDTH};
-use crate::{Color, Framebuffer};
+use rusnux_drv_display::{glyph_8x8, Color, Framebuffer, FONT_HEIGHT, FONT_WIDTH};
 
 /// Vertical pixel row span modified by a [`FbConsole::write_bytes_dirty`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,7 +298,8 @@ impl<F: Framebuffer> fmt::Write for FbConsole<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FbInfo, PixelFormat, SimpleFb};
+    use crate::simplefb::SimpleFb;
+    use rusnux_drv_display::{FbInfo, PixelFormat};
 
     #[test]
     fn tab_crosses_right_edge_and_wrapped_rows_preserve_banner() {

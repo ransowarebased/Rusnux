@@ -3,8 +3,9 @@
 use super::hardware;
 pub use super::poll_usb_console as poll_console;
 use rusnux_arch_aarch64::{smccc, timer};
-use rusnux_drv_bus::{QcomSpmiArb, SpmiArbProfile};
-use rusnux_drv_storage::{SdhciHost, SdhciProfile};
+use rusnux_drivers::sdhci_msm::msm_v5_emmc;
+use rusnux_drivers::spmi_pmic_arb::{QcomSpmiArb, SpmiArbProfile};
+use rusnux_drv_storage::SdhciHost;
 use rusnux_drv_trustzone::qseecom::probe_qseecom_region;
 use rusnux_drv_trustzone::scm::{probe_scm_readonly, ScmClient, SmcCall, SmcFn, SmcResult};
 use rusnux_kernel_core::{log_info, log_warn};
@@ -156,7 +157,7 @@ pub unsafe fn probe_root_device() -> Option<SdhciHost> {
     let e = hardware().emmc?;
     let gcc = hardware().gcc?;
     super::enable_sdcc1_clocks(gcc.base as usize);
-    let profile = SdhciProfile::msm_v5_emmc(e.host.base as usize, e.queue.base as usize, e.irq);
+    let profile = msm_v5_emmc(e.host.base as usize, e.queue.base as usize, e.irq);
     // SAFETY: The caller owns the verified SDCC1 MMIO aperture and clocks are enabled.
     let mut host = unsafe { SdhciHost::from_profile(profile) };
     host.set_delay_fn(timer::delay_us);

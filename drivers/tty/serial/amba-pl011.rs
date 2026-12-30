@@ -6,7 +6,7 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use crate::{ConsoleDriver, ConsoleError};
+use rusnux_drv_console::{ConsoleDriver, ConsoleError};
 
 /// Fallback board-config MMIO base address for standard virtual PL011 UART0 (QEMU `virt`).
 pub const QEMU_VIRT_PL011_BASE: usize = 0x0900_0000;

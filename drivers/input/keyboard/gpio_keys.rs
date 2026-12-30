@@ -1,6 +1,6 @@
 //! GPIO / PMIC key descriptors and debounced evdev event generator.
 
-use crate::evdev::{InputEvent, InputEventQueue, KeyCode};
+use rusnux_drv_input::{InputEvent, InputEventQueue, InputEventType, KeyCode};
 
 /// Hardware-agnostic source of raw key press states (TLMM GPIO, SPMI PON, virtual test stub).
 pub trait KeySource {
@@ -182,10 +182,10 @@ pub fn selftest_gpio_keys() -> bool {
     }
     let Some(ev_down) = q.pop() else { return false };
     let Some(ev_syn1) = q.pop() else { return false };
-    if ev_down.event_type != crate::evdev::InputEventType::Key as u16
+    if ev_down.event_type != InputEventType::Key as u16
         || ev_down.code != KeyCode::VolumeUp as u16
         || ev_down.value != 1
-        || ev_syn1.event_type != crate::evdev::InputEventType::Syn as u16
+        || ev_syn1.event_type != InputEventType::Syn as u16
     {
         return false;
     }
@@ -208,5 +208,5 @@ pub fn selftest_gpio_keys() -> bool {
         && ev_up.value == 0
         && ev_pwr.code == KeyCode::Power as u16
         && ev_pwr.value == 1
-        && ev_syn2.event_type == crate::evdev::InputEventType::Syn as u16
+        && ev_syn2.event_type == InputEventType::Syn as u16
 }

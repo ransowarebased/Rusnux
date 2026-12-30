@@ -2,8 +2,9 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use crate::clk::{ClockController, ClockDesc, ClockTableProfile, ResetController, ResetDesc};
-use crate::BusError;
+use rusnux_drv_bus::{
+    BusError, ClockController, ClockDesc, ClockTableProfile, ResetController, ResetDesc,
+};
 
 /// Verified SM6125 / `trinket` GCC CBCR/RCGR offsets extracted from
 /// `work/stock_boot/Image` (`Documentation/re-ida-findings.md`).

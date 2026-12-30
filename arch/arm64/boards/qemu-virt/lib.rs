@@ -13,7 +13,8 @@ pub mod boot;
 use rusnux_arch_aarch64::gic::{GicV2, InterruptController};
 use rusnux_arch_aarch64::psci::{Conduit, PsciClient};
 use rusnux_arch_aarch64::IrqSafeSpinLock;
-use rusnux_drv_console::{ConsoleDriver, Pl011Uart, QEMU_VIRT_PL011_BASE};
+use rusnux_drivers::amba_pl011::{Pl011Uart, QEMU_VIRT_PL011_BASE};
+use rusnux_drv_console::ConsoleDriver;
 use rusnux_kernel_core::console;
 
 /// Short identifier for this board support package.

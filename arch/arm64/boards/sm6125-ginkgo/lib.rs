@@ -26,14 +26,14 @@ use rusnux_arch_aarch64::smp::{self, CpuCluster};
 use rusnux_arch_aarch64::{barrier, cacheflush, io, irqflags, sysreg, cputype::MidrInfo};
 use rusnux_arch_aarch64::timer;
 use rusnux_arch_aarch64::IrqSafeSpinLock;
-use rusnux_drv_console::{ConsoleDriver, QcomGeniUart};
-use rusnux_drv_display::{
-    glyph_8x8, Color, DirtyBand, FbConsole, Framebuffer, SimpleFb, FONT_WIDTH,
-};
-use rusnux_drv_usb::{
-    init_qusb2_phy, DmaCacheOps, Dwc3Controller, Dwc3Diag, Dwc3Profile, QscratchProfile,
-    Qusb2PhyProfile, UsbDeviceController,
-};
+use rusnux_drivers::qcom_geni_serial::QcomGeniUart;
+use rusnux_drv_console::ConsoleDriver;
+use rusnux_drivers::fbcon::{DirtyBand, FbConsole};
+use rusnux_drivers::simplefb::SimpleFb;
+use rusnux_drv_display::{glyph_8x8, Color, Framebuffer, FONT_WIDTH};
+use rusnux_drivers::dwc3_qcom::QscratchProfile;
+use rusnux_drivers::phy_qcom_qusb2::{init_qusb2_phy, Qusb2PhyProfile};
+use rusnux_drv_usb::{DmaCacheOps, Dwc3Controller, Dwc3Diag, Dwc3Profile, UsbDeviceController};
 use rusnux_fs::ramoops::{RamoopsConsole, RamoopsHeader};
 use rusnux_kernel_core::console;
 

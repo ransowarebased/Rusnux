@@ -6,7 +6,7 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use crate::{ConsoleDriver, ConsoleError};
+use rusnux_drv_console::{ConsoleDriver, ConsoleError};
 
 
 // Common GENI SE registers (TODO(re): verify on SM6125).

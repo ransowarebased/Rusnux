@@ -8,6 +8,7 @@ license.workspace = true
 rusnux-arch-aarch64 = { path = "../.." }
 rusnux-kernel-core = { path = "../../../../kernel" }
 rusnux-drv-console = { path = "../../../../drivers/tty/serial" }
+rusnux-drivers = { path = "../../../../drivers" }
 
 [lib]
 path = "lib.rs"

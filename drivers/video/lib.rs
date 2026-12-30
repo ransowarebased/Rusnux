@@ -7,26 +7,22 @@ extern crate std;
 pub mod backlight;
 #[path = "msm/dsi.rs"]
 pub mod dsi;
-pub mod fb_console;
 pub mod font8x8;
 #[path = "msm/mdss_sde.rs"]
 pub mod mdss_sde;
 #[path = "../../lib/regio.rs"]
 pub mod regio;
-pub mod simplefb;
 
 pub use backlight::{
     selftest_backlight, Backlight, BacklightBackend, BacklightBackendKind, WledProfile,
 };
 
-pub use fb_console::{DirtyBand, FbConsole};
 pub use font8x8::{glyph_8x8, FONT_8X8, FONT_HEIGHT, FONT_WIDTH};
 pub use dsi::{DmaBuffer, DsiError, DsiHost, PanelCommand, PanelCommands};
 pub use mdss_sde::{
     ActivePipeline, BlockList, DpuCatalog, PipeClass, Scanout, SdeError, MAX_BLOCKS,
 };
 pub use regio::{Mmio, RegisterIo};
-pub use simplefb::{FbInfo, SimpleFb};
 
 /// Pixel encoding format of a linear framebuffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +144,45 @@ pub struct DisplayMode {
     pub refresh_hz: u32,
     /// Scanout pixel format.
     pub format: PixelFormat,
+}
+
+/// Linear framebuffer backing address, geometry, stride, and pixel format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FbInfo {
+    /// Virtual base address of the mapped linear framebuffer.
+    pub base: usize,
+    /// Visible width in pixels.
+    pub width: usize,
+    /// Visible height in pixels.
+    pub height: usize,
+    /// Byte stride between consecutive scanlines.
+    pub stride_bytes: usize,
+    /// Pixel encoding format.
+    pub format: PixelFormat,
+}
+
+impl FbInfo {
+    /// Creates a linear framebuffer descriptor from explicit geometry and format parameters.
+    pub const fn from_params(
+        base: usize,
+        width: usize,
+        height: usize,
+        stride_bytes: usize,
+        format: PixelFormat,
+    ) -> Self {
+        Self {
+            base,
+            width,
+            height,
+            stride_bytes,
+            format,
+        }
+    }
+
+    /// Returns the total framebuffer footprint in bytes (`stride_bytes * height`).
+    pub const fn size_bytes(&self) -> usize {
+        self.stride_bytes * self.height
+    }
 }
 
 /// Linear pixel framebuffer interface.

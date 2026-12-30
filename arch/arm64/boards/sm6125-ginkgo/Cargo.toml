@@ -18,6 +18,7 @@ rusnux-drv-input = { path = "../../../../drivers/input" }
 rusnux-drv-ipc = { path = "../../../../drivers/dma-buf" }
 rusnux-drv-usb = { path = "../../../../drivers/usb" }
 rusnux-fs = { path = "../../../../fs" }
+rusnux-drivers = { path = "../../../../drivers" }
 
 [lib]
 path = "lib.rs"

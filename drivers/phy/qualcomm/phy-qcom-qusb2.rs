@@ -21,7 +21,7 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use crate::dwc3::UsbPhy;
+use rusnux_drv_usb::UsbPhy;
 
 /// DT-verified SM6125 (`trinket`/`ginkgo`) `qusb@1613000` init sequence:
 /// 11 `(value, offset)` pairs extracted directly from `work/stock_boot/dtb` #8.
@@ -227,4 +227,24 @@ impl UsbPhy for Qusb2PhyProfile {
         // SAFETY: Forwarded from `UsbPhy::init`.
         unsafe { init_qusb2_phy(self, delay_us) }
     }
+}
+
+/// Checks the SM6125 QUSB2 profile (DTB #8 and `qusb_phy_init`). No MMIO is touched.
+pub fn selftest_qusb2_phy() -> bool {
+    let phy = Qusb2PhyProfile::sm6125(0x2000, 0x3000, 0x4000);
+    phy.base == 0x2000
+        && phy.tcsr_clamp_addr == 0x3000
+        && phy.bcr_reset_addr == 0x4000
+        && phy.powerdown_off == 0xB4
+        && phy.powerdown_enable == 0x23
+        && phy.powerdown_release == 0x22
+        && phy.utmi_ctrl_off == 0xC4
+        && phy.pll_clk_en_off == 0x04
+        && phy.pll_clk_en_bit == 0x80
+        && phy.is_cmos_clk_scheme
+        && phy.pll_status_off == 0x38
+        && phy.pll_lock_bit == 0x20
+        && phy.init_seq.len() == 11
+        && phy.init_seq[0] == (0xF8, 0x80)
+        && phy.init_seq[10] == (0x00, 0x18)
 }

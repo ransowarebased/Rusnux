@@ -47,6 +47,7 @@ rusnux-ipc = { path = "../ipc" }
 rusnux-security = { path = "../security" }
 rusnux-linux-compat = { path = "../include/uapi" }
 rusnux-drv-console = { path = "../drivers/tty/serial" }
+rusnux-drivers = { path = "../drivers" }
 rusnux-drv-display = { path = "../drivers/video", optional = true }
 rusnux-drv-storage = { path = "../drivers/mmc" }
 rusnux-drv-bus = { path = "../drivers/bus", optional = true }

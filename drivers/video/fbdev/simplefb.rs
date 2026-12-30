@@ -2,46 +2,7 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use crate::{Color, Framebuffer, PixelFormat};
-
-/// Linear framebuffer backing address, geometry, stride, and pixel format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FbInfo {
-    /// Virtual base address of the mapped linear framebuffer.
-    pub base: usize,
-    /// Visible width in pixels.
-    pub width: usize,
-    /// Visible height in pixels.
-    pub height: usize,
-    /// Byte stride between consecutive scanlines.
-    pub stride_bytes: usize,
-    /// Pixel encoding format.
-    pub format: PixelFormat,
-}
-
-impl FbInfo {
-    /// Creates a linear framebuffer descriptor from explicit geometry and format parameters.
-    pub const fn from_params(
-        base: usize,
-        width: usize,
-        height: usize,
-        stride_bytes: usize,
-        format: PixelFormat,
-    ) -> Self {
-        Self {
-            base,
-            width,
-            height,
-            stride_bytes,
-            format,
-        }
-    }
-
-    /// Returns the total framebuffer footprint in bytes (`stride_bytes * height`).
-    pub const fn size_bytes(&self) -> usize {
-        self.stride_bytes * self.height
-    }
-}
+use rusnux_drv_display::{Color, FbInfo, Framebuffer, PixelFormat};
 
 /// Software-rendered linear framebuffer backed by a mapped pixel buffer.
 pub struct SimpleFb {

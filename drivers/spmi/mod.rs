@@ -1,16 +1,6 @@
-//! Generic SPMI bus abstraction and vendor arbiter drivers.
-
-#[path = "spmi_pmic_arb.rs"]
-pub mod pmic_arb;
+//! Generic SPMI bus abstraction. Arbiter drivers live in `rusnux-drivers`.
 
 use crate::BusError;
-
-pub use pmic_arb::{
-    selftest_spmi, PmicRegulator, QcomSpmiArb, SpmiArbProfile, SpmiChannelDesc, SpmiPmicId,
-    SpmiProbeReport, PMIC_ARB_APID_MAP_V5_BASE, PMIC_ARB_CMD, PMIC_ARB_CORE_VERSION,
-    PMIC_ARB_RDATA0, PMIC_ARB_RDATA1, PMIC_ARB_REG_CHNL_V5_BASE, PMIC_ARB_STATUS, PMIC_ARB_WDATA0,
-    PMIC_ARB_WDATA1, SM6125_SPMI_CORE_SIZE, SM6125_SPMI_MAX_APIDS,
-};
 
 /// Generic SPMI bus transfer interface for PMIC peripheral drivers.
 pub trait SpmiBus {

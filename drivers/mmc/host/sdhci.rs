@@ -23,8 +23,6 @@ use crate::core::{
 
 #[path = "cqhci.rs"]
 mod cqhci;
-#[path = "sdhci-msm.rs"]
-mod msm;
 #[path = "sdhci-pltfm.rs"]
 mod pltfm;
 #[path = "sdhci-selftest.rs"]
@@ -33,8 +31,10 @@ mod selftest;
 // Keep the original public paths for board code and diagnostic consumers.
 pub use crate::core::{block::MAX_MULTI_BLOCKS, card::CardState, mmc::*, mmc_ops::*};
 pub use cqhci::*;
-pub use msm::*;
-pub use pltfm::{SdhciProfile, SdhciVendorOps};
+pub use pltfm::{
+    SdhciProfile, SdhciVendorOps, VENDOR_REG_DLL_STATUS, VENDOR_REG_PWRCTL_STATUS,
+    VENDOR_REG_VENDOR_SPEC,
+};
 pub use selftest::selftest_sdhci;
 
 // Standard SDHCI register offsets (SD Host Controller Spec v4.20).
@@ -512,6 +512,65 @@ impl SdhciHost {
     pub const unsafe fn new(base: usize) -> Self {
         // SAFETY: Forwarded from this function's `# Safety` contract.
         unsafe { Self::from_profile(SdhciProfile::generic_mmio(base, 0)) }
+    }
+
+    /// Creates a host at MMIO `base` with an attached static vendor hook implementation.
+    ///
+    /// # Safety
+    /// If `base != 0`, `base` (covering both the standard SDHCI frame and every
+    /// register accessed by `vendor_ops`) must map valid, aligned, read/write device
+    /// MMIO for the lifetime of this host, with exclusive access.
+    pub const unsafe fn with_vendor_profile(
+        base: usize,
+        vendor_ops: &'static dyn SdhciVendorOps,
+    ) -> Self {
+        // SAFETY: Forwarded from this function's `# Safety` contract.
+        unsafe {
+            Self::from_profile(SdhciProfile {
+                base,
+                sdhci_off: 0x000,
+                cmdq_base: None,
+                spi_irq: 0,
+                default_rca: 1,
+                high_capacity: true,
+                reuse_bootloader_init: true,
+                vendor_ops: Some(vendor_ops),
+            })
+        }
+    }
+
+    /// Installs or clears the vendor hook implementation.
+    pub fn set_vendor_ops(&mut self, ops: Option<&'static dyn SdhciVendorOps>) {
+        self.profile.vendor_ops = ops;
+    }
+
+    /// Returns the attached vendor hook implementation, if any.
+    pub const fn vendor_ops(&self) -> Option<&'static dyn SdhciVendorOps> {
+        self.profile.vendor_ops
+    }
+
+    /// Read the vendor `DLL_STATUS` register if a vendor hook is attached.
+    pub fn read_vendor_dll_status(&self) -> Option<u32> {
+        // SAFETY: Caller contract requires `self.profile.base` to map readable vendor MMIO.
+        self.profile
+            .vendor_ops
+            .and_then(|ops| unsafe { ops.read_vendor_reg(self.profile.base, VENDOR_REG_DLL_STATUS) })
+    }
+
+    /// Read the vendor `VENDOR_SPEC` register if a vendor hook is attached.
+    pub fn read_vendor_spec(&self) -> Option<u32> {
+        // SAFETY: Caller contract requires `self.profile.base` to map readable vendor MMIO.
+        self.profile
+            .vendor_ops
+            .and_then(|ops| unsafe { ops.read_vendor_reg(self.profile.base, VENDOR_REG_VENDOR_SPEC) })
+    }
+
+    /// Read the vendor `PWRCTL_STATUS` register if a vendor hook is attached.
+    pub fn read_vendor_pwrctl_status(&self) -> Option<u32> {
+        // SAFETY: Caller contract requires `self.profile.base` to map readable vendor MMIO.
+        self.profile.vendor_ops.and_then(|ops| unsafe {
+            ops.read_vendor_reg(self.profile.base, VENDOR_REG_PWRCTL_STATUS)
+        })
     }
 
     /// Returns a reference to the board/SoC [`SdhciProfile`].

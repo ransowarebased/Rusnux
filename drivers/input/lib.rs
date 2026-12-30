@@ -2,8 +2,6 @@
 //! Input devices, touch controllers, sensors and haptic feedback.
 
 pub mod evdev;
-#[path = "keyboard/gpio_keys.rs"]
-pub mod gpio_keys;
 pub mod sensors;
 #[path = "touchscreen/touch.rs"]
 pub mod touch;
@@ -12,7 +10,6 @@ pub mod vibrator;
 pub use evdev::{
     AbsCode, InputEvent, InputEventQueue, InputEventType, KeyCode, SynCode,
 };
-pub use gpio_keys::{selftest_gpio_keys, GpioKeyDesc, GpioKeyState, GpioKeys, KeySource};
 pub use sensors::{
     selftest_sensors, AccelConfig, AccelSampleMg, Accelerometer, AmbientLightSensor,
     GenericAccelI2c, GenericProxAlsI2c, I2cRegOps, LuxReading, ProxAlsConfig, ProximitySensor,
