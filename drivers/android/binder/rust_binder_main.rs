@@ -1,20 +1,6 @@
-use super::file_table::{alloc_file, File, FileRef};
-use super::mmap::{
-    copy_from_phys_page, copy_to_phys_page, finish_shared_map_hw, map_shared_page_hw,
-    zero_phys_page, zero_phys_range,
-};
-use super::{uaccess, KernelSyscallRuntime};
-use crate::device::{device_add, Device};
-use crate::fs::{FileOperations, MmapRequest};
-use crate::mm::pmm::{pmm_alloc_frame_reclaim, pmm_free_frame};
-use crate::mm::vmm::{VmArea, VmKind, VmProt};
-use crate::task::{request_block, wake_binder_waiters, WaitReason, WaitRequest};
-use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::vec::Vec;
-use rusnux_arch_aarch64::mmu::PageFlags;
-use rusnux_arch_aarch64::IrqSafeSpinLock;
-use rusnux_drv_android::binder::{
+//! Open file operations, ioctls, and global registry for Android Binder (`binderfs`).
+
+use super::{
     BinderContext, BinderDomain, BinderError, BinderFdObject, BinderFreezeInfo,
     BinderFrozenStatusInfo, BinderHandleCookie, BinderObjectHeader, BinderTransactionData,
     BinderTransactionDataSg, BinderVersion, BinderWriteRead, BinderfsDevice, BinderfsTable,
@@ -25,15 +11,112 @@ use rusnux_drv_android::binder::{
     BINDER_SET_CONTEXT_MGR_EXT, BINDER_SET_MAX_THREADS, BINDER_THREAD_EXIT, BINDER_TYPE_FD,
     BINDER_VERSION, BINDER_WRITE_READ, MAX_BINDERFS_INSTANCES, MAX_TRACKED_PAGES, PAGE_SIZE,
 };
-use rusnux_linux_compat::errno::Errno;
-use rusnux_linux_compat::types::{MmapProt, Stat};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::mem::size_of;
+use rusnux_linux::fs::{File, FileContext, FileOperations, MmapRequest};
+use rusnux_locking::IrqSafeSpinLock;
+use rusnux_mm::pmm::{pmm_alloc_frame_reclaim, pmm_free_frame};
+use rusnux_mm::vmm::{VmArea, VmKind, VmProt};
+use rusnux_uapi::errno::Errno;
+use rusnux_uapi::types::{MmapProt, Stat};
 
 /// Total number of global Binder instances (`0=binder`, `1=hwbinder`, `2=vndbinder`, `3..16` dynamic).
-pub(crate) const MAX_BINDER_INSTANCES: usize = MAX_BINDERFS_INSTANCES;
+pub const MAX_BINDER_INSTANCES: usize = MAX_BINDERFS_INSTANCES;
 const MAX_WAKE_BATCH: usize = 32;
 const MAX_BINDER_RW_BUF: usize = 4096;
 const MAX_BINDER_OFFSETS_BYTES: usize = 64 * 8;
 const MAX_BINDER_ARENA_COPY: usize = MAX_TRACKED_PAGES * PAGE_SIZE;
+
+/// Kernel operations required by [`BinderFile`] and Binder runtime entry points.
+pub trait BinderHost: FileContext<VmArea = VmArea> {
+    /// Calling process TGID (`pid`).
+    fn pid(&self) -> i32;
+    /// Calling thread ID (`tid`).
+    fn tid(&self) -> u64;
+    /// Calling process effective UID.
+    fn euid(&self) -> u32;
+    /// Whether blocking calls should unwind back to the scheduler.
+    fn unwind_on_exit(&self) -> bool;
+    /// Increments open count/registers a new descriptor in the calling task.
+    fn fd_install(&mut self, file: Arc<File<Self>>, fd_flags: i32) -> Result<i32, Errno>;
+    /// Looks up an open file by descriptor number.
+    fn fget(&self, fd: i32) -> Result<Arc<File<Self>>, Errno>;
+    /// Closes a pre-duplicated descriptor that was not consumed.
+    fn close_fd(&mut self, fd: i32) -> Result<(), Errno>;
+    /// Copies raw bytes from user memory into `dst`.
+    fn copy_from_user(&self, src: usize, dst: &mut [u8]) -> Result<(), Errno>;
+    /// Copies raw bytes from `src` into user memory.
+    fn copy_to_user(&self, dst: usize, src: &[u8]) -> Result<(), Errno>;
+    /// Zeroes a freshly allocated 4 KiB physical RAM frame.
+    fn zero_phys_page(&self, pa: u64);
+    /// Zeroes `[off, off + len)` inside a 4 KiB physical RAM frame.
+    fn zero_phys_range(&self, pa: u64, off: usize, len: usize);
+    /// Copies from a 4 KiB physical RAM frame at `off` into `dst`.
+    fn copy_from_phys_page(&self, pa: u64, off: usize, dst: &mut [u8]);
+    /// Copies `src` into a 4 KiB physical RAM frame at `off`.
+    fn copy_to_phys_page(&self, pa: u64, off: usize, src: &[u8]);
+    /// Returns read-only EL0 page flags for mapping the Binder arena.
+    fn binder_page_flags(&self) -> Self::PageFlags;
+    /// Maps one shared physical frame into user virtual memory.
+    fn map_shared_page(
+        &self,
+        page_va: usize,
+        pa: usize,
+        flags: &Self::PageFlags,
+    ) -> Result<(), Errno>;
+    /// Completes a batch of shared page mappings (cache/TLB maintenance).
+    fn finish_shared_map(&self, executable: bool);
+    /// Publishes a dynamically added `/dev/binderfs/<name>` device node.
+    fn publish_binder_device(&self, name: &str, major: u32, minor: u32);
+    /// Wakes a thread waiting on `instance_id`.
+    fn wake_binder_waiters(&self, instance_id: u32, tid: u64);
+    /// Returns `true` if the calling thread has an unmasked pending signal.
+    fn has_unmasked_pending(&self) -> bool;
+    /// Requests blocking on `instance_id` until woken or signalled.
+    fn block_on_binder(&self, instance_id: u32);
+    /// Returns `true` when MAC policy enforcement is active.
+    fn mac_active(&self) -> bool;
+    /// Resolves the SELinux SID for `target_pid` (or the kernel SID if unknown).
+    fn target_task_sid(&self, target_pid: i32) -> u32;
+    /// Authorizes `BINDER_SET_CONTEXT_MGR`.
+    fn mac_binder_context_mgr(&mut self) -> Result<(), Errno>;
+    /// Authorizes a single Binder transaction or reply.
+    fn mac_binder_transaction(
+        &mut self,
+        target: u32,
+        call: bool,
+        transfer: bool,
+        fds: &[i32],
+    ) -> Result<(), Errno>;
+    /// Returns the SELinux `(sid, class)` for `path`, if MAC is active.
+    fn path_security(
+        &mut self,
+        path: &str,
+        follow: bool,
+    ) -> Result<Option<(u32, &'static str)>, Errno>;
+}
+
+fn read_user_val<C: BinderHost, T: Copy + Default>(cx: &C, addr: usize) -> Result<T, Errno> {
+    let mut val = T::default();
+    // SAFETY: `val` is a `#[repr(C)]` POD value whose bytes are overwritten by
+    // `copy_from_user` before returning `Ok(val)`.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(core::ptr::from_mut(&mut val).cast::<u8>(), size_of::<T>())
+    };
+    cx.copy_from_user(addr, bytes)?;
+    Ok(val)
+}
+
+fn write_user_val<C: BinderHost, T: Copy>(cx: &C, addr: usize, val: T) -> Result<(), Errno> {
+    // SAFETY: `val` is a live `#[repr(C)]` POD value on the stack.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(&val).cast::<u8>(), size_of::<T>())
+    };
+    cx.copy_to_user(addr, bytes)
+}
 
 struct BinderGlobal {
     table: BinderfsTable<MAX_BINDER_INSTANCES>,
@@ -75,7 +158,8 @@ impl BinderGlobal {
 
 static BINDER_GLOBAL: IrqSafeSpinLock<BinderGlobal> = IrqSafeSpinLock::new(BinderGlobal::new());
 
-pub(super) fn binder_to_errno(err: BinderError) -> Errno {
+/// Maps a [`BinderError`] to its Linux `errno`.
+pub fn binder_to_errno(err: BinderError) -> Errno {
     match err {
         BinderError::AlreadyHasContextMgr => Errno::EBUSY,
         BinderError::NoContextMgr => Errno::ENOENT,
@@ -104,7 +188,7 @@ pub(super) fn binder_to_errno(err: BinderError) -> Errno {
 ///
 /// Accepts `/dev/{binder,hwbinder,vndbinder}`, `/dev/binderfs/{binder,hwbinder,vndbinder}`,
 /// and any dynamically registered `/dev/binderfs/<name>` created via `BINDER_CTL_ADD`.
-pub(crate) fn binder_lookup_instance(path: &str) -> Option<u32> {
+pub fn binder_lookup_instance(path: &str) -> Option<u32> {
     match path {
         "/dev/binder" | "/dev/binderfs/binder" => return Some(0),
         "/dev/hwbinder" | "/dev/binderfs/hwbinder" => return Some(1),
@@ -129,7 +213,7 @@ pub(crate) fn binder_lookup_instance(path: &str) -> Option<u32> {
 ///
 /// Callers must NEVER invoke FD-table mutations, scheduler wakes, `pmm_free_frame`,
 /// or `uaccess` inside `f`.
-pub(crate) fn with_binder_ctx<R, F: FnOnce(&mut BinderContext) -> R>(
+pub fn with_binder_ctx<R, F: FnOnce(&mut BinderContext) -> R>(
     instance_id: u32,
     f: F,
 ) -> Result<R, Errno> {
@@ -139,7 +223,7 @@ pub(crate) fn with_binder_ctx<R, F: FnOnce(&mut BinderContext) -> R>(
 }
 
 /// Registers `(pid, euid)` (if not already present) and increments `pid`'s open count.
-pub(crate) fn binder_open_instance(instance_id: u32, pid: i32, euid: u32) -> Result<(), Errno> {
+pub fn binder_open_instance(instance_id: u32, pid: i32, euid: u32) -> Result<(), Errno> {
     with_binder_ctx(instance_id, |ctx| {
         match ctx.register_process_with_euid(pid, euid) {
             Ok(()) | Err(BinderError::ProcessAlreadyExists) => {}
@@ -151,7 +235,11 @@ pub(crate) fn binder_open_instance(instance_id: u32, pid: i32, euid: u32) -> Res
 
 /// Decrements `pid`'s open count on `instance_id`; if it drops to `0`, unregisters `pid`,
 /// frees all backing PMM frames, and wakes all `BR_DEAD_BINDER` subscribers **outside** the lock.
-pub(crate) fn binder_dec_open_and_maybe_unregister(instance_id: u32, pid: i32) {
+pub fn binder_dec_open_and_maybe_unregister(
+    instance_id: u32,
+    pid: i32,
+    mut wake_fn: impl FnMut(u32, u64),
+) {
     let mut freed_pas = Vec::new();
     let mut wakes = [0u64; MAX_WAKE_BATCH];
     let mut wake_count = 0usize;
@@ -173,12 +261,12 @@ pub(crate) fn binder_dec_open_and_maybe_unregister(instance_id: u32, pid: i32) {
         let _ = pmm_free_frame(pa);
     }
     for &tid in &wakes[..wake_count] {
-        let _ = wake_binder_waiters(instance_id, tid);
+        wake_fn(instance_id, tid);
     }
 }
 
 /// Drains and frees all PMM arena pages attached to `pid` on `instance_id` outside the lock.
-pub(crate) fn binder_free_arena_pages(instance_id: u32, pid: i32) {
+pub fn binder_free_arena_pages(instance_id: u32, pid: i32) {
     let mut freed_pas = Vec::new();
     {
         let mut g = BINDER_GLOBAL.lock();
@@ -202,7 +290,7 @@ pub(crate) fn binder_free_arena_pages(instance_id: u32, pid: i32) {
 /// Idempotently unregisters `pid` from every global Binder instance (called on `exit` and safe
 /// alongside last `close`), frees all backing PMM frames, delivers `BR_DEAD_BINDER` to every
 /// subscriber, and wakes every subscriber `waiter_tid` **outside** the global Binder lock.
-pub fn binder_unregister_pid_all(pid: i32) {
+pub fn binder_unregister_pid_all_with(pid: i32, mut wake_fn: impl FnMut(u32, u64)) {
     let mut freed_pas = Vec::new();
     let mut to_wake: Vec<(u32, u64)> = Vec::new();
     {
@@ -222,13 +310,16 @@ pub fn binder_unregister_pid_all(pid: i32) {
         let _ = pmm_free_frame(pa);
     }
     for (instance_id, tid) in to_wake {
-        let _ = wake_binder_waiters(instance_id, tid);
+        wake_fn(instance_id, tid);
     }
 }
 
 /// Handles `BINDER_CTL_ADD` against the global `binderfs` table and allocates a fresh
 /// [`BinderContext`] slot (`3..MAX_BINDER_INSTANCES`).
-pub(crate) fn binder_ctl_add_global(dev: &mut BinderfsDevice) -> Result<u32, Errno> {
+pub fn binder_ctl_add_global(
+    dev: &mut BinderfsDevice,
+    publish: impl FnOnce(&str, u32, u32),
+) -> Result<u32, Errno> {
     let end = dev
         .name
         .iter()
@@ -247,16 +338,7 @@ pub(crate) fn binder_ctl_add_global(dev: &mut BinderfsDevice) -> Result<u32, Err
     g.table_ids[slot_idx] = table_id;
     g.contexts[slot_idx] = Some(Box::new(BinderContext::new(BinderDomain::Binder)));
     drop(g);
-    let device = Device::virtual_device("binder", &name).with_node(
-        &alloc::format!("binderfs/{name}"),
-        dev.major.into(),
-        dev.minor.into(),
-        0o666,
-    );
-    // The instance stays usable through its path even if publishing fails.
-    if let Err(e) = device_add(device) {
-        crate::log_warn!("binder", "{}: {:?}", name, e);
-    }
+    publish(&name, dev.major.into(), dev.minor.into());
     Ok(slot_idx as u32)
 }
 
@@ -275,7 +357,7 @@ fn read_u64_le(buf: &[u8], pos: &mut usize) -> Option<u64> {
 }
 
 fn read_pod_le<T: Copy>(buf: &[u8], pos: usize) -> Option<T> {
-    let sz = core::mem::size_of::<T>();
+    let sz = size_of::<T>();
     let end = pos.checked_add(sz)?;
     let slice = buf.get(pos..end)?;
     // SAFETY: `T` is a plain-old-data `#[repr(C)]` Binder ABI struct and `slice`
@@ -357,8 +439,8 @@ impl PreCopiedTxn {
 
 /// Copies sender payload + offsets into kernel buffers and pre-duplicates any
 /// `BINDER_TYPE_FD` descriptors strictly **outside** `BINDER_GLOBAL`.
-fn precopy_binder_txn(
-    rt: &mut KernelSyscallRuntime,
+fn precopy_binder_txn<C: BinderHost>(
+    cx: &mut C,
     txn: &BinderTransactionData,
 ) -> Result<PreCopiedTxn, Errno> {
     let mut pre = PreCopiedTxn::empty();
@@ -375,7 +457,7 @@ fn precopy_binder_txn(
             return Err(Errno::EFAULT);
         }
         let mut dbuf = alloc::vec![0u8; data_size];
-        uaccess::copy_from_user(txn.data_buffer as usize, &mut dbuf)?;
+        cx.copy_from_user(txn.data_buffer as usize, &mut dbuf)?;
         pre.data_addr = txn.data_buffer;
         pre.data_bytes = dbuf;
     }
@@ -384,7 +466,7 @@ fn precopy_binder_txn(
             return Err(Errno::EFAULT);
         }
         let mut obuf = alloc::vec![0u8; offsets_size];
-        uaccess::copy_from_user(txn.data_offsets as usize, &mut obuf)?;
+        cx.copy_from_user(txn.data_offsets as usize, &mut obuf)?;
         pre.offsets_addr = txn.data_offsets;
         pre.offsets_bytes = obuf;
     }
@@ -398,17 +480,17 @@ fn precopy_binder_txn(
             if hdr.obj_type == BINDER_TYPE_FD {
                 if let Some(fd_obj) = read_pod_le::<BinderFdObject>(&pre.data_bytes, obj_off) {
                     let src_fd = fd_obj.fd as i32;
-                    let file = match rt.fget(src_fd) {
+                    let file = match cx.fget(src_fd) {
                         Ok(f) => f,
                         Err(e) => {
-                            drop_unused_duped_fds(rt, &mut [pre]);
+                            drop_unused_duped_fds(cx, &mut [pre]);
                             return Err(e);
                         }
                     };
-                    let dst_fd = match rt.fd_install(file, 0) {
+                    let dst_fd = match cx.fd_install(file, 0) {
                         Ok(fd) => fd,
                         Err(e) => {
-                            drop_unused_duped_fds(rt, &mut [pre]);
+                            drop_unused_duped_fds(cx, &mut [pre]);
                             return Err(e);
                         }
                     };
@@ -420,11 +502,11 @@ fn precopy_binder_txn(
     Ok(pre)
 }
 
-fn drop_unused_duped_fds(rt: &mut KernelSyscallRuntime, pres: &mut [PreCopiedTxn]) {
+fn drop_unused_duped_fds<C: BinderHost>(cx: &mut C, pres: &mut [PreCopiedTxn]) {
     for pre in pres.iter_mut() {
         for &(_, dst_fd, consumed) in &pre.duped_fds {
             if !consumed {
-                let _ = rt.close_fd(dst_fd);
+                let _ = cx.close_fd(dst_fd);
             }
         }
         pre.duped_fds.clear();
@@ -454,8 +536,8 @@ enum ParsedBinderCmd {
     ClearDeath(BinderHandleCookie),
 }
 
-fn parse_and_precopy_write_buf(
-    rt: &mut KernelSyscallRuntime,
+fn parse_and_precopy_write_buf<C: BinderHost>(
+    cx: &mut C,
     write_buf: &[u8],
 ) -> Result<(Vec<ParsedBinderCmd>, Vec<PreCopiedTxn>, usize), Errno> {
     let mut cmds = Vec::new();
@@ -467,16 +549,16 @@ fn parse_and_precopy_write_buf(
         };
         match cmd {
             BC_TRANSACTION => {
-                let sz = core::mem::size_of::<BinderTransactionData>();
+                let sz = size_of::<BinderTransactionData>();
                 let Some(txn) = read_pod_le::<BinderTransactionData>(write_buf, pos) else {
-                    drop_unused_duped_fds(rt, &mut pres);
+                    drop_unused_duped_fds(cx, &mut pres);
                     return Err(Errno::EINVAL);
                 };
                 pos += sz;
-                let pre = match precopy_binder_txn(rt, &txn) {
+                let pre = match precopy_binder_txn(cx, &txn) {
                     Ok(p) => p,
                     Err(e) => {
-                        drop_unused_duped_fds(rt, &mut pres);
+                        drop_unused_duped_fds(cx, &mut pres);
                         return Err(e);
                     }
                 };
@@ -489,16 +571,16 @@ fn parse_and_precopy_write_buf(
                 });
             }
             BC_TRANSACTION_SG => {
-                let sz = core::mem::size_of::<BinderTransactionDataSg>();
+                let sz = size_of::<BinderTransactionDataSg>();
                 let Some(sg) = read_pod_le::<BinderTransactionDataSg>(write_buf, pos) else {
-                    drop_unused_duped_fds(rt, &mut pres);
+                    drop_unused_duped_fds(cx, &mut pres);
                     return Err(Errno::EINVAL);
                 };
                 pos += sz;
-                let pre = match precopy_binder_txn(rt, &sg.transaction_data) {
+                let pre = match precopy_binder_txn(cx, &sg.transaction_data) {
                     Ok(p) => p,
                     Err(e) => {
-                        drop_unused_duped_fds(rt, &mut pres);
+                        drop_unused_duped_fds(cx, &mut pres);
                         return Err(e);
                     }
                 };
@@ -511,16 +593,16 @@ fn parse_and_precopy_write_buf(
                 });
             }
             BC_REPLY => {
-                let sz = core::mem::size_of::<BinderTransactionData>();
+                let sz = size_of::<BinderTransactionData>();
                 let Some(txn) = read_pod_le::<BinderTransactionData>(write_buf, pos) else {
-                    drop_unused_duped_fds(rt, &mut pres);
+                    drop_unused_duped_fds(cx, &mut pres);
                     return Err(Errno::EINVAL);
                 };
                 pos += sz;
-                let pre = match precopy_binder_txn(rt, &txn) {
+                let pre = match precopy_binder_txn(cx, &txn) {
                     Ok(p) => p,
                     Err(e) => {
-                        drop_unused_duped_fds(rt, &mut pres);
+                        drop_unused_duped_fds(cx, &mut pres);
                         return Err(e);
                     }
                 };
@@ -533,16 +615,16 @@ fn parse_and_precopy_write_buf(
                 });
             }
             BC_REPLY_SG => {
-                let sz = core::mem::size_of::<BinderTransactionDataSg>();
+                let sz = size_of::<BinderTransactionDataSg>();
                 let Some(sg) = read_pod_le::<BinderTransactionDataSg>(write_buf, pos) else {
-                    drop_unused_duped_fds(rt, &mut pres);
+                    drop_unused_duped_fds(cx, &mut pres);
                     return Err(Errno::EINVAL);
                 };
                 pos += sz;
-                let pre = match precopy_binder_txn(rt, &sg.transaction_data) {
+                let pre = match precopy_binder_txn(cx, &sg.transaction_data) {
                     Ok(p) => p,
                     Err(e) => {
-                        drop_unused_duped_fds(rt, &mut pres);
+                        drop_unused_duped_fds(cx, &mut pres);
                         return Err(e);
                     }
                 };
@@ -556,35 +638,35 @@ fn parse_and_precopy_write_buf(
             }
             BC_FREE_BUFFER => {
                 let Some(ptr) = read_u64_le(write_buf, &mut pos) else {
-                    drop_unused_duped_fds(rt, &mut pres);
+                    drop_unused_duped_fds(cx, &mut pres);
                     return Err(Errno::EINVAL);
                 };
                 cmds.push(ParsedBinderCmd::FreeBuffer(ptr));
             }
             BC_INCREFS => {
                 let Some(h) = read_u32_le(write_buf, &mut pos) else {
-                    drop_unused_duped_fds(rt, &mut pres);
+                    drop_unused_duped_fds(cx, &mut pres);
                     return Err(Errno::EINVAL);
                 };
                 cmds.push(ParsedBinderCmd::IncRefs(h));
             }
             BC_ACQUIRE => {
                 let Some(h) = read_u32_le(write_buf, &mut pos) else {
-                    drop_unused_duped_fds(rt, &mut pres);
+                    drop_unused_duped_fds(cx, &mut pres);
                     return Err(Errno::EINVAL);
                 };
                 cmds.push(ParsedBinderCmd::Acquire(h));
             }
             BC_RELEASE => {
                 let Some(h) = read_u32_le(write_buf, &mut pos) else {
-                    drop_unused_duped_fds(rt, &mut pres);
+                    drop_unused_duped_fds(cx, &mut pres);
                     return Err(Errno::EINVAL);
                 };
                 cmds.push(ParsedBinderCmd::Release(h));
             }
             BC_DECREFS => {
                 let Some(h) = read_u32_le(write_buf, &mut pos) else {
-                    drop_unused_duped_fds(rt, &mut pres);
+                    drop_unused_duped_fds(cx, &mut pres);
                     return Err(Errno::EINVAL);
                 };
                 cmds.push(ParsedBinderCmd::DecRefs(h));
@@ -593,31 +675,31 @@ fn parse_and_precopy_write_buf(
             BC_EXIT_LOOPER => cmds.push(ParsedBinderCmd::ExitLooper),
             BC_DEAD_BINDER_DONE => {
                 let Some(cookie) = read_u64_le(write_buf, &mut pos) else {
-                    drop_unused_duped_fds(rt, &mut pres);
+                    drop_unused_duped_fds(cx, &mut pres);
                     return Err(Errno::EINVAL);
                 };
                 cmds.push(ParsedBinderCmd::DeadBinderDone(cookie));
             }
             BC_REQUEST_DEATH_NOTIFICATION => {
-                let sz = core::mem::size_of::<BinderHandleCookie>();
+                let sz = size_of::<BinderHandleCookie>();
                 let Some(hc) = read_pod_le::<BinderHandleCookie>(write_buf, pos) else {
-                    drop_unused_duped_fds(rt, &mut pres);
+                    drop_unused_duped_fds(cx, &mut pres);
                     return Err(Errno::EINVAL);
                 };
                 pos += sz;
                 cmds.push(ParsedBinderCmd::RequestDeath(hc));
             }
             BC_CLEAR_DEATH_NOTIFICATION => {
-                let sz = core::mem::size_of::<BinderHandleCookie>();
+                let sz = size_of::<BinderHandleCookie>();
                 let Some(hc) = read_pod_le::<BinderHandleCookie>(write_buf, pos) else {
-                    drop_unused_duped_fds(rt, &mut pres);
+                    drop_unused_duped_fds(cx, &mut pres);
                     return Err(Errno::EINVAL);
                 };
                 pos += sz;
                 cmds.push(ParsedBinderCmd::ClearDeath(hc));
             }
             _ => {
-                drop_unused_duped_fds(rt, &mut pres);
+                drop_unused_duped_fds(cx, &mut pres);
                 return Err(Errno::EINVAL);
             }
         }
@@ -627,17 +709,17 @@ fn parse_and_precopy_write_buf(
 
 /// Drop the transactions and replies that the policy refuses, before the
 /// driver sees them. The sender is told with `BR_FAILED_REPLY`.
-fn mac_binder_filter(
-    rt: &mut KernelSyscallRuntime,
+fn mac_binder_filter<C: BinderHost>(
+    cx: &mut C,
     instance_id: u32,
     cmds: Vec<ParsedBinderCmd>,
     pres: &[PreCopiedTxn],
     wakes: &mut Vec<u64>,
 ) -> Result<Vec<ParsedBinderCmd>, Errno> {
-    if !rt.mac_active() {
+    if !cx.mac_active() {
         return Ok(cmds);
     }
-    let pid = rt.pid as i32;
+    let pid = cx.pid();
     let mut allowed = Vec::with_capacity(cmds.len());
     for cmd in cmds {
         let (target, pre_idx, reply) = match &cmd {
@@ -667,8 +749,7 @@ fn mac_binder_filter(
             allowed.push(cmd);
             continue;
         };
-        let target = crate::vfs::procfs::task_sid(&alloc::format!("{target}"))
-            .unwrap_or_else(|| rt.or_kernel(0));
+        let target = cx.target_task_sid(target);
         let pre = &pres[pre_idx];
         let transfer = pre.offsets_bytes.chunks_exact(8).any(|offset| {
             let offset = u64::from_le_bytes(offset.try_into().unwrap_or_default());
@@ -676,7 +757,7 @@ fn mac_binder_filter(
                 .is_some_and(|header| header.obj_type != BINDER_TYPE_FD)
         });
         let fds: Vec<i32> = pre.duped_fds.iter().map(|&(source, _, _)| source).collect();
-        match rt.mac_binder_transaction(target, !reply, transfer, &fds) {
+        match cx.mac_binder_transaction(target, !reply, transfer, &fds) {
             Ok(()) => allowed.push(cmd),
             Err(_) => {
                 let waiter = with_binder_ctx(instance_id, |ctx| {
@@ -689,18 +770,18 @@ fn mac_binder_filter(
     Ok(allowed)
 }
 
-fn binder_write_read(
-    rt: &mut KernelSyscallRuntime,
+fn binder_write_read<C: BinderHost>(
+    cx: &mut C,
     instance_id: u32,
     arg: usize,
 ) -> Result<usize, Errno> {
     if arg == 0 {
         return Err(Errno::EFAULT);
     }
-    let pid = rt.pid as i32;
-    let euid = rt.cred.euid;
-    let tid = rt.tid;
-    let mut bwr: BinderWriteRead = uaccess::read_user_val(arg)?;
+    let pid = cx.pid();
+    let euid = cx.euid();
+    let tid = cx.tid();
+    let mut bwr: BinderWriteRead = read_user_val(cx, arg)?;
     if bwr.write_size > MAX_BINDER_RW_BUF as u64 || bwr.read_size > MAX_BINDER_RW_BUF as u64 {
         return Err(Errno::EINVAL);
     }
@@ -709,7 +790,7 @@ fn binder_write_read(
             return Err(Errno::EFAULT);
         }
         let mut wb = alloc::vec![0u8; bwr.write_size as usize];
-        uaccess::copy_from_user(bwr.write_buffer as usize, &mut wb)?;
+        cx.copy_from_user(bwr.write_buffer as usize, &mut wb)?;
         wb
     } else {
         Vec::new()
@@ -724,11 +805,11 @@ fn binder_write_read(
     };
 
     // Pre-copy sender payloads & pre-dup FDs outside `BINDER_GLOBAL`.
-    let (cmds, mut pres, wconsumed) = parse_and_precopy_write_buf(rt, &write_buf)?;
+    let (cmds, mut pres, wconsumed) = parse_and_precopy_write_buf(cx, &write_buf)?;
     let mut wakes: Vec<u64> = Vec::new();
     let mut should_block = false;
 
-    let cmds = mac_binder_filter(rt, instance_id, cmds, &pres, &mut wakes)?;
+    let cmds = mac_binder_filter(cx, instance_id, cmds, &pres, &mut wakes)?;
 
     let exec_res = with_binder_ctx(instance_id, |ctx| {
         for c in cmds {
@@ -760,8 +841,8 @@ fn binder_write_read(
                                     dst,
                                 )
                             },
-                            copy_to_phys_page,
-                            copy_from_phys_page,
+                            |pa, off, src| cx.copy_to_phys_page(pa, off, src),
+                            |pa, off, dst| cx.copy_from_phys_page(pa, off, dst),
                             |_from, src_fd| take_duped_fd(duped_fds, src_fd),
                         )
                         .map_err(binder_to_errno)?;
@@ -796,8 +877,8 @@ fn binder_write_read(
                                     dst,
                                 )
                             },
-                            copy_to_phys_page,
-                            copy_from_phys_page,
+                            |pa, off, src| cx.copy_to_phys_page(pa, off, src),
+                            |pa, off, dst| cx.copy_from_phys_page(pa, off, dst),
                             |_from, src_fd| take_duped_fd(duped_fds, src_fd),
                         )
                         .map_err(binder_to_errno)?;
@@ -811,7 +892,9 @@ fn binder_write_read(
                         .is_some_and(|p| p.find_allocation(ptr).is_some());
                     if has_tracked {
                         let _ = ctx
-                            .free_proc_buffer_with_zero(pid, ptr, zero_phys_range)
+                            .free_proc_buffer_with_zero(pid, ptr, |pa, off, len| {
+                                cx.zero_phys_range(pa, off, len)
+                            })
                             .map_err(binder_to_errno)?;
                     } else if let Some(p) = ctx.proc_state_mut(pid) {
                         p.freed_buffers = p.freed_buffers.saturating_add(1);
@@ -872,34 +955,31 @@ fn binder_write_read(
     });
 
     // Drop any unused pre-duplicated FDs and wake target waiters OUTSIDE `BINDER_GLOBAL`.
-    drop_unused_duped_fds(rt, &mut pres);
+    drop_unused_duped_fds(cx, &mut pres);
     for wtid in wakes {
-        let _ = wake_binder_waiters(instance_id, wtid);
+        cx.wake_binder_waiters(instance_id, wtid);
     }
 
     let rconsumed = exec_res??;
-    if !read_buf.is_empty() && rconsumed == 0 && should_block && rt.unwind_on_exit {
-        if crate::signal::has_unmasked_pending(rt) {
+    if !read_buf.is_empty() && rconsumed == 0 && should_block && cx.unwind_on_exit() {
+        if cx.has_unmasked_pending() {
             let _ = with_binder_ctx(instance_id, |ctx| {
                 ctx.set_waiter(pid, None);
             });
             return Err(Errno::EINTR);
         }
-        request_block(WaitRequest {
-            reason: WaitReason::Binder { instance_id },
-            deadline_ns: None,
-        });
-    } else if should_block && !rt.unwind_on_exit {
+        cx.block_on_binder(instance_id);
+    } else if should_block && !cx.unwind_on_exit() {
         let _ = with_binder_ctx(instance_id, |ctx| {
             ctx.set_waiter(pid, None);
         });
     }
     if rconsumed > 0 {
-        uaccess::copy_to_user(bwr.read_buffer as usize, &read_buf[..rconsumed])?;
+        cx.copy_to_user(bwr.read_buffer as usize, &read_buf[..rconsumed])?;
     }
     bwr.write_consumed = wconsumed as u64;
     bwr.read_consumed = rconsumed as u64;
-    uaccess::write_user_val(arg, bwr)?;
+    write_user_val(cx, arg, bwr)?;
     Ok(0)
 }
 
@@ -909,11 +989,11 @@ struct BinderFile {
     owner_pid: i32,
 }
 
-impl FileOperations<KernelSyscallRuntime> for BinderFile {
+impl<C: BinderHost> FileOperations<C> for BinderFile {
     fn llseek(
         &self,
-        _file: &File,
-        _rt: &mut KernelSyscallRuntime,
+        _file: &File<C>,
+        _cx: &mut C,
         _offset: isize,
         _whence: i32,
     ) -> Result<usize, Errno> {
@@ -922,14 +1002,14 @@ impl FileOperations<KernelSyscallRuntime> for BinderFile {
 
     fn unlocked_ioctl(
         &self,
-        _file: &File,
-        rt: &mut KernelSyscallRuntime,
+        _file: &File<C>,
+        cx: &mut C,
         cmd: u32,
         arg: usize,
     ) -> Result<usize, Errno> {
         let instance_id = self.instance_id;
-        let pid = rt.pid as i32;
-        let tid = rt.tid;
+        let pid = cx.pid();
+        let tid = cx.tid();
         match cmd {
             BINDER_VERSION => {
                 if arg == 0 {
@@ -937,14 +1017,14 @@ impl FileOperations<KernelSyscallRuntime> for BinderFile {
                 }
                 let ver: BinderVersion =
                     with_binder_ctx(instance_id, |ctx| ctx.protocol_version())?;
-                uaccess::write_user_val(arg, ver)?;
+                write_user_val(cx, arg, ver)?;
                 Ok(0)
             }
             BINDER_SET_MAX_THREADS => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                let max: u32 = uaccess::read_user_val(arg)?;
+                let max: u32 = read_user_val(cx, arg)?;
                 with_binder_ctx(instance_id, |ctx| {
                     ctx.set_max_threads(max).map_err(binder_to_errno)
                 })??;
@@ -952,7 +1032,7 @@ impl FileOperations<KernelSyscallRuntime> for BinderFile {
             }
             BINDER_SET_CONTEXT_MGR => {
                 // Android passes literal integer 0 (not a pointer) for BINDER_SET_CONTEXT_MGR.
-                rt.mac_binder_context_mgr()?;
+                cx.mac_binder_context_mgr()?;
                 with_binder_ctx(instance_id, |ctx| {
                     ctx.set_context_mgr(pid, 0).map_err(binder_to_errno)
                 })??;
@@ -962,8 +1042,8 @@ impl FileOperations<KernelSyscallRuntime> for BinderFile {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                let fbo: FlatBinderObject = uaccess::read_user_val(arg)?;
-                rt.mac_binder_context_mgr()?;
+                let fbo: FlatBinderObject = read_user_val(cx, arg)?;
+                cx.mac_binder_context_mgr()?;
                 with_binder_ctx(instance_id, |ctx| {
                     ctx.set_context_mgr(pid, fbo.flags).map_err(binder_to_errno)
                 })??;
@@ -979,38 +1059,40 @@ impl FileOperations<KernelSyscallRuntime> for BinderFile {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                let info: BinderFreezeInfo = uaccess::read_user_val(arg)?;
-                rt.binder_freeze(instance_id, info)?;
+                let info: BinderFreezeInfo = read_user_val(cx, arg)?;
+                binder_freeze(instance_id, info)?;
                 Ok(0)
             }
             BINDER_GET_FROZEN_INFO => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                let info: BinderFrozenStatusInfo = uaccess::read_user_val(arg)?;
-                let status = rt.binder_get_frozen_info(instance_id, info.pid)?;
-                uaccess::write_user_val(arg, status)?;
+                let info: BinderFrozenStatusInfo = read_user_val(cx, arg)?;
+                let status = binder_get_frozen_info(instance_id, info.pid)?;
+                write_user_val(cx, arg, status)?;
                 Ok(0)
             }
             BINDER_CTL_ADD => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                let mut dev: BinderfsDevice = uaccess::read_user_val(arg)?;
-                let _id = binder_ctl_add_global(&mut dev)?;
-                uaccess::write_user_val(arg, dev)?;
+                let mut dev: BinderfsDevice = read_user_val(cx, arg)?;
+                let _id = binder_ctl_add_global(&mut dev, |name, major, minor| {
+                    cx.publish_binder_device(name, major, minor);
+                })?;
+                write_user_val(cx, arg, dev)?;
                 Ok(0)
             }
-            BINDER_WRITE_READ => binder_write_read(rt, instance_id, arg),
+            BINDER_WRITE_READ => binder_write_read(cx, instance_id, arg),
             _ => Err(Errno::ENOTTY),
         }
     }
 
     fn mmap(
         &self,
-        _file: &File,
-        rt: &mut KernelSyscallRuntime,
-        request: &MmapRequest,
+        _file: &File<C>,
+        cx: &mut C,
+        request: &MmapRequest<C::PageFlags>,
         vma: &mut VmArea,
     ) -> Result<(), Errno> {
         let mprot = MmapProt(request.prot);
@@ -1021,13 +1103,7 @@ impl FileOperations<KernelSyscallRuntime> for BinderFile {
         if request.offset != 0 || num_pages > MAX_TRACKED_PAGES {
             return Err(Errno::EINVAL);
         }
-        let binder_flags = PageFlags {
-            writable: false,
-            executable: false,
-            user: true,
-            global: false,
-            attr: rusnux_arch_aarch64::mmu::MemAttr::NormalWb,
-        };
+        let binder_flags = cx.binder_page_flags();
         let mut new_pas: Vec<u64> = Vec::with_capacity(num_pages);
         for p in 0..num_pages {
             let Some(pa) = pmm_alloc_frame_reclaim() else {
@@ -1036,9 +1112,9 @@ impl FileOperations<KernelSyscallRuntime> for BinderFile {
                 }
                 return Err(Errno::ENOMEM);
             };
-            zero_phys_page(pa);
+            cx.zero_phys_page(pa);
             let page_va = (request.va as usize) + p * PAGE_SIZE;
-            if let Err(e) = map_shared_page_hw(crate::mmap::map_page_cb(), page_va, pa as usize, binder_flags) {
+            if let Err(e) = cx.map_shared_page(page_va, pa as usize, &binder_flags) {
                 let _ = pmm_free_frame(pa);
                 for allocated in new_pas {
                     let _ = pmm_free_frame(allocated);
@@ -1047,7 +1123,7 @@ impl FileOperations<KernelSyscallRuntime> for BinderFile {
             }
             new_pas.push(pa);
         }
-        let pid = rt.pid as i32;
+        let pid = cx.pid();
         let mut old_pas: Vec<u64> = Vec::new();
         let attach_res = with_binder_ctx(self.instance_id, |ctx| {
             if let Some(proc_state) = ctx.proc_state_mut(pid) {
@@ -1076,7 +1152,7 @@ impl FileOperations<KernelSyscallRuntime> for BinderFile {
                 return Err(e);
             }
         }
-        finish_shared_map_hw(crate::mmap::map_page_cb(), false);
+        cx.finish_shared_map(false);
 
         vma.prot = vma.prot.union(VmProt::MAY_READ);
         vma.kind = VmKind::Binder;
@@ -1091,8 +1167,8 @@ impl FileOperations<KernelSyscallRuntime> for BinderFile {
 
     fn getattr(
         &self,
-        _file: &File,
-        _rt: &mut KernelSyscallRuntime,
+        _file: &File<C>,
+        _cx: &mut C,
         _fd: i32,
         stat: &mut Stat,
     ) -> Result<(), Errno> {
@@ -1103,58 +1179,53 @@ impl FileOperations<KernelSyscallRuntime> for BinderFile {
 
     fn security(
         &self,
-        _file: &File,
-        rt: &mut KernelSyscallRuntime,
+        _file: &File<C>,
+        cx: &mut C,
     ) -> Result<Option<(u32, &'static str)>, Errno> {
-        rt.path_security("/dev/binderfs/binder", false)
+        cx.path_security("/dev/binderfs/binder", false)
     }
 
-    fn release(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _put: &mut Vec<FileRef>) {
-        binder_dec_open_and_maybe_unregister(self.instance_id, self.owner_pid);
+    fn release(&self, _file: &File<C>, cx: &mut C, _put: &mut Vec<Arc<File<C>>>) {
+        binder_dec_open_and_maybe_unregister(self.instance_id, self.owner_pid, |inst, tid| {
+            cx.wake_binder_waiters(inst, tid);
+        });
     }
 }
 
-impl KernelSyscallRuntime {
-    /// Opens a Binder device instance and installs its descriptor.
-    pub(super) fn open_binder(
-        &mut self,
-        instance_id: u32,
-        fd_flags: i32,
-        status_flags: i32,
-    ) -> Result<usize, Errno> {
-        let owner_pid = self.pid as i32;
-        let euid = self.cred.euid;
-        binder_open_instance(instance_id, owner_pid, euid)?;
-        let file = alloc_file(
-            BinderFile {
-                instance_id,
-                owner_pid,
-            },
-            None,
-            status_flags,
-        );
-        self.fd_install(file, fd_flags).map(|fd| fd as usize)
-    }
+/// Opens a Binder device instance and installs its descriptor.
+pub fn open_binder<C: BinderHost>(
+    cx: &mut C,
+    instance_id: u32,
+    fd_flags: i32,
+    status_flags: i32,
+) -> Result<usize, Errno> {
+    let owner_pid = cx.pid();
+    let euid = cx.euid();
+    binder_open_instance(instance_id, owner_pid, euid)?;
+    let file = Arc::new(File::new(
+        Box::new(BinderFile {
+            instance_id,
+            owner_pid,
+        }),
+        None,
+        status_flags,
+    ));
+    cx.fd_install(file, fd_flags).map(|fd| fd as usize)
+}
 
-    /// Handles `BINDER_FREEZE` for the specified global Binder instance ID.
-    pub(super) fn binder_freeze(
-        &mut self,
-        instance_id: u32,
-        info: BinderFreezeInfo,
-    ) -> Result<(), Errno> {
-        with_binder_ctx(instance_id, |ctx| {
-            ctx.freeze_process(info).map_err(binder_to_errno)
-        })?
-    }
+/// Handles `BINDER_FREEZE` for the specified global Binder instance ID.
+pub fn binder_freeze(instance_id: u32, info: BinderFreezeInfo) -> Result<(), Errno> {
+    with_binder_ctx(instance_id, |ctx| {
+        ctx.freeze_process(info).map_err(binder_to_errno)
+    })?
+}
 
-    /// Handles `BINDER_GET_FROZEN_INFO` for the specified global Binder instance ID.
-    pub(super) fn binder_get_frozen_info(
-        &mut self,
-        instance_id: u32,
-        pid: u32,
-    ) -> Result<BinderFrozenStatusInfo, Errno> {
-        with_binder_ctx(instance_id, |ctx| {
-            ctx.get_frozen_info(pid).map_err(binder_to_errno)
-        })?
-    }
+/// Handles `BINDER_GET_FROZEN_INFO` for the specified global Binder instance ID.
+pub fn binder_get_frozen_info(
+    instance_id: u32,
+    pid: u32,
+) -> Result<BinderFrozenStatusInfo, Errno> {
+    with_binder_ctx(instance_id, |ctx| {
+        ctx.get_frozen_info(pid).map_err(binder_to_errno)
+    })?
 }

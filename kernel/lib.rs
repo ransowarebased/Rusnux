@@ -176,7 +176,7 @@ use rusnux_lib::kfifo::ByteRing;
 mod uaccess;
 pub(crate) use rusnux_fs::ext4_file;
 pub(crate) use rusnux_drv_android::ashmem::ashmem_file;
-#[path = "../drivers/android/binder/rust_binder_main.rs"]
+#[path = "binder.rs"]
 mod binder_file;
 pub(crate) use rusnux_tty as tty_io;
 #[path = "../fs/d_path.rs"]

@@ -76,7 +76,7 @@ pub(super) fn sys_openat(
 
     if let Some(instance_id) = crate::binder_file::binder_lookup_instance(&path) {
         rt.mac_open(&path, true, read, write, append)?;
-        return rt.open_binder(instance_id, fd_flags, status_flags);
+        return crate::binder_file::open_binder(rt, instance_id, fd_flags, status_flags);
     }
 
     if let Some((dir, attr)) = proc_attr_path(&path) {

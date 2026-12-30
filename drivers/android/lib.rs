@@ -4,6 +4,9 @@
 //! - `ashmem` (`/dev/ashmem`)
 //! - Shared ioctl encoding helpers
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 pub use rusnux_ashmem as ashmem;
 pub mod binder;
 pub use rusnux_uapi::asm_generic::ioctl;

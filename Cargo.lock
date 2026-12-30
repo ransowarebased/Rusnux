@@ -196,6 +196,9 @@ name = "rusnux-drv-android"
 version = "0.1.0"
 dependencies = [
  "rusnux-ashmem",
+ "rusnux-linux",
+ "rusnux-locking",
+ "rusnux-mm",
  "rusnux-uapi",
 ]
 
