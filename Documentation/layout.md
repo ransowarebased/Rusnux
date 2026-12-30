@@ -56,11 +56,11 @@ as a unified multiplatform image (default) or without vendor/board crates:
 | SELinux policy server, AVC and selinuxfs | [security/selinux](../security/selinux), policy parsing in [ss](../security/selinux/ss) |
 | SELinux task and inode hooks, xattrs and tests | [hooks.rs](../security/selinux/hooks.rs), [xattr.rs](../fs/xattr.rs), [selinuxfs_vfs.rs](../security/selinux/selinuxfs_vfs.rs), [policy and unit tests](../tools/testing/selftests/selinux), [syscall tests](../tools/testing/selftests/syscalls/selinux.rs), [EL0 enforcement proof](../tools/testing/run-selinux.ps1) |
 | Device Tree and ARM64 setup | [devtree.rs](../arch/arm64/kernel/devtree.rs), [setup.rs](../arch/arm64/kernel/setup.rs), [board code](../arch/arm64/boards), [vmlinux.lds](../arch/arm64/kernel/vmlinux.lds) |
-| Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/exec.rs](../fs/exec.rs), [user.rs](../arch/arm64/mm/user.rs) |
+| Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/exec.rs](../fs/exec.rs), [user_mm.rs](../kernel/user_mm.rs) |
 | Tasks, scheduling and waits | [kernel/sched/core.rs](../kernel/sched/core.rs), [kernel/sched/wait.rs](../kernel/sched/wait.rs), [kernel/cred.rs](../kernel/cred.rs), [kernel/printk](../kernel/printk) |
 | Page allocation, heap, process address spaces | [mm](../mm) |
 | Linux syscall numbers, layouts and dispatch | [unistd.rs](../include/uapi/asm-generic/unistd.rs), [include/uapi](../include/uapi), [include/linux/syscalls.rs](../include/linux/syscalls.rs) |
-| Process state and syscall implementations | [include/linux/sched.rs](../include/linux/sched.rs), [arch/arm64/kernel/sys.rs](../arch/arm64/kernel/sys.rs), [subsystem map](#system-calls) |
+| Process state and syscall implementations | [include/linux/sched.rs](../include/linux/sched.rs), [kernel/syscalls.rs](../kernel/syscalls.rs), [subsystem map](#system-calls) |
 | Pipes and local sockets | [fs/pipe.rs](../fs/pipe.rs), [net/unix/af_unix.rs](../net/unix/af_unix.rs) |
 | File encryption and verified blocks | [fs/crypto](../fs/crypto), [lib/crypto](../lib/crypto), [dm-verity-target.rs](../drivers/md/dm-verity-target.rs) |
 | Block interface and GPT | [block](../block), [block/partitions/efi.rs](../block/partitions/efi.rs) |
@@ -77,18 +77,18 @@ as a unified multiplatform image (default) or without vendor/board crates:
 ## System calls
 
 The [ARM64 trap handler](../arch/arm64/kernel/traps.rs) passes the saved
-registers to [entry-common.rs](../arch/arm64/kernel/entry-common.rs).
+registers to [el0.rs](../kernel/entry/el0.rs).
 Calls such as `clone`, `execve`, `wait4` and `rt_sigreturn` can switch or
-replace the saved frame. For a `read`, the [ABI dispatcher](../arch/arm64/kernel/syscall.rs)
+replace the saved frame. For a `read`, the [ABI dispatcher](../kernel/compat/dispatch.rs)
 decodes the syscall number in `x8` and arguments in `x0..x5`. The
-[runtime binding](../arch/arm64/kernel/sys.rs) forwards the typed arguments
+[runtime binding](../kernel/syscalls.rs) forwards the typed arguments
 to [fs/read_write.rs](../fs/read_write.rs).
 
 | Operation | Implementation |
 | --- | --- |
 | Identity, resource limits, groups, capabilities | [kernel/sys.rs](../kernel/sys.rs), [groups.rs](../kernel/groups.rs), [capability.rs](../kernel/capability.rs) |
 | Process creation, image replacement, exit and wait | [kernel/fork.rs](../kernel/fork.rs), [fs/exec.rs](../fs/exec.rs), [kernel/exit.rs](../kernel/exit.rs) |
-| Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), [ARM64 signal frames](../arch/arm64/kernel/signal.rs), [futex](../kernel/futex/) |
+| Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), [signal frames](../kernel/signal_frame.rs), [futex](../kernel/futex/) |
 | Clocks, sleep and interval timers | [posix-timers.rs](../kernel/time/posix-timers.rs), [hrtimer.rs](../kernel/time/hrtimer.rs), [itimer.rs](../kernel/time/itimer.rs) |
 | Syscall filters and tracing | [kernel/seccomp.rs](../kernel/seccomp.rs), [kernel/trace/trace_syscalls.rs](../kernel/trace/trace_syscalls.rs) |
 | Namespaces, cgroups and BPF | [nsproxy.rs](../kernel/nsproxy.rs), [kernel/cgroup](../kernel/cgroup), [kernel/bpf](../kernel/bpf) |
@@ -98,7 +98,7 @@ to [fs/read_write.rs](../fs/read_write.rs).
 | Polling and notifications | [fs/select.rs](../fs/select.rs), [eventpoll.rs](../fs/eventpoll.rs), [eventfd.rs](../fs/eventfd.rs) |
 | Mappings, protection and anonymous files | [mm/mmap.rs](../mm/mmap.rs), [mprotect.rs](../mm/mprotect.rs), [memfd.rs](../mm/memfd.rs) |
 | Socket operations and UNIX endpoints | [net/socket.rs](../net/socket.rs), [net/unix/af_unix.rs](../net/unix/af_unix.rs) |
-| User pointer validation and copy helpers | [arch/arm64/include/asm/uaccess.rs](../arch/arm64/include/asm/uaccess.rs) |
+| User pointer validation and copy helpers | [kernel/uaccess.rs](../kernel/uaccess.rs) |
 
 Linux's [ARM64 mmap entry](https://github.com/torvalds/linux/blob/v4.14/arch/arm64/kernel/sys.c#L28)
 converts a byte offset before calling the generic memory code. Rusnux keeps
@@ -150,7 +150,7 @@ via `SdhciProfile::msm_v5_emmc`. Reads still use polling and PIO.
 
 For an initramfs boot, `run_init_process` in [init/main.rs](../init/main.rs)
 starts `rdinit=` or the first available init candidate as PID 1. The [scheduler](../kernel/sched/core.rs)
-tracks up to 16 EL0 tasks on the boot CPU. A private [address space](../arch/arm64/mm/user.rs)
+tracks up to 16 EL0 tasks on the boot CPU. A private [address space](../kernel/user_mm.rs)
 uses a 16 MiB arena with its own translation tables. A `vfork` child borrows
 the parent's address space until exec or exit. [execve](../fs/exec.rs)
 uses the VFS to borrow immutable executable bytes or read the file, resolves
@@ -341,7 +341,7 @@ file that only exists because Rust needs a module or crate root.
 | `arch/arm64/kernel/devtree.rs` | `arch/arm/kernel/devtree.c` | arm64 does machine matching in `setup.c`; kept apart because `tools/testing/check-dtb.rs` compiles it alone. |
 | `arch/arm64/kernel/usermode.rs` | `entry.S` (`ret_to_user`) | First entry to EL0. |
 | `arch/arm64/mm/paging.rs` | `arch/arm64/mm/mmu.c` (`paging_init`) | `mmu.rs` belongs to the HAL crate, this to the kernel image. |
-| `arch/arm64/mm/user.rs` | `arch/arm64/mm/{pgd,context}.c` | Private EL0 address spaces over a fixed arena. |
+| `kernel/user_mm.rs` | `arch/arm64/mm/{pgd,context}.c` | Private EL0 address spaces over a fixed arena (uses `rusnux-arch` MMU helpers). |
 | `lib/global.rs` | none | Resettable global container (`Global<T>`) with documented lock order for boot self-test isolation. |
 | `lib/regio.rs` | none (closest: `drivers/base/regmap/`) | MMIO access trait shared by the GPU and display crates. |
 | `include/linux/console.rs` | `include/linux/console.h` | Also holds the registry (see below). |

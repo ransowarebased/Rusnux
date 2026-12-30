@@ -192,7 +192,7 @@ Most modules in `kernel/lib.rs` still hit the Rust orphan rule because they cont
 | Networking | `net/{socket.rs,unix/af_unix.rs,netlink/af_netlink_file.rs,ipv4/af_inet_file.rs,core/scm.rs}` | Require `NetHost` trait + `ProtoOps<C>`/`FileOperations<C>` in `include/linux` |
 | Security | `security/selinux/{hooks,selinuxfs_vfs}.rs` | Require `MacHost` trait in `include/linux` |
 | Drivers | `drivers/android/binder/rust_binder_main.rs`, `drivers/staging/android/ashmem_file.rs`, `drivers/tty/tty_io.rs` | Require `BinderHost`/`AshmemHost`/`TtyHost` traits in `include/linux` |
-| Arch & init glue | `arch/arm64/kernel/{entry-common,signal,sys}.rs`, `arch/arm64/mm/user.rs`, `arch/arm64/include/asm/uaccess.rs`, `init/init_task.rs` | Direct `KernelSyscallRuntime` / `SyscallHandler` (`forward!`) / `RunQueue` bindings; genuine kernel-to-arch glue |
+| Arch & init glue | `kernel/entry/el0.rs`, `kernel/{signal_frame,syscalls,user_mm,uaccess}.rs`, `init/init_task.rs` | Direct `KernelSyscallRuntime` / `SyscallHandler` (`forward!`) / `RunQueue` bindings; moved under `kernel/` using `rusnux-arch` helpers |
 | Selftests | `tools/testing/selftests/{kernel.rs,syscalls/runtime.rs,syscalls/selinux.rs}` | Gated by `selftests` feature to test internal `rusnux-kernel-core` APIs |
 
 ### 2. Early-boot cluster (`init/main.rs`, 11 directives)

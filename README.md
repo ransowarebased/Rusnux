@@ -96,8 +96,8 @@ Building the kernel requires no phone or Android firmware. Board packaging
   [kernel initialization](init/main.rs), then follow [initramfs setup](init/initramfs.rs),
   [ELF execution](fs/exec.rs), the [embedded EL0 test](init/init_smoke.rs)
   or [root partition discovery](init/do_mounts.rs) and [first process](init/exec.rs).
-- Trace a syscall through [ABI dispatch](arch/arm64/kernel/syscall.rs) and
-  [the runtime bindings](arch/arm64/kernel/sys.rs) to its
+- Trace a syscall through [ABI dispatch](kernel/compat/dispatch.rs) and
+  [the runtime bindings](kernel/syscalls.rs) to its
   [subsystem implementation](Documentation/layout.md#system-calls).
 - Browse the [source map](Documentation/layout.md), [ABI contracts](Documentation/ABI/README),
   [Android compatibility matrix](Documentation/android-compat-matrix.md), and

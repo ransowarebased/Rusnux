@@ -15,7 +15,7 @@ The second row is the direct target for VMware. The third can proceed independen
 - Host Intel Core i7-11700F. The old Workstation 25.0.1 directory failed with VMDB -44. Workstation 26H1 build 25388281 installed under `C:\Program Files\VMware\VMware Workstation` runs both guests.
 - `N:\VMs\TrixiePup64-Wayland-2606-260701.iso`, 1,061,158,912 bytes. Local SHA-256 `55B9F0DABD79863D6BB34B4234A57461FBC21968D70958F5E920BC98AD555080`.
 - ISO `DISTRO_SPECS` identifies Debian trixie, version 2606, x86_64-linux-gnu. LLVM identified `initrd.gz → bin/busybox` as X86-64. The init script handles union layers and ends with `exec switch_root /pup_new /sbin/init`. Main `puppy_dpupt64w_2606.sfs` has SquashFS magic, version 4.0, compression ID 6 and 256 KiB blocks. Inventory the other layers independently.
-- Local Rusnux tree (HEAD 7d7211a plus working changes) has only `arch/arm64`. See `fs/binfmt_elf.rs` for the machine check, `fs/elf_load.rs` for PT_INTERP and `arch/arm64/kernel/syscall.rs` for dispatch. Changing the ELF check alone cannot execute x86 instructions.
+- Local Rusnux tree (snapshot at HEAD 7d7211a plus working changes) had only `arch/arm64`. See `fs/binfmt_elf.rs` for the machine check, `fs/elf_load.rs` for PT_INTERP and `kernel/compat/dispatch.rs` (moved from `arch/arm64/kernel/syscall.rs`) for dispatch. Changing the ELF check alone cannot execute x86 instructions.
 - Verified from the Rusnux directory on this PC with the following commands. Both runs passed 15/15 internal tests and the BusyBox serial regression, shell exit 0. The harness uses QEMU virt, Cortex-A53, 512 MiB and serial output.
 
 ```powershell
