@@ -68,6 +68,17 @@ pub(super) fn sys_openat(
     let write = accmode != O_RDONLY || (flags & O_TRUNC) != 0;
     let append = (flags & O_APPEND) != 0;
 
+    if let Some(ns) = crate::nsproxy::open_ns_file(rt, &path) {
+        let (kind, id) = ns?;
+        return match rt.alloc_fd_from(0, FdKind::Namespace { kind, id }, fd_flags, 0) {
+            Ok(fd) => Ok(fd as usize),
+            Err(e) => {
+                rt.namespaces.put(kind, id);
+                Err(e)
+            }
+        };
+    }
+
     if let Some(instance_id) = crate::binder_file::binder_lookup_instance(&path) {
         rt.mac_open(&path, true, read, write, append)?;
         let pid = rt.pid as i32;

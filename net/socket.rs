@@ -1,6 +1,7 @@
 use super::af_unix::{
     cmsg_align, CmsgHdr, MSG_CMSG_CLOEXEC, MSG_CTRUNC, SCM_MAX_FD, SCM_RIGHTS, SOL_SOCKET,
 };
+use crate::bpf_syscall::{deliver_len, SO_ATTACH_BPF, SO_COOKIE, SO_DETACH_FILTER};
 use super::file::FdKind;
 use super::selinux_hooks::{
     ObjectSecurity, INET_OBJECT, NETLINK_OBJECT, UNIX_OBJECT,
@@ -78,11 +79,14 @@ pub(super) fn sys_socket(
             }
         }
         AF_INET | AF_INET6 => {
+            rt.bpf_sock_create(domain, sock_type, protocol)?;
             let id = rt
                 .inet_socks
                 .create(domain as u16, sock_type, protocol)
                 .map_err(net_to_errno)?;
             rt.objects.insert((INET_OBJECT, id), label);
+            let cookie = rt.syscall_count;
+            rt.init_inet_meta(id, cookie);
             if nonblock {
                 let _ = rt.inet_socks.set_nonblock(id, true);
             }
@@ -337,6 +341,8 @@ pub(super) fn sys_accept4(
                     let _ = rt.write_sockaddr_inet(addr, addrlen, ia);
                 }
             }
+            let cookie = rt.syscall_count;
+            rt.init_inet_meta(conn_id, cookie);
             match rt.alloc_fd_from(0, FdKind::InetSock { id: conn_id }, fd_flags, status_flags) {
                 Ok(fd) => Ok(fd as usize),
                 Err(e) => {
@@ -423,9 +429,7 @@ pub(super) fn sys_sendto(
             };
             let mut data = alloc::vec![0u8; len.min(4096)];
             uaccess::copy_from_user(buf, &mut data)?;
-            rt.inet_socks
-                .sendto(id, &data, dest, flags)
-                .map_err(net_to_errno)
+            rt.inet_send(id, &data, dest, flags)
         }
         _ => Err(Errno::ENOTSOCK),
     }
@@ -642,6 +646,14 @@ pub(super) fn sys_setsockopt(
                 .map_err(net_to_errno)?;
             Ok(0)
         }
+        FdKind::InetSock { id } if level == SOL_SOCKET && optname == SO_ATTACH_BPF => {
+            rt.set_socket_filter(id, true, &val[..vlen])?;
+            Ok(0)
+        }
+        FdKind::InetSock { id } if level == SOL_SOCKET && optname == SO_DETACH_FILTER => {
+            rt.set_socket_filter(id, false, &[])?;
+            Ok(0)
+        }
         FdKind::InetSock { id } => {
             rt.inet_socks
                 .setsockopt(id, level, optname, &val[..vlen])
@@ -676,6 +688,12 @@ pub(super) fn sys_getsockopt(
     let mut out = [0u8; 32];
     let cap = (req_len as usize).min(out.len());
     let written = match kind {
+        FdKind::InetSock { id } if level == SOL_SOCKET && optname == SO_COOKIE => {
+            let cookie = rt.inet_meta.get(&id).map_or(0, |m| m.cookie);
+            let n = cap.min(8);
+            out[..n].copy_from_slice(&cookie.to_ne_bytes()[..n]);
+            n
+        }
         FdKind::UnixSock { id } => rt
             .unix_socks
             .getsockopt(id, level, optname, &mut out[..cap])?,
@@ -798,9 +816,7 @@ pub(super) fn sys_sendmsg(
             } else {
                 None
             };
-            rt.inet_socks
-                .sendto(id, &combined, dest, flags)
-                .map_err(net_to_errno)
+            rt.inet_send(id, &combined, dest, flags)
         }
         _ => Err(Errno::ENOTSOCK),
     }
@@ -1093,6 +1109,23 @@ pub(super) fn sys_recvmsg(
 }
 
 impl KernelSyscallRuntime {
+    // Every AF_INET send goes through the cgroup egress and ingress programs.
+    fn inet_send(
+        &mut self,
+        id: usize,
+        data: &[u8],
+        dest: Option<InetAddr>,
+        flags: i32,
+    ) -> Result<usize, Errno> {
+        self.bpf_egress(id, data)?;
+        let meta = &self.inet_meta;
+        self.inet_socks
+            .sendto_filtered(id, data, dest, flags, &mut |to, bytes| {
+                deliver_len(meta.get(&to), bytes)
+            })
+            .map_err(net_to_errno)
+    }
+
     pub(super) fn write_sockaddr_un(
         &self,
         addr: usize,

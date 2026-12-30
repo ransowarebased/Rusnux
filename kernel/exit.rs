@@ -1,4 +1,6 @@
 use super::{itimer, signal, task, uaccess, KernelSyscallRuntime};
+use crate::cgroupfs::CGROUPS;
+use crate::nsproxy;
 use crate::log_warn;
 use crate::runtime::{binder_unregister_pid_all, RUNTIME};
 use crate::signal::SIGSEGV;
@@ -168,6 +170,20 @@ impl RunQueue {
         rt.scheduler.exit_current(wait_status);
 
         let dead = self.tasks.remove(cur);
+        CGROUPS.lock().exit(exiting_pid);
+        rt.namespaces.put_proxy(rt.ns);
+        // The init of a pid namespace takes its whole namespace with it.
+        let doomed = nsproxy::exit_process(exiting_pid);
+        for task in self.tasks.iter_mut().filter(|t| doomed.contains(&t.pid)) {
+            task.pending_kill = true;
+            if !task.vfork_waiting
+                && matches!(task.state, TaskState::Blocked | TaskState::Sleeping)
+            {
+                task.woke_by_signal = true;
+                task.state = TaskState::Ready;
+                let _ = rt.scheduler.wake_by_id(task.sched_id);
+            }
+        }
 
         // If this was a vfork child that exited before execve, return the shared Space to its parent.
         let mut vfork_parent_idx: Option<usize> = None;
@@ -204,13 +220,17 @@ impl RunQueue {
         // Pick next runnable task (waiting briefly for deadlines if all peers are blocked).
         let next_idx = loop {
             if let Some(idx) = self.tasks.iter().enumerate().position(|(i, t)| {
-                t.state == TaskState::Ready && (t.memory.is_some() || vfork_parent_idx == Some(i))
+                t.state == TaskState::Ready
+                    && (t.memory.is_some() || vfork_parent_idx == Some(i))
+                    && CGROUPS.lock().runnable(t.pid, timer::uptime_ns())
             }) {
                 break idx;
             }
             self.pump_wakeups_inner(rt, timer::uptime_ns(), None);
             if self.tasks.iter().enumerate().any(|(i, t)| {
-                t.state == TaskState::Ready && (t.memory.is_some() || vfork_parent_idx == Some(i))
+                t.state == TaskState::Ready
+                    && (t.memory.is_some() || vfork_parent_idx == Some(i))
+                    && CGROUPS.lock().runnable(t.pid, timer::uptime_ns())
             }) {
                 continue;
             }
