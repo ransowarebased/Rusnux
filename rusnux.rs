@@ -24,8 +24,6 @@ pub mod rng {
 pub use kernel::{platform_ops, reboot, runtime, seccomp, task, tick, watchdog};
 #[cfg(feature = "selftests")]
 pub use kernel::selftest;
-#[cfg(feature = "selftests")]
-pub(crate) use kernel::futex;
 pub(crate) use kernel::{
     cred, entry, exit, fork, itimer, nsproxy, ptrace, signal, sys, trace, user_entry, wait,
 };

@@ -16,7 +16,7 @@ cargo test -p rusnux-bpf -p rusnux-cgroup --target x86_64-pc-windows-msvc
 ```
 
 ```powershell
-.\scripts\build.ps1; python tools/testing/selftests/containers/run.py
+.\scripts\build.ps1; python tools/testing/selftests/run_kselftest.py containers/init.c
 ```
 
 ## Implemented
@@ -41,9 +41,3 @@ cargo test -p rusnux-bpf -p rusnux-cgroup --target x86_64-pc-windows-msvc
 - `AF_INET` is loopback only. Programs see the transport payload, without IP
   headers, and ingress and socket filters apply to datagrams only.
 - Mounts never propagate; `MS_REMOUNT` and `MS_MOVE` are rejected.
-
-## Known kernel limitation
-
-`nanosleep` waits inside the kernel without yielding when entered through SVC
-(`on_svc` clears `unwind_on_exit` for the whole syscall), so a sleeping process
-keeps others off the CPU. The selftest waits in EL0 for this reason.

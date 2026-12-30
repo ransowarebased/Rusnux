@@ -337,7 +337,7 @@ fn eventfd_blocks(rt: &mut KernelSyscallRuntime) -> bool {
         return false;
     };
     let fd = fd as i32;
-    rt.unwind_on_exit = true;
+    rt.may_block = true;
     let blocked = |write: bool| {
         matches!(
             task::take_pending_block(),

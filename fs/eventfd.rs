@@ -135,7 +135,7 @@ impl<C: Current> FileOperations<C> for EventFd {
         let Some(out) = taken else {
             return Err(wait_event(rt, file, self.wait_reason(false)));
         };
-        rt.wake_up(self.wait_reason(true), true);
+        rt.wake_up(self.wait_reason(true));
         uaccess::write_user_val(buf, out)?;
         Ok(size_of::<u64>())
     }
@@ -150,7 +150,7 @@ impl<C: Current> FileOperations<C> for EventFd {
             Err(Errno::EAGAIN) => return Err(wait_event(rt, file, self.wait_reason(true))),
             result => result?,
         }
-        rt.wake_up(self.wait_reason(false), true);
+        rt.wake_up(self.wait_reason(false));
         Ok(size_of::<u64>())
     }
 
@@ -190,8 +190,8 @@ impl<C: Current> FileOperations<C> for EventFd {
     fn release(&self, _file: &File<C>, rt: &mut C, _put: &mut Vec<Arc<File<C>>>) {
         EVENTFDS.lock().close(self.0);
         // A sleeper restarts and finds its descriptor closed.
-        rt.wake_up(self.wait_reason(false), true);
-        rt.wake_up(self.wait_reason(true), true);
+        rt.wake_up(self.wait_reason(false));
+        rt.wake_up(self.wait_reason(true));
     }
 }
 

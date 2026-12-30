@@ -72,7 +72,12 @@ pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opt
                 .map(|v| v as isize)
                 .unwrap_or_else(Errno::as_isize)
         }
-        _ => rusnux_linux_compat::dispatch::invoke_syscall(rt, nr, args),
+        _ => {
+            rt.may_block = true;
+            let result = rusnux_linux_compat::dispatch::invoke_syscall(rt, nr, args);
+            rt.may_block = false;
+            result
+        }
     };
     // A reaped child keeps its namespace ids only until here.
     let reaped = (nr == SYS_WAIT4 && result > 0).then_some(result as u64);
@@ -90,7 +95,6 @@ pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opt
         nsproxy::reap_process(child);
     }
 
-    runner.sync_states_from_scheduler(rt);
     let pending_block = task::take_pending_block().or_else(|| {
         wait_child_block.map(|target_pid| WaitRequest {
             reason: WaitReason::WaitChild { target_pid },
@@ -152,6 +156,9 @@ pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opt
         frame.set_return_val(result);
     }
     runner.pump_wakeups(rt, timer::uptime_ns());
+    if nr == SYS_SCHED_YIELD {
+        let _ = runner.switch_next(rt, frame);
+    }
     let _ = runner.maybe_deliver_signal(rt, frame);
     runner.enforce_cgroup(rt, frame);
     Some(frame.return_val())
@@ -174,7 +181,6 @@ fn refuse_syscall(
             entry
         );
     }
-    runner.sync_states_from_scheduler(rt);
     match entry {
         SyscallEntry::Kill(sig) => {
             let sig = sig as i32;

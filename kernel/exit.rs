@@ -1,5 +1,5 @@
 use rusnux_linux::uaccess;
-use super::{itimer, task, KernelSyscallRuntime};
+use super::{itimer, KernelSyscallRuntime};
 use rusnux_cgroup::CGROUPS;
 use crate::log_warn;
 use crate::nsproxy;
@@ -17,7 +17,6 @@ fn on_process_exit(rt: &mut KernelSyscallRuntime, status: i32) {
     exit_devices(rt.pid as i32);
     let _ = rt.pid;
     itimer::clear_itimers_on_exit(rt.pid);
-    let _ = task::wake_child_exit(rt.ppid, rt.pid);
 }
 
 pub(super) fn sys_wait4(
@@ -195,7 +194,6 @@ impl RunQueue {
         }
 
         // Record zombie status on parent and wake it if waiting on WaitChild.
-        let _ = task::wake_child_exit(exiting_ppid, exiting_pid);
         if let Some(parent) = self.tasks.iter_mut().find(|t| t.pid == exiting_ppid) {
             if let Some(parent_rt) = parent.runtime.as_mut() {
                 KernelSyscallRuntime::push_zombie_to(parent_rt, exiting_pid, wait_status);
@@ -300,12 +298,7 @@ impl RunQueue {
             }) {
                 continue;
             }
-            let now = timer::uptime_ns();
-            let wait_us = match self.earliest_deadline_ns() {
-                Some(dl) => dl.saturating_sub(now).div_ceil(1_000).clamp(1, 1_000),
-                None => 1_000,
-            };
-            timer::delay_us(wait_us);
+            timer::delay_us(self.idle_us(timer::uptime_ns()));
         };
 
         if let Some(next_mem) = next_mem_opt {
@@ -335,7 +328,6 @@ impl RunQueue {
         if self.tasks[next_idx].wait_reason != WaitReason::None {
             apply_wakeup_result(rt, &mut self.tasks[next_idx], frame);
         }
-        self.update_ready_count();
         None
     }
 }

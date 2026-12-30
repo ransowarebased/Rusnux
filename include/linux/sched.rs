@@ -52,10 +52,18 @@ pub enum WaitReason {
         /// Target PID (`-1` for any child, `>0` for specific child, `0` for same pgrp).
         target_pid: i32,
     },
-    /// Sleeping until a monotonic timer deadline (`nanosleep`).
-    Sleep,
+    /// Sleeping until a deadline (`nanosleep`) or a signal (`rt_sigsuspend`).
+    Sleep {
+        /// Where to store the time left if a signal ends the sleep, or zero.
+        rmtp: usize,
+    },
     /// Interruptible device wait that preserves the syscall result on wake.
-    Device(DeviceKey),
+    Device {
+        /// Device queue.
+        key: DeviceKey,
+        /// Waiting thread.
+        tid: u64,
+    },
     /// Waiting for an eventfd counter to change.
     EventFd {
         /// Eventfd table slot ID.

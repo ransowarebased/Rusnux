@@ -3,10 +3,9 @@
 use crate::itimer;
 use crate::runtime::{exit_devices, KernelSyscallRuntime, ParentState, RUNTIME};
 use crate::vfs::procfs;
-use crate::wait::{apply_wakeup_result, wake_hook, wake_tid_hook};
+use crate::wait::apply_wakeup_result;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use rusnux_cgroup::CGROUPS;
 use rusnux_mm::memory::{Space, UserLayout};
 use rusnux_arch::{
@@ -23,105 +22,36 @@ pub use crate::runtime::{Creds, Task, TaskId, TaskState};
 
 pub use rusnux_linux::sched::{WaitReason, WaitRequest};
 
-/// Hook invoked to wake up to `limit` tasks blocked on a matching [`WaitReason`].
-pub type WakeHookFn = fn(reason: WaitReason, limit: usize) -> usize;
-/// Hook invoked to wake a specific task/thread by [`TaskId`].
-pub type WakeTidHookFn = fn(tid: TaskId) -> bool;
-/// Hook queried to check whether another runnable task exists besides `current`.
-pub type RunnableHookFn = fn(current: TaskId) -> bool;
+/// The sleep a system call asked for, until it returns to the run queue.
+static PENDING_BLOCK: IrqSafeSpinLock<Option<WaitRequest>> = IrqSafeSpinLock::new(None);
 
-struct WaitMailbox {
-    pending_block: Option<WaitRequest>,
-    wake_hook: Option<WakeHookFn>,
-    wake_tid_hook: Option<WakeTidHookFn>,
-    runnable_hook: Option<RunnableHookFn>,
-}
-
-static WAIT_MAILBOX: IrqSafeSpinLock<WaitMailbox> = IrqSafeSpinLock::new(WaitMailbox {
-    pending_block: None,
-    wake_hook: None,
-    wake_tid_hook: None,
-    runnable_hook: None,
-});
-
-/// Records a pending block request for the userspace trap boundary to honor.
+/// Puts the current task to sleep when its system call returns.
 pub fn request_block(req: WaitRequest) {
-    WAIT_MAILBOX.lock().pending_block = Some(req);
+    *PENDING_BLOCK.lock() = Some(req);
 }
 
-/// Takes and clears the pending block request, if one was posted by a syscall.
+/// Takes the request of [`request_block`], if there is one.
 pub fn take_pending_block() -> Option<WaitRequest> {
-    WAIT_MAILBOX.lock().pending_block.take()
+    PENDING_BLOCK.lock().take()
 }
 
-/// Clears any stale pending block request.
-pub fn clear_pending_block() {
-    WAIT_MAILBOX.lock().pending_block = None;
+/// Wakes up to `limit` tasks sleeping on `reason` and returns their number.
+pub(crate) fn wake_up(reason: WaitReason, limit: usize) -> usize {
+    SCHEDULER.lock().wake_up(reason, limit)
 }
 
-/// Registers the hook used to wake tasks blocked on a [`WaitReason`].
-pub fn register_wake_hook(hook: WakeHookFn) {
-    WAIT_MAILBOX.lock().wake_hook = Some(hook);
-}
-
-/// Registers the hook used to wake a specific task/thread by [`TaskId`].
-pub fn register_wake_tid_hook(hook: WakeTidHookFn) {
-    WAIT_MAILBOX.lock().wake_tid_hook = Some(hook);
-}
-
-/// Registers the hook queried to test whether another runnable task exists.
-pub fn register_runnable_hook(hook: RunnableHookFn) {
-    WAIT_MAILBOX.lock().runnable_hook = Some(hook);
-}
-
-/// Returns `true` if the registered userspace runner hook reports another runnable task.
-pub fn has_other_runnable_task(current: TaskId) -> bool {
-    let hook = WAIT_MAILBOX.lock().runnable_hook;
-    hook.is_some_and(|f| f(current))
-}
-
-/// Invokes the registered wake hook outside `WAIT_MAILBOX`'s lock.
-pub fn wake_by_hook(reason: WaitReason, limit: usize) -> usize {
-    if limit == 0 {
-        return 0;
-    }
-    let hook = WAIT_MAILBOX.lock().wake_hook;
-    hook.map_or(0, |f| f(reason, limit))
-}
-
-/// Invokes the registered TID wake hook outside `WAIT_MAILBOX`'s lock.
-pub fn wake_tid(tid: TaskId) -> bool {
-    if tid == 0 {
-        return false;
-    }
-    let hook = WAIT_MAILBOX.lock().wake_tid_hook;
-    hook.is_some_and(|f| f(tid))
-}
-
-/// Wakes up to `limit` tasks blocked on a futex matching `(key, bitset)`.
-pub fn wake_futex_waiters(key: u64, bitset: u32, limit: usize) -> usize {
-    if limit == 0 || bitset == 0 {
-        return 0;
-    }
-    wake_by_hook(WaitReason::Futex { key, bitset }, limit)
-}
-
-/// Wakes any parent task blocked in `wait4` waiting on `child_pid` (or any child).
-pub fn wake_child_exit(ppid: u64, child_pid: u64) -> usize {
-    let mut woken = 0usize;
-    if ppid != 0 && wake_tid(ppid) {
-        woken += 1;
-    }
-    if child_pid != 0 {
-        woken += wake_by_hook(
-            WaitReason::WaitChild {
-                target_pid: child_pid as i32,
+/// Whether an event `target` concerns a task sleeping on `waiter`.
+fn wake_reason_matches(waiter: WaitReason, target: WaitReason) -> bool {
+    match (waiter, target) {
+        (
+            WaitReason::Futex { key, bitset },
+            WaitReason::Futex {
+                key: woken,
+                bitset: mask,
             },
-            usize::MAX,
-        );
+        ) => key == woken && bitset & mask != 0,
+        _ => waiter == target,
     }
-    woken += wake_by_hook(WaitReason::WaitChild { target_pid: -1 }, usize::MAX);
-    woken
 }
 
 impl Task {
@@ -338,7 +268,7 @@ impl Scheduler {
         if t.state == TaskState::Zombie {
             return false;
         }
-        t.state = if matches!(reason, WaitReason::Sleep) {
+        t.state = if matches!(reason, WaitReason::Sleep { .. }) {
             TaskState::Sleeping
         } else {
             TaskState::Blocked
@@ -391,26 +321,14 @@ impl Scheduler {
         woken
     }
 
-    /// Wakes every `Blocked` or `Sleeping` task whose `wakeup_deadline_ns <= now_ns`.
-    pub fn wake_expired(&mut self, now_ns: u64) -> usize {
-        self.wake_matching(|t| t.wakeup_deadline_ns.is_some_and(|dl| now_ns >= dl))
-    }
-
-    /// Returns `true` if any task other than `current` is `Ready` or `Running`.
-    pub fn has_runnable_other(&self, current: TaskId) -> bool {
-        self.tasks
-            .iter()
-            .any(|t| t.id != current && matches!(t.state, TaskState::Ready | TaskState::Running))
-    }
-
-    /// Marks task `id` as needing reschedule on its next trap boundary.
-    pub fn set_need_resched(&mut self, id: TaskId) {
-        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
-            t.need_resched = true;
-        }
-        if self.current_id == Some(id) {
-            self.need_resched = true;
-        }
+    /// Wakes up to `limit` tasks sleeping on `reason` and returns their number.
+    pub fn wake_up(&mut self, reason: WaitReason, limit: usize) -> usize {
+        let mut left = limit;
+        self.wake_matching(|t| {
+            let wake = left > 0 && wake_reason_matches(t.wait_reason, reason);
+            left -= usize::from(wake);
+            wake
+        })
     }
 
     /// Clears and returns task `id`'s `need_resched` flag.
@@ -491,7 +409,6 @@ pub(crate) const USER_TIMESLICE_TICKS: u32 = 2;
 
 pub(crate) struct UserTask {
     pub(crate) pid: u64,
-    pub(crate) tid: u64,
     pub(crate) ppid: u64,
     pub(crate) sched_id: u64,
     pub(crate) frame: TrapFrame,
@@ -530,12 +447,6 @@ pub(crate) struct RunQueue {
 pub(crate) static SCHEDULER: Global<Scheduler> = Global::new(Scheduler::new);
 
 pub(crate) static RUN_QUEUE: IrqSafeSpinLock<Option<RunQueue>> = IrqSafeSpinLock::new(None);
-/// Lock-free count of `Ready` tasks other than the currently executing task.
-static READY_OTHER_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-fn runnable_hook(_current: u64) -> bool {
-    READY_OTHER_COUNT.load(Ordering::Acquire) > 0
-}
 
 impl UserTask {
     pub(crate) fn new(
@@ -548,7 +459,6 @@ impl UserTask {
     ) -> Self {
         Self {
             pid,
-            tid: pid,
             ppid,
             sched_id,
             frame,
@@ -581,9 +491,6 @@ pub struct InitImage {
 impl InitImage {
     /// Publish PID 1 and return the initial userspace program counter and stack pointer.
     pub fn start(self, trace: bool, preempt_enabled: bool) -> (u64, u64) {
-        register_wake_hook(wake_hook);
-        register_wake_tid_hook(wake_tid_hook);
-        register_runnable_hook(runnable_hook);
         let init_task = UserTask::new(
             1,
             0,
@@ -592,7 +499,6 @@ impl InitImage {
             0,
             TaskState::Running,
         );
-        READY_OTHER_COUNT.store(0, Ordering::Release);
         let mut tasks = Vec::with_capacity(MAX_TASKS);
         tasks.push(init_task);
         *RUN_QUEUE.lock() = Some(RunQueue {
@@ -616,7 +522,6 @@ impl InitImage {
 pub fn end_init() {
     procfs::remove_process(1);
     *RUN_QUEUE.lock() = None;
-    READY_OTHER_COUNT.store(0, Ordering::Release);
 }
 
 fn wake_wait_child(parent: &mut UserTask, child_pid: u64) {
@@ -637,38 +542,6 @@ impl RunQueue {
         self.spare
             .pop()
             .map_or_else(|| Space::allocate(&self.layout), Ok)
-    }
-
-    pub(crate) fn update_ready_count(&self) {
-        let mut count = 0usize;
-        for (idx, t) in self.tasks.iter().enumerate() {
-            if idx != self.active_idx && t.state == TaskState::Ready {
-                count += 1;
-            }
-        }
-        READY_OTHER_COUNT.store(count, Ordering::Release);
-    }
-
-    pub(crate) fn sync_states_from_scheduler(&mut self, _rt: &KernelSyscallRuntime) {
-        let mut changed = false;
-        let sched = SCHEDULER.lock();
-        for (idx, t) in self.tasks.iter_mut().enumerate() {
-            if idx == self.active_idx || t.vfork_waiting {
-                continue;
-            }
-            if matches!(t.state, TaskState::Blocked | TaskState::Sleeping) {
-                if let Some(st) = sched.get(t.sched_id) {
-                    if st.state == TaskState::Ready {
-                        t.state = TaskState::Ready;
-                        changed = true;
-                    }
-                }
-            }
-        }
-        drop(sched);
-        if changed {
-            self.update_ready_count();
-        }
     }
 
     fn pick_next_ready_idx(&self) -> Option<usize> {
@@ -801,7 +674,6 @@ impl RunQueue {
         }
 
         // Record WIFSIGNALED(SIGKILL) status on parent and wake it if waiting in wait4.
-        let _ = wake_child_exit(dead.ppid, dead.pid);
         let mut parent_found = false;
         if active_is_live && fd_rt.pid == dead.ppid {
             parent_found = true;
@@ -825,7 +697,6 @@ impl RunQueue {
             nsproxy::reap_process(dead.pid);
         }
 
-        self.update_ready_count();
         log_error!(
             "sched",
             "quarantined pid={} (sched_id={}, status={}): {}",
@@ -912,11 +783,10 @@ impl RunQueue {
         if self.tasks[next].wait_reason != WaitReason::None {
             apply_wakeup_result(rt, &mut self.tasks[next], frame);
         }
-        self.update_ready_count();
         true
     }
 
-    fn switch_next(&mut self, rt: &mut KernelSyscallRuntime, frame: &mut TrapFrame) -> bool {
+    pub(crate) fn switch_next(&mut self, rt: &mut KernelSyscallRuntime, frame: &mut TrapFrame) -> bool {
         while let Some(next) = self.pick_next_ready_idx() {
             if self.switch_to_idx(rt, frame, next) {
                 return true;
@@ -941,7 +811,7 @@ impl RunQueue {
         self.tasks[cur].blocked_initial_ret = initial_ret;
         self.tasks[cur].woke_by_timeout = false;
         self.tasks[cur].woke_by_signal = false;
-        self.tasks[cur].state = if matches!(req.reason, WaitReason::Sleep) {
+        self.tasks[cur].state = if matches!(req.reason, WaitReason::Sleep { .. }) {
             TaskState::Sleeping
         } else {
             TaskState::Blocked
@@ -949,8 +819,11 @@ impl RunQueue {
         let _ = SCHEDULER
             .lock()
             .block_task_with(cur_sid, req.reason, req.deadline_ns);
-        self.update_ready_count();
 
+        if req.reason == WaitReason::Poll && self.pick_next_ready_idx().is_none() {
+            // Nothing else runs: do not look again at once.
+            timer::delay_us(self.idle_us(timer::uptime_ns()));
+        }
         loop {
             let now = timer::uptime_ns();
             self.pump_wakeups(rt, now);
@@ -968,14 +841,9 @@ impl RunQueue {
                 self.tasks[idx].state = TaskState::Running;
                 let _ = SCHEDULER.lock().pick_next();
                 apply_wakeup_result(rt, &mut self.tasks[idx], frame);
-                self.update_ready_count();
                 return;
             }
-            let wait_us = match self.earliest_deadline_ns() {
-                Some(dl) => dl.saturating_sub(now).div_ceil(1_000).clamp(1, 1_000),
-                None => 1_000,
-            };
-            timer::delay_us(wait_us);
+            timer::delay_us(self.idle_us(now));
         }
     }
 }
@@ -1144,7 +1012,7 @@ mod tests {
         let _guard = TEST_LOCK.lock();
         let mut sched = Scheduler::new();
         let id = sched.spawn("victim", 0, 0);
-        assert!(sched.block_task_with(id, WaitReason::Sleep, Some(1234)));
+        assert!(sched.block_task_with(id, WaitReason::Sleep { rmtp: 0 }, Some(1234)));
         sched.fail_task(id, SIGKILL);
 
         let task = sched.get(id).expect("task descriptor retained");
@@ -1154,6 +1022,22 @@ mod tests {
         assert_eq!(task.wakeup_deadline_ns, None);
         assert!(!task.need_resched);
         assert_eq!(sched.ready_count(), 0);
+    }
+
+    #[test]
+    fn wake_up_honours_key_bitset_and_limit() {
+        let mut sched = Scheduler::new();
+        let futex = |key, bitset| WaitReason::Futex { key, bitset };
+        let ids = [futex(1, 1), futex(1, 2), futex(1, 2), futex(2, 2)].map(|reason| {
+            let id = sched.spawn("waiter", 0, 0);
+            assert!(sched.block_task_with(id, reason, None));
+            id
+        });
+        assert_eq!(sched.wake_up(futex(1, 2), 1), 1);
+        assert_eq!(sched.get(ids[1]).map(|t| t.state), Some(TaskState::Ready));
+        assert_eq!(sched.wake_up(futex(1, u32::MAX), usize::MAX), 2);
+        assert_eq!(sched.wake_up(futex(1, u32::MAX), usize::MAX), 0);
+        assert_eq!(sched.get(ids[3]).map(|t| t.state), Some(TaskState::Blocked));
     }
 
     #[test]

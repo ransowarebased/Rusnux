@@ -177,7 +177,4 @@ impl<C: Current> FileOperations<C> for VfsFile {
         rt.path_security(path(file), false)
     }
 
-    fn is_tty_input(&self, file: &File<C>) -> bool {
-        matches!(path(file), "/dev/tty" | "/dev/console")
-    }
 }

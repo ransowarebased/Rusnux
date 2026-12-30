@@ -28,12 +28,11 @@
 //!    - `NETLINK_SOCKS` (`net/socket.rs`)
 //!    - `INET_SOCKS` (`net/socket.rs`) — `INET_META` -> `INET_SOCKS` -> `CGROUPS`/`BPF` during `sk_send`
 //!    - `TTY` (`drivers/tty/tty_io.rs`)
-//!    - `FUTEX_QUEUE` (`kernel/futex/core.rs`) — drop before waking tasks
 //!    - `TRACE` (`kernel/trace/trace_syscalls.rs`)
 //!    - `NEXT_PID` (`kernel/fork.rs`)
 //!    - `EXECVE_HOOK` (`fs/exec.rs`)
 //!    - `MAP_PAGE_CB` / `UNMAP_PAGE_CB` / `PROTECT_PAGE_CB` (`mm/mmap.rs`)
-//!    - `WAIT_MAILBOX` (`kernel/sched/core.rs`)
+//!    - `PENDING_BLOCK` (`kernel/sched/core.rs`)
 
 use core::ops::{Deref, DerefMut};
 use rusnux_locking::{IrqSafeSpinLock, IrqSafeSpinLockGuard};

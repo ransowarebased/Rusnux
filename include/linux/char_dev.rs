@@ -27,8 +27,8 @@ pub trait DeviceContext: FdTable {
     fn tid(&self) -> u64;
     /// Calling process effective UID.
     fn euid(&self) -> u32;
-    /// Whether blocking calls should unwind back to the scheduler.
-    fn unwind_on_exit(&self) -> bool;
+    /// Whether the caller can sleep: it is a task in a system call.
+    fn may_block(&self) -> bool;
     /// Zeroes a freshly allocated 4 KiB physical RAM frame.
     fn zero_phys_page(&self, pa: u64);
     /// Zeroes `[off, off + len)` inside a 4 KiB physical RAM frame.
@@ -58,7 +58,7 @@ pub trait DeviceContext: FdTable {
         minor: u32,
         mode: u32,
     );
-    /// Wakes a preferred thread or one waiter on the device queue.
+    /// Wakes thread `tid` if it waits on the device queue.
     fn wake_device(key: DeviceKey, tid: u64);
     /// Checks for pending signals before sleeping.
     fn has_unmasked_pending(&self) -> bool;

@@ -160,11 +160,6 @@ pub trait FileOperations<C: FileContext>: Any + Send + Sync {
         None
     }
 
-    /// Whether `poll` of this file waits for console input.
-    fn is_tty_input(&self, _file: &File<C>) -> bool {
-        false
-    }
-
     /// The socket behind the file.
     fn socket(&self) -> Option<&dyn ProtoOps<C>> {
         None

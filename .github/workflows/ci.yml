@@ -151,8 +151,8 @@ jobs:
           python3 tools/testing/selftests/selinux/run.py --gic 2
           python3 tools/testing/selftests/selinux/run.py --gic 3
 
-      - name: Run ARM64 containers namespace/cgroup/BPF selftest
-        run: python3 tools/testing/selftests/containers/run.py
+      - name: Run ARM64 C selftests
+        run: python3 tools/testing/selftests/run_kselftest.py
 
       # Note: scripts/run-qemu.sh (tools/testing/run-qemu.ps1) requires
       # init-smoke.cpio built by the external sibling repository `../Rusnux OS`
@@ -168,6 +168,6 @@ jobs:
           path: |
             out/busybox-gic*.log
             out/selinux-e2e/
-            out/containers/
+            out/kselftest/
             out/qemu-boot.log
           if-no-files-found: ignore

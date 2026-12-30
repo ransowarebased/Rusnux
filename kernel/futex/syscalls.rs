@@ -1,4 +1,4 @@
-//! Validate the ABI arguments before touching the futex queue.
+//! Validate the ABI arguments before waiting or waking.
 
 use rusnux_linux::uaccess;
 use super::{futex_key, waitwake, FUTEX_BITSET_MATCH_ANY};
@@ -64,12 +64,12 @@ pub(crate) fn sys_futex(
             let deadline_ns = parse_timeout_ns(timeout, true)?;
             waitwake::wait(rt, uaddr, val, key, val3, deadline_ns)
         }
-        FutexOp::WAKE => Ok(waitwake::wake(rt, key, FUTEX_BITSET_MATCH_ANY, val)),
+        FutexOp::WAKE => Ok(waitwake::wake(key, FUTEX_BITSET_MATCH_ANY, val)),
         FutexOp::WAKE_BITSET => {
             if val3 == 0 {
                 return Err(Errno::EINVAL);
             }
-            Ok(waitwake::wake(rt, key, val3, val))
+            Ok(waitwake::wake(key, val3, val))
         }
         _ => Err(Errno::ENOSYS),
     }

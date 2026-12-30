@@ -93,9 +93,7 @@ impl ParentState {
 
     /// Returns `true` if any zombie matches `target_pid` (`<= 0` matches any child).
     pub fn has_matching_zombie(&self, target_pid: i32) -> bool {
-        self.zombies
-            .iter()
-            .any(|(p, _)| target_pid <= 0 || *p == target_pid as u64)
+        has_matching_zombie(&self.zombies, target_pid)
     }
 
     /// Appends a zombie `(child_pid, status)` entry to this suspended process.
@@ -128,6 +126,13 @@ impl ParentState {
     pub(crate) fn sighand(&self) -> &Arc<IrqSafeSpinLock<SighandStruct>> {
         &self.sighand
     }
+}
+
+/// Whether `zombies` holds a child `wait4(target_pid)` can reap.
+pub(crate) fn has_matching_zombie(zombies: &[(u64, i32)], target_pid: i32) -> bool {
+    zombies
+        .iter()
+        .any(|&(pid, _)| target_pid <= 0 || pid == target_pid as u64)
 }
 
 pub(super) fn sys_set_tid_address(
@@ -563,7 +568,6 @@ impl RunQueue {
                 )
             });
             self.active_idx = self.tasks.len() - 1;
-            self.update_ready_count();
             return Ok(0);
         }
 
@@ -627,7 +631,6 @@ impl RunQueue {
                 TaskState::Ready,
             )
         });
-        self.update_ready_count();
         Ok(child_pid as isize)
     }
 }
@@ -885,7 +888,6 @@ impl RunQueue {
             } else {
                 self.spare.push(old_mem);
             }
-            self.update_ready_count();
         } else {
             self.spare.push(old_mem);
         }

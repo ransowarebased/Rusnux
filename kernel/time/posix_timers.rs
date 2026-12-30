@@ -1,6 +1,7 @@
 use rusnux_security::selinux::hooks::MacHooks;
 use rusnux_linux::uaccess;
-use super::{signal, task, KernelSyscallRuntime};
+use super::hrtimer::{hrtimer_nanosleep, read_duration};
+use super::KernelSyscallRuntime;
 use rusnux_arch::timer;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Timespec;
@@ -84,65 +85,10 @@ pub(crate) fn sys_clock_nanosleep(
     ) {
         return Err(Errno::EINVAL);
     }
-    let ts: Timespec = uaccess::read_user_val(req)?;
-    if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
-        return Err(Errno::EINVAL);
+    let time = read_duration(req)?;
+    if flags & TIMER_ABSTIME != 0 {
+        // The caller knows when an absolute sleep ends.
+        return hrtimer_nanosleep(rt, time, 0);
     }
-    let req_ns = (ts.tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as u64);
-    let now = timer::uptime_ns();
-    let (delay_ns, deadline_ns) = if (flags & TIMER_ABSTIME) != 0 {
-        (req_ns.saturating_sub(now), req_ns)
-    } else {
-        (req_ns, now.saturating_add(req_ns))
-    };
-    if delay_ns > 0 {
-        if signal::has_unmasked_pending(rt) {
-            if rem != 0 && (flags & TIMER_ABSTIME) == 0 {
-                uaccess::write_user_val(rem, ts)?;
-            }
-            return Err(Errno::EINTR);
-        }
-        if rt.unwind_on_exit
-            && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
-        {
-            task::request_block(task::WaitRequest {
-                reason: task::WaitReason::Sleep,
-                deadline_ns: Some(deadline_ns),
-            });
-        } else {
-            loop {
-                let cur = timer::uptime_ns();
-                if cur >= deadline_ns {
-                    break;
-                }
-                if signal::has_unmasked_pending(rt) {
-                    if rem != 0 && (flags & TIMER_ABSTIME) == 0 {
-                        let left = deadline_ns.saturating_sub(cur);
-                        uaccess::write_user_val(
-                            rem,
-                            Timespec {
-                                tv_sec: (left / 1_000_000_000) as i64,
-                                tv_nsec: (left % 1_000_000_000) as i64,
-                            },
-                        )?;
-                    }
-                    return Err(Errno::EINTR);
-                }
-                let step_us = (deadline_ns.saturating_sub(cur) / 1_000).clamp(1, 10_000);
-                timer::delay_us(step_us);
-            }
-        }
-    }
-    if rem != 0 && (flags & TIMER_ABSTIME) == 0 {
-        uaccess::write_user_val(
-            rem,
-            Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            },
-        )?;
-    }
-    Ok(0)
+    hrtimer_nanosleep(rt, timer::uptime_ns().saturating_add(time), rem)
 }

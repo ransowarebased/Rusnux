@@ -250,21 +250,17 @@ struct PipeReader(usize);
 struct PipeWriter(usize);
 
 fn wake_pipe<C: Current>(rt: &C, id: usize, write: bool) {
-    rt.wake_up(WaitReason::Pipe { id, write }, true);
+    rt.wake_up(WaitReason::Pipe { id, write });
 }
 
 /// Block until `reason` is woken and return the error that restarts the syscall.
 pub(crate) fn wait_event<C: Current>(rt: &mut C, file: &File<C>, reason: WaitReason) -> Errno {
-    let nonblock = (file.flags() & O_NONBLOCK) != 0;
-    // SVC defers the EL0 unwind while holding the runtime lock. A runnable
-    // peer can still make progress while the caller sleeps.
-    if nonblock || (!rt.may_block() && !rt.other_task_runnable()) {
+    if file.flags() & O_NONBLOCK != 0 || !rt.may_block() {
         return Errno::EAGAIN;
     }
     if rt.signal_pending() {
         return Errno::EINTR;
     }
-    rt.block_now(reason);
     rt.request_block(WaitRequest {
         reason,
         deadline_ns: None,
@@ -380,14 +376,10 @@ impl<C: Current> FileOperations<C> for PipeReader {
     }
 
     fn release(&self, _file: &File<C>, rt: &mut C, _put: &mut Vec<Arc<File<C>>>) {
-        let userspace = PIPES.lock().close_reader(self.0);
-        rt.wake_up(
-            WaitReason::Pipe {
-                id: self.0,
-                write: true,
-            },
-            userspace,
-        );
+        let last = PIPES.lock().close_reader(self.0);
+        if last {
+            wake_pipe(rt, self.0, true);
+        }
     }
 }
 
@@ -463,14 +455,10 @@ impl<C: Current> FileOperations<C> for PipeWriter {
     }
 
     fn release(&self, _file: &File<C>, rt: &mut C, _put: &mut Vec<Arc<File<C>>>) {
-        let userspace = PIPES.lock().close_writer(self.0);
-        rt.wake_up(
-            WaitReason::Pipe {
-                id: self.0,
-                write: false,
-            },
-            userspace,
-        );
+        let last = PIPES.lock().close_writer(self.0);
+        if last {
+            wake_pipe(rt, self.0, false);
+        }
     }
 }
 

@@ -1,105 +1,11 @@
 //! Blocking, timeout and wakeup handling for the boot CPU's userspace tasks.
 use crate::runtime::{KernelSyscallRuntime, ParentState};
-use crate::task::{RunQueue, TaskState, UserTask, WaitReason, RUN_QUEUE};
+use crate::fork::has_matching_zombie;
+use crate::signal::restarts_syscall;
+use crate::task::{RunQueue, TaskState, UserTask, WaitReason, SCHEDULER};
+use crate::kernel::hrtimer::write_time_left;
 use rusnux_arch::exceptions::TrapFrame;
 use rusnux_linux_compat::errno::Errno;
-fn wake_reason_matches(waiter: WaitReason, target: WaitReason) -> bool {
-    match (waiter, target) {
-        (
-            WaitReason::Futex {
-                key: wk,
-                bitset: wb,
-            },
-            WaitReason::Futex {
-                key: tk,
-                bitset: tb,
-            },
-        ) => wk == tk && (wb & tb) != 0,
-        (WaitReason::Device(a), WaitReason::Device(b)) => a == b,
-        (
-            WaitReason::Pipe {
-                id: wid,
-                write: wwrite,
-            },
-            WaitReason::Pipe {
-                id: tid,
-                write: twrite,
-            },
-        )
-        | (
-            WaitReason::EventFd {
-                id: wid,
-                write: wwrite,
-            },
-            WaitReason::EventFd {
-                id: tid,
-                write: twrite,
-            },
-        ) => wid == tid && wwrite == twrite,
-        (WaitReason::WaitChild { target_pid: wt }, WaitReason::WaitChild { target_pid: child }) => {
-            wt <= 0 || wt == child
-        }
-        (WaitReason::Epoll { epfd: we }, WaitReason::Epoll { epfd: te }) => we == te,
-        (WaitReason::Poll, WaitReason::Poll) | (WaitReason::Sleep, WaitReason::Sleep) => true,
-        _ => false,
-    }
-}
-
-pub(crate) fn wake_hook(reason: WaitReason, limit: usize) -> usize {
-    let Some(mut lock) = RUN_QUEUE.try_lock() else {
-        return 0;
-    };
-    let Some(runner) = lock.as_mut() else {
-        return 0;
-    };
-    let max = if limit == 0 { usize::MAX } else { limit };
-    let mut woken = 0usize;
-    let active = runner.active_idx;
-    for (idx, t) in runner.tasks.iter_mut().enumerate() {
-        if woken >= max {
-            break;
-        }
-        if idx == active || t.vfork_waiting {
-            continue;
-        }
-        if matches!(t.state, TaskState::Blocked | TaskState::Sleeping)
-            && wake_reason_matches(t.wait_reason, reason)
-        {
-            t.state = TaskState::Ready;
-            t.wait_reason = WaitReason::None;
-            t.wakeup_deadline_ns = None;
-            woken += 1;
-        }
-    }
-    if woken > 0 {
-        runner.update_ready_count();
-    }
-    woken
-}
-
-pub(crate) fn wake_tid_hook(tid: u64) -> bool {
-    let Some(mut lock) = RUN_QUEUE.try_lock() else {
-        return false;
-    };
-    let Some(runner) = lock.as_mut() else {
-        return false;
-    };
-    let active = runner.active_idx;
-    for (idx, t) in runner.tasks.iter_mut().enumerate() {
-        if idx == active || t.vfork_waiting {
-            continue;
-        }
-        if t.tid == tid && matches!(t.state, TaskState::Blocked | TaskState::Sleeping) {
-            t.state = TaskState::Ready;
-            t.wait_reason = WaitReason::None;
-            t.wakeup_deadline_ns = None;
-            runner.update_ready_count();
-            return true;
-        }
-    }
-    false
-}
-
 /// Sets the result of the call `task` blocked in. `rt` holds the state of `task`.
 pub(crate) fn apply_wakeup_result(
     rt: &mut KernelSyscallRuntime,
@@ -110,15 +16,17 @@ pub(crate) fn apply_wakeup_result(
     let timed_out = task.woke_by_timeout;
     let signaled = task.woke_by_signal;
     task.wait_reason = WaitReason::None;
-    task.wakeup_deadline_ns = None;
+    let deadline_ns = task.wakeup_deadline_ns.take();
     task.woke_by_timeout = false;
     task.woke_by_signal = false;
 
     match reason {
         WaitReason::None => {}
-        WaitReason::Sleep => {
+        WaitReason::Sleep { rmtp } => {
             if signaled {
-                frame.set_return_val(Errno::EINTR.as_isize());
+                let left = write_time_left(deadline_ns.unwrap_or(0), rmtp);
+                let error = left.err().unwrap_or(Errno::EINTR);
+                frame.set_return_val(error.as_isize());
             } else {
                 frame.set_return_val(0);
             }
@@ -132,30 +40,24 @@ pub(crate) fn apply_wakeup_result(
                 frame.set_return_val(0);
             }
         }
-        WaitReason::Epoll { .. } => {
-            if signaled {
+        WaitReason::Epoll { .. } | WaitReason::Poll => {
+            // A signal may also have come between the wakeup and now.
+            if signaled || rt.has_unmasked_pending_signal() {
                 rt.poll_end_ns = None;
                 frame.set_return_val(Errno::EINTR.as_isize());
-            } else if timed_out {
-                rt.poll_end_ns = None;
-                frame.set_return_val(0);
             } else {
+                // Also on timeout: the call looks once more and ends itself.
                 task.blocked_syscall.restore(frame);
             }
         }
-        // A timed out `poll` restarts too: it writes its empty result itself.
-        WaitReason::WaitChild { .. }
-        | WaitReason::Pipe { .. }
-        | WaitReason::EventFd { .. }
-        | WaitReason::Poll => {
+        WaitReason::WaitChild { .. } | WaitReason::Pipe { .. } | WaitReason::EventFd { .. } => {
             if signaled {
-                rt.poll_end_ns = None;
                 frame.set_return_val(Errno::EINTR.as_isize());
             } else {
                 task.blocked_syscall.restore(frame);
             }
         }
-        WaitReason::Device(_) => {
+        WaitReason::Device { .. } => {
             if signaled {
                 frame.set_return_val(Errno::EINTR.as_isize());
             } else {
@@ -166,113 +68,115 @@ pub(crate) fn apply_wakeup_result(
 }
 
 impl RunQueue {
+    /// Wakes the tasks whose wait is over. `rt` holds the active task.
     pub(crate) fn pump_wakeups(&mut self, rt: &mut KernelSyscallRuntime, now_ns: u64) {
         self.pump_wakeups_inner(rt, now_ns, Some(self.active_idx));
     }
 
+    /// [`Self::pump_wakeups`] where `rt` holds task `live`, or none of them.
     pub(crate) fn pump_wakeups_inner(
         &mut self,
         rt: &mut KernelSyscallRuntime,
         now_ns: u64,
-        skip_idx: Option<usize>,
+        live: Option<usize>,
     ) {
-        let mut changed = false;
         let _ = rt.check_expired_itimers(now_ns);
-        let _ = crate::task::SCHEDULER.lock().wake_expired(now_ns);
-
         for (idx, task) in self.tasks.iter_mut().enumerate() {
-            if skip_idx == Some(idx) || task.vfork_waiting {
-                continue;
-            }
-            if !matches!(task.state, TaskState::Blocked | TaskState::Sleeping) {
-                continue;
-            }
-            let mut wake = false;
-            if let Some(st) = crate::task::SCHEDULER.lock().get(task.sched_id) {
-                if st.state == TaskState::Ready {
-                    wake = true;
-                }
-            }
-            if !wake {
-                if let Some(dl) = task.wakeup_deadline_ns {
-                    if now_ns >= dl {
-                        task.woke_by_timeout = true;
-                        wake = true;
-                    }
-                }
-            }
-            if !wake
-                && (task.pending_kill
-                    || task
-                        .runtime
-                        .as_ref()
-                        .is_some_and(ParentState::has_unmasked_pending_signal))
+            if task.vfork_waiting || !matches!(task.state, TaskState::Blocked | TaskState::Sleeping)
             {
-                task.woke_by_signal = task.pending_kill
-                    || !matches!(
-                        task.wait_reason,
-                        WaitReason::WaitChild { .. }
-                            | WaitReason::Pipe { .. }
-                            | WaitReason::EventFd { .. }
-                    )
-                    || task
-                        .runtime
-                        .as_ref()
-                        .is_some_and(ParentState::pending_signal_interrupts);
-                wake = true;
+                continue;
             }
-            if !wake {
-                match task.wait_reason {
-                    WaitReason::WaitChild { target_pid } => {
-                        if task
-                            .runtime
-                            .as_ref()
-                            .is_some_and(|p| p.has_matching_zombie(target_pid))
-                        {
-                            wake = true;
-                        }
-                    }
-                    WaitReason::Epoll { epfd } => {
-                        if let Some(mut saved) = task.runtime.take() {
-                            rt.swap_process_state(&mut saved);
-                            let ready = rusnux_fs::eventpoll::epoll_has_ready(rt, epfd);
-                            rt.swap_process_state(&mut saved);
-                            task.runtime = Some(saved);
-                            if ready {
-                                wake = true;
-                            }
-                        }
-                    }
-                    WaitReason::Poll => {
-                        // Re-check poll fds periodically on scheduler ticks until deadline.
-                        wake = true;
-                    }
-                    _ => {}
+            let events = if live == Some(idx) {
+                Events::of_active(rt, task.wait_reason)
+            } else if let Some(saved) = &task.runtime {
+                Events::of_saved(saved, task.wait_reason)
+            } else {
+                continue;
+            };
+            let mut wake = wait_is_over(task, &events, now_ns);
+            if let (false, WaitReason::Epoll { epfd }) = (wake, task.wait_reason) {
+                // The files are polled as the sleeping task.
+                let mut saved = task.runtime.take();
+                if let Some(saved) = &mut saved {
+                    rt.swap_process_state(saved);
                 }
+                wake = rusnux_fs::eventpoll::epoll_has_ready(rt, epfd);
+                if let Some(saved) = &mut saved {
+                    rt.swap_process_state(saved);
+                }
+                task.runtime = saved;
             }
             if wake {
                 task.state = TaskState::Ready;
-                let _ = crate::task::SCHEDULER.lock().wake_by_id(task.sched_id);
-                changed = true;
+                let _ = SCHEDULER.lock().wake_by_id(task.sched_id);
             }
-        }
-        if changed {
-            self.update_ready_count();
         }
     }
 
-    pub(crate) fn earliest_deadline_ns(&self) -> Option<u64> {
-        let mut best: Option<u64> = None;
-        for t in &self.tasks {
-            if t.vfork_waiting {
-                continue;
-            }
-            if matches!(t.state, TaskState::Blocked | TaskState::Sleeping) {
-                if let Some(dl) = t.wakeup_deadline_ns {
-                    best = Some(best.map_or(dl, |cur| cur.min(dl)));
-                }
-            }
-        }
-        best
+    /// How long the idle loop may wait before it looks at the tasks again.
+    pub(crate) fn idle_us(&self, now_ns: u64) -> u64 {
+        self.tasks
+            .iter()
+            .filter(|t| {
+                !t.vfork_waiting && matches!(t.state, TaskState::Blocked | TaskState::Sleeping)
+            })
+            .filter_map(|t| t.wakeup_deadline_ns)
+            .min()
+            .map_or(1_000, |end| {
+                end.saturating_sub(now_ns).div_ceil(1_000).clamp(1, 1_000)
+            })
     }
+}
+
+/// What happened to a sleeping process.
+struct Events {
+    signal: bool,
+    /// The signal does not let a `read` or `wait4` restart.
+    interrupts: bool,
+    child_exited: bool,
+}
+
+impl Events {
+    fn of_active(rt: &KernelSyscallRuntime, reason: WaitReason) -> Self {
+        Self {
+            signal: rt.has_unmasked_pending_signal(),
+            interrupts: !restarts_syscall(&rt.sighand, rt.sig_pending & !rt.sig_mask),
+            child_exited: matches!(reason, WaitReason::WaitChild { target_pid }
+                if has_matching_zombie(&rt.zombies, target_pid)),
+        }
+    }
+
+    fn of_saved(state: &ParentState, reason: WaitReason) -> Self {
+        Self {
+            signal: state.has_unmasked_pending_signal(),
+            interrupts: state.pending_signal_interrupts(),
+            child_exited: matches!(reason, WaitReason::WaitChild { target_pid }
+                if state.has_matching_zombie(target_pid)),
+        }
+    }
+}
+
+/// Whether sleeping `task` has to run again.
+fn wait_is_over(task: &mut UserTask, events: &Events, now_ns: u64) -> bool {
+    let woken = SCHEDULER
+        .lock()
+        .get(task.sched_id)
+        .is_some_and(|t| t.state == TaskState::Ready);
+    if woken {
+        return true;
+    }
+    if task.wakeup_deadline_ns.is_some_and(|end| now_ns >= end) {
+        task.woke_by_timeout = true;
+        return true;
+    }
+    if task.pending_kill || events.signal {
+        let restartable = matches!(
+            task.wait_reason,
+            WaitReason::WaitChild { .. } | WaitReason::Pipe { .. } | WaitReason::EventFd { .. }
+        );
+        task.woke_by_signal = task.pending_kill || !restartable || events.interrupts;
+        return true;
+    }
+    // `poll` has no wait queue: it looks again itself.
+    events.child_exited || task.wait_reason == WaitReason::Poll
 }

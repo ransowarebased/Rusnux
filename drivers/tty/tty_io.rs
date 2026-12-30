@@ -413,9 +413,6 @@ impl<C: TtyHost> FileOperations<C> for TtyInput {
         Ok(())
     }
 
-    fn is_tty_input(&self, _file: &File<C>) -> bool {
-        true
-    }
 }
 
 impl<C: TtyHost> FileOperations<C> for TtyOutput {
@@ -552,7 +549,4 @@ impl<C: TtyHost, F: FileOperations<C>> FileOperations<C> for ConsoleFile<F> {
         self.0.security(file, cx)
     }
 
-    fn is_tty_input(&self, file: &File<C>) -> bool {
-        self.0.is_tty_input(file)
-    }
 }

@@ -41,19 +41,12 @@ pub trait Current: FdTable + MmapHost + SelinuxFsHost + ProcAttrHost {
     fn restore_saved_sigmask_unless(&mut self, interrupted: bool);
     /// Deadline of the `poll` or `select` being restarted.
     fn poll_end_ns(&mut self) -> &mut Option<u64>;
-    /// Whether a system call can give up the CPU and restart later.
+    /// Whether the caller can sleep: it is a task in a system call.
     fn may_block(&self) -> bool;
-    /// Whether the userspace runner has another task to switch to.
-    fn other_task_runnable(&self) -> bool;
-    /// Whether the scheduler has another task ready.
-    fn other_task_queued(&self) -> bool;
     /// Puts the task to sleep when the system call returns.
     fn request_block(&self, request: WaitRequest);
-    /// Marks the task blocked in the scheduler at once.
-    fn block_now(&self, reason: WaitReason);
-    /// Wakes the tasks sleeping on `reason`, and with `userspace` also those
-    /// of the userspace runner.
-    fn wake_up(&self, reason: WaitReason, userspace: bool);
+    /// Wakes the tasks sleeping on `reason`.
+    fn wake_up(&self, reason: WaitReason);
     /// Reads ahead from the console so that pollers see its input.
     fn poll_console(&self);
 

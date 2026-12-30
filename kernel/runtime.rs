@@ -77,9 +77,6 @@ pub use rusnux_net::af_unix::UnixSocketTable;
 
 /// Maximum number of open file descriptors per process runtime.
 pub const MAX_FDS: usize = 128;
-/// Maximum number of concurrent pending futex waiters tracked by the runtime.
-pub const MAX_FUTEX_WAITERS: usize = 16;
-
 /// Default starting virtual address for anonymous `mmap` allocations.
 pub const DEFAULT_USER_MMAP_BASE: u64 = 0x0070_0000;
 
@@ -221,6 +218,9 @@ pub struct KernelSyscallRuntime {
     /// When `true`, `SYS_EXIT`/`SYS_EXIT_GROUP` unwinds via `usermode::exit_user_mode`.
     /// Set to `false` in unit/self-tests running purely in EL1.
     pub unwind_on_exit: bool,
+    /// Set while a system call of a run queue task is served: only then can
+    /// [`task::request_block`] put the caller to sleep.
+    pub may_block: bool,
     /// Process address space (Linux `struct mm_struct`), shared on `CLONE_VM`.
     pub mm: Arc<IrqSafeSpinLock<MmStruct>>,
     /// Optional mounted VFS for the active mount namespace.
@@ -364,6 +364,7 @@ impl KernelSyscallRuntime {
             robust_list_len: 0,
             exit_status: None,
             unwind_on_exit: true,
+            may_block: false,
             mm: Arc::new(IrqSafeSpinLock::new(MmStruct::new(
                 DEFAULT_USER_BRK_BASE,
                 DEFAULT_USER_MMAP_BASE,
@@ -464,34 +465,15 @@ impl Current for KernelSyscallRuntime {
     }
 
     fn may_block(&self) -> bool {
-        self.unwind_on_exit
-    }
-
-    fn other_task_runnable(&self) -> bool {
-        task::has_other_runnable_task(self.tid)
-    }
-
-    fn other_task_queued(&self) -> bool {
-        task::SCHEDULER.lock().has_runnable_other(self.tid)
+        self.may_block
     }
 
     fn request_block(&self, request: WaitRequest) {
         task::request_block(request);
     }
 
-    fn block_now(&self, reason: WaitReason) {
-        let _ = task::SCHEDULER
-            .lock()
-            .block_task_with(self.tid, reason, None);
-    }
-
-    fn wake_up(&self, reason: WaitReason, userspace: bool) {
-        if userspace {
-            let _ = task::wake_by_hook(reason, usize::MAX);
-        }
-        let _ = task::SCHEDULER
-            .lock()
-            .wake_matching(|t| t.wait_reason == reason);
+    fn wake_up(&self, reason: WaitReason) {
+        task::wake_up(reason, usize::MAX);
     }
 
     fn poll_console(&self) {
@@ -776,8 +758,8 @@ impl DeviceContext for KernelSyscallRuntime {
         self.cred.euid
     }
 
-    fn unwind_on_exit(&self) -> bool {
-        self.unwind_on_exit
+    fn may_block(&self) -> bool {
+        self.may_block
     }
 
     fn zero_phys_page(&self, pa: u64) {
@@ -830,9 +812,7 @@ impl DeviceContext for KernelSyscallRuntime {
     }
 
     fn wake_device(key: DeviceKey, tid: u64) {
-        if !task::wake_tid(tid) {
-            task::wake_by_hook(WaitReason::Device(key), 1);
-        }
+        task::wake_up(WaitReason::Device { key, tid }, 1);
     }
 
     fn has_unmasked_pending(&self) -> bool {
@@ -841,7 +821,7 @@ impl DeviceContext for KernelSyscallRuntime {
 
     fn block_on_device(&self, key: DeviceKey) {
         task::request_block(WaitRequest {
-            reason: WaitReason::Device(key),
+            reason: WaitReason::Device { key, tid: self.tid },
             deadline_ns: None,
         });
     }

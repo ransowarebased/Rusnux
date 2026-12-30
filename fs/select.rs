@@ -3,7 +3,7 @@
 use crate::internal::Current;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use rusnux_arch::{timer, usermode};
+use rusnux_arch::timer;
 use rusnux_linux::fs::{POLLIN, POLLOUT};
 use rusnux_linux::sched::{WaitReason, WaitRequest};
 use rusnux_linux::uaccess;
@@ -116,9 +116,6 @@ impl FdSets {
     }
 }
 
-/// How long a call that cannot block waits before it gives up.
-const BUSY_WAIT_NS: u64 = 50_000_000;
-
 /// `poll(2)`.
 pub fn sys_poll<C: Current>(
     rt: &mut C,
@@ -213,23 +210,19 @@ fn do_sys_poll<C: Current>(
     }
     wait_for_events(rt, end, |rt| {
         let mut ready = 0usize;
-        let mut watches_stdin = false;
         for i in 0..nfds {
             let addr = i
                 .checked_mul(size_of::<PollFd>())
                 .and_then(|offset| ufds.checked_add(offset))
                 .ok_or(Errno::EFAULT)?;
             let mut pfd: PollFd = uaccess::read_user_val(addr)?;
-            if pfd.fd >= 0 && (pfd.events & POLLIN) != 0 && fd_is_tty_in(rt, pfd.fd) {
-                watches_stdin = true;
-            }
             pfd.update(|fd, events| fd_poll_events(rt, fd, events));
             if pfd.revents != 0 {
                 ready += 1;
             }
             uaccess::write_user_val(addr, pfd)?;
         }
-        Ok((ready, watches_stdin))
+        Ok(ready)
     })
 }
 
@@ -255,9 +248,7 @@ fn do_select<C: Current>(
     let found = wait_for_events(rt, end, |rt| {
         let (result, count) = wanted.scan(nfds, |fd, events| fd_poll_events(rt, fd, events))?;
         ready = result;
-        let watches_stdin = (0..nfds)
-            .any(|fd| wanted.input[fd / 64] & (1 << (fd % 64)) != 0 && fd_is_tty_in(rt, fd as i32));
-        Ok((count, watches_stdin))
+        Ok(count)
     })?;
     if found.is_some() {
         for (ptr, words) in sets
@@ -286,60 +277,37 @@ fn write_fd_set(ptr: usize, words: &[u64]) -> Result<(), Errno> {
     uaccess::copy_to_user(ptr, &bytes)
 }
 
-/// Repeats `scan`, which returns how much is ready and whether it watches the
-/// console, until something is ready, `end` passes or a signal arrives.
-/// `None` means the task blocked and the call will restart.
+/// Runs `scan`, which returns how much is ready. If nothing is and neither
+/// `end` has passed nor a signal arrived, the task sleeps and the call will
+/// restart: that is `None`.
 fn wait_for_events<C: Current>(
     rt: &mut C,
     end: Option<u64>,
-    mut scan: impl FnMut(&mut C) -> Result<(usize, bool), Errno>,
+    scan: impl FnOnce(&mut C) -> Result<usize, Errno>,
 ) -> Result<Option<usize>, Errno> {
-    let wait_enabled = rt.is_serial_shell() && usermode::is_user_mode_active();
-    let other_runnable = rt.other_task_queued() || rt.other_task_runnable();
-    loop {
-        let (ready, watches_stdin) = scan(rt)?;
-        let now = timer::uptime_ns();
-        if ready > 0 || end.is_some_and(|end| now >= end) {
-            return Ok(Some(ready));
-        }
-        if rt.signal_pending() {
-            return Err(Errno::EINTR);
-        }
-        if rt.may_block() && other_runnable {
-            *rt.poll_end_ns() = end;
-            rt.request_block(WaitRequest {
-                reason: WaitReason::Poll,
-                deadline_ns: end,
-            });
-            return Ok(None);
-        }
-        if !wait_enabled {
-            // Nothing else can run: let part of a finite timeout pass.
-            if let Some(end) = end {
-                timer::delay_us((end - now).min(BUSY_WAIT_NS) / 1_000);
-            }
-            return Ok(Some(0));
-        }
-        if end.is_none() && !watches_stdin {
-            // Avoid single-core infinite spin when no console input fd is being polled.
-            return Ok(Some(0));
-        }
-        if watches_stdin {
-            rt.poll_console();
-        }
-        core::hint::spin_loop();
+    rt.poll_console();
+    let ready = scan(rt)?;
+    if ready > 0 || end.is_some_and(|end| timer::uptime_ns() >= end) {
+        return Ok(Some(ready));
     }
+    if rt.signal_pending() {
+        return Err(Errno::EINTR);
+    }
+    if !rt.may_block() {
+        return Ok(Some(0));
+    }
+    *rt.poll_end_ns() = end;
+    rt.request_block(WaitRequest {
+        reason: WaitReason::Poll,
+        deadline_ns: end,
+    });
+    Ok(None)
 }
 
 /// Events of `fd` among `requested`, `POLLNVAL` if it is not open.
 pub fn fd_poll_events<C: Current>(rt: &mut C, fd: i32, requested: i16) -> i16 {
     rt.with_file(fd, |rt, file| Ok(file.f_op.poll(file, rt, requested)))
         .unwrap_or(POLLNVAL)
-}
-
-fn fd_is_tty_in<C: Current>(rt: &mut C, fd: i32) -> bool {
-    rt.with_file(fd, |_, file| Ok(file.f_op.is_tty_input(file)))
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

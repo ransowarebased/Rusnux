@@ -907,7 +907,7 @@ fn binder_write_read<C: BinderHost>(
     }
 
     let rconsumed = exec_res??;
-    if !read_buf.is_empty() && rconsumed == 0 && should_block && cx.unwind_on_exit() {
+    if !read_buf.is_empty() && rconsumed == 0 && should_block && cx.may_block() {
         if cx.has_unmasked_pending() {
             let _ = with_binder_ctx(instance_id, |ctx| {
                 ctx.set_waiter(pid, None);
@@ -915,7 +915,7 @@ fn binder_write_read<C: BinderHost>(
             return Err(Errno::EINTR);
         }
         cx.block_on_device(queue(instance_id));
-    } else if should_block && !cx.unwind_on_exit() {
+    } else if should_block && !cx.may_block() {
         let _ = with_binder_ctx(instance_id, |ctx| {
             ctx.set_waiter(pid, None);
         });

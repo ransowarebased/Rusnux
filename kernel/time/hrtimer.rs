@@ -9,62 +9,59 @@ pub(crate) fn sys_nanosleep(
     req: usize,
     rem: usize,
 ) -> Result<usize, Errno> {
-    let ts: Timespec = uaccess::read_user_val(req)?;
-    if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+    let duration = read_duration(req)?;
+    hrtimer_nanosleep(rt, timer::uptime_ns().saturating_add(duration), rem)
+}
+
+/// Reads a `struct timespec` as nanoseconds.
+pub(crate) fn read_duration(ptr: usize) -> Result<u64, Errno> {
+    let ts: Timespec = uaccess::read_user_val(ptr)?;
+    if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
         return Err(Errno::EINVAL);
     }
-    let dur_ns = (ts.tv_sec as u64)
+    Ok((ts.tv_sec as u64)
         .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as u64);
-    if dur_ns > 0 {
-        let now = timer::uptime_ns();
-        let deadline_ns = now.saturating_add(dur_ns);
+        .saturating_add(ts.tv_nsec as u64))
+}
+
+/// Sleeps until `deadline_ns`. A signal ends the sleep early and stores the
+/// time left at `rmtp`, unless that is null.
+pub(super) fn hrtimer_nanosleep(
+    rt: &mut KernelSyscallRuntime,
+    deadline_ns: u64,
+    rmtp: usize,
+) -> Result<usize, Errno> {
+    if rt.may_block {
+        task::request_block(task::WaitRequest {
+            reason: task::WaitReason::Sleep { rmtp },
+            deadline_ns: Some(deadline_ns),
+        });
+        return Ok(0);
+    }
+    loop {
+        let left = deadline_ns.saturating_sub(timer::uptime_ns());
+        if left == 0 {
+            return Ok(0);
+        }
         if signal::has_unmasked_pending(rt) {
-            if rem != 0 {
-                uaccess::write_user_val(rem, ts)?;
-            }
+            write_time_left(deadline_ns, rmtp)?;
             return Err(Errno::EINTR);
         }
-        if rt.unwind_on_exit
-            && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
-        {
-            task::request_block(task::WaitRequest {
-                reason: task::WaitReason::Sleep,
-                deadline_ns: Some(deadline_ns),
-            });
-        } else {
-            // Bounded chunked wait so unmasked signals can interrupt single-task sleep.
-            loop {
-                let cur = timer::uptime_ns();
-                if cur >= deadline_ns {
-                    break;
-                }
-                if signal::has_unmasked_pending(rt) {
-                    if rem != 0 {
-                        let left = deadline_ns.saturating_sub(cur);
-                        uaccess::write_user_val(
-                            rem,
-                            Timespec {
-                                tv_sec: (left / 1_000_000_000) as i64,
-                                tv_nsec: (left % 1_000_000_000) as i64,
-                            },
-                        )?;
-                    }
-                    return Err(Errno::EINTR);
-                }
-                let step_us = (deadline_ns.saturating_sub(cur) / 1_000).clamp(1, 10_000);
-                timer::delay_us(step_us);
-            }
-        }
+        timer::delay_us((left / 1_000).clamp(1, 10_000));
     }
-    if rem != 0 {
-        uaccess::write_user_val(
-            rem,
-            Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            },
-        )?;
+}
+
+/// Stores the time left until `deadline_ns` at `rmtp`, unless that is null.
+pub(crate) fn write_time_left(deadline_ns: u64, rmtp: usize) -> Result<(), Errno> {
+    if rmtp == 0 {
+        return Ok(());
     }
-    Ok(0)
+    let left = deadline_ns.saturating_sub(timer::uptime_ns());
+    uaccess::write_user_val(
+        rmtp,
+        Timespec {
+            tv_sec: (left / 1_000_000_000) as i64,
+            tv_nsec: (left % 1_000_000_000) as i64,
+        },
+    )
 }

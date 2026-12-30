@@ -2,13 +2,14 @@ use rusnux_security::selinux::hooks::MacHooks;
 use rusnux_linux::uaccess;
 use super::{task, KernelSyscallRuntime};
 use crate::runtime::SighandStruct;
-use crate::task::{RunQueue, TaskState};
+use crate::kernel::hrtimer::read_duration;
+use crate::task::RunQueue;
 use alloc::sync::Arc;
 use rusnux_arch::exceptions::TrapFrame;
 use rusnux_arch::signal::{self as arch_signal, KSignal, MINSIGSTKSZ};
-use rusnux_arch::{usermode, IrqSafeSpinLock};
+use rusnux_arch::{timer, usermode, IrqSafeSpinLock};
 use rusnux_linux_compat::errno::Errno;
-use rusnux_linux_compat::types::{KernelSigAction, SigAltStack, Timespec};
+use rusnux_linux_compat::types::{KernelSigAction, SigAltStack};
 
 // `sigprocmask` how values.
 const SIG_BLOCK: i32 = 0;
@@ -374,24 +375,16 @@ pub(super) fn sys_rt_sigsuspend(
         return Err(Errno::EINVAL);
     }
     let new_mask: u64 = uaccess::read_user_val::<u64>(mask)? & !UNBLOCKABLE_MASK;
-    // Syscall entry temporarily clears `unwind_on_exit` during dispatch.
-    let in_user_mode = usermode::is_user_mode_active();
-    if in_user_mode {
-        // The temporary mask stays until the signal is delivered on the way out.
-        rt.sig_suspend_saved = Some(rt.sig_mask);
-        rt.sig_mask = new_mask;
+    if !rt.may_block {
+        return Err(Errno::EINTR);
     }
-    let deliverable = rt.sig_pending & !new_mask;
-    if deliverable == 0
-        && in_user_mode
-        && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid)
-            || task::has_other_runnable_task(rt.tid))
-    {
-        task::request_block(task::WaitRequest {
-            reason: task::WaitReason::Sleep,
-            deadline_ns: None,
-        });
-    }
+    // The temporary mask stays until the signal is delivered on the way out.
+    rt.sig_suspend_saved = Some(rt.sig_mask);
+    rt.sig_mask = new_mask;
+    task::request_block(task::WaitRequest {
+        reason: task::WaitReason::Sleep { rmtp: 0 },
+        deadline_ns: None,
+    });
     Err(Errno::EINTR)
 }
 
@@ -406,12 +399,13 @@ pub(super) fn sys_rt_sigtimedwait(
         return Err(Errno::EINVAL);
     }
     let wait_set: u64 = uaccess::read_user_val(set)?;
-    if timeout != 0 {
-        let ts: Timespec = uaccess::read_user_val(timeout)?;
-        if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
-            return Err(Errno::EINVAL);
+    let restarted = rt.poll_end_ns.take();
+    let end = match restarted {
+        None if timeout != 0 => {
+            Some(timer::uptime_ns().saturating_add(read_duration(timeout)?))
         }
-    }
+        end => end,
+    };
     let matched = rt.sig_pending & wait_set;
     if matched != 0 {
         let bit = matched.trailing_zeros();
@@ -424,7 +418,16 @@ pub(super) fn sys_rt_sigtimedwait(
         }
         return Ok(sig as usize);
     }
-    Err(Errno::EAGAIN)
+    if !rt.may_block || end.is_some_and(|end| timer::uptime_ns() >= end) {
+        return Err(Errno::EAGAIN);
+    }
+    // Restarts and looks again, like `poll`.
+    rt.poll_end_ns = end;
+    task::request_block(task::WaitRequest {
+        reason: task::WaitReason::Poll,
+        deadline_ns: end,
+    });
+    Ok(0)
 }
 
 pub(super) fn sys_tkill(rt: &mut KernelSyscallRuntime, tid: i32, sig: i32) -> Result<usize, Errno> {
@@ -614,18 +617,6 @@ impl RunQueue {
                     return Ok(0);
                 }
                 t_rt.set_pending_signal(sig as u32);
-            }
-            if !self.tasks[idx].vfork_waiting
-                && matches!(
-                    self.tasks[idx].state,
-                    TaskState::Blocked | TaskState::Sleeping
-                )
-            {
-                self.tasks[idx].woke_by_signal = true;
-                self.tasks[idx].state = TaskState::Ready;
-                let sid = self.tasks[idx].sched_id;
-                let _ = crate::task::SCHEDULER.lock().wake_by_id(sid);
-                self.update_ready_count();
             }
         }
         Ok(0)

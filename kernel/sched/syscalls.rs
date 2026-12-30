@@ -9,13 +9,8 @@ const SCHED_MAX_POLICY: i32 = 6;
 
 const _: () = assert!(size_of::<SchedParam>() == 4);
 
-pub(crate) fn sys_sched_yield(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    if rt.unwind_on_exit
-        && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid)
-            || crate::task::has_other_runnable_task(rt.tid))
-    {
-        crate::task::SCHEDULER.lock().set_need_resched(rt.tid);
-    }
+/// The run queue switches to the next task when this call returns.
+pub(crate) fn sys_sched_yield(_rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
     Ok(0)
 }
 

@@ -7,7 +7,6 @@ use crate::ashmem_file::ASHMEM;
 pub fn isolate_subsystems() -> impl Sized {
     (
         (
-            crate::futex::FUTEX_QUEUE.park(),
             crate::trace::TRACE.park(),
             crate::fork::NEXT_PID.park(),
             rusnux_fs::exec::EXECVE_HOOK.park(),
