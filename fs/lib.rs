@@ -16,8 +16,7 @@ pub mod ext4_selftest;
 pub mod f2fs;
 #[path = "crypto/crypto.rs"]
 pub mod fscrypt;
-#[path = "../tools/testing/selftests/filesystems/gpt.rs"]
-pub mod gpt;
+pub use rusnux_block::gpt;
 #[path = "pstore/ram.rs"]
 pub mod ramoops;
 #[cfg(target_arch = "aarch64")]
@@ -37,8 +36,8 @@ pub use ext4_selftest::selftest_ext4;
 pub use f2fs::{F2fsProbe, F2fsSuperblock, F2FS_FEATURE_ENCRYPT, F2FS_SUPER_MAGIC};
 pub use fscrypt::selftest_fscrypt;
 pub use gpt::{
-    crc32_ieee, scan_gpt_partitions, scan_gpt_partitions_summary, selftest_partition_view,
-    GptEntry, GptHeader, GptSummary, GptTable, PartitionView, GPT_SIGNATURE,
+    crc32_ieee, scan_gpt_partitions, scan_gpt_partitions_summary, GptEntry, GptHeader, GptSummary,
+    GptTable, PartitionView, GPT_SIGNATURE,
 };
 pub use ramdisk::{RamBlockDevice, RomBlockDevice};
 pub use ramoops::{RamoopsConsole, RamoopsHeader, RAMOOPS_CONSOLE_SIG};

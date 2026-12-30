@@ -1,0 +1,17 @@
+[package]
+name = "rusnux-fs-selftests"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "GPT-to-ext4 integration selftests (tools/testing/selftests/filesystems)"
+
+[dependencies]
+rusnux-block = { path = "../../../../block" }
+rusnux-drv-brd = { path = "../../../../drivers/block" }
+rusnux-fs = { path = "../../../../fs" }
+
+[lib]
+path = "gpt.rs"
+
+[lints]
+workspace = true

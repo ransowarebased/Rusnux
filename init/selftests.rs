@@ -27,9 +27,10 @@ use rusnux_drv_storage::selftest_sdhci;
 use rusnux_drv_trustzone::{qce::QCEDEV_IOC_MAGIC, selftest_qseecom_scm};
 use rusnux_drv_usb::selftest_usb;
 use rusnux_fs::{
-    ext4_selftest::selftest_ext4_phase3, selftest_ext4, selftest_fscrypt, selftest_partition_view,
-    selftest_verity, GptHeader,
+    ext4_selftest::selftest_ext4_phase3, selftest_ext4, selftest_fscrypt, selftest_verity,
+    GptHeader,
 };
+use rusnux_fs_selftests::{selftest_partition_view, with_ext4_test_disk};
 use rusnux_drv_android::{selftest_ashmem, selftest_binder, AshmemRegion, BinderContext, BinderDomain};
 use rusnux_kernel_core::elf::selftest_elf_dynamic;
 use rusnux_kernel_core::runtime::{
@@ -41,7 +42,7 @@ use rusnux_linux_compat::dispatch::dispatch_syscall;
 use rusnux_linux_compat::syscall_nr::SYS_UNAME;
 use rusnux_linux_compat::types::UtsName;
 use rusnux_kernel_core::seccomp::selftest_seccomp;
-use rusnux_security::{selftest_selinux, selftest_selinux_phase2};
+use rusnux_selinux_selftests::{selftest_selinux, selftest_selinux_phase2};
 
 use super::RUNTIME;
 
@@ -214,7 +215,7 @@ fn selftest_boot_root() -> bool {
     {
         return false;
     }
-    rusnux_fs::gpt::with_ext4_test_disk(|dev| {
+    with_ext4_test_disk(|dev| {
         if !matches!(prepare_namespace(dev, "missing"), Ok(None)) {
             return false;
         }

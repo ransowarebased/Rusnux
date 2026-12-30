@@ -11,7 +11,7 @@ extern crate alloc;
 pub mod selinux;
 
 pub use selinux::{
-    parse_policydb_summary, selftest_selinux, selftest_selinux_phase2, selinuxfs_is_transaction,
+    parse_policydb_summary, selinuxfs_is_transaction,
     selinuxfs_write_permission, capability_perm, netlink_message_perm, socket_class,
     AvcAudit, HandleUnknown, TaskSecurity,
     PolicydbSummary, SelinuxError, SelinuxMode, SelinuxPolicyInfo, SelinuxState, SelinuxStatus,

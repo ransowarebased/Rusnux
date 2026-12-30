@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-selinux-selftests"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "SELinux policy and access-vector selftests (tools/testing/selftests/selinux)"
+
+[dependencies]
+rusnux-security = { path = "../../../../security" }
+
+[lib]
+path = "selftest.rs"
+
+[lints]
+workspace = true

@@ -21,10 +21,12 @@ dependencies = [
  "rusnux-drv-trustzone",
  "rusnux-drv-usb",
  "rusnux-fs",
+ "rusnux-fs-selftests",
  "rusnux-kernel-core",
  "rusnux-linux-compat",
  "rusnux-of",
  "rusnux-security",
+ "rusnux-selinux-selftests",
 ]
 
 [[package]]
@@ -303,6 +305,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-fs-selftests"
+version = "0.1.0"
+dependencies = [
+ "rusnux-block",
+ "rusnux-drv-brd",
+ "rusnux-fs",
+]
+
+[[package]]
 name = "rusnux-iio"
 version = "0.1.0"
 dependencies = [
@@ -408,6 +419,13 @@ version = "0.1.0"
 [[package]]
 name = "rusnux-security"
 version = "0.1.0"
+
+[[package]]
+name = "rusnux-selinux-selftests"
+version = "0.1.0"
+dependencies = [
+ "rusnux-security",
+]
 
 [[package]]
 name = "rusnux-uapi"

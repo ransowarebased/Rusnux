@@ -36,6 +36,8 @@ selftests = [
     "rusnux-kernel-core/selftests",
     "dep:rusnux-drv-display",
     "dep:rusnux-drv-usb",
+    "dep:rusnux-fs-selftests",
+    "dep:rusnux-selinux-selftests",
 ]
 
 [dependencies]
@@ -55,6 +57,8 @@ rusnux-drv-gpu = { path = "../drivers/gpu", optional = true }
 rusnux-drv-audio = { path = "../sound/soc/qcom", optional = true }
 rusnux-drv-modem = { path = "../drivers/soc/qcom", optional = true }
 rusnux-drv-usb = { path = "../drivers/usb", optional = true }
+rusnux-fs-selftests = { path = "../tools/testing/selftests/filesystems", optional = true }
+rusnux-selinux-selftests = { path = "../tools/testing/selftests/selinux", optional = true }
 rusnux-of = { path = "../drivers/of" }
 rusnux-board-qemu-virt = { path = "../arch/arm64/boards/qemu-virt", optional = true }
 rusnux-board-sm6125-ginkgo = { path = "../arch/arm64/boards/sm6125-ginkgo", optional = true }

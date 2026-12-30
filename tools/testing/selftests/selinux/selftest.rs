@@ -1,5 +1,6 @@
+#![no_std]
 //! Policy and access-vector regression tests.
-use super::*;
+use rusnux_security::*;
 /// Build a minimal valid 32-byte binary SELinux `policydb` header for tests.
 fn make_test_policy(version: u32, flags: u32, sym_num: u32, ocon_num: u32) -> [u8; 32] {
     let mut buf = [0u8; 32];

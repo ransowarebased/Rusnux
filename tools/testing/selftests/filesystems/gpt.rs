@@ -1,6 +1,7 @@
+#![no_std]
 //! Compatibility exports and the GPT-to-ext4 integration test.
 
-use crate::{BlockDevice, StorageError};
+use rusnux_block::{BlockDevice, StorageError};
 pub use rusnux_block::gpt::*;
 
 /// Hardware-free self-test verifying `scan_gpt_partitions`, `PartitionView` bounds
@@ -15,7 +16,7 @@ pub fn selftest_partition_view() -> bool {
 
 #[inline(never)]
 fn test_gpt_and_view_bounds() -> bool {
-    use crate::ramdisk::RamBlockDevice;
+    use rusnux_drv_brd::RamBlockDevice;
 
     const BS: usize = 512;
     const SECTORS: usize = 10;
@@ -106,12 +107,12 @@ fn test_gpt_and_view_bounds() -> bool {
 /// Run a boot check on a temporary GPT disk with an ext4 system partition and an empty init.
 #[inline(never)]
 pub fn with_ext4_test_disk(check: impl FnOnce(&mut dyn BlockDevice) -> bool) -> bool {
-    use crate::ext4::{
+    use rusnux_fs::ext4::{
         EXT4_EXTENTS_FL, EXT4_EXTENT_MAGIC, EXT4_FEATURE_INCOMPAT_EXTENTS,
         EXT4_FEATURE_INCOMPAT_FILETYPE, EXT4_FT_DIR, EXT4_FT_REG_FILE, EXT4_ROOT_INO,
         EXT4_SUPER_MAGIC, S_IFDIR, S_IFREG,
     };
-    use crate::ramdisk::RamBlockDevice;
+    use rusnux_drv_brd::RamBlockDevice;
 
     const SEC: usize = 512;
     const FS_BS: usize = 1024;
@@ -214,7 +215,7 @@ pub fn with_ext4_test_disk(check: impl FnOnce(&mut dyn BlockDevice) -> bool) -> 
 }
 
 fn test_probe_ext4_over_partition_view() -> bool {
-    use crate::ext4::{probe_ext4_paths, EXT4_FT_DIR};
+    use rusnux_fs::ext4::{probe_ext4_paths, EXT4_FT_DIR};
     with_ext4_test_disk(|dev| {
         let mut parts = [GptEntry::default(); 1];
         let Ok(n) = scan_gpt_partitions(dev, &mut parts) else {

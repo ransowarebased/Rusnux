@@ -50,6 +50,8 @@ members = [
     "net",
     "security",
     "sound/soc/qcom",
+    "tools/testing/selftests/filesystems",
+    "tools/testing/selftests/selinux",
 ]
 
 [workspace.package]
