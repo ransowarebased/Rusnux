@@ -36,16 +36,17 @@
 //!    - `WAIT_MAILBOX` (`kernel/sched/core.rs`)
 
 use core::ops::{Deref, DerefMut};
-use rusnux_arch_aarch64::sync::IrqSafeSpinLockGuard;
-use rusnux_arch_aarch64::IrqSafeSpinLock;
+use rusnux_locking::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 
-pub(crate) struct Global<T> {
+/// Lazily initialized, IRQ-safe kernel global.
+pub struct Global<T> {
     slot: IrqSafeSpinLock<Option<T>>,
     init: fn() -> T,
 }
 
 impl<T> Global<T> {
-    pub(crate) const fn new(init: fn() -> T) -> Self {
+    /// Creates a new lazily initialized global backed by `init`.
+    pub const fn new(init: fn() -> T) -> Self {
         Self {
             slot: IrqSafeSpinLock::new(None),
             init,
@@ -55,7 +56,7 @@ impl<T> Global<T> {
     /// Locks the value. The lock is not recursive: a second `lock` of the same
     /// global while a guard is alive never returns. Note that a guard created
     /// in an `if let` or `match` scrutinee lives until the end of the block.
-    pub(crate) fn lock(&self) -> GlobalGuard<'_, T> {
+    pub fn lock(&self) -> GlobalGuard<'_, T> {
         let mut slot = self.slot.lock();
         slot.get_or_insert_with(self.init);
         GlobalGuard(slot)
@@ -63,7 +64,7 @@ impl<T> Global<T> {
 
     /// Sets the live value aside until the returned guard is dropped; in the
     /// meantime the global starts over from a fresh value.
-    pub(crate) fn park(&'static self) -> Parked<T> {
+    pub fn park(&'static self) -> Parked<T> {
         let saved = self.slot.lock().take();
         Parked {
             global: self,
@@ -72,7 +73,8 @@ impl<T> Global<T> {
     }
 }
 
-pub(crate) struct Parked<T: 'static> {
+/// Guard restoring a parked [`Global`] value on drop.
+pub struct Parked<T: 'static> {
     global: &'static Global<T>,
     saved: Option<T>,
 }
@@ -84,7 +86,8 @@ impl<T> Drop for Parked<T> {
     }
 }
 
-pub(crate) struct GlobalGuard<'a, T>(IrqSafeSpinLockGuard<'a, Option<T>>);
+/// Exclusive lock guard for a [`Global`].
+pub struct GlobalGuard<'a, T>(IrqSafeSpinLockGuard<'a, Option<T>>);
 
 impl<T> Deref for GlobalGuard<'_, T> {
     type Target = T;

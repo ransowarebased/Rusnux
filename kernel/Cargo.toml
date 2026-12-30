@@ -15,7 +15,7 @@ selftests = []
 
 [dependencies]
 rusnux-mm = { path = "../mm" }
-rusnux-lib = { path = "../lib" }
+rusnux-lib = { path = "../lib", features = ["global"] }
 rusnux-arch-aarch64 = { path = "../arch/arm64", default-features = false }
 rusnux-linux-compat = { path = "compat" }
 rusnux-linux = { path = "../include/linux" }

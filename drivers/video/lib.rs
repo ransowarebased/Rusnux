@@ -8,8 +8,7 @@ extern crate std;
 pub mod backlight;
 #[path = "../gpu/drm/msm/dsi/dsi_host.rs"]
 pub mod dsi;
-#[path = "../../lib/fonts/font_8x8.rs"]
-pub mod font8x8;
+pub use rusnux_lib::fonts::font_8x8 as font8x8;
 #[path = "../gpu/drm/msm/sde/sde_kms.rs"]
 pub mod mdss_sde;
 pub use rusnux_lib::regio;
