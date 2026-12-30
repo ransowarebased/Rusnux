@@ -1,5 +1,12 @@
 # AGENTS.md — Rusnux
 
+## Mandatory Git policy — main only
+
+- `main` is the only permitted branch in this repository. Never create, recreate, or publish another branch, locally or remotely. This includes temporary branches and branches created automatically by tools or agents.
+- Before editing or committing, run `git branch --show-current` and confirm that it prints `main`. Make changes and commits directly on `main` in the primary working tree.
+- Do not use detached HEAD or auxiliary worktrees for development. If the current directory is on another branch or detached, locate the primary `main` working tree with `git worktree list` and work there. Preserve all pending changes.
+- Apply this policy to every agent, script, and automation working on Rusnux.
+
 > Independent, zero-Linux-dependency, **generic multi-device ARM64 kernel**
 > written in Rust (`no_std`), structured like the upstream Linux kernel so
 > vendor, SoC, and board code stays strictly isolated in its own vendor/board
