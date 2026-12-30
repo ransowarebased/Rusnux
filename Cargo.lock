@@ -36,7 +36,9 @@ dependencies = [
  "rusnux-drv-irqchip",
  "rusnux-drv-psci",
  "rusnux-lib",
+ "rusnux-linux",
  "rusnux-locking",
+ "rusnux-uapi",
 ]
 
 [[package]]
@@ -199,10 +201,12 @@ dependencies = [
  "rusnux-fs",
  "rusnux-ipc",
  "rusnux-lib",
+ "rusnux-linux",
  "rusnux-linux-compat",
  "rusnux-mm",
  "rusnux-net",
  "rusnux-security",
+ "rusnux-uapi",
 ]
 
 [[package]]
@@ -210,8 +214,20 @@ name = "rusnux-lib"
 version = "0.1.0"
 
 [[package]]
+name = "rusnux-linux"
+version = "0.1.0"
+dependencies = [
+ "rusnux-locking",
+ "rusnux-uapi",
+]
+
+[[package]]
 name = "rusnux-linux-compat"
 version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-uapi",
+]
 
 [[package]]
 name = "rusnux-locking"
@@ -233,4 +249,15 @@ version = "0.1.0"
 
 [[package]]
 name = "rusnux-security"
+version = "0.1.0"
+
+[[package]]
+name = "rusnux-uapi"
+version = "0.1.0"
+dependencies = [
+ "rusnux-uapi-arm64",
+]
+
+[[package]]
+name = "rusnux-uapi-arm64"
 version = "0.1.0"

@@ -6,6 +6,8 @@
 //! `openat`, `newfstatat`, `fchmodat`, `fchownat`, `unlinkat`, `mkdirat`,
 //! `renameat2`, `symlinkat`, and `readlinkat`.
 
+#![no_std]
+
 /// `io_setup(nr_events, ctx_idp)` — create an asynchronous I/O context.
 pub const SYS_IO_SETUP: usize = 0;
 /// `io_destroy(ctx_id)` — destroy an asynchronous I/O context.

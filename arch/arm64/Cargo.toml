@@ -11,6 +11,8 @@ boot-stub = []
 
 [dependencies]
 rusnux-lib = { path = "../../lib" }
+rusnux-linux = { path = "../../include/linux" }
+rusnux-uapi = { path = "../../include/uapi" }
 rusnux-asm = { path = "include/asm" }
 rusnux-arm-smccc = { path = "kernel" }
 rusnux-locking = { path = "../../kernel/locking" }

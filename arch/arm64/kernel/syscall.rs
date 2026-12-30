@@ -1,7 +1,7 @@
 //! Decode AArch64 syscall arguments and return Linux ABI results.
 
-use crate::syscall_nr::*;
-pub use crate::syscalls::*;
+pub use rusnux_linux::syscalls::*;
+use rusnux_uapi::syscall_nr::*;
 
 /// Dispatch an AArch64 Linux syscall (`x8 = nr`, `x0..x5 = args`).
 ///

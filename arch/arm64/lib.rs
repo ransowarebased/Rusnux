@@ -17,6 +17,8 @@ pub mod mmu;
 pub use rusnux_lib::once;
 pub use rusnux_arm_smccc as smccc;
 pub use rusnux_drv_psci as psci;
+#[path = "kernel/syscall.rs"]
+pub mod syscall;
 #[path = "kernel/smp.rs"]
 pub mod smp;
 pub use rusnux_locking as spinlock;

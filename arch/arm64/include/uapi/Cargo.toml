@@ -1,0 +1,12 @@
+[package]
+name = "rusnux-uapi-arm64"
+version = "0.1.0"
+edition = "2021"
+description = "AArch64 system call numbers (Linux arch/arm64/include/uapi)"
+license = "MPL-2.0"
+
+[lib]
+path = "asm/unistd.rs"
+
+[lints]
+workspace = true

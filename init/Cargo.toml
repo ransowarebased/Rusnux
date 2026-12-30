@@ -45,7 +45,7 @@ rusnux-kernel-core = { path = "../kernel", default-features = false, features = 
 rusnux-fs = { path = "../fs" }
 rusnux-ipc = { path = "../ipc" }
 rusnux-security = { path = "../security" }
-rusnux-linux-compat = { path = "../include/uapi" }
+rusnux-linux-compat = { path = "../kernel/compat" }
 rusnux-drv-console = { path = "../drivers/tty/serial" }
 rusnux-drv-display = { path = "../drivers/video", optional = true }
 rusnux-drv-storage = { path = "../drivers/mmc" }

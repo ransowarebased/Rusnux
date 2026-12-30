@@ -9,8 +9,7 @@
 
 extern crate alloc;
 
-#[path = "../include/linux/console.rs"]
-pub mod console;
+pub use rusnux_linux::{console, kprint, kprintln};
 mod cred;
 #[path = "../fs/binfmt_elf.rs"]
 pub mod elf;
@@ -195,21 +194,12 @@ mod selinuxfs;
 mod proc_attr;
 mod ptrace;
 
-#[path = "../include/uapi/asm-generic/fcntl.rs"]
-mod fcntl_flags;
-#[path = "../include/uapi/linux/stat.rs"]
-mod stat_flags;
-#[path = "../include/uapi/asm-generic/poll.rs"]
-mod poll_flags;
-#[path = "../include/uapi/asm-generic/ioctls.rs"]
-mod ioctls;
-#[path = "../include/uapi/asm-generic/termbits.rs"]
-mod termbits;
-#[path = "../include/uapi/linux/fs.rs"]
-mod seek;
-#[path = "../include/uapi/linux/prctl.rs"]
-mod prctl;
-#[path = "../include/uapi/linux/seccomp.rs"]
-mod seccomp_flags;
-#[path = "../include/linux/socket.rs"]
-mod socket_flags;
+use rusnux_linux::socket as socket_flags;
+use rusnux_uapi::asm_generic::fcntl as fcntl_flags;
+use rusnux_uapi::asm_generic::ioctls;
+use rusnux_uapi::asm_generic::poll as poll_flags;
+use rusnux_uapi::asm_generic::termbits;
+use rusnux_uapi::linux::fs as seek;
+use rusnux_uapi::linux::prctl;
+use rusnux_uapi::linux::seccomp as seccomp_flags;
+use rusnux_uapi::linux::stat as stat_flags;
