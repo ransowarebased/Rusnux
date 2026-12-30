@@ -137,6 +137,12 @@ mod user_mm;
 #[path = "sched/wait.rs"]
 mod wait;
 
+pub mod platform_ops;
+pub mod reboot;
+#[path = "time/tick-common.rs"]
+pub mod tick;
+pub mod watchdog;
+
 pub use el0_entry::el0_syscall;
 pub use exec::prepare_init;
 pub use exit::child_fault;

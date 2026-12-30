@@ -7,10 +7,9 @@ use rusnux_arch_aarch64::mmu::{
 };
 use rusnux_arch_aarch64::{barrier, sysreg, tlbflush};
 use rusnux_kernel_core::mm::pmm::{PhysRegion, PMM};
-use rusnux_kernel_core::{log_info, log_warn};
+use rusnux_kernel_core::{log_info, log_warn, platform_ops};
 
-use crate::memory::{BootMemory, ROOT_PT_PA};
-use crate::platform;
+use crate::init::{BootMemory, ROOT_PT_PA};
 
 /// Max 2 MiB DDR blocks identity-mapped (1 GiB cap keeps table count small and boot fast).
 const MAX_RAM_MAP_BYTES: u64 = 0x4000_0000;
@@ -24,8 +23,9 @@ fn align_up_u64(v: u64, align: u64) -> u64 {
     v.saturating_add(align - 1) & !(align - 1)
 }
 
+/// PMM-backed page-table allocator for early identity and user mappings.
 #[derive(Default)]
-pub(super) struct PmmPtAlloc;
+pub struct PmmPtAlloc;
 
 impl PageTableAllocator for PmmPtAlloc {
     fn alloc_table(&mut self) -> Option<*mut TranslationTable> {
@@ -39,7 +39,8 @@ impl PageTableAllocator for PmmPtAlloc {
     }
 }
 
-pub(super) fn alloc_user_page_from_pmm() -> Option<usize> {
+/// Allocates a single physical frame from the global PMM for user mappings.
+pub fn alloc_user_page_from_pmm() -> Option<usize> {
     PMM.lock().alloc_frame().map(|pa| pa as usize)
 }
 
@@ -63,14 +64,17 @@ fn map_2m_range<A: PageTableAllocator>(
     Ok(count)
 }
 
-pub(super) struct Tables {
-    pub(super) root_pa: usize,
+/// Prepared identity-mapping tables ready to activate on EL1.
+pub struct Tables {
+    /// Physical address of the root translation table.
+    pub root_pa: usize,
     wb_blocks: usize,
     nc_blocks: usize,
 }
 
 impl Tables {
-    pub(super) fn prepare(memory: &BootMemory) -> Result<Self, &'static str> {
+    /// Prepares identity-mapping tables or reuses the already active kernel root.
+    pub fn prepare(memory: &BootMemory) -> Result<Self, &'static str> {
         if mmu::is_mmu_enabled() {
             let root_pa = ROOT_PT_PA.load(Ordering::Acquire);
             if root_pa == 0 {
@@ -85,7 +89,8 @@ impl Tables {
         build_page_tables(memory)
     }
 
-    pub(super) fn activate(&self, phase: &str) -> Result<(), &'static str> {
+    /// Activates these translation tables on EL1 or flushes TLBs if already live.
+    pub fn activate(&self, phase: &str) -> Result<(), &'static str> {
         if mmu::is_mmu_enabled() {
             // Publish newly installed user mappings on the already live kernel root.
             barrier::dsb_ish();
@@ -98,7 +103,7 @@ impl Tables {
             return Err("enable_mmu_el1 returned false");
         }
         ROOT_PT_PA.store(self.root_pa, Ordering::Release);
-        platform::notify_mmu_enabled();
+        platform_ops::notify_mmu_enabled();
         log_info!(
             "mmu",
             "{}ON ttbr0=0x{:x} wb2m={} nc2m={} sctlr=0x{:x}",
@@ -112,7 +117,8 @@ impl Tables {
     }
 }
 
-pub(super) fn enable_early_mmu(memory: &BootMemory) {
+/// Enables the early EL1 MMU using `memory` if not already enabled.
+pub fn enable_early_mmu(memory: &BootMemory) {
     if !mmu::is_mmu_enabled() {
         if let Err(e) = Tables::prepare(memory).and_then(|t| t.activate("early ")) {
             log_warn!("mmu", "early setup failed: {}", e);
@@ -131,7 +137,7 @@ fn build_page_tables(memory: &BootMemory) -> Result<Tables, &'static str> {
     let mut pt = unsafe { PageTableBuilder::new(root_ptr, VaBits::Bits39, &mut alloc) };
 
     let mut mmio_ok = true;
-    platform::for_each_mmio(|base, size| {
+    platform_ops::for_each_mmio(|base, size| {
         if mmio_ok && map_2m_range(&mut pt, base as u64, size as u64, PageFlags::mmio()).is_err() {
             mmio_ok = false;
         }
@@ -165,7 +171,7 @@ fn build_page_tables(memory: &BootMemory) -> Result<Tables, &'static str> {
     }
     let mut nc_blocks = 0usize;
     let mut nc_ok = true;
-    platform::for_each_non_cacheable(|base, size| {
+    platform_ops::for_each_non_cacheable(|base, size| {
         if !nc_ok {
             return;
         }

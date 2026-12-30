@@ -1,0 +1,17 @@
+[package]
+name = "rusnux-arm64-traps"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "ARM64 synchronous, FIQ, SError, and SVC exception handlers"
+
+[dependencies]
+rusnux-arch-aarch64 = { path = ".." }
+rusnux-kernel-core = { path = "../../../kernel", default-features = false }
+rusnux-linux-compat = { path = "../../../kernel/compat" }
+
+[lib]
+path = "../kernel/traps.rs"
+
+[lints]
+workspace = true

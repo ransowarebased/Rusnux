@@ -1,15 +1,28 @@
+#![no_std]
 //! Enter the first EL0 process with timer supervision and capture a stalled frame.
 
-use crate::{irq, paging::PmmPtAlloc, watchdog};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rusnux_arch_aarch64::exceptions::TrapFrame;
+use rusnux_arch_aarch64::irq;
 use rusnux_arch_aarch64::mmu::{
     PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
 };
 use rusnux_arch_aarch64::usermode;
 use rusnux_arch_aarch64::{barrier, cacheflush, tlbflush};
-use rusnux_kernel_core::runtime::LoadedDynamicUserImage;
-use rusnux_kernel_core::{log_info, log_warn};
+use rusnux_arm64_mm::paging::PmmPtAlloc;
+use rusnux_kernel_core::runtime::{LoadedDynamicUserImage, RUNTIME};
+use rusnux_kernel_core::watchdog::{self, TimeoutFrameHooks};
+use rusnux_kernel_core::{log_info, log_warn, platform_ops};
+
+static TIMEOUT_FRAME_HOOKS: TimeoutFrameHooks = TimeoutFrameHooks {
+    save: save_timeout_frame,
+    clear: clear_timeout_frame,
+};
+
+/// Installs EL0 timeout-frame capture hooks into `rusnux_kernel_core::watchdog`.
+pub fn install_timeout_frame_hooks() {
+    watchdog::register_timeout_frame_hooks(&TIMEOUT_FRAME_HOOKS);
+}
 
 /// Exercise the live GIC, EL0 transition and SYS_EXIT before attaching any
 /// filesystem. The test pages are reserved for this one-shot boot session.
@@ -17,16 +30,18 @@ use rusnux_kernel_core::{log_info, log_warn};
 /// # Safety
 /// The allocator must supply fresh identity-mapped frames and the page
 /// table must be active on this CPU, with the syscall runtime installed.
-pub(super) unsafe fn probe<A: PageTableAllocator>(
+pub unsafe fn probe<A: PageTableAllocator>(
     pt: &mut PageTableBuilder<'_, A>,
     alloc: fn() -> Option<usize>,
     gic: rusnux_arch_aarch64::Gic,
     ppis: (u32, u32),
 ) -> Result<(), &'static str> {
+    install_timeout_frame_hooks();
+    watchdog::install_irq_hooks();
     const CODE: usize = 0x0011_0000_0000;
     const STACK: usize = CODE + PAGE_SIZE;
     const STATUS: i32 = 73;
-    let info = crate::platform::info();
+    let info = platform_ops::info();
     if info.has_button_observer && !watchdog::guards_live() {
         return Err("reset or button CPU stopped");
     }
@@ -79,7 +94,7 @@ pub(super) unsafe fn probe<A: PageTableAllocator>(
         Ok((rc, watchdog::end_el0_watchdog()))
     };
     let result = enter(CODE)?;
-    let status = crate::RUNTIME
+    let status = RUNTIME
         .lock()
         .as_mut()
         .and_then(|rt| rt.exit_status.take());
@@ -99,7 +114,8 @@ pub(super) unsafe fn probe<A: PageTableAllocator>(
 /// # Safety
 /// The caller must install the user image, stack, live root and syscall runtime, and
 /// release all locks taken by the exception handlers before transferring control.
-pub(super) unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i32, u8, u64) {
+pub unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i32, u8, u64) {
+    install_timeout_frame_hooks();
     // No console I/O between the final timer check and eret. A slow USB
     // transfer can otherwise consume the whole first timer interval.
     watchdog::progress();
@@ -244,7 +260,7 @@ pub(super) unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i3
 /// # Safety
 /// The executable and stack must be mapped in the active EL0 address space.
 /// The caller must release all runtime and scheduler locks before entry.
-pub(super) unsafe fn enter_init(entry: u64, stack_top: u64, preempt_enabled: bool) -> i32 {
+pub unsafe fn enter_init(entry: u64, stack_top: u64, preempt_enabled: bool) -> i32 {
     let entry_spsr = if preempt_enabled {
         usermode::SPSR_EL0T_IRQ_UNMASKED
     } else {
@@ -273,7 +289,8 @@ struct El0FaultSnapshot {
 static TIMEOUT_FRAME_VALID: AtomicBool = AtomicBool::new(false);
 static TIMEOUT_FRAME_REGS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
-pub(super) fn save_timeout_frame(frame: &TrapFrame) {
+/// Saves a lock-free snapshot of the preempted EL0 trap frame on watchdog abort.
+pub fn save_timeout_frame(frame: &TrapFrame) {
     TIMEOUT_FRAME_REGS[0].store(frame.elr, Ordering::Relaxed);
     TIMEOUT_FRAME_REGS[1].store(frame.far, Ordering::Relaxed);
     TIMEOUT_FRAME_REGS[2].store(frame.esr, Ordering::Relaxed);
@@ -307,6 +324,7 @@ fn take_el0_timeout_frame() -> Option<El0FaultSnapshot> {
     })
 }
 
-pub(super) fn clear_timeout_frame() {
+/// Clears any previously saved EL0 timeout trap frame.
+pub fn clear_timeout_frame() {
     TIMEOUT_FRAME_VALID.store(false, Ordering::Release);
 }

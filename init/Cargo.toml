@@ -20,8 +20,8 @@ default = [
     "android-compat",
     "selftests",
 ]
-mach-qemu-virt = ["dep:rusnux-board-qemu-virt"]
-board-sm6125-ginkgo = ["dep:rusnux-board-sm6125-ginkgo"]
+mach-qemu-virt = ["rusnux-platform/mach-qemu-virt"]
+board-sm6125-ginkgo = ["rusnux-platform/board-sm6125-ginkgo", "dep:rusnux-board-sm6125-ginkgo"]
 qcom-drivers = [
     "dep:rusnux-drv-trustzone",
     "dep:rusnux-drv-gpu",
@@ -42,6 +42,11 @@ selftests = [
 
 [dependencies]
 rusnux-arch-aarch64 = { path = "../arch/arm64" }
+rusnux-arm64-mm = { path = "../arch/arm64/mm" }
+rusnux-arm64-process = { path = "../arch/arm64/process" }
+rusnux-arm64-traps = { path = "../arch/arm64/traps" }
+rusnux-platform = { path = "../arch/arm64/boards" }
+rusnux-watchdog-selftests = { path = "../tools/testing/selftests" }
 rusnux-arm-smccc = { path = "../arch/arm64/kernel", features = ["devtree"] }
 rusnux-kernel-core = { path = "../kernel", default-features = false, features = ["global-alloc"] }
 rusnux-fs = { path = "../fs" }
@@ -61,7 +66,6 @@ rusnux-drv-usb = { path = "../drivers/usb", optional = true }
 rusnux-fs-selftests = { path = "../tools/testing/selftests/filesystems", optional = true }
 rusnux-selinux-selftests = { path = "../tools/testing/selftests/selinux", optional = true }
 rusnux-of = { path = "../drivers/of" }
-rusnux-board-qemu-virt = { path = "../arch/arm64/boards/qemu-virt", optional = true }
 rusnux-board-sm6125-ginkgo = { path = "../arch/arm64/boards/sm6125-ginkgo", optional = true }
 
 [lints]

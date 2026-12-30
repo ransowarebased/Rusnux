@@ -1,0 +1,26 @@
+[package]
+name = "rusnux-platform"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "ARM64 multi-board DT platform selector and PlatformOps provider"
+
+[features]
+default = []
+mach-qemu-virt = ["dep:rusnux-board-qemu-virt"]
+board-sm6125-ginkgo = ["dep:rusnux-board-sm6125-ginkgo"]
+
+[dependencies]
+rusnux-arch-aarch64 = { path = ".." }
+rusnux-arm-smccc = { path = "../kernel", features = ["devtree"] }
+rusnux-board-qemu-virt = { path = "qemu-virt", optional = true }
+rusnux-board-sm6125-ginkgo = { path = "sm6125-ginkgo", optional = true }
+rusnux-drivers = { path = "../../../drivers" }
+rusnux-drv-storage = { path = "../../../drivers/mmc" }
+rusnux-kernel-core = { path = "../../../kernel", default-features = false }
+
+[lib]
+path = "../kernel/setup.rs"
+
+[lints]
+workspace = true

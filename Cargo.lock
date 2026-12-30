@@ -8,7 +8,9 @@ version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
  "rusnux-arm-smccc",
- "rusnux-board-qemu-virt",
+ "rusnux-arm64-mm",
+ "rusnux-arm64-process",
+ "rusnux-arm64-traps",
  "rusnux-board-sm6125-ginkgo",
  "rusnux-drivers",
  "rusnux-drv-android",
@@ -26,8 +28,10 @@ dependencies = [
  "rusnux-kernel-core",
  "rusnux-linux-compat",
  "rusnux-of",
+ "rusnux-platform",
  "rusnux-security",
  "rusnux-selinux-selftests",
+ "rusnux-watchdog-selftests",
 ]
 
 [[package]]
@@ -50,6 +54,32 @@ name = "rusnux-arm-smccc"
 version = "0.1.0"
 dependencies = [
  "rusnux-of",
+]
+
+[[package]]
+name = "rusnux-arm64-mm"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-kernel-core",
+]
+
+[[package]]
+name = "rusnux-arm64-process"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-arm64-mm",
+ "rusnux-kernel-core",
+]
+
+[[package]]
+name = "rusnux-arm64-traps"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-kernel-core",
+ "rusnux-linux-compat",
 ]
 
 [[package]]
@@ -406,6 +436,19 @@ name = "rusnux-of"
 version = "0.1.0"
 
 [[package]]
+name = "rusnux-platform"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-arm-smccc",
+ "rusnux-board-qemu-virt",
+ "rusnux-board-sm6125-ginkgo",
+ "rusnux-drivers",
+ "rusnux-drv-storage",
+ "rusnux-kernel-core",
+]
+
+[[package]]
 name = "rusnux-printk"
 version = "0.1.0"
 dependencies = [
@@ -435,3 +478,11 @@ dependencies = [
 [[package]]
 name = "rusnux-uapi"
 version = "0.1.0"
+
+[[package]]
+name = "rusnux-watchdog-selftests"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-kernel-core",
+]

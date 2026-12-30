@@ -6,12 +6,9 @@ use rusnux_arch_aarch64::mmu::{
     PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits,
 };
 use rusnux_arch_aarch64::{barrier, tlbflush};
-pub(super) use rusnux_kernel_core::ROOT_PT_PA;
 use rusnux_kernel_core::fdt::{Fdt, MemRange, ReservedMemRange};
-use rusnux_kernel_core::mm::pmm::{PhysRegion, PMM};
-
-use crate::platform::{self, Machine};
-use rusnux_kernel_core::mm::pmm::{MAX_RAM_REGIONS, MAX_RESERVED_REGIONS};
+use rusnux_kernel_core::mm::pmm::{PhysRegion, MAX_RAM_REGIONS, MAX_RESERVED_REGIONS, PMM};
+pub use rusnux_kernel_core::ROOT_PT_PA;
 
 extern "C" {
     static __image_start: u8;
@@ -19,15 +16,26 @@ extern "C" {
 }
 
 /// One snapshot feeds both the frame allocator and the initial translation tables.
-pub(super) struct BootMemory {
-    pub(super) image: PhysRegion,
-    pub(super) ram: Vec<PhysRegion>,
-    pub(super) reserved: Vec<PhysRegion>,
-    pub(super) dtb: PhysRegion,
+pub struct BootMemory {
+    /// Physical region occupied by the kernel image.
+    pub image: PhysRegion,
+    /// Usable physical RAM regions.
+    pub ram: Vec<PhysRegion>,
+    /// Reserved physical memory regions.
+    pub reserved: Vec<PhysRegion>,
+    /// Physical region occupied by the live DTB.
+    pub dtb: PhysRegion,
 }
 
 impl BootMemory {
-    pub(super) fn discover(fdt: &Fdt<'_>, dtb_ptr: usize, machine: &Machine) -> Option<Self> {
+    /// Discovers physical RAM, reserved memory, and optional strict MMIO bounds from `fdt`.
+    pub fn discover(
+        fdt: &Fdt<'_>,
+        dtb_ptr: usize,
+        strict_mmio: bool,
+        mmio: impl FnOnce(&mut dyn FnMut(u64, u64)),
+        buffers: impl FnOnce(&mut dyn FnMut(u64, u64)),
+    ) -> Option<Self> {
         let start = core::ptr::addr_of!(__image_start) as u64;
         let end = core::ptr::addr_of!(__image_end) as u64;
         let image = PhysRegion::new(start, end.checked_sub(start)?);
@@ -58,11 +66,11 @@ impl BootMemory {
         {
             return None;
         }
-        if platform::has_strict_mmio(machine) {
+        if strict_mmio {
             // Do not alias RAM as device memory, even with 2 MiB page rounding.
             let block = rusnux_arch_aarch64::mmu::BLOCK_2M as u64;
             let mut valid = true;
-            platform::for_each_machine_mmio(machine, |base, size| {
+            mmio(&mut |base, size| {
                 if !valid {
                     return;
                 }
@@ -81,7 +89,7 @@ impl BootMemory {
                     valid = false;
                 }
             });
-            platform::for_each_machine_buffer(machine, |base, size| {
+            buffers(&mut |base, size| {
                 if !valid {
                     return;
                 }
@@ -108,7 +116,8 @@ impl BootMemory {
         })
     }
 
-    pub(super) fn init_pmm(&self) -> (u64, u64) {
+    /// Initializes the global PMM from this memory snapshot.
+    pub fn init_pmm(&self) -> (u64, u64) {
         let mut pmm = PMM.lock();
         for r in &self.ram {
             pmm.add_ram_region(r.base, r.size);
@@ -125,7 +134,8 @@ impl BootMemory {
     }
 }
 
-pub(super) fn map_user_page_cb<A: PageTableAllocator + Default>(
+/// Maps one user page into the active root page table and invalidates TLBs.
+pub fn map_user_page_cb<A: PageTableAllocator + Default>(
     va: usize,
     pa: usize,
     flags: PageFlags,

@@ -4,6 +4,10 @@ members = [
     "arch/arm64",
     "arch/arm64/include/asm",
     "arch/arm64/kernel",
+    "arch/arm64/mm",
+    "arch/arm64/process",
+    "arch/arm64/traps",
+    "arch/arm64/boards",
     "arch/arm64/boards/qemu-virt",
     "arch/arm64/boards/sm6125-ginkgo",
     "block",
@@ -50,6 +54,7 @@ members = [
     "net",
     "security",
     "sound/soc/qcom",
+    "tools/testing/selftests",
     "tools/testing/selftests/filesystems",
     "tools/testing/selftests/selinux",
 ]

@@ -1,0 +1,16 @@
+[package]
+name = "rusnux-watchdog-selftests"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Boot-argument-triggered destructive watchdog/reset scenarios"
+
+[dependencies]
+rusnux-arch-aarch64 = { path = "../../../arch/arm64" }
+rusnux-kernel-core = { path = "../../../kernel", default-features = false }
+
+[lib]
+path = "watchdog.rs"
+
+[lints]
+workspace = true

@@ -1,14 +1,14 @@
+#![no_std]
 //! ARM64 exception handlers bound to the kernel syscall runtime.
 
-use crate::RUNTIME;
 use rusnux_arch_aarch64::exceptions::{ExceptionSource, TrapFrame};
 use rusnux_arch_aarch64::usermode;
-use rusnux_kernel_core::kprintln;
+use rusnux_kernel_core::runtime::RUNTIME;
+use rusnux_kernel_core::{kprintln, platform_ops, watchdog};
 use rusnux_linux_compat::dispatch::dispatch_syscall;
 
-use crate::{platform, watchdog};
-
-pub(super) fn on_sync_exception(frame: &mut TrapFrame, src: ExceptionSource) {
+/// Synchronous exception handler registered with `exceptions::register_sync_handler`.
+pub fn on_sync_exception(frame: &mut TrapFrame, src: ExceptionSource) {
     // An EL1 fault can interrupt a console or runtime lock holder. Never
     // attempt to log through it or unwind the interrupted kernel frame.
     if src != ExceptionSource::Lower64Sync || !usermode::is_user_mode_active() {
@@ -41,28 +41,31 @@ pub(super) fn on_sync_exception(frame: &mut TrapFrame, src: ExceptionSource) {
         frame.x[7],
         frame.x[29]
     );
-    if platform::info().sole_runtime_owner {
+    if platform_ops::info().sole_runtime_owner {
         watchdog::sync_fault();
-    } else if platform::info().route_child_faults && rusnux_kernel_core::child_fault(frame) {
+    } else if platform_ops::info().route_child_faults && rusnux_kernel_core::child_fault(frame) {
         return;
     }
     // SAFETY: The lower EL vector and active return frame were checked above.
     unsafe { usermode::exit_user_mode(-1) };
 }
 
-pub(super) fn on_serror_exception(_: &mut TrapFrame, _: ExceptionSource) {
+/// SError exception handler registered with `exceptions::register_serror_handler`.
+pub fn on_serror_exception(_: &mut TrapFrame, _: ExceptionSource) {
     panic!("fatal SError");
 }
 
-pub(super) fn on_fiq(_: &mut TrapFrame, _: ExceptionSource) {
+/// FIQ exception handler registered with `exceptions::register_fiq_handler`.
+pub fn on_fiq(_: &mut TrapFrame, _: ExceptionSource) {
     panic!("unexpected FIQ");
 }
 
-pub(super) fn on_svc(frame: &mut TrapFrame) -> isize {
+/// SVC dispatch handler registered with `exceptions::register_svc_handler`.
+pub fn on_svc(frame: &mut TrapFrame) -> isize {
     let nr = frame.svc_nr();
     let args = frame.svc_args();
 
-    let sc_idx = platform::info()
+    let sc_idx = platform_ops::info()
         .sole_runtime_owner
         .then(watchdog::before_syscall);
 
@@ -105,7 +108,7 @@ pub(super) fn on_svc(frame: &mut TrapFrame) -> isize {
         // A completed syscall counts as progress. Timer IRQs alone never do.
         watchdog::progress();
         if (idx & 0x0f) == 0 {
-            platform::poll_console();
+            platform_ops::poll_console();
         }
     }
 

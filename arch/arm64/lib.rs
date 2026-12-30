@@ -17,6 +17,10 @@ pub mod mmu;
 pub use rusnux_lib::once;
 pub use rusnux_arm_smccc as smccc;
 pub use rusnux_drv_psci as psci;
+#[path = "kernel/irq.rs"]
+pub mod irq;
+#[path = "kernel/psci.rs"]
+pub mod psci_ctl;
 #[path = "kernel/syscall.rs"]
 pub mod syscall;
 #[path = "kernel/smp.rs"]

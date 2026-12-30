@@ -20,8 +20,13 @@ use rusnux_linux_compat::errno::Errno;
 use rusnux_kernel_core::selftest;
 use rusnux_kernel_core::{kprintln, log_info, log_warn};
 
-#[path = "../arch/arm64/kernel/setup.rs"]
-mod platform;
+use rusnux_arch_aarch64::{irq, psci_ctl as psci};
+use rusnux_arm64_mm::{init as memory, paging};
+use rusnux_arm64_process as process;
+use rusnux_arm64_traps as traps;
+use rusnux_kernel_core::{reboot, tick, watchdog};
+use rusnux_platform as platform;
+use rusnux_watchdog_selftests as watchdog_tests;
 
 extern "C" {
     static __heap_start: u8;
@@ -33,28 +38,8 @@ mod elf_files;
 mod exec;
 mod init_smoke;
 mod initramfs;
-#[path = "../arch/arm64/mm/init.rs"]
-mod memory;
-#[path = "../arch/arm64/mm/paging.rs"]
-mod paging;
-#[path = "../arch/arm64/kernel/process.rs"]
-mod process;
-#[path = "../arch/arm64/kernel/psci.rs"]
-mod psci;
-#[path = "../arch/arm64/kernel/irq.rs"]
-mod irq;
-#[path = "../kernel/reboot.rs"]
-mod reboot;
-#[path = "../kernel/time/tick-common.rs"]
-mod tick;
-#[path = "../tools/testing/selftests/watchdog.rs"]
-mod watchdog_tests;
 #[cfg(feature = "selftests")]
 mod selftests;
-#[path = "../arch/arm64/kernel/traps.rs"]
-mod traps;
-#[path = "../kernel/watchdog.rs"]
-mod watchdog;
 
 fn run_init_process(
     fs: initramfs::RamFs,
@@ -210,7 +195,13 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     };
     let psci = platform::psci_for(&machine, tree.psci_method());
     psci::set_reset_client(psci);
-    let Some(mut memory) = memory::BootMemory::discover(&tree, boot.dtb_ptr, &machine) else {
+    let Some(mut memory) = memory::BootMemory::discover(
+        &tree,
+        boot.dtb_ptr,
+        platform::has_strict_mmio(&machine),
+        |f| platform::for_each_machine_mmio(&machine, |b, s| f(b, s)),
+        |f| platform::for_each_machine_buffer(&machine, |b, s| f(b, s)),
+    ) else {
         panic!("invalid boot memory map");
     };
     platform::bind(&machine, &tree);

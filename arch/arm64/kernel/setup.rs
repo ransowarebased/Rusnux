@@ -1,16 +1,22 @@
+#![no_std]
 //! Bind platform resources after validating the firmware tree.
 //!
 //! All board-specific feature gates (`mach-qemu-virt`, `board-sm6125-ginkgo`)
-//! are isolated in this module so trap, memory, watchdog, recovery, and init
-//! code operate exclusively through generic [`PlatformInfo`] and helper APIs.
+//! are isolated in this crate so trap, memory, watchdog, recovery, and init
+//! code operate exclusively through generic [`PlatformInfo`] and [`PlatformOps`].
+
+#[cfg(feature = "board-sm6125-ginkgo")]
+extern crate alloc;
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use rusnux_arch_aarch64::gic::{GicV2, GicV3, InterruptController};
 use rusnux_arch_aarch64::psci::PsciClient;
 use rusnux_arch_aarch64::{cacheflush, sysreg};
 use rusnux_kernel_core::fdt;
+pub use rusnux_kernel_core::platform_ops::PlatformInfo;
+use rusnux_kernel_core::platform_ops::{self, PlatformOps};
 
-use rusnux_arm_smccc::devtree as matching;
+pub use rusnux_arm_smccc::devtree as matching;
 
 #[cfg(feature = "board-sm6125-ginkgo")]
 use rusnux_board_sm6125_ginkgo as phone;
@@ -18,35 +24,35 @@ use rusnux_board_sm6125_ginkgo as phone;
 use rusnux_board_qemu_virt as virt;
 
 #[cfg(feature = "board-sm6125-ginkgo")]
-pub(super) type BoardData = alloc::boxed::Box<phone::resources::Resources>;
+pub type BoardData = alloc::boxed::Box<phone::resources::Resources>;
 #[cfg(not(feature = "board-sm6125-ginkgo"))]
-pub(super) type BoardData = ();
+pub type BoardData = ();
 
 /// Platform-parameterized DT machine match result.
-pub(crate) type Machine = matching::Machine<BoardData>;
+pub type Machine = matching::Machine<BoardData>;
 
-/// Static description of platform capabilities and early boot policy.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct PlatformInfo {
-    /// Platform requires early MMU, hardware watchdog, and supervisor CPU before console init.
-    pub(super) supervised_boot: bool,
-    /// Boot CPU is the sole owner of the syscall runtime during EL0 SVC handling.
-    pub(super) sole_runtime_owner: bool,
-    /// Run the stuck-loop EL0 timeout probe during self-test (`b .`).
-    pub(super) probe_el0_timeout: bool,
-    /// Route recoverable EL0 faults to the userspace child runner.
-    pub(super) route_child_faults: bool,
-    /// Platform exposes a polled hardware reset-button observer CPU.
-    pub(super) has_button_observer: bool,
-    /// Optional automatic warm-reset countdown (seconds) after diagnostics complete.
-    pub(super) auto_reset_seconds: Option<u64>,
-    /// Contiguous RAM window `(base, size)` used by identity-mapped user runners.
-    pub(super) ram_window: Option<(usize, usize)>,
-    /// Enable the short heartbeat test option (`rusnux.heartbeat-test=short`).
-    pub(super) allow_short_heartbeat: bool,
-    /// Expect an external initramfs passed via firmware DT `/chosen`.
-    pub(super) load_initrd: bool,
+fn for_each_mmio_dyn(f: &mut dyn FnMut(usize, usize)) {
+    for_each_mmio(|base, size| f(base, size));
 }
+
+fn for_each_non_cacheable_dyn(f: &mut dyn FnMut(usize, usize)) {
+    for_each_non_cacheable(|base, size| f(base, size));
+}
+
+static PLATFORM_OPS: PlatformOps = PlatformOps {
+    info,
+    cpu_mpidrs,
+    poll_console,
+    pet_hw_watchdog,
+    arm_hw_watchdog,
+    wait_ms,
+    reset_requested,
+    try_emergency_reset,
+    try_record_panic,
+    notify_mmu_enabled,
+    for_each_mmio: for_each_mmio_dyn,
+    for_each_non_cacheable: for_each_non_cacheable_dyn,
+};
 
 const KIND_NONE: u8 = 0;
 const KIND_VIRT: u8 = 1;
@@ -56,7 +62,7 @@ static PLATFORM_KIND: AtomicU8 = AtomicU8::new(KIND_NONE);
 static VIRT_READY: AtomicBool = AtomicBool::new(false);
 
 #[inline]
-pub(super) fn clean_for_secondary<T>(val: &T) {
+pub fn clean_for_secondary<T>(val: &T) {
     #[cfg(target_arch = "aarch64")]
     if (sysreg::read_sctlr_el1() & sysreg::sctlr::C) != 0 {
         cacheflush::clean_dcache_range(core::ptr::from_ref(val) as usize, core::mem::size_of::<T>());
@@ -71,7 +77,7 @@ fn platform_kind() -> u8 {
 }
 
 /// Discovers a supported machine from the firmware FDT.
-pub(super) fn discover(tree: &fdt::Fdt<'_>) -> Option<Machine> {
+pub fn discover(tree: &fdt::Fdt<'_>) -> Option<Machine> {
     let m = matching::Machine::discover_with(tree, |_t| {
         #[cfg(feature = "board-sm6125-ginkgo")]
         {
@@ -90,7 +96,7 @@ pub(super) fn discover(tree: &fdt::Fdt<'_>) -> Option<Machine> {
 }
 
 /// Selects the PSCI client appropriate for `machine` and the DT `psci/method`.
-pub(super) fn psci_for(machine: &Machine, method: Option<&str>) -> PsciClient {
+pub fn psci_for(machine: &Machine, method: Option<&str>) -> PsciClient {
     match machine {
         matching::Machine::Virt { .. } => {
             #[cfg(feature = "mach-qemu-virt")]
@@ -121,7 +127,7 @@ pub(super) fn psci_for(machine: &Machine, method: Option<&str>) -> PsciClient {
 
 /// Binds the discovered machine, probes registered DT platform drivers, and
 /// exposes console and platform hooks.
-pub(super) fn bind(machine: &Machine, tree: &fdt::Fdt<'_>) {
+pub fn bind(machine: &Machine, tree: &fdt::Fdt<'_>) {
     match machine {
         matching::Machine::Virt { uart, .. } => {
             let bound = rusnux_drivers::probe_dt_drivers(tree);
@@ -149,12 +155,13 @@ pub(super) fn bind(machine: &Machine, tree: &fdt::Fdt<'_>) {
             PLATFORM_KIND.store(KIND_BOARD, Ordering::Release);
         }
     }
+    platform_ops::register(&PLATFORM_OPS);
     clean_for_secondary(&PLATFORM_KIND);
     clean_for_secondary(&VIRT_READY);
 }
 
 /// Initializes the machine's interrupt controller distributor and boot CPU interface.
-pub(super) fn init_irq(machine: &Machine) {
+pub fn init_irq(machine: &Machine) {
     fn init(gic: impl InterruptController) {
         gic.init_distributor();
         gic.init_cpu_interface();
@@ -180,12 +187,12 @@ pub(super) fn init_irq(machine: &Machine) {
 }
 
 /// Returns whether strict 2 MiB overlap validation applies to `machine`.
-pub(super) fn has_strict_mmio(machine: &Machine) -> bool {
+pub fn has_strict_mmio(machine: &Machine) -> bool {
     matches!(machine, matching::Machine::Board(_))
 }
 
 /// Iterates device MMIO regions described by `machine` prior to `bind()`.
-pub(super) fn for_each_machine_mmio(machine: &Machine, mut f: impl FnMut(u64, u64)) {
+pub fn for_each_machine_mmio(machine: &Machine, mut f: impl FnMut(u64, u64)) {
     match machine {
         matching::Machine::Board(hw) => {
             #[cfg(feature = "board-sm6125-ginkgo")]
@@ -204,7 +211,7 @@ pub(super) fn for_each_machine_mmio(machine: &Machine, mut f: impl FnMut(u64, u6
 }
 
 /// Iterates reserved non-cacheable buffer regions described by `machine` prior to `bind()`.
-pub(super) fn for_each_machine_buffer(machine: &Machine, mut f: impl FnMut(u64, u64)) {
+pub fn for_each_machine_buffer(machine: &Machine, mut f: impl FnMut(u64, u64)) {
     match machine {
         matching::Machine::Board(hw) => {
             #[cfg(feature = "board-sm6125-ginkgo")]
@@ -223,7 +230,7 @@ pub(super) fn for_each_machine_buffer(machine: &Machine, mut f: impl FnMut(u64, 
 }
 
 /// Iterates MMIO ranges `(base, size)` to identity-map after `bind()`.
-pub(super) fn for_each_mmio(mut f: impl FnMut(usize, usize)) {
+pub fn for_each_mmio(mut f: impl FnMut(usize, usize)) {
     match platform_kind() {
         KIND_BOARD => {
             #[cfg(feature = "board-sm6125-ginkgo")]
@@ -246,7 +253,7 @@ pub(super) fn for_each_mmio(mut f: impl FnMut(usize, usize)) {
 }
 
 /// Iterates reserved non-cacheable ranges `(base, size)` to identity-map after `bind()`.
-pub(super) fn for_each_non_cacheable(mut f: impl FnMut(usize, usize)) {
+pub fn for_each_non_cacheable(mut f: impl FnMut(usize, usize)) {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         for (base, size) in phone::boot::non_cacheable() {
@@ -258,7 +265,7 @@ pub(super) fn for_each_non_cacheable(mut f: impl FnMut(usize, usize)) {
 }
 
 /// Returns static platform capabilities and policy flags for the bound machine.
-pub(super) fn info() -> PlatformInfo {
+pub fn info() -> PlatformInfo {
     match platform_kind() {
         KIND_BOARD => {
             #[cfg(feature = "board-sm6125-ginkgo")]
@@ -309,7 +316,7 @@ pub(super) fn info() -> PlatformInfo {
 }
 
 /// Returns the bound board name for boot banners.
-pub(super) fn board_name() -> &'static str {
+pub fn board_name() -> &'static str {
     match platform_kind() {
         KIND_BOARD => {
             #[cfg(feature = "board-sm6125-ginkgo")]
@@ -336,7 +343,7 @@ pub(super) fn board_name() -> &'static str {
 }
 
 /// Returns the target CPU MPIDRs for early SMP recovery bring-up.
-pub(super) fn cpu_mpidrs() -> &'static [u64] {
+pub fn cpu_mpidrs() -> &'static [u64] {
     match platform_kind() {
         KIND_BOARD => {
             #[cfg(feature = "board-sm6125-ginkgo")]
@@ -363,7 +370,7 @@ pub(super) fn cpu_mpidrs() -> &'static [u64] {
 }
 
 /// Returns virtual and physical timer PPI INTIDs for the bound platform, if known.
-pub(super) fn timer_ppis() -> Option<(u32, u32)> {
+pub fn timer_ppis() -> Option<(u32, u32)> {
     match platform_kind() {
         KIND_BOARD => {
             #[cfg(feature = "board-sm6125-ginkgo")]
@@ -393,7 +400,7 @@ pub(super) fn timer_ppis() -> Option<(u32, u32)> {
 }
 
 /// Returns the board's interrupt controller handle as a version-neutral [`rusnux_arch_aarch64::Gic`].
-pub(super) fn irq_controller() -> Option<rusnux_arch_aarch64::Gic> {
+pub fn irq_controller() -> Option<rusnux_arch_aarch64::Gic> {
     match platform_kind() {
         KIND_BOARD => {
             #[cfg(feature = "board-sm6125-ginkgo")]
@@ -420,7 +427,7 @@ pub(super) fn irq_controller() -> Option<rusnux_arch_aarch64::Gic> {
 }
 
 /// Performs early platform hardware initialization before consoles are enabled.
-pub(super) fn early_init() {
+pub fn early_init() {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         phone::boot::early_init();
@@ -428,7 +435,7 @@ pub(super) fn early_init() {
 }
 
 /// Initializes platform console transports.
-pub(super) fn init_console(progress: fn()) {
+pub fn init_console(progress: fn()) {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         phone::init_console(progress);
@@ -438,7 +445,7 @@ pub(super) fn init_console(progress: fn()) {
 }
 
 /// Logs early platform device discovery diagnostics.
-pub(super) fn report_early_devices(machine: &Machine) {
+pub fn report_early_devices(machine: &Machine) {
     match machine {
         matching::Machine::Board(_) => {
             #[cfg(feature = "board-sm6125-ginkgo")]
@@ -466,7 +473,7 @@ pub(super) fn report_early_devices(machine: &Machine) {
 ///
 /// # Safety
 /// Must be called once on the boot CPU before handing polled buses to workers.
-pub(super) unsafe fn init_devices() {
+pub unsafe fn init_devices() {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         // SAFETY: Caller holds exclusive access to boot-time platform buses.
@@ -477,7 +484,7 @@ pub(super) unsafe fn init_devices() {
 }
 
 /// Notifies the platform layer that the early kernel MMU is now active.
-pub(super) fn notify_mmu_enabled() {
+pub fn notify_mmu_enabled() {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         phone::boot::mmu_enabled();
@@ -485,7 +492,7 @@ pub(super) fn notify_mmu_enabled() {
 }
 
 /// Services the early console transport (lock-free or bounded poll).
-pub(super) fn poll_console() {
+pub fn poll_console() {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         phone::boot::poll_console();
@@ -493,7 +500,7 @@ pub(super) fn poll_console() {
 }
 
 /// Services polled platform I/O during storage reads.
-pub(super) fn poll_io() {
+pub fn poll_io() {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         phone::boot::poll();
@@ -501,7 +508,7 @@ pub(super) fn poll_io() {
 }
 
 /// Checks whether a hardware emergency reset button is pressed.
-pub(super) fn reset_requested() -> Option<bool> {
+pub fn reset_requested() -> Option<bool> {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         {
@@ -512,7 +519,7 @@ pub(super) fn reset_requested() -> Option<bool> {
 }
 
 /// Reloads the platform hardware watchdog, if present.
-pub(super) fn pet_hw_watchdog() {
+pub fn pet_hw_watchdog() {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         phone::pet_hw_watchdog();
@@ -520,7 +527,7 @@ pub(super) fn pet_hw_watchdog() {
 }
 
 /// Arms the platform hardware watchdog, if present.
-pub(super) fn arm_hw_watchdog(bark_secs: u32, bite_secs: u32) {
+pub fn arm_hw_watchdog(bark_secs: u32, bite_secs: u32) {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         phone::arm_hw_watchdog(bark_secs, bite_secs);
@@ -530,7 +537,7 @@ pub(super) fn arm_hw_watchdog(bark_secs: u32, bite_secs: u32) {
 }
 
 /// Waits for `ms` milliseconds while keeping console and recovery paths alive.
-pub(super) fn wait_ms(ms: u64) {
+pub fn wait_ms(ms: u64) {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         {
@@ -542,7 +549,7 @@ pub(super) fn wait_ms(ms: u64) {
 }
 
 /// Flushes persistent platform logs prior to reset.
-pub(super) fn flush_persistent_logs() {
+pub fn flush_persistent_logs() {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         phone::flush_persistent_logs();
@@ -550,7 +557,7 @@ pub(super) fn flush_persistent_logs() {
 }
 
 /// Invoke a board-specific emergency reset when available.
-pub(super) fn try_emergency_reset() {
+pub fn try_emergency_reset() {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         phone::emergency_reset();
@@ -565,7 +572,7 @@ pub(super) fn try_emergency_reset() {
 ///
 /// # Safety
 /// Must be called once on the boot CPU after IRQ setup.
-pub(super) unsafe fn probe_root_device() -> Option<rusnux_drv_storage::SdhciHost> {
+pub unsafe fn probe_root_device() -> Option<rusnux_drv_storage::SdhciHost> {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         // SAFETY: Caller runs once on boot CPU with exclusive controller access.
@@ -575,7 +582,7 @@ pub(super) unsafe fn probe_root_device() -> Option<rusnux_drv_storage::SdhciHost
 }
 
 /// Reports controller diagnostics after a successful GPT scan.
-pub(super) fn report_scan(disk: &rusnux_drv_storage::SdhciHost) {
+pub fn report_scan(disk: &rusnux_drv_storage::SdhciHost) {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         phone::boot::report_scan(disk);
@@ -587,7 +594,7 @@ pub(super) fn report_scan(disk: &rusnux_drv_storage::SdhciHost) {
 }
 
 /// Reports controller diagnostics after a failed GPT scan.
-pub(super) fn report_scan_failure(disk: &rusnux_drv_storage::SdhciHost) {
+pub fn report_scan_failure(disk: &rusnux_drv_storage::SdhciHost) {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         phone::boot::report_scan_failure(disk);
@@ -599,7 +606,7 @@ pub(super) fn report_scan_failure(disk: &rusnux_drv_storage::SdhciHost) {
 }
 
 /// Reports final storage diagnostics when no boot partition is found.
-pub(super) fn report_storage(disk: &rusnux_drv_storage::SdhciHost) {
+pub fn report_storage(disk: &rusnux_drv_storage::SdhciHost) {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         phone::boot::report_storage(disk);
@@ -614,7 +621,7 @@ pub(super) fn report_storage(disk: &rusnux_drv_storage::SdhciHost) {
 ///
 /// # Safety
 /// Must run on the boot CPU with mapped device windows.
-pub(super) unsafe fn probe_platform() {
+pub unsafe fn probe_platform() {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         // SAFETY: Caller runs on boot CPU with mapped platform windows.
@@ -625,7 +632,7 @@ pub(super) unsafe fn probe_platform() {
 }
 
 /// Record the panic without waiting on a console lock. Some boards reset here.
-pub(super) fn try_record_panic(message: &str) {
+pub fn try_record_panic(message: &str) {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         {

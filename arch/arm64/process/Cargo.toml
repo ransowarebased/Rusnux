@@ -1,0 +1,17 @@
+[package]
+name = "rusnux-arm64-process"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "ARM64 EL0 process entry, probe, and timeout frame capture"
+
+[dependencies]
+rusnux-arch-aarch64 = { path = ".." }
+rusnux-arm64-mm = { path = "../mm" }
+rusnux-kernel-core = { path = "../../../kernel", default-features = false }
+
+[lib]
+path = "../kernel/process.rs"
+
+[lints]
+workspace = true
