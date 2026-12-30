@@ -440,7 +440,7 @@ fn mac_binder_filter(
             continue;
         };
         let target = crate::vfs::procfs::task_sid(&alloc::format!("{target}"))
-            .map_or_else(|| rt.or_kernel(0), |sid| sid);
+            .unwrap_or_else(|| rt.or_kernel(0));
         let pre = &pres[pre_idx];
         let transfer = pre.offsets_bytes.chunks_exact(8).any(|offset| {
             let offset = u64::from_le_bytes(offset.try_into().unwrap_or_default());
