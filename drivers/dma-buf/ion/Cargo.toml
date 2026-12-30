@@ -6,7 +6,7 @@ license.workspace = true
 description = "Generic dma-buf/ION memory-pool allocator driver framework"
 
 [dependencies]
-rusnux-drv-android = { path = "../../../android" }
+rusnux-drv-android = { path = "../../android" }
 
 [lib]
 path = "lib.rs"
