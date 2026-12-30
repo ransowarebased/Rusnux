@@ -11,6 +11,14 @@ use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::SigAltStack;
 
+#[derive(Clone)]
+struct Identity {
+    // uid, euid, gid, egid, suid, sgid, fsuid, fsgid
+    ids: [u32; 8],
+    groups: Vec<u32>,
+    root_dir: String,
+}
+
 /// Saved syscall-visible state of a suspended or backgrounded process.
 pub struct ParentState {
     pid: u64,
@@ -35,6 +43,7 @@ pub struct ParentState {
     sig_pending: u64,
     sig_altstack: SigAltStack,
     itimers: [ItimerVal; 3],
+    identity: Identity,
 }
 
 impl ParentState {
@@ -113,6 +122,28 @@ pub(super) fn sys_clone(
 }
 
 impl KernelSyscallRuntime {
+    fn identity(&self) -> Identity {
+        let posix = &self.posix;
+        Identity {
+            ids: [
+                self.uid, self.euid, self.gid, self.egid, posix.suid, posix.sgid, posix.fsuid,
+                posix.fsgid,
+            ],
+            groups: posix.groups.clone(),
+            root_dir: posix.root_dir.clone(),
+        }
+    }
+
+    fn set_identity(&mut self, identity: Identity) {
+        let posix = &mut self.posix;
+        [
+            self.uid, self.euid, self.gid, self.egid, posix.suid, posix.sgid, posix.fsuid,
+            posix.fsgid,
+        ] = identity.ids;
+        posix.groups = identity.groups;
+        posix.root_dir = identity.root_dir;
+    }
+
     /// Records the `CLONE_CHILD_CLEARTID` address on the active process.
     pub fn set_clear_child_tid(&mut self, addr: usize) {
         self.clear_child_tid = addr;
@@ -160,6 +191,7 @@ impl KernelSyscallRuntime {
             sig_pending: self.posix.sig_pending,
             sig_altstack: self.posix.sig_altstack,
             itimers: self.posix.itimers,
+            identity: self.identity(),
         };
         self.ppid = self.pid;
         self.pid = self.next_child_pid;
@@ -199,6 +231,8 @@ impl KernelSyscallRuntime {
         core::mem::swap(&mut self.posix.sig_pending, &mut other.sig_pending);
         core::mem::swap(&mut self.posix.sig_altstack, &mut other.sig_altstack);
         core::mem::swap(&mut self.posix.itimers, &mut other.itimers);
+        let identity = self.identity();
+        self.set_identity(core::mem::replace(&mut other.identity, identity));
     }
 
     /// Closes all open file descriptors belonging to the active process.
@@ -233,6 +267,7 @@ impl KernelSyscallRuntime {
         self.posix.sig_pending = state.sig_pending;
         self.posix.sig_altstack = state.sig_altstack;
         self.posix.itimers = state.itimers;
+        self.set_identity(state.identity);
     }
 
     /// Appends a zombie `(child_pid, status)` entry to the active process.
@@ -294,6 +329,7 @@ impl KernelSyscallRuntime {
         self.posix.sig_pending = state.sig_pending;
         self.posix.sig_altstack = state.sig_altstack;
         self.posix.itimers = state.itimers;
+        self.set_identity(state.identity);
         child
     }
 }
