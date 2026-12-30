@@ -2,8 +2,7 @@
 //!
 //! Used by network managers, device managers, wireless daemons, and CLI tools.
 
-#[path = "../core/rtnetlink.rs"]
-pub mod route;
+pub use crate::rtnetlink as route;
 
 pub use route::{
     handle_rtnetlink_request, IfAddrMsg, IfInfoMsg, NetlinkSocketTable, RtMsg, MAX_NETLINK_SOCKS,

@@ -6,7 +6,7 @@
 
 use alloc::vec::Vec;
 
-use super::{
+use crate::netlink::{
     nlmsg_align, NlMsgBuilder, NlMsgHdr, AF_NETLINK, NETLINK_GENERIC, NETLINK_KOBJECT_UEVENT,
     NETLINK_ROUTE, NLM_F_ACK, NLM_F_DUMP, NLM_F_MULTI, NLMSG_DONE, NLMSG_ERROR, NLMSG_NOOP,
 };

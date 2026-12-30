@@ -5,20 +5,20 @@
 
 /// Constants shared by every architecture using `asm-generic`.
 pub mod asm_generic {
-    #[path = "../asm-generic/fcntl.rs"]
-    pub mod fcntl;
-    pub use crate::ioctl;
-    #[path = "../asm-generic/ioctls.rs"]
-    pub mod ioctls;
-    #[path = "../asm-generic/poll.rs"]
-    pub mod poll;
-    #[path = "../asm-generic/termbits.rs"]
-    pub mod termbits;
+    pub use crate::{fcntl, ioctl, ioctls, poll, termbits};
 }
 #[path = "asm-generic/errno.rs"]
 pub mod errno;
+#[path = "asm-generic/fcntl.rs"]
+pub mod fcntl;
 #[path = "asm-generic/ioctl.rs"]
 pub mod ioctl;
+#[path = "asm-generic/ioctls.rs"]
+pub mod ioctls;
+#[path = "asm-generic/poll.rs"]
+pub mod poll;
+#[path = "asm-generic/termbits.rs"]
+pub mod termbits;
 #[path = "asm-generic/unistd.rs"]
 pub mod syscall_nr;
 /// Constants from `include/uapi/linux`.

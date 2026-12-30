@@ -6,7 +6,7 @@
 //! - `inet`: loopback-only `AF_INET` / `AF_INET6` `SOCK_STREAM` / `SOCK_DGRAM` table
 //!
 //! Note: `net/unix/af_unix.rs` is compiled directly into `rusnux-kernel-core`
-//! via `#[path = "../../net/unix/af_unix.rs"]` to share `ByteRing` and `Errno`.
+//! to share `ByteRing` and `Errno`.
 
 extern crate alloc;
 
@@ -14,6 +14,8 @@ extern crate alloc;
 pub mod inet;
 #[path = "../drivers/net/loopback.rs"]
 pub mod loopback;
+#[path = "core/rtnetlink.rs"]
+pub mod rtnetlink;
 #[path = "core/skbuff.rs"]
 pub mod netbuf;
 #[path = "netlink/af_netlink.rs"]
