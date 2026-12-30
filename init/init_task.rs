@@ -52,6 +52,7 @@ impl PosixState {
             rlimits,
             sig_mask: 0,
             sig_pending: 0,
+            sig_suspend_saved: None,
             sig_altstack: SigAltStack {
                 ss_sp: 0,
                 ss_flags: SS_DISABLE,

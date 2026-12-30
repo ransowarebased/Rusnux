@@ -33,6 +33,7 @@ pub struct ParentState {
     exit_status: Option<i32>,
     sig_mask: u64,
     sig_pending: u64,
+    sig_suspend_saved: Option<u64>,
     sig_altstack: SigAltStack,
     itimers: [ItimerVal; 3],
 }
@@ -75,6 +76,12 @@ impl ParentState {
     /// Returns `true` if this suspended process has an unmasked pending signal.
     pub fn has_unmasked_pending_signal(&self) -> bool {
         (self.sig_pending & !self.sig_mask) != 0
+    }
+
+    /// Returns `false` if the pending signals let a blocked `read` or `wait4`
+    /// restart after their handler (`SIGCHLD` with `SA_RESTART`).
+    pub(crate) fn pending_signal_interrupts(&self) -> bool {
+        !crate::signal::restarts_syscall(self.pid, self.sig_pending & !self.sig_mask)
     }
 }
 
@@ -133,9 +140,18 @@ impl KernelSyscallRuntime {
         for fd in fds.iter().flatten() {
             self.clone_fd_ref(&fd.kind);
         }
+        let pool = &self.fallback_pool;
         let child_pool = UserPagePool {
-            next_pa: dst + (self.fallback_pool.next_pa - src),
-            end_pa: dst + (self.fallback_pool.end_pa - src),
+            start_pa: dst + (pool.start_pa - src),
+            next_pa: dst + (pool.next_pa - src),
+            end_pa: dst + (pool.end_pa - src),
+            // A vfork child (`src == dst`) shares the parent's arena, so it
+            // must not hand out pages the parent still lists as free.
+            free: if src == dst {
+                Vec::new()
+            } else {
+                pool.free.iter().map(|&pa| dst + (pa - src)).collect()
+            },
         };
         let state = ParentState {
             pid: self.pid,
@@ -158,6 +174,7 @@ impl KernelSyscallRuntime {
             exit_status: self.exit_status,
             sig_mask: self.posix.sig_mask,
             sig_pending: self.posix.sig_pending,
+            sig_suspend_saved: self.posix.sig_suspend_saved.take(),
             sig_altstack: self.posix.sig_altstack,
             itimers: self.posix.itimers,
         };
@@ -197,6 +214,10 @@ impl KernelSyscallRuntime {
         core::mem::swap(&mut self.exit_status, &mut other.exit_status);
         core::mem::swap(&mut self.posix.sig_mask, &mut other.sig_mask);
         core::mem::swap(&mut self.posix.sig_pending, &mut other.sig_pending);
+        core::mem::swap(
+            &mut self.posix.sig_suspend_saved,
+            &mut other.sig_suspend_saved,
+        );
         core::mem::swap(&mut self.posix.sig_altstack, &mut other.sig_altstack);
         core::mem::swap(&mut self.posix.itimers, &mut other.itimers);
     }
@@ -231,6 +252,7 @@ impl KernelSyscallRuntime {
         self.exit_status = state.exit_status;
         self.posix.sig_mask = state.sig_mask;
         self.posix.sig_pending = state.sig_pending;
+        self.posix.sig_suspend_saved = state.sig_suspend_saved;
         self.posix.sig_altstack = state.sig_altstack;
         self.posix.itimers = state.itimers;
     }
@@ -292,6 +314,7 @@ impl KernelSyscallRuntime {
         self.exit_status = None;
         self.posix.sig_mask = state.sig_mask;
         self.posix.sig_pending = state.sig_pending;
+        self.posix.sig_suspend_saved = state.sig_suspend_saved;
         self.posix.sig_altstack = state.sig_altstack;
         self.posix.itimers = state.itimers;
         child

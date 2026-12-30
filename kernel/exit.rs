@@ -59,6 +59,8 @@ pub(super) fn sys_exit_group(rt: &mut KernelSyscallRuntime, status: i32) -> Resu
     Ok(0)
 }
 
+const SIGCHLD: u32 = 17;
+
 impl KernelSyscallRuntime {
     /// Handles `wait4(pid, wstatus, options, rusage)` for a completed child.
     pub fn copy_out_wait_status(
@@ -188,6 +190,9 @@ impl RunQueue {
         if let Some(parent) = self.tasks.iter_mut().find(|t| t.pid == exiting_ppid) {
             if let Some(parent_rt) = parent.runtime.as_mut() {
                 KernelSyscallRuntime::push_zombie_to(parent_rt, exiting_pid, wait_status);
+                if crate::signal::catches_sigchld(exiting_ppid) {
+                    parent_rt.set_pending_signal(SIGCHLD);
+                }
             }
             if !parent.vfork_waiting
                 && matches!(parent.state, TaskState::Blocked | TaskState::Sleeping)

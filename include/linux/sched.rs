@@ -136,6 +136,8 @@ pub(crate) struct PosixState {
     pub(crate) rlimits: [Rlimit; RLIM_NLIMITS],
     pub(crate) sig_mask: u64,
     pub(crate) sig_pending: u64,
+    /// Mask to restore once `rt_sigsuspend` has delivered its signal.
+    pub(crate) sig_suspend_saved: Option<u64>,
     pub(crate) sig_altstack: SigAltStack,
     pub(crate) termios: KernelTermios,
     pub(crate) winsize: WinSize,

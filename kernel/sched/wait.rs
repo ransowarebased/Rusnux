@@ -190,7 +190,15 @@ impl RunQueue {
                         .as_ref()
                         .is_some_and(ParentState::has_unmasked_pending_signal))
             {
-                task.woke_by_signal = true;
+                task.woke_by_signal = task.pending_kill
+                    || !matches!(
+                        task.wait_reason,
+                        WaitReason::WaitChild { .. } | WaitReason::Pipe { .. }
+                    )
+                    || task
+                        .runtime
+                        .as_ref()
+                        .is_some_and(ParentState::pending_signal_interrupts);
                 wake = true;
             }
             if !wake {

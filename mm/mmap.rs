@@ -101,16 +101,21 @@ pub(super) fn copy_to_phys_page(pa: u64, off: usize, src: &[u8]) {
 /// Optional page-mapping pool for `brk`/`mmap` when running without external
 /// dynamic page-table allocation callbacks.
 pub struct UserPagePool {
+    pub(crate) start_pa: usize,
     pub(crate) next_pa: usize,
     pub(crate) end_pa: usize,
+    /// Pages given back by `munmap`, reused before the pool grows.
+    pub(crate) free: Vec<usize>,
 }
 
 impl UserPagePool {
     /// Creates an empty pool with zero backing memory.
     pub const fn empty() -> Self {
         Self {
+            start_pa: 0,
             next_pa: 0,
             end_pa: 0,
+            free: Vec::new(),
         }
     }
 
@@ -123,19 +128,35 @@ impl UserPagePool {
     /// not aliased by active Rust references while managed by the pool.
     pub const unsafe fn new(base_pa: usize, size: usize) -> Self {
         Self {
+            start_pa: base_pa,
             next_pa: base_pa,
             end_pa: base_pa.saturating_add(size),
+            free: Vec::new(),
         }
     }
 
-    /// Allocates and zeroes the next 4 KiB-aligned page from the pool, if space remains.
-    pub fn alloc_zeroed_page(&mut self) -> Option<usize> {
-        let aligned = (self.next_pa + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let end = aligned.checked_add(PAGE_SIZE)?;
-        if end > self.end_pa {
-            return None;
+    /// Returns an unmapped page to the pool. Frames the pool never handed out
+    /// (image segments, shared mappings) are ignored.
+    pub fn release(&mut self, pa: usize) {
+        if (self.start_pa..self.next_pa).contains(&pa) && pa & (PAGE_SIZE - 1) == 0 {
+            self.free.push(pa);
         }
-        self.next_pa = end;
+    }
+
+    /// Allocates and zeroes a 4 KiB-aligned page from the pool, if space remains.
+    pub fn alloc_zeroed_page(&mut self) -> Option<usize> {
+        let aligned = match self.free.pop() {
+            Some(pa) => pa,
+            None => {
+                let aligned = (self.next_pa + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+                let end = aligned.checked_add(PAGE_SIZE)?;
+                if end > self.end_pa {
+                    return None;
+                }
+                self.next_pa = end;
+                aligned
+            }
+        };
         // SAFETY: The caller configured `[base_pa, end_pa)` as writable,
         // identity-mapped (or directly addressable) backing RAM not aliased
         // by live Rust references, and `aligned..end` is strictly within it.
@@ -487,11 +508,15 @@ pub(super) fn sys_mmap(
     Ok(va as usize)
 }
 
-fn unmap_backed_pages(rt: &KernelSyscallRuntime, start: u64, end: u64) -> Result<(), Errno> {
+fn unmap_backed_pages(rt: &mut KernelSyscallRuntime, start: u64, end: u64) -> Result<(), Errno> {
     for area in rt.vmm.areas() {
         if area.kind != VmKind::Reserved && area.overlaps(start, end) {
             for page in (start.max(area.start)..end.min(area.end)).step_by(PAGE_SIZE) {
-                unmap_user_page_hw(page as usize).map_err(|()| Errno::ENOMEM)?;
+                if let Some(pa) =
+                    unmap_user_page_hw(page as usize).map_err(|()| Errno::ENOMEM)?
+                {
+                    rt.fallback_pool.release(pa);
+                }
             }
         }
     }

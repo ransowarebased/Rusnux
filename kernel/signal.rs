@@ -4,7 +4,7 @@ use crate::task::{RunQueue, TaskState};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::exceptions::TrapFrame;
-use rusnux_arch_aarch64::IrqSafeSpinLock;
+use rusnux_arch_aarch64::{usermode, IrqSafeSpinLock};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{KernelSigAction, SigAltStack, Timespec};
 
@@ -15,6 +15,7 @@ const SIG_SETMASK: i32 = 2;
 
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
+const SA_RESTART: usize = 0x1000_0000;
 const MAX_SIG: u32 = 64;
 
 const SIGKILL: u32 = 9;
@@ -78,6 +79,17 @@ fn set_sigaction(pid: u64, sig: u32, act: KernelSigAction) {
         acts[(sig - 1) as usize] = act;
         table.push((pid, acts));
     }
+}
+
+/// Returns `true` if `pid` installed a handler for `SIGCHLD`.
+pub(crate) fn catches_sigchld(pid: u64) -> bool {
+    !matches!(get_sigaction(pid, SIGCHLD).sa_handler, SIG_DFL | SIG_IGN)
+}
+
+/// Returns `true` if `deliverable` holds only a `SIGCHLD` with `SA_RESTART`.
+pub(crate) fn restarts_syscall(pid: u64, deliverable: u64) -> bool {
+    deliverable == 1u64 << (SIGCHLD - 1)
+        && get_sigaction(pid, SIGCHLD).sa_flags & SA_RESTART != 0
 }
 
 /// Copies installed signal actions from `parent_pid` to `child_pid` on `fork`/`clone`.
@@ -258,9 +270,16 @@ pub(super) fn sys_rt_sigsuspend(
         return Err(Errno::EINVAL);
     }
     let new_mask: u64 = uaccess::read_user_val::<u64>(mask)? & !UNBLOCKABLE_MASK;
+    // Not `unwind_on_exit`: the SVC entry clears it for the whole dispatch.
+    let el0 = usermode::is_user_mode_active();
+    if el0 {
+        // The temporary mask stays until the signal is delivered on the way out.
+        rt.posix.sig_suspend_saved = Some(rt.posix.sig_mask);
+        rt.posix.sig_mask = new_mask;
+    }
     let deliverable = rt.posix.sig_pending & !new_mask;
     if deliverable == 0
-        && rt.unwind_on_exit
+        && el0
         && (rt.scheduler.has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
     {
         task::request_block(task::WaitRequest {
@@ -319,6 +338,17 @@ pub(super) fn sys_tkill(rt: &mut KernelSyscallRuntime, tid: i32, sig: i32) -> Re
 }
 
 impl KernelSyscallRuntime {
+    /// Takes the mask `rt_sigsuspend` replaced, if one is waiting to be restored.
+    pub(crate) fn take_suspend_mask(&mut self) -> Option<u64> {
+        self.posix.sig_suspend_saved.take()
+    }
+
+    fn restore_suspend_mask(&mut self) {
+        if let Some(mask) = self.take_suspend_mask() {
+            self.posix.sig_mask = mask;
+        }
+    }
+
     /// Returns `true` if any pending signal is not masked.
     pub fn has_unmasked_pending_signal(&self) -> bool {
         has_unmasked_pending(self)
@@ -380,6 +410,7 @@ impl RunQueue {
             return self.finish_current_task(rt, frame, SIGKILL as i32, Some(128 + SIGKILL as i32));
         }
         if !rt.has_unmasked_pending_signal() {
+            rt.restore_suspend_mask();
             return None;
         }
         while let Some(sig) = rt.take_next_pending_signal() {
@@ -413,6 +444,7 @@ impl RunQueue {
                 _ => continue,
             }
         }
+        rt.restore_suspend_mask();
         None
     }
 

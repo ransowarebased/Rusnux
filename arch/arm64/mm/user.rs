@@ -20,7 +20,7 @@ pub struct UserLayout {
     pub mmio: alloc::vec::Vec<(usize, usize)>,
 }
 
-const SIZE: usize = 16 * 1024 * 1024;
+const SIZE: usize = 32 * 1024 * 1024;
 const TABLES: usize = 128;
 static USED: AtomicUsize = AtomicUsize::new(0);
 

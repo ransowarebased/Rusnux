@@ -72,17 +72,18 @@ pub(crate) fn setup_rt_frame(
     let Some(new_sp) = (frame.sp_el0 & !0xf).checked_sub(sf_size) else {
         return false;
     };
-    let prev_mask = rt.sig_mask();
+    let current_mask = rt.sig_mask();
     let sf = SigFrame {
         magic: SIGFRAME_MAGIC,
         frame: *frame,
         tls: sysreg::read_tpidr_el0(),
-        prev_mask,
+        // After `rt_sigsuspend`, `rt_sigreturn` restores the caller's mask.
+        prev_mask: rt.take_suspend_mask().unwrap_or(current_mask),
     };
     if !write_user_sigframe(new_sp, &sf) {
         return false;
     }
-    rt.set_sig_mask(prev_mask | mask | (1u64 << (sig.saturating_sub(1))));
+    rt.set_sig_mask(current_mask | mask | (1u64 << (sig.saturating_sub(1))));
     frame.sp_el0 = new_sp;
     frame.x[0] = u64::from(sig);
     frame.x[1] = 0;
