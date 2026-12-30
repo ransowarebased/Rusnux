@@ -3,7 +3,10 @@
 //! Standalone `rusnux-boot-x86` uses `arch/x86/kernel/signal_boot.rs` instead.
 
 use crate::runtime::KernelSyscallRuntime;
-use crate::signal::{current_uc_stack, on_sig_stack, select_signal_stack, SignalStackChoice};
+use crate::signal::{
+    current_uc_stack, maybe_disarm_altstack, on_sig_stack, restore_altstack, select_signal_stack,
+    SignalStackChoice,
+};
 use core::mem::{offset_of, size_of};
 use core::ptr;
 use rusnux_arch::exceptions::{signal_stack, FxState, SigContext, TrapFrame};
@@ -21,6 +24,9 @@ const SIGINFO_FIELDS_SIZE: usize = 128 - 16;
 
 /// Minimum bytes needed on an alternate signal stack before alignment padding.
 const MIN_ALTSTACK_BYTES: usize = size_of::<RtSigFrame>() + size_of::<FxState>();
+/// Linux x86-64 `MINSIGSTKSZ` (must fit `rt_sigframe` + `FXSAVE` area).
+pub(crate) const MIN_ALTSTACK_SIZE: usize = 2048;
+const _: () = assert!(MIN_ALTSTACK_SIZE >= MIN_ALTSTACK_BYTES);
 
 /// x86-64 `struct ucontext`.
 #[repr(C)]
@@ -168,6 +174,7 @@ pub(crate) fn setup_rt_frame(
         ptr::write_unaligned(fpstate as *mut [u8; 512], frame.user_fpstate().0);
     }
 
+    maybe_disarm_altstack(&mut rt.sig_altstack, frame.rsp as usize, flags);
     rt.set_sig_mask(current_mask | mask | (1u64 << sig.saturating_sub(1)));
     frame.enter_signal_handler(
         handler as u64,
@@ -218,6 +225,7 @@ fn restore_rt_frame(
         return Err(Errno::EFAULT);
     }
     rt.set_sig_mask(uc.uc_sigmask);
+    restore_altstack(rt, uc.uc_stack, frame.rsp as usize);
     Ok(frame.return_val())
 }
 
@@ -321,5 +329,63 @@ mod tests {
         };
         let (first_sp, _) = place_signal_frame(&tight, NORMAL_RSP, SA_ONSTACK).unwrap();
         assert_eq!(place_signal_frame(&tight, first_sp, SA_ONSTACK), None);
+    }
+
+    #[test]
+    fn uc_stack_restore_applies_valid_and_ignores_invalid() {
+        let mut rt = KernelSyscallRuntime::new();
+        let original = enabled_altstack();
+        let replacement = SigAltStack {
+            ss_sp: ALT_BASE + 0x1_0000,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: ALT_SIZE,
+        };
+        rt.sig_altstack = original;
+
+        // Valid change off-stack is applied.
+        restore_altstack(&mut rt, replacement, NORMAL_RSP as usize);
+        assert_eq!(rt.sig_altstack, replacement);
+
+        // Undersized and invalid-flag uc_stack values are ignored safely.
+        let tiny = SigAltStack {
+            ss_sp: ALT_BASE,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: MIN_ALTSTACK_SIZE - 1,
+        };
+        restore_altstack(&mut rt, tiny, NORMAL_RSP as usize);
+        assert_eq!(rt.sig_altstack, replacement);
+
+        let bad_flags = SigAltStack {
+            ss_sp: ALT_BASE,
+            ss_flags: 0x40,
+            _pad: 0,
+            ss_size: ALT_SIZE,
+        };
+        restore_altstack(&mut rt, bad_flags, NORMAL_RSP as usize);
+        assert_eq!(rt.sig_altstack, replacement);
+
+        // Valid change is ignored while restored_rsp is inside the active altstack.
+        restore_altstack(&mut rt, original, replacement.ss_sp + 128);
+        assert_eq!(rt.sig_altstack, replacement);
+
+        // SS_DISABLE clears the stack.
+        let disable = SigAltStack {
+            ss_sp: 0x1234,
+            ss_flags: SS_DISABLE,
+            _pad: 0,
+            ss_size: 64,
+        };
+        restore_altstack(&mut rt, disable, NORMAL_RSP as usize);
+        assert_eq!(
+            rt.sig_altstack,
+            SigAltStack {
+                ss_sp: 0,
+                ss_flags: SS_DISABLE,
+                _pad: 0,
+                ss_size: 0,
+            }
+        );
     }
 }

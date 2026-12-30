@@ -1,6 +1,9 @@
 //! AArch64 Linux ABI userspace signal frames (`rt_sigframe`) and `rt_sigreturn`.
 use crate::runtime::KernelSyscallRuntime;
-use crate::signal::{current_uc_stack, on_sig_stack, select_signal_stack, SignalStackChoice};
+use crate::signal::{
+    current_uc_stack, maybe_disarm_altstack, on_sig_stack, restore_altstack, select_signal_stack,
+    SignalStackChoice,
+};
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr;
 use rusnux_arch::exceptions::TrapFrame;
@@ -127,6 +130,7 @@ struct RestoredContext {
     pc: u64,
     pstate: u64,
     sigmask: u64,
+    uc_stack: SigAltStack,
     fpsr: u32,
     fpcr: u32,
     vregs: [u128; 32],
@@ -188,6 +192,9 @@ const _: () = {
 };
 
 const TOTAL_FRAME_BYTES: usize = size_of::<RtSigFrame>() + size_of::<FrameRecord>();
+/// Linux AArch64 `MINSIGSTKSZ` (must fit a full `rt_sigframe` + frame record).
+pub(crate) const MIN_ALTSTACK_SIZE: usize = 5120;
+const _: () = assert!(MIN_ALTSTACK_SIZE >= TOTAL_FRAME_BYTES);
 
 #[inline]
 const fn trap_ec(frame: &TrapFrame) -> u8 {
@@ -377,6 +384,7 @@ unsafe fn read_sigframe_at(src: *const RtSigFrame) -> Result<RestoredContext, Er
     // SAFETY: Caller guarantees `src` is valid, readable, and 16-byte aligned.
     unsafe {
         let uc = ptr::addr_of!((*src).uc);
+        let uc_stack = ptr::read(ptr::addr_of!((*uc).uc_stack));
         let sigmask = ptr::read(ptr::addr_of!((*uc).uc_sigmask));
         let mc = ptr::addr_of!((*uc).uc_mcontext);
         let regs = ptr::read(ptr::addr_of!((*mc).regs));
@@ -391,6 +399,7 @@ unsafe fn read_sigframe_at(src: *const RtSigFrame) -> Result<RestoredContext, Er
             pc,
             pstate,
             sigmask,
+            uc_stack,
             fpsr,
             fpcr,
             vregs,
@@ -444,6 +453,7 @@ pub(crate) fn setup_rt_frame(
         write_sigframe_at(new_sp as *mut u8, frame, sig, prev_mask, altstack);
     }
 
+    maybe_disarm_altstack(&mut rt.sig_altstack, frame.sp_el0 as usize, flags);
     rt.set_sig_mask(current_mask | mask | (1u64 << sig.saturating_sub(1)));
     frame.sp_el0 = new_sp;
     frame.x[0] = u64::from(sig);
@@ -492,6 +502,7 @@ pub(crate) fn rt_sigreturn(
     // Linux AArch64 `ucontext_t` does not carry `TPIDR_EL0`; the handler runs
     // on the same thread and preserves TLS natively.
     rt.set_sig_mask(restored.sigmask);
+    restore_altstack(rt, restored.uc_stack, restored.sp as usize);
 
     Ok(frame.return_val())
 }
@@ -798,5 +809,95 @@ mod tests {
         };
         let first_sp = place_signal_frame(&tiny_nested, 0x0000_007f_ffff_8000, SA_ONSTACK).unwrap();
         assert_eq!(place_signal_frame(&tiny_nested, first_sp, SA_ONSTACK), None);
+    }
+
+    #[test]
+    fn rt_sigreturn_restores_valid_uc_stack_and_ignores_invalid() {
+        let mut buf = alloc_frame_buf();
+        let frame = sample_trap_frame();
+        let original = SigAltStack {
+            ss_sp: 0x0000_007f_0010_0000,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: 16384,
+        };
+        let replacement = SigAltStack {
+            ss_sp: 0x0000_007f_0020_0000,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: 16384,
+        };
+
+        let mut rt = KernelSyscallRuntime::new();
+        rt.sig_altstack = original;
+
+        // Valid replacement in uc_stack is decoded by read_sigframe_at and restored.
+        unsafe {
+            write_sigframe_at(buf.0.as_mut_ptr(), &frame, 10, 0, replacement);
+            let restored = read_sigframe_at(buf.0.as_ptr().cast::<RtSigFrame>()).unwrap();
+            assert_eq!(restored.uc_stack, replacement);
+            restore_altstack(&mut rt, restored.uc_stack, restored.sp as usize);
+        }
+        assert_eq!(rt.sig_altstack, replacement);
+
+        // Undersized uc_stack is ignored safely without corrupting sig_altstack.
+        let tiny = SigAltStack {
+            ss_sp: 0x0000_007f_0030_0000,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: MIN_ALTSTACK_SIZE - 1,
+        };
+        unsafe {
+            write_sigframe_at(buf.0.as_mut_ptr(), &frame, 10, 0, tiny);
+            let restored = read_sigframe_at(buf.0.as_ptr().cast::<RtSigFrame>()).unwrap();
+            restore_altstack(&mut rt, restored.uc_stack, restored.sp as usize);
+        }
+        assert_eq!(rt.sig_altstack, replacement);
+
+        // Invalid flags in uc_stack are ignored safely.
+        let bad_flags = SigAltStack {
+            ss_sp: 0x0000_007f_0030_0000,
+            ss_flags: 0x40,
+            _pad: 0,
+            ss_size: 16384,
+        };
+        unsafe {
+            write_sigframe_at(buf.0.as_mut_ptr(), &frame, 10, 0, bad_flags);
+            let restored = read_sigframe_at(buf.0.as_ptr().cast::<RtSigFrame>()).unwrap();
+            restore_altstack(&mut rt, restored.uc_stack, restored.sp as usize);
+        }
+        assert_eq!(rt.sig_altstack, replacement);
+
+        // Valid change is ignored if restored_sp is still inside the active altstack.
+        let mut on_stack_frame = frame;
+        on_stack_frame.sp_el0 = (replacement.ss_sp + 128) as u64;
+        unsafe {
+            write_sigframe_at(buf.0.as_mut_ptr(), &on_stack_frame, 10, 0, original);
+            let restored = read_sigframe_at(buf.0.as_ptr().cast::<RtSigFrame>()).unwrap();
+            restore_altstack(&mut rt, restored.uc_stack, restored.sp as usize);
+        }
+        assert_eq!(rt.sig_altstack, replacement);
+
+        // SS_DISABLE in uc_stack disables the altstack cleanly.
+        let disable = SigAltStack {
+            ss_sp: 0x1234,
+            ss_flags: crate::signal::SS_DISABLE,
+            _pad: 0,
+            ss_size: 64,
+        };
+        unsafe {
+            write_sigframe_at(buf.0.as_mut_ptr(), &frame, 10, 0, disable);
+            let restored = read_sigframe_at(buf.0.as_ptr().cast::<RtSigFrame>()).unwrap();
+            restore_altstack(&mut rt, restored.uc_stack, restored.sp as usize);
+        }
+        assert_eq!(
+            rt.sig_altstack,
+            SigAltStack {
+                ss_sp: 0,
+                ss_flags: crate::signal::SS_DISABLE,
+                _pad: 0,
+                ss_size: 0,
+            }
+        );
     }
 }

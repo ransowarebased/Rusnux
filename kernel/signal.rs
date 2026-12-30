@@ -19,6 +19,9 @@ pub(crate) const SA_ONSTACK: usize = 0x0800_0000;
 const SA_RESTART: usize = 0x1000_0000;
 pub(crate) const SS_ONSTACK: i32 = 1;
 pub(crate) const SS_DISABLE: i32 = 2;
+pub(crate) const SS_AUTODISARM: i32 = i32::MIN;
+const SS_FLAG_BITS: i32 = SS_AUTODISARM;
+const SS_KNOWN_FLAGS: i32 = SS_ONSTACK | SS_DISABLE | SS_AUTODISARM;
 const MAX_SIG: u32 = 64;
 
 const SIGKILL: u32 = 9;
@@ -260,19 +263,100 @@ pub(super) fn sys_rt_sigprocmask(
     Ok(0)
 }
 
+/// Validates and normalizes a requested alternate signal stack change.
+fn validate_altstack(
+    current: &SigAltStack,
+    next: SigAltStack,
+    current_sp: usize,
+) -> Result<SigAltStack, Errno> {
+    if on_sig_stack(current, current_sp) {
+        return Err(Errno::EPERM);
+    }
+    if (next.ss_flags & !SS_KNOWN_FLAGS) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if (next.ss_flags & SS_DISABLE) != 0 {
+        return Ok(SigAltStack {
+            ss_sp: 0,
+            ss_flags: SS_DISABLE,
+            _pad: 0,
+            ss_size: 0,
+        });
+    }
+    if next.ss_size < crate::arch_signal::MIN_ALTSTACK_SIZE {
+        return Err(Errno::ENOMEM);
+    }
+    if next.ss_sp == 0 || next.ss_sp.checked_add(next.ss_size).is_none() {
+        return Err(Errno::EINVAL);
+    }
+    Ok(SigAltStack {
+        ss_sp: next.ss_sp,
+        ss_flags: next.ss_flags & SS_FLAG_BITS,
+        _pad: 0,
+        ss_size: next.ss_size,
+    })
+}
+
+/// Disarms `alt` when a signal handler is entered on an `SS_AUTODISARM` stack.
+pub(crate) fn maybe_disarm_altstack(
+    alt: &mut SigAltStack,
+    interrupted_sp: usize,
+    sa_flags: usize,
+) {
+    if (sa_flags & SA_ONSTACK) != 0
+        && (alt.ss_flags & SS_DISABLE) == 0
+        && (alt.ss_flags & SS_AUTODISARM) != 0
+        && !on_sig_stack(alt, interrupted_sp)
+    {
+        *alt = SigAltStack {
+            ss_sp: 0,
+            ss_flags: SS_DISABLE,
+            _pad: 0,
+            ss_size: 0,
+        };
+    }
+}
+
+/// Restores `uc.uc_stack` during `rt_sigreturn` (matching Linux `restore_altstack()`).
+/// Invalid, undersized, overflowing, or on-stack values are ignored silently.
+pub(crate) fn restore_altstack(
+    rt: &mut KernelSyscallRuntime,
+    uc_stack: SigAltStack,
+    restored_sp: usize,
+) {
+    if let Ok(validated) = validate_altstack(&rt.sig_altstack, uc_stack, restored_sp) {
+        rt.sig_altstack = validated;
+    }
+}
+
+pub(crate) fn sys_sigaltstack_with_sp(
+    rt: &mut KernelSyscallRuntime,
+    ss: usize,
+    old_ss: usize,
+    current_sp: usize,
+) -> Result<usize, Errno> {
+    let old = current_uc_stack(&rt.sig_altstack, current_sp);
+    let next = if ss != 0 {
+        let raw: SigAltStack = uaccess::read_user_val(ss)?;
+        Some(validate_altstack(&rt.sig_altstack, raw, current_sp)?)
+    } else {
+        None
+    };
+    if old_ss != 0 {
+        uaccess::write_user_val(old_ss, old)?;
+    }
+    if let Some(validated) = next {
+        rt.sig_altstack = validated;
+    }
+    Ok(0)
+}
+
 pub(super) fn sys_sigaltstack(
     rt: &mut KernelSyscallRuntime,
     ss: usize,
     old_ss: usize,
 ) -> Result<usize, Errno> {
-    if old_ss != 0 {
-        uaccess::write_user_val(old_ss, rt.sig_altstack)?;
-    }
-    if ss != 0 {
-        let next: SigAltStack = uaccess::read_user_val(ss)?;
-        rt.sig_altstack = next;
-    }
-    Ok(0)
+    sys_sigaltstack_with_sp(rt, ss, old_ss, 0)
 }
 
 pub(super) fn sys_rt_sigpending(
@@ -555,5 +639,229 @@ impl RunQueue {
             }
         }
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NORMAL_SP: usize = 0x0000_007f_ffff_8000;
+    const ALT_BASE: usize = 0x0000_007f_0010_0000;
+    const ALT_SIZE: usize = 16384;
+
+    fn enabled_alt() -> SigAltStack {
+        SigAltStack {
+            ss_sp: ALT_BASE,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: ALT_SIZE,
+        }
+    }
+
+    #[test]
+    fn sigaltstack_reports_ss_onstack_in_old_ss() {
+        let mut rt = KernelSyscallRuntime::new();
+        rt.sig_altstack = enabled_alt();
+        let mut old = SigAltStack::default();
+
+        // Calling on the alternate stack with ss == NULL succeeds and sets SS_ONSTACK.
+        let on_sp = ALT_BASE + ALT_SIZE / 2;
+        assert_eq!(
+            sys_sigaltstack_with_sp(&mut rt, 0, &mut old as *mut _ as usize, on_sp),
+            Ok(0)
+        );
+        assert_eq!(old.ss_sp, ALT_BASE);
+        assert_eq!(old.ss_size, ALT_SIZE);
+        assert_eq!(old.ss_flags, SS_ONSTACK);
+
+        // Calling off the alternate stack clears SS_ONSTACK.
+        assert_eq!(
+            sys_sigaltstack_with_sp(&mut rt, 0, &mut old as *mut _ as usize, NORMAL_SP),
+            Ok(0)
+        );
+        assert_eq!(old.ss_flags, 0);
+    }
+
+    #[test]
+    fn sigaltstack_rejects_invalid_flags_size_overflow_and_onstack_change() {
+        let mut rt = KernelSyscallRuntime::new();
+        let initial = enabled_alt();
+        rt.sig_altstack = initial;
+
+        let sentinel = SigAltStack {
+            ss_sp: 0xdead,
+            ss_flags: 0x55,
+            _pad: 0,
+            ss_size: 0xbeef,
+        };
+        let mut old = sentinel;
+
+        // Invalid flags -> EINVAL.
+        for bad_flags in [0x4, 0x100, SS_DISABLE | 0x4] {
+            let req = SigAltStack {
+                ss_sp: ALT_BASE + 0x1_0000,
+                ss_flags: bad_flags,
+                _pad: 0,
+                ss_size: ALT_SIZE,
+            };
+            assert_eq!(
+                sys_sigaltstack_with_sp(
+                    &mut rt,
+                    &req as *const _ as usize,
+                    &mut old as *mut _ as usize,
+                    NORMAL_SP
+                ),
+                Err(Errno::EINVAL)
+            );
+            assert_eq!(rt.sig_altstack, initial);
+            assert_eq!(old, sentinel);
+        }
+
+        // Undersized stack -> ENOMEM.
+        for bad_size in [0, crate::arch_signal::MIN_ALTSTACK_SIZE - 1] {
+            let req = SigAltStack {
+                ss_sp: ALT_BASE + 0x1_0000,
+                ss_flags: 0,
+                _pad: 0,
+                ss_size: bad_size,
+            };
+            assert_eq!(
+                sys_sigaltstack_with_sp(
+                    &mut rt,
+                    &req as *const _ as usize,
+                    &mut old as *mut _ as usize,
+                    NORMAL_SP
+                ),
+                Err(Errno::ENOMEM)
+            );
+            assert_eq!(rt.sig_altstack, initial);
+            assert_eq!(old, sentinel);
+        }
+
+        // Overflow or null base when enabled -> EINVAL.
+        let overflow = SigAltStack {
+            ss_sp: usize::MAX - 16,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: ALT_SIZE,
+        };
+        assert_eq!(
+            sys_sigaltstack_with_sp(&mut rt, &overflow as *const _ as usize, 0, NORMAL_SP),
+            Err(Errno::EINVAL)
+        );
+        let null_base = SigAltStack {
+            ss_sp: 0,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: ALT_SIZE,
+        };
+        assert_eq!(
+            sys_sigaltstack_with_sp(&mut rt, &null_base as *const _ as usize, 0, NORMAL_SP),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(rt.sig_altstack, initial);
+
+        // Changing altstack while executing on it -> EPERM (even for SS_DISABLE).
+        let disable = SigAltStack {
+            ss_sp: 0,
+            ss_flags: SS_DISABLE,
+            _pad: 0,
+            ss_size: 0,
+        };
+        assert_eq!(
+            sys_sigaltstack_with_sp(
+                &mut rt,
+                &disable as *const _ as usize,
+                &mut old as *mut _ as usize,
+                ALT_BASE + 128
+            ),
+            Err(Errno::EPERM)
+        );
+        assert_eq!(rt.sig_altstack, initial);
+        assert_eq!(old, sentinel);
+    }
+
+    #[test]
+    fn sigaltstack_disable_clears_fields_and_strips_onstack_on_enable() {
+        let mut rt = KernelSyscallRuntime::new();
+        let req_with_onstack = SigAltStack {
+            ss_sp: ALT_BASE,
+            ss_flags: SS_ONSTACK,
+            _pad: 0,
+            ss_size: ALT_SIZE,
+        };
+        assert_eq!(
+            sys_sigaltstack_with_sp(
+                &mut rt,
+                &req_with_onstack as *const _ as usize,
+                0,
+                NORMAL_SP
+            ),
+            Ok(0)
+        );
+        assert_eq!(rt.sig_altstack.ss_flags, 0);
+        assert_eq!(rt.sig_altstack.ss_sp, ALT_BASE);
+        assert_eq!(rt.sig_altstack.ss_size, ALT_SIZE);
+
+        let mut old = SigAltStack::default();
+        let disable_dirty = SigAltStack {
+            ss_sp: 0x1234,
+            ss_flags: SS_DISABLE | SS_AUTODISARM,
+            _pad: 0,
+            ss_size: 42,
+        };
+        assert_eq!(
+            sys_sigaltstack_with_sp(
+                &mut rt,
+                &disable_dirty as *const _ as usize,
+                &mut old as *mut _ as usize,
+                NORMAL_SP
+            ),
+            Ok(0)
+        );
+        assert_eq!(old, enabled_alt());
+        assert_eq!(
+            rt.sig_altstack,
+            SigAltStack {
+                ss_sp: 0,
+                ss_flags: SS_DISABLE,
+                _pad: 0,
+                ss_size: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn sigaltstack_autodisarm_and_restore_altstack() {
+        let mut rt = KernelSyscallRuntime::new();
+        let autodisarm = SigAltStack {
+            ss_sp: ALT_BASE,
+            ss_flags: SS_AUTODISARM,
+            _pad: 0,
+            ss_size: ALT_SIZE,
+        };
+        assert_eq!(
+            sys_sigaltstack_with_sp(&mut rt, &autodisarm as *const _ as usize, 0, NORMAL_SP),
+            Ok(0)
+        );
+        assert_eq!(rt.sig_altstack.ss_flags, SS_AUTODISARM);
+
+        // Entering without SA_ONSTACK or already on stack must not disarm.
+        maybe_disarm_altstack(&mut rt.sig_altstack, NORMAL_SP, 0);
+        assert_eq!(rt.sig_altstack, autodisarm);
+        maybe_disarm_altstack(&mut rt.sig_altstack, ALT_BASE + 64, SA_ONSTACK);
+        assert_eq!(rt.sig_altstack, autodisarm);
+
+        // Entering with SA_ONSTACK from normal stack disarms.
+        let saved_uc = current_uc_stack(&rt.sig_altstack, NORMAL_SP);
+        maybe_disarm_altstack(&mut rt.sig_altstack, NORMAL_SP, SA_ONSTACK);
+        assert_eq!(rt.sig_altstack.ss_flags, SS_DISABLE);
+        assert_eq!(rt.sig_altstack.ss_sp, 0);
+        assert_eq!(rt.sig_altstack.ss_size, 0);
+
+        // Returning via rt_sigreturn re-arms the saved SS_AUTODISARM stack.
+        restore_altstack(&mut rt, saved_uc, NORMAL_SP);
+        assert_eq!(rt.sig_altstack, autodisarm);
     }
 }

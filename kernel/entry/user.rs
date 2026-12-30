@@ -69,6 +69,14 @@ pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opt
                 .kill_call(rt, frame, target, args[2] as i32)
                 .unwrap_or_else(Errno::as_isize)
         }
+        SYS_SIGALTSTACK => crate::signal::sys_sigaltstack_with_sp(
+            rt,
+            args[0],
+            args[1],
+            frame.user_stack_pointer(),
+        )
+        .map(|v| v as isize)
+        .unwrap_or_else(Errno::as_isize),
         _ => rusnux_linux_compat::dispatch::invoke_syscall(rt, nr, args),
     };
     // A reaped child keeps its namespace ids only until here.
