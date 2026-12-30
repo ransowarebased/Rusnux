@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-drv-clk"
+version = "0.1.0"
+edition = "2021"
+description = "Clock and reset controllers (Linux drivers/clk)"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rusnux-linux = { path = "../../include/linux" }
+
+[lints]
+workspace = true

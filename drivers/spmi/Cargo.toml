@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-drv-spmi"
+version = "0.1.0"
+edition = "2021"
+description = "SPMI bus and Qualcomm PMIC arbiter (Linux drivers/spmi)"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rusnux-linux = { path = "../../include/linux" }
+
+[lints]
+workspace = true

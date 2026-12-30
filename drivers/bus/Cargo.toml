@@ -5,6 +5,15 @@ edition = "2021"
 license.workspace = true
 description = "Generic I2C/SPI/SPMI/clock/reset bus traits and SoC peripheral drivers"
 
+[dependencies]
+rusnux-linux = { path = "../../include/linux" }
+rusnux-drv-clk = { path = "../clk" }
+rusnux-drv-i2c = { path = "../i2c" }
+rusnux-drv-power-supply = { path = "../power" }
+rusnux-drv-rtc = { path = "../rtc" }
+rusnux-drv-soc-qcom = { path = "../soc/qcom" }
+rusnux-drv-spmi = { path = "../spmi" }
+
 [lib]
 name = "rusnux_drv_bus"
 path = "lib.rs"

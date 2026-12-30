@@ -16,8 +16,7 @@ pub mod gpt;
 #[path = "pstore/ramoops.rs"]
 pub mod ramoops;
 pub use rusnux_block::{ramdisk, BlockDevice, StorageError};
-#[path = "../drivers/md/dm-verity.rs"]
-pub mod verity;
+pub use rusnux_dm::verity;
 
 pub use ext4::{
     probe_ext4_paths, BlockMapping, Ext4DirEntry, Ext4Extent, Ext4ExtentHeader,

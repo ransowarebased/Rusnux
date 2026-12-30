@@ -90,6 +90,14 @@ name = "rusnux-cgroup"
 version = "0.1.0"
 
 [[package]]
+name = "rusnux-dm"
+version = "0.1.0"
+dependencies = [
+ "rusnux-block",
+ "rusnux-lib",
+]
+
+[[package]]
 name = "rusnux-drv-audio"
 version = "0.1.0"
 dependencies = [
@@ -99,6 +107,22 @@ dependencies = [
 [[package]]
 name = "rusnux-drv-bus"
 version = "0.1.0"
+dependencies = [
+ "rusnux-drv-clk",
+ "rusnux-drv-i2c",
+ "rusnux-drv-power-supply",
+ "rusnux-drv-rtc",
+ "rusnux-drv-soc-qcom",
+ "rusnux-drv-spmi",
+ "rusnux-linux",
+]
+
+[[package]]
+name = "rusnux-drv-clk"
+version = "0.1.0"
+dependencies = [
+ "rusnux-linux",
+]
 
 [[package]]
 name = "rusnux-drv-clocksource"
@@ -122,13 +146,28 @@ dependencies = [
 name = "rusnux-drv-gpu"
 version = "0.1.0"
 dependencies = [
+ "rusnux-drv-iommu",
  "rusnux-ipc",
  "rusnux-lib",
 ]
 
 [[package]]
+name = "rusnux-drv-i2c"
+version = "0.1.0"
+dependencies = [
+ "rusnux-linux",
+]
+
+[[package]]
 name = "rusnux-drv-input"
 version = "0.1.0"
+
+[[package]]
+name = "rusnux-drv-iommu"
+version = "0.1.0"
+dependencies = [
+ "rusnux-lib",
+]
 
 [[package]]
 name = "rusnux-drv-ipc"
@@ -153,11 +192,41 @@ name = "rusnux-drv-net"
 version = "0.1.0"
 
 [[package]]
+name = "rusnux-drv-power-supply"
+version = "0.1.0"
+dependencies = [
+ "rusnux-drv-spmi",
+ "rusnux-linux",
+]
+
+[[package]]
 name = "rusnux-drv-psci"
 version = "0.1.0"
 dependencies = [
  "rusnux-arm-smccc",
  "rusnux-asm",
+]
+
+[[package]]
+name = "rusnux-drv-rtc"
+version = "0.1.0"
+dependencies = [
+ "rusnux-drv-spmi",
+ "rusnux-linux",
+]
+
+[[package]]
+name = "rusnux-drv-soc-qcom"
+version = "0.1.0"
+dependencies = [
+ "rusnux-linux",
+]
+
+[[package]]
+name = "rusnux-drv-spmi"
+version = "0.1.0"
+dependencies = [
+ "rusnux-linux",
 ]
 
 [[package]]
@@ -183,6 +252,7 @@ name = "rusnux-fs"
 version = "0.1.0"
 dependencies = [
  "rusnux-block",
+ "rusnux-dm",
  "rusnux-drv-console",
  "rusnux-lib",
 ]

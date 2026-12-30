@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-drv-soc-qcom"
+version = "0.1.0"
+edition = "2021"
+description = "Qualcomm SoC support drivers (Linux drivers/soc/qcom)"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rusnux-linux = { path = "../../../include/linux" }
+
+[lints]
+workspace = true

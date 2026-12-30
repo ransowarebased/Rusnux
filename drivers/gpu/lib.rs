@@ -12,8 +12,6 @@ extern crate std;
 pub mod a6xx;
 #[path = "msm/gmu.rs"]
 pub mod gmu;
-#[path = "../iommu/io-pgtable-arm.rs"]
-pub mod io_pgtable;
 #[path = "msm/kgsl.rs"]
 pub mod kgsl;
 #[path = "msm/kgsl_device.rs"]
@@ -25,9 +23,8 @@ pub mod power;
 pub use rusnux_lib::regio;
 #[path = "msm/ringbuffer.rs"]
 pub mod ringbuffer;
-#[path = "../iommu/arm/arm-smmu/smmu.rs"]
-pub mod smmu;
 
+pub use rusnux_drv_iommu::{io_pgtable, smmu};
 pub use rusnux_ipc::ioctl;
 
 pub use gmu::{GmuError, GmuMode, GmuState, GmuStateMachine};

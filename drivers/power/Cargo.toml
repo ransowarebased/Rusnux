@@ -1,0 +1,16 @@
+[package]
+name = "rusnux-drv-power-supply"
+version = "0.1.0"
+edition = "2021"
+description = "Battery, charger and fuel gauge drivers (Linux drivers/power/supply)"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rusnux-linux = { path = "../../include/linux" }
+rusnux-drv-spmi = { path = "../spmi" }
+
+[lints]
+workspace = true

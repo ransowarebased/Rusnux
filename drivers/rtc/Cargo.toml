@@ -1,0 +1,16 @@
+[package]
+name = "rusnux-drv-rtc"
+version = "0.1.0"
+edition = "2021"
+description = "Real-time clock drivers (Linux drivers/rtc)"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rusnux-linux = { path = "../../include/linux" }
+rusnux-drv-spmi = { path = "../spmi" }
+
+[lints]
+workspace = true

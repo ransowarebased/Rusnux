@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-drv-i2c"
+version = "0.1.0"
+edition = "2021"
+description = "I2C bus controllers (Linux drivers/i2c)"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rusnux-linux = { path = "../../include/linux" }
+
+[lints]
+workspace = true

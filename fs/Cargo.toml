@@ -9,6 +9,7 @@ path = "lib.rs"
 
 [dependencies]
 rusnux-block = { path = "../block" }
+rusnux-dm = { path = "../drivers/md" }
 rusnux-lib = { path = "../lib" }
 rusnux-drv-console = { path = "../drivers/tty/serial" }
 

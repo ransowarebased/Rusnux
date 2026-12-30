@@ -1,0 +1,16 @@
+[package]
+name = "rusnux-dm"
+version = "0.1.0"
+edition = "2021"
+description = "Device-mapper targets: dm-verity (Linux drivers/md)"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rusnux-block = { path = "../../block" }
+rusnux-lib = { path = "../../lib" }
+
+[lints]
+workspace = true
