@@ -7,7 +7,7 @@ mod io;
 mod sched;
 #[cfg(feature = "disk-root")]
 mod setup;
-mod signal;
+mod signal_boot;
 #[cfg(feature = "disk-root")]
 mod syscall;
 pub(crate) use abi::Clock;
@@ -55,7 +55,7 @@ struct State {
     zombie: Option<usize>,
     blocked: bool,
     poll_until: u64,
-    signals: signal::Signals,
+    signals: signal_boot::Signals,
     reg: abi::Registration,
     brk: usize,
     next: usize,
@@ -82,7 +82,7 @@ impl State {
             zombie: None,
             blocked: false,
             poll_until: 0,
-            signals: signal::Signals::new(),
+            signals: signal_boot::Signals::new(),
             reg: Default::default(),
             brk: HEAP,
             next: POOL,

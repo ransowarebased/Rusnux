@@ -1,5 +1,6 @@
 //! AArch64 Linux ABI userspace signal frames (`rt_sigframe`) and `rt_sigreturn`.
 use crate::runtime::KernelSyscallRuntime;
+use crate::signal::{current_uc_stack, on_sig_stack, select_signal_stack, SignalStackChoice};
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr;
 use rusnux_arch::exceptions::TrapFrame;
@@ -397,6 +398,26 @@ unsafe fn read_sigframe_at(src: *const RtSigFrame) -> Result<RestoredContext, Er
     }
 }
 
+/// Selects the 16-byte-aligned base of the signal frame, honoring `SA_ONSTACK`.
+fn place_signal_frame(alt: &SigAltStack, current_sp: u64, sa_flags: usize) -> Option<u64> {
+    match select_signal_stack(alt, current_sp, sa_flags, TOTAL_FRAME_BYTES)? {
+        SignalStackChoice::Current(sp) => {
+            let new_sp = (sp & !0xf).checked_sub(TOTAL_FRAME_BYTES as u64)?;
+            if on_sig_stack(alt, sp as usize) && new_sp < alt.ss_sp as u64 {
+                return None;
+            }
+            Some(new_sp)
+        }
+        SignalStackChoice::AltStack { base, top } => {
+            let new_sp = (top & !0xf).checked_sub(TOTAL_FRAME_BYTES as u64)?;
+            if new_sp < base {
+                return None;
+            }
+            Some(new_sp)
+        }
+    }
+}
+
 pub(crate) fn setup_rt_frame(
     rt: &mut KernelSyscallRuntime,
     frame: &mut TrapFrame,
@@ -404,8 +425,9 @@ pub(crate) fn setup_rt_frame(
     handler: usize,
     restorer: usize,
     mask: u64,
+    flags: usize,
 ) -> bool {
-    let Some(new_sp) = (frame.sp_el0 & !0xf).checked_sub(TOTAL_FRAME_BYTES as u64) else {
+    let Some(new_sp) = place_signal_frame(&rt.sig_altstack, frame.sp_el0, flags) else {
         return false;
     };
     if validate_user_range(new_sp as usize, TOTAL_FRAME_BYTES, true).is_err() {
@@ -414,7 +436,7 @@ pub(crate) fn setup_rt_frame(
     let current_mask = rt.sig_mask();
     // After `rt_sigsuspend`, `rt_sigreturn` restores the caller's mask.
     let prev_mask = rt.take_suspend_mask().unwrap_or(current_mask);
-    let altstack = rt.sig_altstack;
+    let altstack = current_uc_stack(&rt.sig_altstack, frame.sp_el0 as usize);
 
     // SAFETY: `validate_user_range` verified every page in `[new_sp, new_sp + TOTAL_FRAME_BYTES)`
     // is writable and `new_sp` is 16-byte aligned.
@@ -670,5 +692,111 @@ mod tests {
         // Attempting to switch to EL1 or AArch32 must fail with EINVAL.
         assert_eq!(sanitize_restored_pstate(cur, 0x05), Err(Errno::EINVAL));
         assert_eq!(sanitize_restored_pstate(cur, 0x10), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn sa_onstack_places_frame_on_altstack() {
+        use crate::signal::SA_ONSTACK;
+
+        let alt = SigAltStack {
+            ss_sp: 0x0000_007f_0010_0000,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: 16384,
+        };
+        let normal_sp = 0x0000_007f_ffff_8000;
+        let new_sp = place_signal_frame(&alt, normal_sp, SA_ONSTACK).unwrap();
+        assert_eq!(new_sp, (alt.ss_sp + alt.ss_size) as u64 - TOTAL_FRAME_BYTES as u64);
+        assert!(new_sp >= alt.ss_sp as u64);
+        assert_eq!(new_sp & 0xf, 0);
+        assert_eq!(current_uc_stack(&alt, normal_sp as usize).ss_flags, 0);
+    }
+
+    #[test]
+    fn nested_signal_on_altstack_stays_on_current_sp() {
+        use crate::signal::{SA_ONSTACK, SS_ONSTACK};
+
+        let alt = SigAltStack {
+            ss_sp: 0x0000_007f_0010_0000,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: 16384,
+        };
+        let normal_sp = 0x0000_007f_ffff_8000;
+        let first_sp = place_signal_frame(&alt, normal_sp, SA_ONSTACK).unwrap();
+        assert_eq!(
+            current_uc_stack(&alt, first_sp as usize).ss_flags,
+            SS_ONSTACK
+        );
+        let nested_sp = place_signal_frame(&alt, first_sp, SA_ONSTACK).unwrap();
+        assert_eq!(nested_sp, (first_sp & !0xf) - TOTAL_FRAME_BYTES as u64);
+        assert!(nested_sp >= alt.ss_sp as u64);
+        assert!(nested_sp < first_sp);
+    }
+
+    #[test]
+    fn disabled_or_without_sa_onstack_uses_normal_sp() {
+        use crate::signal::{SA_ONSTACK, SS_DISABLE};
+
+        let alt = SigAltStack {
+            ss_sp: 0x0000_007f_0010_0000,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: 16384,
+        };
+        let normal_sp = 0x0000_007f_ffff_8000;
+        let expected = (normal_sp & !0xf) - TOTAL_FRAME_BYTES as u64;
+        assert_eq!(place_signal_frame(&alt, normal_sp, 0), Some(expected));
+
+        let disabled = SigAltStack {
+            ss_flags: SS_DISABLE,
+            ..alt
+        };
+        assert_eq!(
+            place_signal_frame(&disabled, normal_sp, SA_ONSTACK),
+            Some(expected)
+        );
+        assert_eq!(
+            current_uc_stack(&disabled, normal_sp as usize).ss_flags,
+            SS_DISABLE
+        );
+    }
+
+    #[test]
+    fn undersized_altstack_fails_cleanly() {
+        use crate::signal::SA_ONSTACK;
+
+        let small = SigAltStack {
+            ss_sp: 0x0000_007f_0010_0000,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: 4096,
+        };
+        assert_eq!(
+            place_signal_frame(&small, 0x0000_007f_ffff_8000, SA_ONSTACK),
+            None
+        );
+
+        // Exact frame size with an unaligned top would dip below ss_sp after rounding.
+        let unaligned_exact = SigAltStack {
+            ss_sp: 0x0000_007f_0010_0008,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: TOTAL_FRAME_BYTES,
+        };
+        assert_eq!(
+            place_signal_frame(&unaligned_exact, 0x0000_007f_ffff_8000, SA_ONSTACK),
+            None
+        );
+
+        // Nested delivery that would underflow ss_sp also fails cleanly.
+        let tiny_nested = SigAltStack {
+            ss_sp: 0x0000_007f_0010_0000,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: TOTAL_FRAME_BYTES,
+        };
+        let first_sp = place_signal_frame(&tiny_nested, 0x0000_007f_ffff_8000, SA_ONSTACK).unwrap();
+        assert_eq!(place_signal_frame(&tiny_nested, first_sp, SA_ONSTACK), None);
     }
 }

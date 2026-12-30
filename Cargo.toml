@@ -88,8 +88,6 @@ stable_features = "allow"
 unused_features = "allow"
 non_ascii_idents = "deny"
 unsafe_op_in_unsafe_fn = "deny"
-# Set by `init/x86_64/build.rs` for the sources BOOTX64 shares with the core.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(rusnux_boot_x86)"] }
 rust_2018_idioms = { level = "warn", priority = -1 }
 unreachable_pub = "warn"
 

@@ -15,7 +15,10 @@ const SIG_SETMASK: i32 = 2;
 
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
+pub(crate) const SA_ONSTACK: usize = 0x0800_0000;
 const SA_RESTART: usize = 0x1000_0000;
+pub(crate) const SS_ONSTACK: i32 = 1;
+pub(crate) const SS_DISABLE: i32 = 2;
 const MAX_SIG: u32 = 64;
 
 const SIGKILL: u32 = 9;
@@ -30,6 +33,75 @@ const SIGURG: u32 = 23;
 const SIGWINCH: u32 = 28;
 const SIGSYS: u32 = 31;
 const UNBLOCKABLE_MASK: u64 = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
+
+/// Result of choosing where to place a signal frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignalStackChoice {
+    /// Stay on the current user stack pointer.
+    Current(u64),
+    /// Switch to the alternate signal stack `[base, top)`.
+    AltStack { base: u64, top: u64 },
+}
+
+/// Returns `true` if `sp` lies inside the enabled alternate stack `[ss_sp, ss_sp + ss_size)`.
+#[inline]
+pub(crate) fn on_sig_stack(alt: &SigAltStack, sp: usize) -> bool {
+    if (alt.ss_flags & SS_DISABLE) != 0 || alt.ss_size == 0 {
+        return false;
+    }
+    let Some(end) = alt.ss_sp.checked_add(alt.ss_size) else {
+        return false;
+    };
+    sp >= alt.ss_sp && sp < end
+}
+
+/// Returns the `uc_stack` snapshot for interrupted stack pointer `sp`.
+#[inline]
+pub(crate) fn current_uc_stack(alt: &SigAltStack, sp: usize) -> SigAltStack {
+    if (alt.ss_flags & SS_DISABLE) != 0 {
+        *alt
+    } else if on_sig_stack(alt, sp) {
+        SigAltStack {
+            ss_sp: alt.ss_sp,
+            ss_flags: (alt.ss_flags & !SS_DISABLE) | SS_ONSTACK,
+            _pad: 0,
+            ss_size: alt.ss_size,
+        }
+    } else {
+        SigAltStack {
+            ss_sp: alt.ss_sp,
+            ss_flags: alt.ss_flags & !SS_ONSTACK,
+            _pad: 0,
+            ss_size: alt.ss_size,
+        }
+    }
+}
+
+/// Selects the stack for delivering a signal frame of at least `min_size` bytes.
+///
+/// Returns `None` if `SA_ONSTACK` selects an enabled alternate stack that is
+/// missing a base, overflows, or is smaller than `min_size`.
+pub(crate) fn select_signal_stack(
+    alt: &SigAltStack,
+    current_sp: u64,
+    sa_flags: usize,
+    min_size: usize,
+) -> Option<SignalStackChoice> {
+    if (sa_flags & SA_ONSTACK) == 0 || (alt.ss_flags & SS_DISABLE) != 0 {
+        return Some(SignalStackChoice::Current(current_sp));
+    }
+    if on_sig_stack(alt, current_sp as usize) {
+        return Some(SignalStackChoice::Current(current_sp));
+    }
+    if alt.ss_sp == 0 || alt.ss_size < min_size {
+        return None;
+    }
+    let top = alt.ss_sp.checked_add(alt.ss_size)?;
+    Some(SignalStackChoice::AltStack {
+        base: alt.ss_sp as u64,
+        top: top as u64,
+    })
+}
 
 /// Decoded delivery disposition for a pending signal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,7 +453,7 @@ impl RunQueue {
             return None;
         }
         while let Some(sig) = rt.take_next_pending_signal() {
-            let (kind, handler, restorer, _flags, mask) = rt.signal_disposition(sig);
+            let (kind, handler, restorer, flags, mask) = rt.signal_disposition(sig);
             match kind {
                 0 | 2 => continue, // Ignore / Stop (no job control stop state)
                 1 => {
@@ -403,7 +475,7 @@ impl RunQueue {
                         );
                     }
 
-                    if !setup_rt_frame(rt, frame, sig, handler, restorer, mask) {
+                    if !setup_rt_frame(rt, frame, sig, handler, restorer, mask, flags) {
                         return self.finish_current_task(rt, frame, SIGSEGV, Some(128 + SIGSEGV));
                     }
                     return None;
