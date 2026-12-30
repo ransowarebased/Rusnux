@@ -28,7 +28,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 ```
 
 ```powershell
-python tools\testing\selinux\run.py --stock <path to precompiled_sepolicy>
+python tools\testing\selftests\selinux\run.py --stock <path to precompiled_sepolicy>
 ```
 
 This loads an Android policy, moves `/init` into its `shell` domain, enforces and

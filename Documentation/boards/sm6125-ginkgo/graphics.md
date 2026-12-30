@@ -24,7 +24,7 @@ Both checks are off by default.
 | Registers inside DPU blocks, DSI, a6xx, KGSL ioctl numbers | public layouts | `TODO(re)` |
 
 The panel nodes and their `qcom,mdss-dsi-on-command` sequences are in DTBO 14;
-`drivers/video/msm/dsi.rs` parses that format.
+`drivers/gpu/drm/msm/dsi/dsi_host.rs` parses that format.
 
 ## Not implemented
 
