@@ -1,15 +1,12 @@
 //! Private TTBR0 roots for the single-core initramfs process runner.
 //! Keep pages in a bounded contiguous arena so fork can rebase its own tables.
-use crate::elf::Elf64Image;
 use crate::mm::pmm::PMM;
-use crate::runtime::{
-    self, DynamicLoadPlan, KernelSyscallRuntime, LoadedDynamicUserImage,
-};
+use crate::runtime::{self, DynamicLoadPlan, KernelSyscallRuntime, LoadedDynamicUserImage};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use rusnux_arch_aarch64::mmu::{
     self, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
 };
-use rusnux_arch_aarch64::{sysregs, usermode};
+use rusnux_arch_aarch64::{barrier, cacheflush, tlbflush, usermode};
 use rusnux_linux_compat::errno::Errno;
 
 /// Physical address of the active TTBR0 root, shared with the boot mappings.
@@ -25,7 +22,6 @@ pub struct UserLayout {
 
 const SIZE: usize = 16 * 1024 * 1024;
 const TABLES: usize = 128;
-const STACK: u64 = 0x07f0_0000;
 static USED: AtomicUsize = AtomicUsize::new(0);
 
 struct Alloc {
@@ -70,8 +66,8 @@ fn map(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()> {
         unsafe { PageTableBuilder::new(base as *mut TranslationTable, VaBits::Bits39, &mut a) };
     let res = pt.map_user_page(va, pa, flags);
     USED.store(a.count, Ordering::Release);
-    sysregs::dsb_ish();
-    sysregs::tlbi_vmalle1is();
+    barrier::dsb_ish();
+    tlbflush::tlbi_vmalle1is();
     res.map_err(|_| ())
 }
 
@@ -84,52 +80,42 @@ fn unmap_at(base: usize, count: usize, va: usize) -> Result<Option<usize>, ()> {
     let mut pt =
         unsafe { PageTableBuilder::new(base as *mut TranslationTable, VaBits::Bits39, &mut a) };
     let res = pt.unmap_user_page(va);
-    sysregs::dsb_ish();
-    sysregs::tlbi_vaae1is(va);
+    barrier::dsb_ish();
+    tlbflush::tlbi_vaae1is(va);
     res.map_err(|_| ())
 }
 
-fn protect_at(
-    base: usize,
-    count: usize,
-    va: usize,
-    writable: bool,
-    executable: bool,
-) -> Result<bool, ()> {
+fn protect_at(base: usize, count: usize, va: usize, flags: PageFlags) -> Result<bool, ()> {
     if !(PAGE_SIZE..0x0800_0000).contains(&va) || (va & (PAGE_SIZE - 1)) != 0 {
         return Err(());
     }
-    let flags = PageFlags {
-        writable,
-        executable,
-        user: true,
-        global: false,
-        attr: mmu::MemAttr::NormalWb,
-    };
     let mut a = Alloc { base, count };
     // SAFETY: Caller serializes updates to `base`; `protect_user_page` never allocates.
     let mut pt =
         unsafe { PageTableBuilder::new(base as *mut TranslationTable, VaBits::Bits39, &mut a) };
     let res = pt.protect_user_page(va, flags);
-    sysregs::dsb_ish();
-    sysregs::tlbi_vaae1is(va);
-    if executable {
-        sysregs::icache_inv_all();
+    barrier::dsb_ish();
+    tlbflush::tlbi_vaae1is(va);
+    if flags.executable {
+        cacheflush::icache_inv_all();
     }
     res.map_err(|_| ())
 }
 
 fn unmap(va: usize) -> Result<Option<usize>, ()> {
-    unmap_at(ROOT_PT_PA.load(Ordering::Acquire), USED.load(Ordering::Acquire), va)
+    unmap_at(
+        ROOT_PT_PA.load(Ordering::Acquire),
+        USED.load(Ordering::Acquire),
+        va,
+    )
 }
 
-fn protect(va: usize, writable: bool, executable: bool) -> Result<bool, ()> {
+fn protect(va: usize, flags: PageFlags) -> Result<bool, ()> {
     protect_at(
         ROOT_PT_PA.load(Ordering::Acquire),
         USED.load(Ordering::Acquire),
         va,
-        writable,
-        executable,
+        flags,
     )
 }
 
@@ -159,25 +145,8 @@ impl Space {
     pub(super) fn load(
         &mut self,
         layout: &UserLayout,
-        bytes: &[u8],
-        path: &str,
-        argv: &[&str],
-        envp: &[&str],
+        plan: &DynamicLoadPlan<'_>,
     ) -> Result<LoadedDynamicUserImage, Errno> {
-        let elf = Elf64Image::parse(bytes).map_err(|_| Errno::ENOEXEC)?;
-        let segments = elf.load_segments();
-        if elf.is_pie()
-            || elf.interp().is_some()
-            || segments.is_empty()
-            || !segments.iter().any(|p| {
-                p.is_executable() && (p.p_vaddr..p.p_vaddr + p.p_memsz).contains(&elf.entry())
-            })
-            || segments
-                .iter()
-                .any(|p| p.p_vaddr < PAGE_SIZE as u64 || p.p_vaddr + p.p_memsz > 0x0200_0000)
-        {
-            return Err(Errno::ENOEXEC);
-        }
         let mut alloc = Alloc {
             base: self.base,
             count: 0,
@@ -190,26 +159,10 @@ impl Space {
         }
         let (start, len) = layout.ram;
         pt.identity_map_ram(start, len).map_err(|_| Errno::ENOMEM)?;
-        let mut random = [0; 16];
-        crate::rng::fill_random(&mut random);
-        let plan = DynamicLoadPlan {
-            exe_bytes: bytes,
-            exe_load_bias: 0,
-            interp_bytes: None,
-            interp_load_bias: 0,
-            stack_top: STACK,
-            stack_pages: 128,
-            argv,
-            envp,
-            execfn: path,
-            random,
-            uid: 0,
-            gid: 0,
-        };
         let mut next = self.base + TABLES * PAGE_SIZE;
         // SAFETY: Every segment and stack page gets a distinct frame outside the table prefix.
         let img = unsafe {
-            runtime::load_dynamic_elf_user_image_with_backing(&plan, &mut pt, || {
+            runtime::load_dynamic_elf_user_image_with_backing(plan, &mut pt, || {
                 if next >= self.base + SIZE {
                     return None;
                 }
@@ -218,7 +171,13 @@ impl Space {
                 Some(pa)
             })
         }
-        .map_err(|_| Errno::ENOEXEC)?;
+        .map_err(|_| {
+            if next >= self.base + SIZE {
+                Errno::ENOMEM
+            } else {
+                Errno::ENOEXEC
+            }
+        })?;
         self.tables = alloc.count;
         self.heap = next;
         Ok(img)
@@ -231,6 +190,8 @@ impl Space {
         img: &LoadedDynamicUserImage,
     ) {
         rt.commit_exec(path, img.image.brk_base);
+        rt.vmm = img.mappings.clone();
+        rt.vmm.va_limit = 0x0800_0000;
         // SAFETY: Only the unused tail is handed to the active runtime.
         unsafe {
             rt.set_user_page_pool(self.heap, self.base + SIZE - self.heap);
@@ -249,7 +210,16 @@ impl Space {
     /// Updates permissions on an existing 4 KiB L3 user page in this address space.
     #[allow(dead_code)]
     pub(super) fn protect(&self, va: usize, writable: bool, executable: bool) -> Result<bool, ()> {
-        protect_at(self.base, self.tables, va, writable, executable)
+        protect_at(
+            self.base,
+            self.tables,
+            va,
+            PageFlags {
+                writable,
+                executable,
+                ..PageFlags::user_ro()
+            },
+        )
     }
 
     pub(super) fn copy_to(&mut self, child: &mut Self, used_end: usize) {
@@ -314,7 +284,7 @@ impl Space {
                 return Err(Errno::EIO);
             }
         }
-        sysregs::icache_inv_all();
+        cacheflush::icache_inv_all();
         ROOT_PT_PA.store(self.base, Ordering::Release);
         USED.store(self.tables, Ordering::Release);
         Ok(())

@@ -16,6 +16,7 @@ pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opti
     let nr = frame.svc_nr();
     let args = frame.svc_args();
     let pid = rt.pid;
+    crate::vfs::procfs::set_caller(pid);
 
     if nr == SYS_RT_SIGRETURN {
         return Some(match signal_frame::rt_sigreturn(rt, frame) {

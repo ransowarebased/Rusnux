@@ -60,8 +60,15 @@ pub(super) fn sys_readlinkat(
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
-    if path == "/proc/self/exe" {
-        let target = rt.exec_path.as_bytes();
+    let fd_path = path.strip_prefix("/proc/self/fd/")
+        .and_then(|n| n.parse::<usize>().ok())
+        .and_then(|fd| rt.fds.get(fd)?.as_ref())
+        .and_then(|entry| match &entry.kind {
+            FdKind::Ext4File { path, .. } | FdKind::VfsFile { path, .. } => Some(path.as_str()),
+            _ => None,
+        });
+    if let Some(target) = fd_path.or_else(|| (path == "/proc/self/exe").then_some(rt.exec_path.as_str())) {
+        let target = target.as_bytes();
         let n = target.len().min(bufsiz);
         if n > 0 {
             if buf == 0 {

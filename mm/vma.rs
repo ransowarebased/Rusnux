@@ -66,7 +66,11 @@ impl VmProt {
             if self.contains(Self::READ) { 'r' } else { '-' },
             if self.contains(Self::WRITE) { 'w' } else { '-' },
             if self.contains(Self::EXEC) { 'x' } else { '-' },
-            if self.contains(Self::SHARED) { 's' } else { 'p' },
+            if self.contains(Self::SHARED) {
+                's'
+            } else {
+                'p'
+            },
         ]
     }
 }
@@ -76,6 +80,8 @@ impl VmProt {
 pub enum VmKind {
     /// Zero-initialized anonymous memory mapping (`MAP_ANONYMOUS`).
     Anonymous,
+    /// Anonymous PROT_NONE reservation without backing frames.
+    Reserved,
     /// Mapping backed by a regular file.
     FileBacked,
     /// Memory-mapped hardware peripheral register range.
@@ -255,6 +261,44 @@ impl AddressSpace {
             Some(candidate)
         } else {
             None
+        }
+    }
+
+    /// Split a VMA at a page boundary, preserving file offsets.
+    pub fn split_at(&mut self, addr: u64) {
+        debug_assert_eq!(addr & (PAGE_SIZE - 1), 0);
+        if let Some(i) = self
+            .areas
+            .iter()
+            .position(|a| a.start < addr && addr < a.end)
+        {
+            let mut tail = self.areas[i].clone();
+            self.areas[i].end = addr;
+            if tail.kind == VmKind::FileBacked {
+                tail.offset += addr - tail.start;
+            }
+            tail.start = addr;
+            self.areas.insert(i + 1, tail);
+        }
+    }
+
+    /// Drop the covered portions of existing mappings.
+    pub fn remove_range(&mut self, start: u64, end: u64) {
+        self.split_at(start);
+        self.split_at(end);
+        self.areas.retain(|a| !a.overlaps(start, end));
+    }
+
+    /// Update permissions on an isolated range after installing the PTEs.
+    pub fn set_protection(&mut self, start: u64, end: u64, prot: VmProt) {
+        self.split_at(start);
+        self.split_at(end);
+        let rwx = VmProt::rwx().0;
+        for area in self.areas.iter_mut().filter(|a| a.overlaps(start, end)) {
+            area.prot = VmProt((area.prot.0 & !rwx) | (prot.0 & rwx));
+            if area.kind == VmKind::Reserved && prot.0 & rwx != 0 {
+                area.kind = VmKind::Anonymous;
+            }
         }
     }
 

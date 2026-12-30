@@ -5,9 +5,16 @@ pub(crate) fn parse_shebang(bytes: &[u8]) -> Result<Option<(String, Option<Strin
     if !bytes.starts_with(b"#!") {
         return Ok(None);
     }
-    let rest = &bytes[2..bytes.len().min(258)];
-    let line_end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
-    let mut line = &rest[..line_end];
+    // Do not execute a prefix of a truncated interpreter name.
+    let rest = &bytes[2..bytes.len().min(256)];
+    let end = rest.iter().position(|&b| b == b'\n');
+    if end.is_none() && bytes.len() > 256 {
+        return Err(Errno::ENOEXEC);
+    }
+    let mut line = &rest[..end.unwrap_or(rest.len())];
+    if line.contains(&0) {
+        return Err(Errno::ENOEXEC);
+    }
     while let Some(&b) = line.last() {
         if matches!(b, b'\r' | b' ' | b'\t') {
             line = &line[..line.len() - 1];

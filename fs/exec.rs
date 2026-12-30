@@ -1,20 +1,20 @@
 use super::namespace::vfs_to_errno;
 use super::{uaccess, KernelSyscallRuntime, FD_CLOEXEC};
 use crate::binfmt_script::parse_shebang;
-use crate::runtime::RUNTIME;
+use crate::elf::Elf64Image;
+use crate::runtime::{DynamicLoadPlan, DEFAULT_EXE_LOAD_BIAS, RUNTIME};
 use crate::task::{InitImage, RunQueue, TaskState, WaitReason, EL0_TIMESLICE_TICKS};
 use crate::user_mm::{Space, UserLayout};
-use crate::vfs::NodeKind;
-use crate::vfs::{procfs, Vfs};
+use crate::vfs::{procfs, NodeKind, Vfs};
 use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
-use rusnux_arch_aarch64::{exceptions::TrapFrame, sysregs, usermode};
+use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg, usermode};
 use rusnux_linux_compat::errno::Errno;
 
 /// Owned arguments copied before switching away from the calling address space.
 pub struct ExecArgs {
-    /// Normalized executable name.
+    /// Original pathname, also used for AT_EXECFN and script arguments.
     pub path: String,
     /// Argument vector, including `argv[0]`.
     pub argv: Vec<String>,
@@ -33,7 +33,13 @@ fn strings(ptr: usize) -> Result<Vec<String>, Errno> {
         if p == 0 {
             return Ok(result);
         }
-        let s = uaccess::copy_cstr_from_user(p, remaining)?;
+        let s = uaccess::copy_cstr_from_user(p, remaining).map_err(|e| {
+            if e == Errno::ENAMETOOLONG {
+                Errno::E2BIG
+            } else {
+                e
+            }
+        })?;
         remaining = remaining.checked_sub(s.len() + 1).ok_or(Errno::E2BIG)?;
         result.push(s);
     }
@@ -58,7 +64,10 @@ pub(super) fn sys_execve(
 impl KernelSyscallRuntime {
     /// Copy the three arguments of execve using the caller's page tables.
     pub fn exec_args(&self, args: [usize; 6]) -> Result<ExecArgs, Errno> {
-        let path = self.absolute(&self.read_cstr(args[0], 1024)?);
+        let path = self.read_cstr(args[0], 4096)?;
+        if path.is_empty() {
+            return Err(Errno::ENOENT);
+        }
         Ok(ExecArgs {
             path,
             argv: strings(args[1])?,
@@ -68,29 +77,7 @@ impl KernelSyscallRuntime {
 
     /// Reads an executable regular file from the mounted VFS (fallback for writable tmpfs).
     pub fn vfs_read_executable(&self, path: &str) -> Result<Vec<u8>, Errno> {
-        const MAX_EXEC_BYTES: u64 = 4 * 1024 * 1024;
-        let vfs = self.vfs.as_ref().ok_or(Errno::ENOENT)?;
-        let stat = vfs.stat(path).map_err(vfs_to_errno)?;
-        if stat.kind != NodeKind::Regular || (stat.mode & 0o111) == 0 {
-            return Err(Errno::EACCES);
-        }
-        if stat.size == 0 || stat.size > MAX_EXEC_BYTES {
-            return Err(Errno::ENOEXEC);
-        }
-        let total = stat.size as usize;
-        let mut buf = alloc::vec![0u8; total];
-        let mut off = 0usize;
-        while off < total {
-            let n = vfs
-                .read(path, off as u64, &mut buf[off..])
-                .map_err(vfs_to_errno)?;
-            if n == 0 {
-                break;
-            }
-            off += n;
-        }
-        buf.truncate(off);
-        Ok(buf)
+        read_owned(self.vfs.as_ref().ok_or(Errno::ENOENT)?, path)
     }
 
     /// Install a new image and honor close-on-exec.
@@ -114,6 +101,10 @@ impl KernelSyscallRuntime {
         self.clear_child_tid = 0;
         self.robust_list_head = 0;
         self.robust_list_len = 0;
+        self.posix.sig_altstack = rusnux_linux_compat::types::SigAltStack {
+            ss_flags: crate::runtime::SS_DISABLE,
+            ..Default::default()
+        };
         self.reset_for_process(brk, 0x0200_0000);
     }
 
@@ -129,7 +120,132 @@ impl KernelSyscallRuntime {
     }
 }
 
-/// Install the initial static ELF and reserve PID 1 before enabling preemption.
+fn read_owned(vfs: &Vfs, path: &str) -> Result<Vec<u8>, Errno> {
+    const MAX_EXEC_BYTES: u64 = 4 * 1024 * 1024;
+    let stat = vfs.stat(path).map_err(vfs_to_errno)?;
+    if stat.kind != NodeKind::Regular || (stat.mode & 0o111) == 0 {
+        return Err(Errno::EACCES);
+    }
+    if stat.size == 0 || stat.size > MAX_EXEC_BYTES {
+        return Err(Errno::ENOEXEC);
+    }
+    let total = stat.size as usize;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(total).map_err(|_| Errno::ENOMEM)?;
+    buf.resize(total, 0);
+    let mut off = 0usize;
+    while off < total {
+        let n = vfs
+            .read(path, off as u64, &mut buf[off..])
+            .map_err(vfs_to_errno)?;
+        if n == 0 {
+            return Err(Errno::EIO);
+        }
+        off += n;
+    }
+    Ok(buf)
+}
+
+fn read_executable(vfs: &Vfs, path: &str) -> Result<Cow<'static, [u8]>, Errno> {
+    if let Some(bytes) = vfs.static_executable(path) {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    read_owned(vfs, path).map(Cow::Owned)
+}
+
+struct Executable<'a> {
+    path: String,
+    argv: Vec<String>,
+    bytes: Cow<'a, [u8]>,
+    interpreter: Option<Cow<'static, [u8]>>,
+}
+
+impl<'a> Executable<'a> {
+    // Both PID 1 and execve resolve the entire chain before replacing any mappings.
+    fn resolve(
+        vfs: &Vfs,
+        absolute: impl Fn(&str) -> String,
+        filename: &str,
+        mut argv: Vec<String>,
+        mut bytes: Cow<'a, [u8]>,
+    ) -> Result<Self, Errno> {
+        let mut name = String::from(filename);
+        let mut depth = 0;
+        while let Some((interp, opt)) = parse_shebang(&bytes)? {
+            if depth == 4 {
+                return Err(Errno::ELOOP);
+            }
+            depth += 1;
+            bytes = read_executable(vfs, &absolute(&interp))?;
+            let mut next = Vec::with_capacity(argv.len() + 2);
+            next.push(interp.clone());
+            next.extend(opt);
+            next.push(name);
+            next.extend(argv.into_iter().skip(1));
+            name = interp;
+            argv = next;
+        }
+        if argv.is_empty() {
+            argv.push(String::new());
+        }
+        let elf = Elf64Image::parse(&bytes).map_err(|_| Errno::ENOEXEC)?;
+        let bias = if elf.is_pie() {
+            DEFAULT_EXE_LOAD_BIAS
+        } else {
+            0
+        };
+        elf.validate_exec(bias, 0x0200_0000)
+            .map_err(|_| Errno::ENOEXEC)?;
+        let interpreter = if let Some(path) = elf.interp() {
+            let data = read_executable(vfs, &absolute(path))?;
+            let ld = Elf64Image::parse(&data).map_err(|_| Errno::ELIBBAD)?;
+            let bias = if ld.is_pie() { INTERP_BIAS } else { 0 };
+            if ld.interp().is_some() || ld.validate_exec(bias, 0x0780_0000).is_err() {
+                return Err(Errno::ELIBBAD);
+            }
+            Some(data)
+        } else {
+            None
+        };
+        Ok(Self {
+            path: absolute(&name),
+            argv,
+            bytes,
+            interpreter,
+        })
+    }
+
+    fn plan<'b>(
+        &'b self,
+        execfn: &'b str,
+        argv: &'b [&'b str],
+        envp: &'b [&'b str],
+    ) -> DynamicLoadPlan<'b> {
+        let mut random = [0; 16];
+        crate::rng::fill_random(&mut random);
+        DynamicLoadPlan {
+            exe_bytes: &self.bytes,
+            exe_load_bias: DEFAULT_EXE_LOAD_BIAS,
+            interp_bytes: self.interpreter.as_deref(),
+            interp_load_bias: INTERP_BIAS,
+            stack_top: 0x07f0_0000,
+            stack_pages: 128,
+            argv,
+            envp,
+            execfn,
+            random,
+            exe_path: &self.path,
+            effective_ids: (0, 0),
+            uid: 0,
+            gid: 0,
+        }
+    }
+}
+
+// Within the private 128 MiB user window, above the normal mmap cursor.
+const INTERP_BIAS: u64 = 0x0600_0000;
+
+/// Install the initial executable and reserve PID 1 before enabling preemption.
 ///
 /// # Safety
 /// Only the boot CPU may call this once, using validated RAM and device
@@ -142,33 +258,24 @@ pub unsafe fn prepare_init(
     envp: &[&str],
 ) -> Result<InitImage, Errno> {
     let path = *argv.first().ok_or(Errno::EINVAL)?;
-    let mut exec_bytes: Cow<'_, [u8]> = Cow::Borrowed(bytes);
-    let mut exec_argv: Vec<String> = argv.iter().map(|s| String::from(*s)).collect();
-    for _ in 0..4 {
-        let Some((interp, opt)) = parse_shebang(&exec_bytes)? else {
-            break;
-        };
-        let next_bytes = vfs.static_executable(&interp).ok_or(Errno::ENOENT)?;
-        let mut next_argv = Vec::with_capacity(exec_argv.len() + 2);
-        next_argv.push(interp);
-        if let Some(arg) = opt {
-            next_argv.push(arg);
-        }
-        next_argv.extend(exec_argv);
-        exec_bytes = Cow::Borrowed(next_bytes);
-        exec_argv = next_argv;
-    }
-    let exec_argv_refs: Vec<&str> = exec_argv.iter().map(|s| s.as_str()).collect();
-    let exec_path = *exec_argv_refs.first().ok_or(Errno::EINVAL)?;
+    let exe = Executable::resolve(
+        &vfs,
+        crate::vfs::normalize_abs,
+        path,
+        argv.iter().map(|s| String::from(*s)).collect(),
+        Cow::Borrowed(bytes),
+    )?;
+    let exec_argv_refs: Vec<_> = exe.argv.iter().map(String::as_str).collect();
+    let exec_path = &exe.path;
     let mut memory = Space::allocate(&layout)?;
-    let loaded = memory.load(&layout, &exec_bytes, exec_path, &exec_argv_refs, envp)?;
+    let loaded = memory.load(&layout, &exe.plan(path, &exec_argv_refs, envp))?;
     let sched_id = {
         let mut lock = RUNTIME.lock();
         let rt = lock.as_mut().ok_or(Errno::EIO)?;
         rt.attach_vfs(vfs);
         rt.unwind_on_exit = true;
-        memory.install(rt, exec_path, &loaded);
         memory.activate()?;
+        memory.install(rt, exec_path, &loaded);
         rt.scheduler.set_timeslice(EL0_TIMESLICE_TICKS);
         let id = rt.scheduler.spawn(
             exec_path,
@@ -179,8 +286,7 @@ pub unsafe fn prepare_init(
         id
     };
 
-    procfs::publish_process(1, 0, &exec_argv_refs);
-    let _ = path;
+    procfs::publish_process(1, 0, &exec_argv_refs, exec_path, &loaded);
     Ok(InitImage {
         layout,
         memory,
@@ -190,48 +296,24 @@ pub unsafe fn prepare_init(
     })
 }
 
-fn read_executable(rt: &KernelSyscallRuntime, path: &str) -> Result<Cow<'static, [u8]>, Errno> {
-    if let Some(bytes) = rt.vfs.as_ref().and_then(|fs| fs.static_executable(path)) {
-        return Ok(Cow::Borrowed(bytes));
-    }
-    rt.vfs_read_executable(path).map(Cow::Owned)
-}
-
 impl RunQueue {
     pub(crate) fn execve(
         &mut self,
         rt: &mut KernelSyscallRuntime,
         frame: &mut TrapFrame,
     ) -> Result<isize, Errno> {
-        const MAX_SHEBANG_DEPTH: usize = 4;
-        let args = frame.svc_args();
-        let a = rt.exec_args(args)?;
-        let mut exec_path = a.path;
-        let mut exec_argv = a.argv;
+        let a = rt.exec_args(frame.svc_args())?;
+        let vfs = rt.vfs.as_ref().ok_or(Errno::ENOENT)?;
+        let bytes = read_executable(vfs, &rt.absolute(&a.path))?;
+        let exe = Executable::resolve(vfs, |p| rt.absolute(p), &a.path, a.argv, bytes)?;
         let env: Vec<_> = a.env.iter().map(String::as_str).collect();
-
-        let mut bytes = read_executable(rt, &exec_path)?;
-        for _ in 0..MAX_SHEBANG_DEPTH {
-            let Some((interp, opt_arg)) = parse_shebang(bytes.as_ref())? else {
-                break;
-            };
-            let mut next_argv = Vec::with_capacity(exec_argv.len() + 2);
-            next_argv.push(interp.clone());
-            if let Some(arg) = opt_arg {
-                next_argv.push(arg);
-            }
-            next_argv.push(exec_path.clone());
-            if exec_argv.len() > 1 {
-                next_argv.extend_from_slice(&exec_argv[1..]);
-            }
-            exec_path = interp;
-            exec_argv = next_argv;
-            bytes = read_executable(rt, &exec_path)?;
-        }
-
-        let argv: Vec<_> = exec_argv.iter().map(String::as_str).collect();
+        let argv: Vec<_> = exe.argv.iter().map(String::as_str).collect();
+        let mut plan = exe.plan(&a.path, &argv, &env);
+        plan.uid = rt.uid;
+        plan.gid = rt.gid;
+        plan.effective_ids = (rt.euid, rt.egid);
         let mut fresh = self.spare()?;
-        let image = match fresh.load(&self.layout, bytes.as_ref(), &exec_path, &argv, &env) {
+        let image = match fresh.load(&self.layout, &plan) {
             Ok(img) => img,
             Err(e) => {
                 self.spare.push(fresh);
@@ -240,9 +322,9 @@ impl RunQueue {
         };
         self.active_mem.sync_tables();
         fresh.activate()?;
-        fresh.install(rt, &exec_path, &image);
+        fresh.install(rt, &exe.path, &image);
         rt.reset_sigactions_on_exec(rt.pid);
-        procfs::publish_process(rt.pid, rt.ppid, &argv);
+        procfs::publish_process(rt.pid, rt.ppid, &argv, &exe.path, &image);
         let old_mem = core::mem::replace(&mut self.active_mem, fresh);
         if let Some(vparent_pid) = self.tasks[self.active_idx].vfork_parent_pid.take() {
             if let Some(parent) = self.tasks.iter_mut().find(|t| t.pid == vparent_pid) {
@@ -259,8 +341,10 @@ impl RunQueue {
         } else {
             self.spare.push(old_mem);
         }
+        // The userspace runtime owns PT_TLS allocation and TP initialization.
+        self.tasks[self.active_idx].tls = 0;
         // SAFETY: A successful exec starts without the old image's TLS.
-        unsafe { sysregs::write_tpidr_el0(0) };
+        unsafe { sysreg::write_tpidr_el0(0) };
         frame.x.fill(0);
         frame.q.fill(0);
         frame.fpcr = 0;

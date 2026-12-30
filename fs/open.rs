@@ -44,6 +44,9 @@ pub(super) fn sys_openat(
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
+    if path.starts_with("/proc/") && (path.ends_with("/maps") || path.ends_with("/smaps")) {
+        crate::vfs::procfs::update_maps(rt.pid, rt.vmm.format_proc_maps());
+    }
     let fd_flags = if (flags & O_CLOEXEC) != 0 {
         FD_CLOEXEC
     } else {

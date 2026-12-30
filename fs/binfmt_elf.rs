@@ -2,6 +2,7 @@
 //! builder for loading static and dynamic AArch64 userspace executables.
 
 use alloc::vec::Vec;
+use rusnux_linux_compat::types::AuxvType;
 
 /// Four-byte ELF identification magic (`\x7fELF`).
 pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -141,6 +142,9 @@ pub const AT_SECURE: u64 = 23;
 pub const AT_RANDOM: u64 = 25;
 /// Address of the NUL-terminated executable path string (`AT_EXECFN`).
 pub const AT_EXECFN: u64 = 31;
+/// Address of the ELF header of the kernel-provided vDSO.
+pub const AT_SYSINFO_EHDR: u64 = AuxvType::AT_SYSINFO_EHDR as u64;
+const MAX_AUXV: usize = 19;
 
 /// Errors returned when validating an ELF64 AArch64 image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +169,10 @@ pub enum ElfError {
     SegmentOutOfBounds,
     /// A `PT_LOAD` segment has incompatible `p_vaddr`/`p_offset` alignment.
     BadSegmentAlignment,
+    /// Duplicate, unterminated or otherwise unusable interpreter path.
+    BadInterpreter,
+    /// Invalid thread-local storage template.
+    BadTls,
 }
 
 /// Errors returned when constructing an initial Linux AArch64 user stack.
@@ -292,6 +300,8 @@ pub struct InitialStackParams<'a> {
     pub load_bias: u64,
     /// Load base virtual address of the dynamic linker (`AT_BASE`), or `0` if static.
     pub interp_base: u64,
+    /// Zero when no vDSO has been installed.
+    pub vdso: u64,
     /// System page size (`AT_PAGESZ`), normally `4096`.
     pub page_size: u64,
     /// Real user ID (`AT_UID`).
@@ -312,15 +322,11 @@ pub struct InitialStackParams<'a> {
 
 impl<'a> InitialStackParams<'a> {
     /// Builds default root-credential stack parameters with `page_size = 4096` and `secure = 0`.
-    pub const fn new(
-        load_bias: u64,
-        interp_base: u64,
-        random: [u8; 16],
-        execfn: &'a str,
-    ) -> Self {
+    pub const fn new(load_bias: u64, interp_base: u64, random: [u8; 16], execfn: &'a str) -> Self {
         Self {
             load_bias,
             interp_base,
+            vdso: 0,
             page_size: ELF_PAGE_SIZE,
             uid: 0,
             euid: 0,
@@ -504,9 +510,11 @@ impl<'a> Elf64Image<'a> {
         }
 
         let img = Self { bytes, header };
+        let mut has_interp = false;
+        let mut has_tls = false;
         for i in 0..header.e_phnum {
             let ph = img.phdr(i).ok_or(ElfError::BadPhdrTable)?;
-            if ph.p_type == PT_LOAD || ph.p_type == PT_INTERP {
+            if matches!(ph.p_type, PT_LOAD | PT_INTERP | PT_TLS) {
                 let end = ph
                     .p_offset
                     .checked_add(ph.p_filesz)
@@ -515,7 +523,19 @@ impl<'a> Elf64Image<'a> {
                     return Err(ElfError::SegmentOutOfBounds);
                 }
             }
-            if ph.p_type == PT_LOAD {
+            if ph.p_type == PT_INTERP {
+                if has_interp || !(2..=4096).contains(&ph.p_filesz) || img.interp().is_none() {
+                    return Err(ElfError::BadInterpreter);
+                }
+                has_interp = true;
+            }
+            if ph.p_type == PT_TLS {
+                if has_tls || (ph.p_align > 1 && !ph.p_align.is_power_of_two()) {
+                    return Err(ElfError::BadTls);
+                }
+                has_tls = true;
+            }
+            if matches!(ph.p_type, PT_LOAD | PT_TLS) {
                 if ph.p_memsz < ph.p_filesz {
                     return Err(ElfError::SegmentOutOfBounds);
                 }
@@ -525,6 +545,55 @@ impl<'a> Elf64Image<'a> {
             }
         }
         Ok(img)
+    }
+
+    /// Validate the mappings used by the entry point and by libc/ld.so.
+    /// Only the initialized TLS prefix needs to be present in a PT_LOAD.
+    pub fn validate_exec(&self, bias: u64, limit: u64) -> Result<(), ElfError> {
+        let h = self.header();
+        if h.e_phentsize != 56
+            || usize::from(h.e_phnum) > 65536 / 56
+            || h.e_ehsize != 64
+            || h.e_version != 1
+        {
+            return Err(ElfError::BadPhdrTable);
+        }
+        let (start, end) = self
+            .load_span(ELF_PAGE_SIZE)
+            .ok_or(ElfError::SegmentOutOfBounds)?;
+        if bias & (ELF_PAGE_SIZE - 1) != 0
+            || end
+                > limit
+                    .checked_sub(bias)
+                    .ok_or(ElfError::SegmentOutOfBounds)?
+            || start + bias < ELF_PAGE_SIZE
+        {
+            return Err(ElfError::SegmentOutOfBounds);
+        }
+        self.validate_page_alignment(ELF_PAGE_SIZE)?;
+        let loads = self.load_segments();
+        if !loads
+            .iter()
+            .any(|p| p.is_executable() && (p.p_vaddr..p.p_vaddr + p.p_memsz).contains(&h.e_entry))
+        {
+            return Err(ElfError::SegmentOutOfBounds);
+        }
+        let in_file = |va: u64, offset: u64, size: u64| {
+            loads.iter().any(|p| {
+                p.p_offset <= offset
+                    && offset + size <= p.p_offset + p.p_filesz
+                    && p.p_vaddr + (offset - p.p_offset) == va
+            })
+        };
+        if !in_file(self.phdr_vaddr(0), h.e_phoff, u64::from(h.e_phnum) * 56) {
+            return Err(ElfError::BadPhdrTable);
+        }
+        if let Some(tls) = self.tls_summary() {
+            if tls.filesz > 0 && !in_file(tls.vaddr, tls.offset, tls.filesz) {
+                return Err(ElfError::BadTls);
+            }
+        }
+        Ok(())
     }
 
     /// Returns a reference to the parsed ELF64 file header.
@@ -608,12 +677,11 @@ impl<'a> Elf64Image<'a> {
         let end = ph.p_offset.checked_add(ph.p_filesz)?;
         let start = usize::try_from(ph.p_offset).ok()?;
         let end = usize::try_from(end).ok()?;
-        let slice = self.bytes.get(start..end)?;
-        let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-        if nul == 0 {
+        let path = self.bytes.get(start..end)?.strip_suffix(&[0])?;
+        if path.is_empty() || path.contains(&0) {
             return None;
         }
-        core::str::from_utf8(&slice[..nul]).ok()
+        core::str::from_utf8(path).ok()
     }
 
     /// Alias for [`Self::interp`] returning the `PT_INTERP` dynamic linker path.
@@ -820,7 +888,8 @@ impl<'a> Elf64Image<'a> {
             }
             return ph.p_vaddr;
         }
-        let ph_bytes = u64::from(self.header.e_phnum).saturating_mul(u64::from(self.header.e_phentsize));
+        let ph_bytes =
+            u64::from(self.header.e_phnum).saturating_mul(u64::from(self.header.e_phentsize));
         let ph_end = self.header.e_phoff.saturating_add(ph_bytes);
         for i in 0..self.header.e_phnum {
             if let Some(seg) = self.phdr(i) {
@@ -859,7 +928,7 @@ impl<'a> Elf64Image<'a> {
         random_ptr: u64,
         execfn_ptr: u64,
     ) -> Vec<AuxvEntry> {
-        let mut auxv = Vec::with_capacity(15);
+        let mut auxv = Vec::with_capacity(MAX_AUXV);
         auxv.push(AuxvEntry {
             key: AT_PHDR,
             value: self.phdr_vaddr(params.load_bias),
@@ -912,6 +981,26 @@ impl<'a> Elf64Image<'a> {
             key: AT_RANDOM,
             value: random_ptr,
         });
+        // AArch64 FP + ASIMD are enabled by the kernel. No optional ISA
+        // extensions are assumed across different CPUs.
+        auxv.push(AuxvEntry {
+            key: AuxvType::AT_HWCAP as u64,
+            value: 3,
+        });
+        auxv.push(AuxvEntry {
+            key: AuxvType::AT_CLKTCK as u64,
+            value: 100,
+        });
+        auxv.push(AuxvEntry {
+            key: AuxvType::AT_HWCAP2 as u64,
+            value: 0,
+        });
+        if params.vdso != 0 {
+            auxv.push(AuxvEntry {
+                key: AT_SYSINFO_EHDR,
+                value: params.vdso,
+            });
+        }
         if execfn_ptr != 0 {
             auxv.push(AuxvEntry {
                 key: AT_EXECFN,
@@ -934,73 +1023,14 @@ impl<'a> Elf64Image<'a> {
         random_ptr: u64,
         execfn_ptr: u64,
     ) -> Vec<AuxvEntry> {
-        let mut auxv = Vec::with_capacity(14);
-        auxv.push(AuxvEntry {
-            key: AT_PHDR,
-            value: self.phdr_vaddr(load_bias),
-        });
-        auxv.push(AuxvEntry {
-            key: AT_PHENT,
-            value: u64::from(self.header.e_phentsize),
-        });
-        auxv.push(AuxvEntry {
-            key: AT_PHNUM,
-            value: u64::from(self.header.e_phnum),
-        });
-        auxv.push(AuxvEntry {
-            key: AT_PAGESZ,
-            value: page_size,
-        });
-        auxv.push(AuxvEntry {
-            key: AT_BASE,
-            value: interp_base,
-        });
-        auxv.push(AuxvEntry {
-            key: AT_FLAGS,
-            value: 0,
-        });
-        auxv.push(AuxvEntry {
-            key: AT_ENTRY,
-            value: self.relocated_entry(load_bias),
-        });
-        auxv.push(AuxvEntry { key: AT_UID, value: 0 });
-        auxv.push(AuxvEntry {
-            key: AT_EUID,
-            value: 0,
-        });
-        auxv.push(AuxvEntry { key: AT_GID, value: 0 });
-        auxv.push(AuxvEntry {
-            key: AT_EGID,
-            value: 0,
-        });
-        auxv.push(AuxvEntry {
-            key: AT_SECURE,
-            value: 0,
-        });
-        auxv.push(AuxvEntry {
-            key: AT_RANDOM,
-            value: random_ptr,
-        });
-        if execfn_ptr != 0 {
-            auxv.push(AuxvEntry {
-                key: AT_EXECFN,
-                value: execfn_ptr,
-            });
-        }
-        auxv.push(AuxvEntry {
-            key: AT_NULL,
-            value: 0,
-        });
-        auxv
+        let mut params = InitialStackParams::new(load_bias, interp_base, [0; 16], "");
+        params.page_size = page_size;
+        self.build_auxv_for_params(&params, random_ptr, execfn_ptr)
     }
 }
 
 /// Computes a conservative upper bound in bytes for [`build_initial_stack`].
-pub fn estimate_initial_stack_bytes(
-    argv: &[&str],
-    envp: &[&str],
-    execfn: &str,
-) -> Option<usize> {
+pub fn estimate_initial_stack_bytes(argv: &[&str], envp: &[&str], execfn: &str) -> Option<usize> {
     let mut info = 0usize;
     if !execfn.is_empty() {
         info = info.checked_add(execfn.len().checked_add(1)?)?;
@@ -1013,13 +1043,13 @@ pub fn estimate_initial_stack_bytes(
     }
     // 16 bytes for AT_RANDOM + up to 15 bytes alignment before AT_RANDOM.
     info = info.checked_add(31)?;
-    // argc + argv + NULL + envp + NULL + up to 15 auxv (key, value) pairs.
+    // argc + argv + NULL + envp + NULL + up to MAX_AUXV auxv (key, value) pairs.
     let table_words = 1usize
         .checked_add(argv.len())?
         .checked_add(1)?
         .checked_add(envp.len())?
         .checked_add(1)?
-        .checked_add(15 * 2)?;
+        .checked_add(MAX_AUXV * 2)?;
     let table_bytes = table_words.checked_mul(8)?;
     // Up to 15 bytes top alignment + 15 bytes final SP alignment.
     let total = info.checked_add(table_bytes)?.checked_add(32)?;
@@ -1049,29 +1079,26 @@ pub fn build_initial_stack(
     }
 
     let mut cursor = aligned_top;
-    let push_bytes = |buf: &mut [u8],
-                      cur: &mut u64,
-                      data: &[u8],
-                      nul: bool|
-     -> Result<u64, StackError> {
-        let need = data
-            .len()
-            .checked_add(usize::from(nul))
-            .ok_or(StackError::StackTooSmall)?;
-        let next = cur
-            .checked_sub(need as u64)
-            .ok_or(StackError::StackTooSmall)?;
-        if next < stack_base {
-            return Err(StackError::StackTooSmall);
-        }
-        let off = (next - stack_base) as usize;
-        buf[off..off + data.len()].copy_from_slice(data);
-        if nul {
-            buf[off + data.len()] = 0;
-        }
-        *cur = next;
-        Ok(next)
-    };
+    let push_bytes =
+        |buf: &mut [u8], cur: &mut u64, data: &[u8], nul: bool| -> Result<u64, StackError> {
+            let need = data
+                .len()
+                .checked_add(usize::from(nul))
+                .ok_or(StackError::StackTooSmall)?;
+            let next = cur
+                .checked_sub(need as u64)
+                .ok_or(StackError::StackTooSmall)?;
+            if next < stack_base {
+                return Err(StackError::StackTooSmall);
+            }
+            let off = (next - stack_base) as usize;
+            buf[off..off + data.len()].copy_from_slice(data);
+            if nul {
+                buf[off + data.len()] = 0;
+            }
+            *cur = next;
+            Ok(next)
+        };
 
     // 1. Information block (high addresses): AT_EXECFN, envp strings, argv strings, AT_RANDOM.
     let execfn_ptr = if params.execfn.is_empty() {
@@ -1114,7 +1141,9 @@ pub fn build_initial_stack(
         .and_then(|v| v.checked_add(1))
         .and_then(|v| v.checked_add(auxv.len().checked_mul(2)?))
         .ok_or(StackError::StackTooSmall)?;
-    let table_bytes = table_words.checked_mul(8).ok_or(StackError::StackTooSmall)? as u64;
+    let table_bytes = table_words
+        .checked_mul(8)
+        .ok_or(StackError::StackTooSmall)? as u64;
     let sp_raw = cursor
         .checked_sub(table_bytes)
         .ok_or(StackError::StackTooSmall)?;
@@ -1206,7 +1235,17 @@ pub fn selftest_elf_dynamic() -> bool {
         1,
     );
     // 2: PT_LOAD (RX) covering headers + interp
-    write_phdr(&mut exe, 2, PT_LOAD, PF_R | PF_X, 0, 0, 0x220, 0x1200, 0x1000);
+    write_phdr(
+        &mut exe,
+        2,
+        PT_LOAD,
+        PF_R | PF_X,
+        0,
+        0,
+        0x220,
+        0x1200,
+        0x1000,
+    );
     // 3: PT_LOAD (RW) with non-zero p_vaddr and unaligned p_offset (0x220 % 4096 == 0x1220 % 4096)
     write_phdr(
         &mut exe,
@@ -1315,7 +1354,17 @@ pub fn selftest_elf_dynamic() -> bool {
     // Verify phdr_vaddr() fallback when PT_PHDR is absent.
     let mut no_pt_phdr = alloc::vec![0u8; 64 + 56];
     write_ehdr(&mut no_pt_phdr, ET_DYN, 0x100, 64, 1);
-    write_phdr(&mut no_pt_phdr, 0, PT_LOAD, PF_R | PF_X, 0, 0x1000, 120, 4096, 4096);
+    write_phdr(
+        &mut no_pt_phdr,
+        0,
+        PT_LOAD,
+        PF_R | PF_X,
+        0,
+        0x1000,
+        120,
+        4096,
+        4096,
+    );
     let Ok(fallback_img) = Elf64Image::parse(&no_pt_phdr) else {
         return false;
     };
@@ -1330,11 +1379,13 @@ pub fn selftest_elf_dynamic() -> bool {
         0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe,
         0x0f,
     ];
-    let params = InitialStackParams::new(EXE_BIAS, INTERP_BIAS, random, "/bin/init");
+    let mut params = InitialStackParams::new(EXE_BIAS, INTERP_BIAS, random, "/bin/init");
+    params.vdso = STACK_TOP - 0x4000;
     let mut stack_buf = alloc::vec![0xaau8; 4096];
     let stack_base = STACK_TOP - stack_buf.len() as u64;
 
-    let Ok(layout) = build_initial_stack(&main_img, &argv, &envp, &params, STACK_TOP, &mut stack_buf)
+    let Ok(layout) =
+        build_initial_stack(&main_img, &argv, &envp, &params, STACK_TOP, &mut stack_buf)
     else {
         return false;
     };
@@ -1394,6 +1445,7 @@ pub fn selftest_elf_dynamic() -> bool {
     let mut seen_phdr = false;
     let mut seen_random = false;
     let mut seen_execfn = false;
+    let mut seen_vdso = false;
     let mut seen_null = false;
     for _ in 0..32 {
         let (Some(k), Some(v)) = (read_u64(cur), read_u64(cur + 8)) else {
@@ -1401,6 +1453,7 @@ pub fn selftest_elf_dynamic() -> bool {
         };
         cur += 16;
         match k {
+            AT_SYSINFO_EHDR => seen_vdso = v == params.vdso,
             AT_BASE => seen_base = v == INTERP_BIAS,
             AT_ENTRY => seen_entry = v == EXE_BIAS + 0x1200,
             AT_PHDR => seen_phdr = v == EXE_BIAS + phoff as u64,
@@ -1420,7 +1473,14 @@ pub fn selftest_elf_dynamic() -> bool {
             _ => {}
         }
     }
-    if !(seen_base && seen_entry && seen_phdr && seen_random && seen_execfn && seen_null) {
+    if !(seen_base
+        && seen_entry
+        && seen_phdr
+        && seen_random
+        && seen_execfn
+        && seen_vdso
+        && seen_null)
+    {
         return false;
     }
 

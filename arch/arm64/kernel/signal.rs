@@ -87,7 +87,14 @@ pub(crate) fn setup_rt_frame(
     frame.x[0] = u64::from(sig);
     frame.x[1] = 0;
     frame.x[2] = 0;
-    frame.x[30] = restorer as u64;
+    // AArch64 handlers without a userspace restorer return through the
+    // vDSO trampoline. Its offset is asserted by vdso.lds.
+    frame.x[30] = if restorer != 0 {
+        restorer as u64
+    } else {
+        rt.vmm.areas().iter().find(|a| a.label() == "[vdso]")
+            .map_or(0, |a| a.start + 0x400)
+    };
     frame.elr = handler as u64;
 
     true

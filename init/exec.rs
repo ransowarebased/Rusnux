@@ -1,8 +1,8 @@
 //! Set up the first dynamic userspace process, run it and release its read-only backend.
 
 use alloc::boxed::Box;
-use rusnux_arch_aarch64::mmu::{PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE};
-use rusnux_arch_aarch64::timer;
+use rusnux_arch_aarch64::mmu::{PageFlags, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE};
+use rusnux_arch_aarch64::{barrier, cacheflush, timer, tlbflush};
 use rusnux_fs::{BlockDevice, GptEntry};
 use rusnux_kernel_core::log_info;
 use rusnux_kernel_core::mm::{heap::GLOBAL_HEAP, pmm::PMM};
@@ -10,7 +10,7 @@ use rusnux_kernel_core::runtime::{
     load_dynamic_elf_user_image_with_backing, DynamicLoadPlan, Ext4RoBackend,
 };
 
-use crate::memory::{map_user_page_cb, BootMemory};
+use crate::memory::BootMemory;
 use crate::paging::{alloc_user_page_from_pmm, PmmPtAlloc, Tables};
 use crate::{elf_files, platform, process, RUNTIME};
 
@@ -22,6 +22,45 @@ const INIT_STACK_TOP: u64 = 0x0010_7FFF_F000;
 const INIT_STACK_PAGES: usize = 16;
 /// Size of fallback user page pool handed to `RUNTIME` for `brk`/`mmap` (4 MiB).
 const USER_MMAP_POOL_PAGES: usize = 1024;
+
+// The supervised block-device runner uses the boot root. Keep all runtime
+// mapping changes in its high EL0 window, above kernel identity mappings.
+fn update_page<T>(
+    va: usize,
+    change: impl FnOnce(&mut PageTableBuilder<'_, PmmPtAlloc>) -> Result<T, ()>,
+) -> Result<T, ()> {
+    if !(EXE_LOAD_BIAS..INIT_STACK_TOP).contains(&(va as u64)) {
+        return Err(());
+    }
+    let root = crate::memory::ROOT_PT_PA.load(core::sync::atomic::Ordering::Acquire);
+    if root == 0 {
+        return Err(());
+    }
+    let mut alloc = PmmPtAlloc;
+    // SAFETY: The runtime lock serializes SVC updates to the live boot root.
+    let mut pt =
+        unsafe { PageTableBuilder::new(root as *mut TranslationTable, VaBits::Bits39, &mut alloc) };
+    let result = change(&mut pt)?;
+    barrier::dsb_ish();
+    tlbflush::tlbi_vaae1is(va);
+    Ok(result)
+}
+
+fn map_page(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()> {
+    update_page(va, |pt| pt.map_user_page(va, pa, flags).map_err(|_| ()))
+}
+
+fn protect_page(va: usize, flags: PageFlags) -> Result<bool, ()> {
+    let changed = update_page(va, |pt| pt.protect_user_page(va, flags).map_err(|_| ()))?;
+    if changed && flags.executable {
+        cacheflush::icache_inv_all();
+    }
+    Ok(changed)
+}
+
+fn unmap_page(va: usize) -> Result<Option<usize>, ()> {
+    update_page(va, |pt| pt.unmap_user_page(va).map_err(|_| ()))
+}
 
 pub(super) fn probe_recovery(memory: &BootMemory) -> Result<(), &'static str> {
     let ppis = platform::timer_ppis().ok_or("missing or invalid timer PPIs")?;
@@ -85,6 +124,8 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
         argv: &[files.path],
         envp,
         execfn: files.path,
+        exe_path: files.path,
+        effective_ids: (0, 0),
         random,
         uid: 0,
         gid: 0,
@@ -128,7 +169,9 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
         let ro_fs = Ext4RoBackend::new(disk, root.first_lba);
         rt.attach_ro_fs(Box::new(ro_fs));
         rt.set_exec_path(files.path);
-        rt.set_map_page_cb(map_user_page_cb::<PmmPtAlloc>);
+        rt.set_map_page_cb(map_page);
+        rt.set_protect_page_cb(protect_page);
+        rt.set_unmap_page_cb(unmap_page);
         if pool_size > 0 {
             // SAFETY: `[pool_pa, pool_pa + pool_size)` is a unique, 4 KiB-aligned
             // contiguous PMM allocation inside our NormalWb identity-mapped window.
@@ -136,6 +179,11 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
         }
         let mmap_base = loaded.image.brk_base.saturating_add(0x0100_0000);
         rt.reset_for_process(loaded.image.brk_base, mmap_base);
+        rt.vmm = loaded.mappings.clone();
+        rt.vmm.va_limit = INIT_STACK_TOP;
+        rusnux_kernel_core::vfs::procfs::publish_process(
+            rt.pid, rt.ppid, plan.argv, files.path, &loaded,
+        );
         rt.unwind_on_exit = true;
         rt.reset_trace();
         rt.trace_enabled = true;
@@ -187,6 +235,7 @@ fn finish(rc: i32, abort_reason: u8, cpacr_el1: u64) {
                     e.ret
                 );
             }
+            rusnux_kernel_core::vfs::procfs::remove_process(rt.pid);
             let _ = rt.take_ro_fs();
         }
     }

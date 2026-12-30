@@ -1,6 +1,6 @@
 use super::KernelSyscallRuntime;
 use crate::mm::vmm::{VmKind, VmProt};
-use rusnux_arch_aarch64::mmu::PAGE_SIZE;
+use rusnux_arch_aarch64::mmu::{PageFlags, PAGE_SIZE};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::MmapProt;
 
@@ -14,7 +14,12 @@ pub(super) fn sys_mprotect(
     if (addr & (PAGE_SIZE - 1)) != 0 || len == 0 {
         return Err(Errno::EINVAL);
     }
-    let aligned_len = (len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let start = addr as u64;
+    let end = start
+        .checked_add(len as u64)
+        .filter(|&end| end <= rt.vmm.va_limit)
+        .map(|end| super::align_up_u64(end, PAGE_SIZE as u64))
+        .ok_or(Errno::ENOMEM)?;
     let mprot = MmapProt(prot);
     let req_rwx = prot & (MmapProt::READ | MmapProt::WRITE | MmapProt::EXEC);
 
@@ -29,7 +34,12 @@ pub(super) fn sys_mprotect(
         vm_prot = vm_prot.union(VmProt::EXEC);
     }
 
-    if let Some(area) = rt.vmm.find(addr as u64) {
+    let mut cursor = start;
+    while cursor < end {
+        let area = rt.vmm.find(cursor).ok_or(Errno::ENOMEM)?;
+        if area.kind == VmKind::Kernel && mprot.contains(MmapProt::WRITE) {
+            return Err(Errno::EACCES);
+        }
         if area.kind == VmKind::Binder
             && (mprot.contains(MmapProt::WRITE) || mprot.contains(MmapProt::EXEC))
         {
@@ -51,22 +61,31 @@ pub(super) fn sys_mprotect(
                 return Err(Errno::EACCES);
             }
         }
-        // Preserve `SHARED` and `MAY_*` ceiling flags across `mprotect`.
-        let preserved = VmProt(
-            area.prot.0
-                & (VmProt::SHARED.0 | VmProt::MAY_READ.0 | VmProt::MAY_WRITE.0 | VmProt::MAY_EXEC.0),
-        );
-        vm_prot = vm_prot.union(preserved);
+        cursor = area.end.min(end);
     }
 
-    let _ = rt.vmm.protect(addr as u64, vm_prot);
-
-    let writable = mprot.contains(MmapProt::WRITE);
-    let executable = mprot.contains(MmapProt::EXEC);
-    let mut off = 0usize;
-    while off < aligned_len {
-        let _ = super::mmap::protect_user_page_hw(addr + off, writable, executable);
-        off += PAGE_SIZE;
+    let flags = PageFlags {
+        user: req_rwx != 0,
+        writable: mprot.contains(MmapProt::WRITE),
+        executable: mprot.contains(MmapProt::EXEC),
+        ..PageFlags::user_rw()
+    };
+    cursor = start;
+    while cursor < end {
+        let area = rt.vmm.find(cursor).ok_or(Errno::ENOMEM)?;
+        let next = area.end.min(end);
+        if area.kind == VmKind::Reserved {
+            if req_rwx != 0 {
+                rt.map_new_user_pages(cursor, next, flags)?;
+            }
+        } else {
+            for page in (cursor..next).step_by(PAGE_SIZE) {
+                super::mmap::protect_user_page_hw(page as usize, flags)
+                    .map_err(|()| Errno::ENOMEM)?;
+            }
+        }
+        cursor = next;
     }
+    rt.vmm.set_protection(start, end, vm_prot);
     Ok(0)
 }

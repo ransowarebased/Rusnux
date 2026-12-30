@@ -582,7 +582,8 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
     }
 
     /// Updates permissions on an existing 4 KiB L3 user page mapping at `va`
-    /// while preserving its physical address. Forces `flags.user = true`.
+    /// while preserving its physical address. PROT_NONE uses an EL1-only,
+    /// read-only, non-executable descriptor until access is restored.
     ///
     /// Returns `Ok(true)` if the descriptor was updated, `Ok(false)` if `va` is
     /// not currently mapped, or [`MmuError::ConflictWithBlock`] if mapped by an
@@ -597,7 +598,10 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
         if (va & (PAGE_SIZE - 1)) != 0 {
             return Err(MmuError::UnalignedAddress);
         }
-        flags.user = true;
+        if !flags.user {
+            flags.writable = false;
+            flags.executable = false;
+        }
         // SAFETY: Per `PageTableBuilder::new`, `self.root` and linked child tables
         // are valid, 4 KiB-aligned, uniquely owned, and identity-mapped.
         unsafe {

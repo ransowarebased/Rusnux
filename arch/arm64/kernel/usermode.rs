@@ -184,6 +184,10 @@ global_asm!(
     // Prepare EL0t architectural state (clear tpidr_el0 so stale TLS pointers never leak).
     "    msr daifset, #0xf",
     "    msr tpidr_el0, xzr",
+    // EL0VCTEN permits vDSO reads of CNTVCT_EL0 and CNTFRQ_EL0.
+    "    mrs x9, cntkctl_el1",
+    "    orr x9, x9, #2",
+    "    msr cntkctl_el1, x9",
     "    msr elr_el1, x0",
     "    msr sp_el0, x1",
     "    msr spsr_el1, x3",

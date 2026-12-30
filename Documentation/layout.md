@@ -121,12 +121,26 @@ are accepted. The Qualcomm driver receives translated addresses and the SPI
 via `SdhciProfile::msm_v5_emmc`. Reads still use polling and PIO.
 
 For an initramfs boot, `run_init_process` in [init/main.rs](../init/main.rs)
-starts `/bin/sh -i` as PID 1. The [scheduler](../kernel/sched/core.rs)
+starts `rdinit=` or the first available init candidate as PID 1. The [scheduler](../kernel/sched/core.rs)
 tracks up to 16 EL0 tasks on the boot CPU. A private [address space](../arch/arm64/mm/user.rs)
 uses a 16 MiB arena with its own translation tables. A `vfork` child borrows
 the parent's address space until exec or exit. [execve](../fs/exec.rs)
 uses the VFS to borrow immutable executable bytes or read the file, resolves
-[script interpreters](../fs/binfmt_script.rs), and installs the static ELF.
+[script interpreters](../fs/binfmt_script.rs) up to four levels deep and
+loads AArch64 ET_EXEC or ET_DYN images. PID 1 and execve share this path.
+The kernel maps the executable and the ELF named by `PT_INTERP` into a fresh
+address space before committing the replacement. The interpreter starts
+at EL0 with the main image's `AT_PHDR` and `AT_ENTRY`, its own load bias in
+`AT_BASE`, and the original filename in `AT_EXECFN`. Userspace handles
+relocations, shared libraries and TLS initialization from `PT_TLS`.
+`TPIDR_EL0` starts at zero and follows each task across context switches.
+
+The [arm64 vDSO](../arch/arm64/kernel/vdso/) is a one-page RX ELF shared
+object built by Clang and LLD. `AT_SYSINFO_EHDR` points to its ELF header.
+Time reads use the virtual counter and the same counter-zero epoch as the
+kernel's time syscalls. There is no separate vvar page. The initramfs runner
+uses fixed load biases in a 128 MiB user window. Anonymous `PROT_NONE`
+reservations consume physical pages only when access is enabled.
 
 For block boot, [prepare_namespace](../init/do_mounts.rs) looks up the GPT
 label supplied via `root=PARTLABEL=<label>`. [init/main.rs](../init/main.rs)
@@ -150,6 +164,14 @@ Cargo uses one workspace lockfile. Start at [Cargo.toml](../Cargo.toml) to find
 the package for each build target. A directory can contain modules compiled
 by different crates. The `#[path]` declarations in their entry files make
 those relationships explicit.
+
+The [ARM64 crate](../arch/arm64/lib.rs) builds the register accessors, GIC,
+ARM timer and PSCI drivers. Its `sysregs` and `sync` modules re-export the
+original public API for existing callers. In-tree code imports the modules
+that own each operation. The [kernel entry point](../init/main.rs) wires
+IRQ dispatch, the scheduler tick, EL0 supervision and reboot handling together.
+The [Ginkgo board](../arch/arm64/boards/sm6125-ginkgo/lib.rs) includes the
+Qualcomm hardware watchdog driver.
 
 - [kernel/lib.rs](../kernel/lib.rs) builds the VFS and ELF parser with the
   core services. [kernel/runtime.rs](../kernel/runtime.rs) owns process state

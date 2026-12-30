@@ -20,13 +20,41 @@ struct Process {
     pid: u64,
     parent: u64,
     cmdline: String,
+    maps: String,
+    exe: String,
+    auxv: Vec<u8>,
     name: String,
 }
 
 static PROCESSES: IrqSafeSpinLock<Vec<Process>> = IrqSafeSpinLock::new(Vec::new());
 
+// The EL0 runner is single-core. Resolve /proc/self for the calling task,
+// independently of the order in which siblings were published.
+static CALLER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn set_caller(pid: u64) {
+    CALLER.store(pid, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn caller(list: &[Process]) -> Option<&Process> {
+    let pid = CALLER.load(core::sync::atomic::Ordering::Relaxed);
+    list.iter().find(|p| p.pid == pid).or_else(|| list.last())
+}
+
+pub(crate) fn update_maps(pid: u64, maps: String) {
+    if let Some(p) = PROCESSES.lock().iter_mut().find(|p| p.pid == pid) {
+        p.maps = maps;
+    }
+}
+
 /// Publish a boot process or replace its command line after exec.
-pub fn publish_process(pid: u64, parent: u64, argv: &[&str]) {
+pub fn publish_process(
+    pid: u64,
+    parent: u64,
+    argv: &[&str],
+    exe: &str,
+    image: &crate::runtime::LoadedDynamicUserImage,
+) {
     let mut list = PROCESSES.lock();
     list.retain(|p| p.pid != pid);
     let name = argv
@@ -42,6 +70,20 @@ pub fn publish_process(pid: u64, parent: u64, argv: &[&str]) {
         pid,
         parent,
         cmdline,
+        maps: image.mappings.format_proc_maps(),
+        exe: exe.to_string(),
+        auxv: image
+            .stack
+            .auxv
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .key
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain(entry.value.to_le_bytes())
+            })
+            .collect(),
         name,
     });
 }
@@ -54,6 +96,9 @@ pub fn fork_process(pid: u64, parent: u64) {
             pid,
             parent,
             cmdline: p.cmdline.clone(),
+            maps: p.maps.clone(),
+            exe: p.exe.clone(),
+            auxv: p.auxv.clone(),
             name: p.name.clone(),
         };
         list.push(child);
@@ -65,16 +110,20 @@ pub fn remove_process(pid: u64) {
     PROCESSES.lock().retain(|p| p.pid != pid);
 }
 
+fn process_for<'a>(list: &'a [Process], dir: &str) -> Option<&'a Process> {
+    if dir == "self" {
+        caller(list)
+    } else {
+        let id = dir.parse::<u64>().ok()?;
+        list.iter().find(|p| p.pid == id)
+    }
+}
+
 fn task_file(path: &str) -> Option<(Stat, String)> {
     let (dir, key) = path.split_once('/').unwrap_or((path, ""));
     let list = PROCESSES.lock();
-    let current = list.last()?;
-    let p = if dir == "self" {
-        current
-    } else {
-        let id = dir.parse::<u64>().ok()?;
-        list.iter().find(|p| p.pid == id)?
-    };
+    let current = caller(&list)?;
+    let p = process_for(&list, dir)?;
     let pid = p.pid;
     let parent = p.parent;
     let name = &p.name;
@@ -120,6 +169,12 @@ fn task_file(path: &str) -> Option<(Stat, String)> {
         ),
         "cmdline" => (3, p.cmdline.clone()),
         "comm" => (4, format!("{name}\n")),
+        "exe" => return Some((
+            Stat::new(ino + 9, NodeKind::Symlink, 0o777, 0, p.exe.len() as u64), p.exe.clone(),
+        )),
+        "auxv" => return Some((
+            Stat::new(ino + 13, NodeKind::Regular, 0o400, 0, 0), String::new(),
+        )),
         "cwd" => {
             return Some((
                 Stat::new(ino + 5, NodeKind::Symlink, 0o777, 0, 1),
@@ -245,18 +300,9 @@ fn render_maps(override_maps: &str, dir: &str) -> String {
         return override_maps.to_string();
     }
     let list = PROCESSES.lock();
-    let proc_entry = if dir == "self" {
-        list.last()
-    } else {
-        dir.parse::<u64>()
-            .ok()
-            .and_then(|id| list.iter().find(|p| p.pid == id))
-    };
-    let path = proc_entry
-        .and_then(|p| p.cmdline.split('\0').next())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("[anon]");
-    format!("00400000-00500000 r-xp 00000000 00:00 0          {path}\n")
+    process_for(&list, dir)
+        .map(|p| p.maps.clone())
+        .unwrap_or_default()
 }
 
 fn render_smaps(override_maps: &str, dir: &str) -> String {
@@ -372,7 +418,13 @@ impl Filesystem for ProcFs {
         }
         if let Some(key) = clean.strip_prefix("sys/") {
             if let Some((ino, val)) = proc_sys_value(key) {
-                return Ok(Stat::new(ino, NodeKind::Regular, 0o444, 0, val.len() as u64));
+                return Ok(Stat::new(
+                    ino,
+                    NodeKind::Regular,
+                    0o444,
+                    0,
+                    val.len() as u64,
+                ));
             }
             if key == "kernel" {
                 return Ok(Stat::new(199, NodeKind::Directory, 0o555, 0, 0));
@@ -466,6 +518,11 @@ impl Filesystem for ProcFs {
     }
 
     fn read(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        if let Some(dir) = rel_path.trim_matches('/').strip_suffix("/auxv") {
+            let list = PROCESSES.lock();
+            let p = process_for(&list, dir).ok_or(VfsError::NotFound)?;
+            return Ok(read_slice_at(&p.auxv, offset, buf));
+        }
         let content = self.render(rel_path)?;
         Ok(read_slice_at(content.as_bytes(), offset, buf))
     }
@@ -617,7 +674,10 @@ impl Filesystem for ProcFs {
             }
             dir if task_file(dir).is_some_and(|(st, _)| st.kind == NodeKind::Directory) => {
                 let mut entries = Vec::new();
-                for key in ["stat", "cmdline", "status", "comm", "maps", "smaps", "cwd", "fd"] {
+                for key in [
+                    "stat", "cmdline", "status", "comm", "maps", "smaps", "exe", "auxv", "cwd",
+                    "fd",
+                ] {
                     if let Ok(st) = self.lookup(&format!("{dir}/{key}")) {
                         entries.push(DirEntry {
                             ino: st.ino,

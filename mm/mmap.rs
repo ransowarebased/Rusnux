@@ -14,7 +14,7 @@ use rusnux_linux_compat::types::{MmapFlags, MmapProt};
 /// Callback invoked when `munmap` needs to clear an L3 user PTE.
 type UnmapPageFn = fn(va: usize) -> Result<Option<usize>, ()>;
 /// Callback invoked when `mprotect` needs to update L3 user PTE permissions.
-type ProtectPageFn = fn(va: usize, writable: bool, executable: bool) -> Result<bool, ()>;
+type ProtectPageFn = fn(va: usize, flags: PageFlags) -> Result<bool, ()>;
 
 static UNMAP_PAGE_CB: IrqSafeSpinLock<Option<UnmapPageFn>> = IrqSafeSpinLock::new(None);
 static PROTECT_PAGE_CB: IrqSafeSpinLock<Option<ProtectPageFn>> = IrqSafeSpinLock::new(None);
@@ -27,14 +27,10 @@ pub(super) fn unmap_user_page_hw(va: usize) -> Result<Option<usize>, ()> {
     }
 }
 
-pub(super) fn protect_user_page_hw(
-    va: usize,
-    writable: bool,
-    executable: bool,
-) -> Result<bool, ()> {
+pub(super) fn protect_user_page_hw(va: usize, flags: PageFlags) -> Result<bool, ()> {
     let cb = *PROTECT_PAGE_CB.lock();
     match cb {
-        Some(f) => f(va, writable, executable),
+        Some(f) => f(va, flags),
         None => Ok(false),
     }
 }
@@ -63,7 +59,7 @@ fn map_shared_page_hw(
     map_flags: PageFlags,
 ) -> Result<(), Errno> {
     if let Some(cb) = map_page_cb {
-        rusnux_arch_aarch64::sysregs::clean_inv_dcache_range(pa, PAGE_SIZE);
+        rusnux_arch_aarch64::cacheflush::clean_inv_dcache_range(pa, PAGE_SIZE);
         cb(page_va, pa, map_flags).map_err(|()| Errno::ENOMEM)?;
     }
     Ok(())
@@ -72,9 +68,9 @@ fn map_shared_page_hw(
 fn finish_shared_map_hw(map_page_cb: Option<MapPageFn>, executable: bool) {
     if map_page_cb.is_some() {
         if executable {
-            rusnux_arch_aarch64::sysregs::icache_inv_all();
+            rusnux_arch_aarch64::cacheflush::icache_inv_all();
         }
-        rusnux_arch_aarch64::sysregs::tlbi_vmalle1is();
+        rusnux_arch_aarch64::tlbflush::tlbi_vmalle1is();
     }
 }
 
@@ -155,7 +151,19 @@ pub(super) fn sys_brk(rt: &mut KernelSyscallRuntime, brk: usize) -> Result<usize
         return Ok(rt.brk_cur as usize);
     }
     let aligned_old = align_up_u64(rt.brk_cur, PAGE_SIZE as u64);
+    if req > rt.vmm.va_limit {
+        return Ok(rt.brk_cur as usize);
+    }
     let aligned_new = align_up_u64(req, PAGE_SIZE as u64);
+    if aligned_new > aligned_old
+        && rt
+            .vmm
+            .areas()
+            .iter()
+            .any(|a| a.kind != VmKind::Heap && a.overlaps(aligned_old, aligned_new))
+    {
+        return Ok(rt.brk_cur as usize);
+    }
     if aligned_new > aligned_old {
         rt.map_new_user_pages(aligned_old, aligned_new, PageFlags::user_rw())?;
         let _ = rt.vmm.add_area(VmArea::new(
@@ -183,25 +191,43 @@ pub(super) fn sys_mmap(
     if len == 0 {
         return Err(Errno::EINVAL);
     }
+    if len as u64 > rt.vmm.va_limit {
+        return Err(Errno::ENOMEM);
+    }
     let aligned_len = align_up_u64(len as u64, PAGE_SIZE as u64);
     let mflags = MmapFlags(flags);
     let mprot = MmapProt(prot);
 
-    let va = if addr != 0 && mflags.is_fixed() {
+    let va = if mflags.is_fixed() {
+        if addr == 0 {
+            return Err(Errno::EPERM);
+        }
         if (addr & (PAGE_SIZE - 1)) != 0 {
             return Err(Errno::EINVAL);
         }
         addr as u64
     } else {
-        let gap = rt
-            .vmm
+        rt.vmm
             .find_free_gap(aligned_len, PAGE_SIZE as u64, rt.mmap_cursor)
-            .ok_or(Errno::ENOMEM)?;
-        rt.mmap_cursor = gap.saturating_add(aligned_len);
-        gap
+            .ok_or(Errno::ENOMEM)?
     };
 
-    let is_file_backed = !mflags.is_anonymous() && fd >= 0;
+    let end = va
+        .checked_add(aligned_len)
+        .filter(|&end| end <= rt.vmm.va_limit)
+        .ok_or(Errno::ENOMEM)?;
+    if rt.vmm.areas().iter().any(|a| {
+        a.overlaps(va, end) && matches!(a.kind, VmKind::Kernel | VmKind::Binder | VmKind::SharedMem)
+    }) {
+        return Err(Errno::EACCES);
+    }
+    let is_file_backed = !mflags.is_anonymous();
+    if is_file_backed && fd < 0 {
+        return Err(Errno::EBADF);
+    }
+    if is_file_backed && (offset as u64).checked_add(aligned_len).is_none() {
+        return Err(Errno::EOVERFLOW);
+    }
     let map_flags = PageFlags {
         writable: mprot.contains(MmapProt::WRITE),
         executable: mprot.contains(MmapProt::EXEC),
@@ -211,8 +237,14 @@ pub(super) fn sys_mmap(
     };
     let mut ashmem_meta: Option<(usize, u32)> = None;
     let mut binder_meta: Option<u32> = None;
-    if !is_file_backed {
-        rt.map_new_user_pages(va, va + aligned_len, map_flags)?;
+    let reserve = mflags.is_anonymous() && prot == 0 && rt.map_page_cb.is_some();
+    if reserve {
+        // Anonymous guard regions and linker address reservations consume no frames.
+        if mflags.is_fixed() {
+            unmap_backed_pages(rt, va, end)?;
+        }
+    } else if !is_file_backed {
+        rt.map_new_user_pages(va, end, map_flags)?;
     } else {
         let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
             Some(entry) => entry.kind.clone(),
@@ -276,7 +308,9 @@ pub(super) fn sys_mmap(
                 };
                 zero_phys_page(pa);
                 let page_va = (va as usize) + p * PAGE_SIZE;
-                if let Err(e) = map_shared_page_hw(rt.map_page_cb, page_va, pa as usize, binder_flags) {
+                if let Err(e) =
+                    map_shared_page_hw(rt.map_page_cb, page_va, pa as usize, binder_flags)
+                {
                     let _ = pmm_free_frame(pa);
                     for allocated in new_pas {
                         let _ = pmm_free_frame(allocated);
@@ -289,9 +323,7 @@ pub(super) fn sys_mmap(
             let mut old_pas: Vec<u64> = Vec::new();
             let attach_res = crate::binder_file::with_binder_ctx(*instance_id, |ctx| {
                 if let Some(proc_state) = ctx.proc_state_mut(pid) {
-                    let _ = proc_state
-                        .page_range
-                        .drain_all_pages(|pa| old_pas.push(pa));
+                    let _ = proc_state.page_range.drain_all_pages(|pa| old_pas.push(pa));
                 }
                 ctx.set_mmap_arena(pid, va, aligned_len as usize)
                     .map_err(super::binder_file::binder_to_errno)?;
@@ -358,15 +390,15 @@ pub(super) fn sys_mmap(
                     dst[copied..].fill(0);
                 }
                 if let Some(cb) = rt.map_page_cb {
-                    rusnux_arch_aarch64::sysregs::clean_inv_dcache_range(target_pa, PAGE_SIZE);
+                    rusnux_arch_aarch64::cacheflush::clean_inv_dcache_range(target_pa, PAGE_SIZE);
                     cb(page_va, target_pa, map_flags).map_err(|()| Errno::ENOMEM)?;
                 }
             }
             if rt.map_page_cb.is_some() {
                 if map_flags.executable {
-                    rusnux_arch_aarch64::sysregs::icache_inv_all();
+                    rusnux_arch_aarch64::cacheflush::icache_inv_all();
                 }
-                rusnux_arch_aarch64::sysregs::tlbi_vmalle1is();
+                rusnux_arch_aarch64::tlbflush::tlbi_vmalle1is();
             }
         }
     }
@@ -394,7 +426,13 @@ pub(super) fn sys_mmap(
         if (prot_mask & MmapProt::EXEC) != 0 {
             vm_prot = vm_prot.union(VmProt::MAY_EXEC);
         }
-        let mut a = VmArea::new(va, va + aligned_len, vm_prot, VmKind::SharedMem, "/dev/ashmem");
+        let mut a = VmArea::new(
+            va,
+            va + aligned_len,
+            vm_prot,
+            VmKind::SharedMem,
+            "/dev/ashmem",
+        );
         a.offset = offset as u64;
         a.ashmem_id = Some(id);
         a.prot_mask = prot_mask;
@@ -406,11 +444,40 @@ pub(super) fn sys_mmap(
         a.binder_id = Some(instance_id);
         a.prot_mask = MmapProt::READ;
         a
+    } else if is_file_backed {
+        let label = match &rt.fds[fd as usize].as_ref().ok_or(Errno::EBADF)?.kind {
+            FdKind::VfsFile { path, .. } | FdKind::Ext4File { path, .. } => path.as_str(),
+            _ => "[memfd]",
+        };
+        let mut area = VmArea::new(va, end, vm_prot, VmKind::FileBacked, label);
+        area.offset = offset as u64;
+        area
     } else {
-        VmArea::new(va, va + aligned_len, vm_prot, VmKind::Anonymous, "[anon]")
+        let kind = if reserve {
+            VmKind::Reserved
+        } else {
+            VmKind::Anonymous
+        };
+        VmArea::new(va, end, vm_prot, kind, "[anon]")
     };
-    let _ = rt.vmm.add_area(area);
+    if mflags.is_fixed() {
+        rt.vmm.remove_range(va, end);
+    } else {
+        rt.mmap_cursor = end;
+    }
+    rt.vmm.add_area(area).map_err(|_| Errno::ENOMEM)?;
     Ok(va as usize)
+}
+
+fn unmap_backed_pages(rt: &KernelSyscallRuntime, start: u64, end: u64) -> Result<(), Errno> {
+    for area in rt.vmm.areas() {
+        if area.kind != VmKind::Reserved && area.overlaps(start, end) {
+            for page in (start.max(area.start)..end.min(area.end)).step_by(PAGE_SIZE) {
+                unmap_user_page_hw(page as usize).map_err(|()| Errno::ENOMEM)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn sys_munmap(
@@ -422,13 +489,24 @@ pub(super) fn sys_munmap(
     if (addr & (PAGE_SIZE - 1)) != 0 || len == 0 {
         return Err(Errno::EINVAL);
     }
-    let aligned_len = align_up_u64(len as u64, PAGE_SIZE as u64) as usize;
-    let mut off = 0usize;
-    while off < aligned_len {
-        let _ = unmap_user_page_hw(addr + off);
-        off += PAGE_SIZE;
-    }
-    if let Ok(area) = rt.vmm.remove_area(addr as u64) {
+    let start = addr as u64;
+    let end = start
+        .checked_add(len as u64)
+        .filter(|&end| end <= rt.vmm.va_limit)
+        .map(|end| align_up_u64(end, PAGE_SIZE as u64))
+        .ok_or(Errno::EINVAL)?;
+    unmap_backed_pages(rt, start, end)?;
+    let removed: Vec<_> = rt
+        .vmm
+        .areas()
+        .iter()
+        .filter(|a| {
+            a.start >= start && a.end <= end && (a.ashmem_id.is_some() || a.binder_id.is_some())
+        })
+        .cloned()
+        .collect();
+    rt.vmm.remove_range(start, end);
+    for area in removed {
         if let Some(id) = area.ashmem_id {
             if let Some(entry) = rt.ashmem.get_mut(id) {
                 entry.dec_map();
@@ -458,10 +536,7 @@ impl KernelSyscallRuntime {
     }
 
     /// Registers a callback that updates permissions on a 4 KiB L3 user page.
-    pub fn set_protect_page_cb(
-        &mut self,
-        cb: fn(va: usize, writable: bool, executable: bool) -> Result<bool, ()>,
-    ) {
+    pub fn set_protect_page_cb(&mut self, cb: fn(va: usize, flags: PageFlags) -> Result<bool, ()>) {
         *PROTECT_PAGE_CB.lock() = Some(cb);
     }
 

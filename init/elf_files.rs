@@ -2,6 +2,7 @@
 //! The normal ELF parser validates both files, including headers outside the first page.
 
 use rusnux_arch_aarch64::mmu::PAGE_SIZE;
+use rusnux_fs::ext4::{Ext4Inode, EXT4_MAX_PATH_LEN};
 use rusnux_fs::{BlockDevice, Ext4Volume, GptEntry, PartitionView};
 use rusnux_kernel_core::elf::Elf64Image;
 use rusnux_kernel_core::log_info;
@@ -24,16 +25,20 @@ pub(super) fn read_init<'a>(
 ) -> Result<InitFiles<'a>, &'static str> {
     let mut view = PartitionView::from_entry(disk, root).map_err(|_| "invalid root partition")?;
     let mut vol = Ext4Volume::mount(&mut view, 0).map_err(|_| "root mount failed")?;
-    let (path, ino) = candidates
+    let mut resolved = [0; EXT4_MAX_PATH_LEN];
+    let (path, inode) = candidates
         .iter()
-        .find_map(|&p| vol.lookup_path(p).ok().map(|ino| (p, ino)))
+        .find_map(|&p| {
+            let (_, inode) = vol.resolve_path_follow(p, 8, &mut resolved).ok()?;
+            (inode.is_file() && inode.mode & 0o111 != 0).then_some((p, inode))
+        })
         .ok_or("init not found")?;
-    let (executable, interp) = read_elf(&mut vol, ino, path, "init", poll)?;
+    let (executable, interp) = read_elf(&mut vol, inode, path, "init", poll)?;
     let interp_path = interp.ok_or("init missing PT_INTERP")?;
-    let ino = vol
-        .lookup_path(interp_path)
+    let (_, inode) = vol
+        .resolve_path_follow(interp_path, 8, &mut resolved)
         .map_err(|_| "interpreter not found")?;
-    let (interpreter, _) = read_elf(&mut vol, ino, interp_path, "interp", poll)?;
+    let (interpreter, _) = read_elf(&mut vol, inode, interp_path, "interp", poll)?;
     Ok(InitFiles {
         path,
         executable,
@@ -46,26 +51,13 @@ type ElfFile = (&'static [u8], Option<&'static str>);
 
 fn read_elf<D: BlockDevice + ?Sized>(
     vol: &mut Ext4Volume<'_, D>,
-    ino: u32,
+    inode: Ext4Inode,
     path: &str,
     tag: &str,
     poll: fn(),
 ) -> Result<ElfFile, &'static str> {
-    let inode = vol.read_inode(ino).map_err(|_| "read_inode failed")?;
-    if inode.is_symlink() {
-        let mut target = [0u8; 128];
-        let n = vol.read_symlink(ino, &mut target).unwrap_or(0);
-        log_info!(
-            "elf",
-            "{} {} -> {}",
-            tag,
-            path,
-            core::str::from_utf8(&target[..n]).unwrap_or("?")
-        );
-        return Err("ELF is a symlink");
-    }
-    if !inode.is_file() {
-        return Err("ELF is not a regular file");
+    if !inode.is_file() || inode.mode & 0o111 == 0 {
+        return Err("ELF is not an executable regular file");
     }
     let file_size = inode.size;
     if file_size == 0 || file_size > MAX_ELF_FILE_BYTES {
