@@ -55,6 +55,13 @@ jobs:
           cargo clippy -p rusnux-kernel-core --target x86_64-unknown-uefi --locked --no-deps -- -D warnings
           cargo clippy -p rusnux-boot-x86 --bin BOOTX64 --target x86_64-unknown-uefi --features uefi-boot --locked --no-deps -- -D warnings -W missing_docs
 
+      - name: Build and lint x86-64 disk-root UEFI boot image
+        env:
+          RUSNUX_SFS: ${{ github.workspace }}/tools/testing/x86_64/layers.txt
+        run: |
+          cargo build --release -p rusnux-boot-x86 --bin BOOTX64 --target x86_64-unknown-uefi --features disk-root --locked
+          cargo clippy -p rusnux-boot-x86 --bin BOOTX64 --target x86_64-unknown-uefi --features disk-root --locked --no-deps -- -D warnings -W missing_docs
+
       - name: Build workspace documentation
         run: cargo doc --workspace --locked --no-deps
 

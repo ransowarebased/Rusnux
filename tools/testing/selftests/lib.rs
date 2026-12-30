@@ -7,6 +7,8 @@ extern crate alloc;
 #[cfg(feature = "selftests")]
 mod devices;
 #[cfg(feature = "selftests")]
+mod futex;
+#[cfg(feature = "selftests")]
 pub mod kernel;
 #[cfg(feature = "selftests")]
 pub mod syscalls;

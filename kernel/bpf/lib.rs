@@ -13,8 +13,7 @@
 extern crate alloc;
 
 pub use rusnux_uapi::linux::bpf as insn;
-#[path = "core.rs"]
-mod interp;
+mod bpf_core;
 mod map;
 mod registry;
 mod verifier;
@@ -23,7 +22,7 @@ mod verifier;
 mod tests;
 
 pub use insn::Insn;
-pub use interp::{run, Env, Fault};
+pub use bpf_core::{run, Env, Fault};
 pub use map::{Map, MapStore, MapType, BPF_ANY, BPF_EXIST, BPF_NOEXIST};
 pub use registry::{ObjRef, Program, Registry};
 pub use verifier::{verify, VerifyError};

@@ -1,8 +1,8 @@
 //! Virtual File System (VFS) core traits, mount table, and built-in
 //! virtual filesystems (`devtmpfs`, `procfs`, `sysfs`, `tmpfs`).
 
-pub mod char_dev;
-pub mod sysfs;
+pub use crate::char_dev;
+pub use crate::sysfs;
 pub use rusnux_mm::shmem as tmpfs;
 
 use alloc::boxed::Box;

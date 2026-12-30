@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 
 use rusnux_arch::IrqSafeSpinLock;
 
-use super::{FileOps, NodeKind, Stat, VfsError};
+use crate::vfs::{FileOps, NodeKind, Stat, VfsError};
 
 /// A character node known at build time.
 #[derive(Clone, Copy, Debug)]

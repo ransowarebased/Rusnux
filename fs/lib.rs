@@ -8,6 +8,7 @@ extern crate alloc;
 
 pub mod binfmt_elf;
 pub mod binfmt_script;
+pub mod char_dev;
 pub use rusnux_lib::crypto::{aes, modes, sha1, sha256};
 pub mod d_path;
 pub mod elf_load;
@@ -33,6 +34,7 @@ pub mod readdir;
 pub mod select;
 pub mod stat;
 pub mod statfs;
+pub mod sysfs;
 pub mod utimes;
 pub mod vfs_file;
 pub mod xattr;
@@ -45,7 +47,6 @@ pub use proc::namespaces as procns;
 mod pstore;
 pub use pstore::ram as ramoops;
 pub mod sync;
-#[path = "vfs.rs"]
 pub mod vfs;
 pub use rusnux_block::{BlockDevice, StorageError};
 pub use rusnux_dm::verity;

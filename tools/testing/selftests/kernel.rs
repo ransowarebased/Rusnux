@@ -13,10 +13,8 @@ use rusnux_kernel_core::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 use rusnux_kernel_core::task::Scheduler;
 use rusnux_kernel_core::vfs::{DevTmpFs, Filesystem, NodeKind, ProcFs, SysFs, Vfs, VfsError};
 
-#[path = "futex/mod.rs"]
-mod futex;
-use futex::functional::futex_wait_wake;
 use crate::devices;
+use crate::futex::functional::futex_wait_wake;
 
 /// Total number of core self-tests executed by [`run_selftests`].
 pub const SELFTEST_COUNT: usize = 15;

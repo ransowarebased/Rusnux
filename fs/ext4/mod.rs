@@ -101,7 +101,6 @@ pub const EXT4_MAX_PATH_LEN: usize = 512;
 mod extents;
 pub mod file;
 pub mod selftest;
-#[path = "super.rs"]
 mod superblock;
 
 pub use extents::*;
