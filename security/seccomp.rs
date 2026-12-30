@@ -691,6 +691,7 @@ pub fn eval_program(insns: &[SockFilter], data: &SeccompData) -> Result<u32, Sec
 /// the strictest (lowest [`seccomp_action_rank`]) verdict wins while preserving
 /// its lower 16-bit data field (e.g. errno). On equal action rank, the more
 /// recently installed filter's verdict is kept.
+#[derive(Clone)]
 pub struct SeccompFilterStack<const MAX_FILTERS: usize = 8, const MAX_INSNS: usize = 64> {
     filters: [[SockFilter; MAX_INSNS]; MAX_FILTERS],
     lens: [usize; MAX_FILTERS],

@@ -1,15 +1,19 @@
 //! Process creation and saved per-task state. Open pipes stay in the shared kernel table.
 use super::file::FdEntry;
-use super::{nsproxy, uaccess, KernelSyscallRuntime, UserPagePool};
+use super::{
+    nsproxy, uaccess, KernelSyscallRuntime, UserPagePool, MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS,
+};
 use crate::itimer::ItimerVal;
 use crate::mm::vmm::AddressSpace;
 use crate::task::{RunQueue, TaskState, UserTask, WaitReason, MAX_TASKS};
 use crate::vfs::procfs;
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::SigAltStack;
+use rusnux_security::seccomp::SeccompFilterStack;
 
 #[derive(Clone)]
 struct Identity {
@@ -46,6 +50,9 @@ pub struct ParentState {
     itimers: [ItimerVal; 3],
     ns: crate::nsproxy::NsProxy,
     identity: Identity,
+    no_new_privs: bool,
+    seccomp_mode: u32,
+    seccomp_stack: Option<Box<SeccompFilterStack<MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS>>>,
 }
 
 impl ParentState {
@@ -211,6 +218,10 @@ impl KernelSyscallRuntime {
             itimers: self.posix.itimers,
             ns: self.ns,
             identity: self.identity(),
+            no_new_privs: self.no_new_privs,
+            seccomp_mode: self.seccomp_mode,
+            // The child gets its own stack; filters it adds stay with it.
+            seccomp_stack: self.seccomp_stack.clone(),
         };
         self.namespaces.get_proxy(self.ns);
         self.ppid = self.pid;
@@ -256,6 +267,9 @@ impl KernelSyscallRuntime {
         core::mem::swap(&mut self.posix.sig_altstack, &mut other.sig_altstack);
         core::mem::swap(&mut self.posix.itimers, &mut other.itimers);
         core::mem::swap(&mut self.ns, &mut other.ns);
+        core::mem::swap(&mut self.no_new_privs, &mut other.no_new_privs);
+        core::mem::swap(&mut self.seccomp_mode, &mut other.seccomp_mode);
+        core::mem::swap(&mut self.seccomp_stack, &mut other.seccomp_stack);
         let identity = self.identity();
         self.set_identity(core::mem::replace(&mut other.identity, identity));
         self.switch_ns_data(other.ns, self.ns);
@@ -294,6 +308,9 @@ impl KernelSyscallRuntime {
         self.posix.sig_suspend_saved = state.sig_suspend_saved;
         self.posix.sig_altstack = state.sig_altstack;
         self.posix.itimers = state.itimers;
+        self.no_new_privs = state.no_new_privs;
+        self.seccomp_mode = state.seccomp_mode;
+        self.seccomp_stack = state.seccomp_stack;
         let old = core::mem::replace(&mut self.ns, state.ns);
         self.switch_ns_data(old, state.ns);
         self.set_identity(state.identity);
@@ -359,6 +376,9 @@ impl KernelSyscallRuntime {
         self.posix.sig_suspend_saved = state.sig_suspend_saved;
         self.posix.sig_altstack = state.sig_altstack;
         self.posix.itimers = state.itimers;
+        self.no_new_privs = state.no_new_privs;
+        self.seccomp_mode = state.seccomp_mode;
+        self.seccomp_stack = state.seccomp_stack;
         let old = core::mem::replace(&mut self.ns, state.ns);
         self.namespaces.put_proxy(old);
         self.switch_ns_data(old, state.ns);
