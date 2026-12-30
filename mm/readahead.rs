@@ -1,12 +1,8 @@
-use super::KernelSyscallRuntime;
-use rusnux_linux_compat::dispatch::SyscallHandler;
-use rusnux_linux_compat::errno::Errno;
+//! `readahead(2)` syscall implementation.
 
-pub(super) fn sys_readahead(
-    rt: &mut KernelSyscallRuntime,
-    fd: i32,
-    _offset: isize,
-    _count: usize,
-) -> Result<usize, Errno> {
-    rt.sys_fadvise64(fd, 0, 0, 0)
+use rusnux_uapi::errno::Errno;
+
+/// Implements `readahead(2)` given whether `fd` refers to an open file.
+pub fn sys_readahead(fd_open: bool, _offset: isize, _count: usize) -> Result<usize, Errno> {
+    super::fadvise::sys_fadvise64(fd_open, 0, 0, 0)
 }

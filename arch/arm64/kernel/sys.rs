@@ -24,6 +24,74 @@ macro_rules! forward {
     };
 }
 
+impl rusnux_linux::fs::FileContext for KernelSyscallRuntime {
+    type VmArea = crate::mm::vmm::VmArea;
+    type PageFlags = crate::arch::mmu::PageFlags;
+}
+
+impl rusnux_fs::ext4_file::Ext4FileHost for KernelSyscallRuntime {
+    fn read_to_user(
+        &mut self,
+        buf: usize,
+        count: usize,
+        mut fill: impl FnMut(&mut Self, &mut [u8]) -> Result<usize, Errno>,
+    ) -> Result<usize, Errno> {
+        super::read_write::read_to_user(buf, count, false, |chunk| fill(self, chunk))
+    }
+
+    fn generic_file_llseek(
+        &mut self,
+        file: &super::file_table::File,
+        offset: isize,
+        whence: i32,
+        size: impl FnOnce(&mut Self) -> Result<isize, Errno>,
+    ) -> Result<usize, Errno> {
+        super::read_write::generic_file_llseek(file, offset, whence, || size(self))
+    }
+
+    fn generic_file_mmap(
+        &mut self,
+        file: &super::file_table::File,
+        request: &crate::fs::MmapRequest,
+        vma: &mut crate::mm::vmm::VmArea,
+    ) -> Result<(), Errno> {
+        KernelSyscallRuntime::generic_file_mmap(self, file, request, vma)
+    }
+
+    fn path_security(&mut self, path: &str, follow: bool) -> Result<Option<(u32, &'static str)>, Errno> {
+        KernelSyscallRuntime::path_security(self, path, follow)
+    }
+}
+
+impl rusnux_mm::mremap::MremapHost for KernelSyscallRuntime {
+    fn mmap_anon(&mut self, len: usize, prot: u32, flags: u32) -> Result<usize, Errno> {
+        self.sys_mmap(0, len, prot, flags, -1, 0)
+    }
+
+    fn munmap(&mut self, addr: usize, len: usize) -> Result<usize, Errno> {
+        self.sys_munmap(addr, len)
+    }
+
+    fn copy_from_user(&self, src: usize, dst: &mut [u8]) -> Result<(), Errno> {
+        uaccess::copy_from_user(src, dst)
+    }
+
+    fn copy_to_user(&self, dst: usize, src: &[u8]) -> Result<(), Errno> {
+        uaccess::copy_to_user(dst, src)
+    }
+}
+
+fn fd_is_open(rt: &KernelSyscallRuntime, fd: i32) -> bool {
+    fd >= 0
+        && rt
+            .files
+            .lock()
+            .fds
+            .get(fd as usize)
+            .and_then(Option::as_ref)
+            .is_some()
+}
+
 impl SyscallHandler for KernelSyscallRuntime {
     fn on_syscall_enter(&mut self, event: SyscallTraceEvent) -> Option<isize> {
         match self.enter_syscall(event.nr, event.args) {
@@ -52,10 +120,78 @@ impl SyscallHandler for KernelSyscallRuntime {
         }
     }
 
-    forward! {
-        ioprio::sys_ioprio_get(_which: i32, _who: i32);
-        ioprio::sys_ioprio_set(_which: i32, _who: i32, _ioprio: i32);
+    fn sys_ioprio_get(&mut self, which: i32, who: i32) -> Result<usize, Errno> {
+        rusnux_block::ioprio::sys_ioprio_get(which, who)
+    }
 
+    fn sys_ioprio_set(&mut self, which: i32, who: i32, ioprio: i32) -> Result<usize, Errno> {
+        rusnux_block::ioprio::sys_ioprio_set(which, who, ioprio)
+    }
+
+    fn sys_flock(&mut self, fd: i32, operation: i32) -> Result<usize, Errno> {
+        rusnux_fs::locks::sys_flock(fd_is_open(self, fd), operation)
+    }
+
+    fn sys_fdatasync(&mut self, fd: i32) -> Result<usize, Errno> {
+        rusnux_fs::sync::sys_fdatasync(fd_is_open(self, fd))
+    }
+
+    fn sys_fsync(&mut self, fd: i32) -> Result<usize, Errno> {
+        rusnux_fs::sync::sys_fsync(fd_is_open(self, fd))
+    }
+
+    fn sys_sync(&mut self) -> Result<usize, Errno> {
+        rusnux_fs::sync::sys_sync()
+    }
+
+    fn sys_syncfs(&mut self, fd: i32) -> Result<usize, Errno> {
+        rusnux_fs::sync::sys_syncfs(fd_is_open(self, fd))
+    }
+
+    fn sys_fadvise64(&mut self, fd: i32, offset: isize, len: isize, advice: i32) -> Result<usize, Errno> {
+        rusnux_mm::fadvise::sys_fadvise64(fd_is_open(self, fd), offset, len, advice)
+    }
+
+    fn sys_madvise(&mut self, addr: usize, len: usize, advice: i32) -> Result<usize, Errno> {
+        rusnux_mm::madvise::sys_madvise(addr, len, advice)
+    }
+
+    fn sys_mlock(&mut self, addr: usize, len: usize) -> Result<usize, Errno> {
+        rusnux_mm::mlock::sys_mlock(addr, len)
+    }
+
+    fn sys_mlockall(&mut self, flags: i32) -> Result<usize, Errno> {
+        rusnux_mm::mlock::sys_mlockall(flags)
+    }
+
+    fn sys_munlock(&mut self, addr: usize, len: usize) -> Result<usize, Errno> {
+        rusnux_mm::mlock::sys_munlock(addr, len)
+    }
+
+    fn sys_munlockall(&mut self) -> Result<usize, Errno> {
+        rusnux_mm::mlock::sys_munlockall()
+    }
+
+    fn sys_mremap(
+        &mut self,
+        old_addr: usize,
+        old_size: usize,
+        new_size: usize,
+        flags: u32,
+        new_addr: usize,
+    ) -> Result<usize, Errno> {
+        rusnux_mm::mremap::sys_mremap(self, old_addr, old_size, new_size, flags, new_addr)
+    }
+
+    fn sys_msync(&mut self, addr: usize, length: usize, flags: i32) -> Result<usize, Errno> {
+        rusnux_mm::msync::sys_msync(addr, length, flags)
+    }
+
+    fn sys_readahead(&mut self, fd: i32, offset: isize, count: usize) -> Result<usize, Errno> {
+        rusnux_mm::readahead::sys_readahead(fd_is_open(self, fd), offset, count)
+    }
+
+    forward! {
         rng::sys_getrandom(buf: usize, buflen: usize, _flags: u32);
 
         d_path::sys_getcwd(buf: usize, size: usize);
@@ -90,8 +226,6 @@ impl SyscallHandler for KernelSyscallRuntime {
         file::sys_dup3(oldfd: i32, newfd: i32, flags: i32);
 
         ioctl::sys_ioctl(fd: i32, cmd: u32, arg: usize);
-
-        locks::sys_flock(fd: i32, operation: i32);
 
         namei::sys_linkat(
             olddirfd: i32,
@@ -166,11 +300,6 @@ impl SyscallHandler for KernelSyscallRuntime {
 
         statfs::sys_fstatfs(fd: i32, buf: usize);
         statfs::sys_statfs(path: usize, buf: usize);
-
-        sync::sys_fdatasync(fd: i32);
-        sync::sys_fsync(fd: i32);
-        sync::sys_sync();
-        sync::sys_syncfs(fd: i32);
 
         utimes::sys_utimensat(dirfd: i32, pathname: usize, times: usize, flags: i32);
 
@@ -287,32 +416,11 @@ impl SyscallHandler for KernelSyscallRuntime {
         time::sys_adjtimex(buf: usize);
         time::sys_gettimeofday(tv: usize, tz: usize);
 
-        fadvise::sys_fadvise64(fd: i32, _offset: isize, _len: isize, _advice: i32);
-
-        madvise::sys_madvise(_addr: usize, _len: usize, _advice: i32);
-
-        mlock::sys_mlock(_addr: usize, _len: usize);
-        mlock::sys_mlockall(_flags: i32);
-        mlock::sys_munlock(_addr: usize, _len: usize);
-        mlock::sys_munlockall();
-
         mmap::sys_brk(brk: usize);
         mmap::sys_mmap(addr: usize, len: usize, prot: u32, flags: u32, fd: i32, offset: usize);
         mmap::sys_munmap(addr: usize, len: usize);
 
         mprotect::sys_mprotect(addr: usize, len: usize, prot: u32);
-
-        mremap::sys_mremap(
-            old_addr: usize,
-            old_size: usize,
-            new_size: usize,
-            flags: u32,
-            _new_addr: usize,
-        );
-
-        msync::sys_msync(addr: usize, _length: usize, _flags: i32);
-
-        readahead::sys_readahead(fd: i32, _offset: isize, _count: usize);
 
         memfd::sys_memfd_create(name: usize, flags: u32);
 

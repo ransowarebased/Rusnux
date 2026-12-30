@@ -1,26 +1,23 @@
-use super::KernelSyscallRuntime;
-use rusnux_linux_compat::errno::Errno;
+//! Memory locking syscalls (`mlock`, `munlock`, `mlockall`, `munlockall`).
 
-pub(super) fn sys_mlock(
-    _rt: &mut KernelSyscallRuntime,
-    _addr: usize,
-    _len: usize,
-) -> Result<usize, Errno> {
+use rusnux_uapi::errno::Errno;
+
+/// Implements `mlock(2)`.
+pub fn sys_mlock(_addr: usize, _len: usize) -> Result<usize, Errno> {
     Ok(0)
 }
 
-pub(super) fn sys_munlock(
-    _rt: &mut KernelSyscallRuntime,
-    _addr: usize,
-    _len: usize,
-) -> Result<usize, Errno> {
+/// Implements `munlock(2)`.
+pub fn sys_munlock(_addr: usize, _len: usize) -> Result<usize, Errno> {
     Ok(0)
 }
 
-pub(super) fn sys_mlockall(_rt: &mut KernelSyscallRuntime, _flags: i32) -> Result<usize, Errno> {
+/// Implements `mlockall(2)`.
+pub fn sys_mlockall(_flags: i32) -> Result<usize, Errno> {
     Ok(0)
 }
 
-pub(super) fn sys_munlockall(_rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
+/// Implements `munlockall(2)`.
+pub fn sys_munlockall() -> Result<usize, Errno> {
     Ok(0)
 }

@@ -3,7 +3,7 @@
 //! socket before each call, except `sendto` and `sendmsg`, which the family
 //! checks because netlink requires more of them.
 
-use rusnux_linux_compat::errno::Errno;
+use rusnux_uapi::errno::Errno;
 
 /// The fields of a user `struct msghdr` that a family reads.
 pub struct MsgHdr {

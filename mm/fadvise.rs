@@ -1,14 +1,15 @@
-use super::KernelSyscallRuntime;
-use rusnux_linux_compat::errno::Errno;
+//! `fadvise64(2)` syscall implementation.
 
-pub(super) fn sys_fadvise64(
-    rt: &mut KernelSyscallRuntime,
-    fd: i32,
+use rusnux_uapi::errno::Errno;
+
+/// Implements `fadvise64(2)` given whether `fd` refers to an open file.
+pub fn sys_fadvise64(
+    fd_open: bool,
     _offset: isize,
     _len: isize,
     _advice: i32,
 ) -> Result<usize, Errno> {
-    if fd < 0 || rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+    if !fd_open {
         return Err(Errno::EBADF);
     }
     Ok(0)

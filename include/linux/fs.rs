@@ -7,17 +7,23 @@
 //! depends on what `C` is.
 
 use super::net::ProtoOps;
-use crate::mm::vmm::VmArea;
-use crate::vfs::DirEntry;
+use super::vfs::DirEntry;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use rusnux_arch_aarch64::mmu::PageFlags;
-use rusnux_linux_compat::errno::Errno;
-use rusnux_linux_compat::types::{StatFs, Stat};
+use rusnux_uapi::errno::Errno;
+use rusnux_uapi::types::{Stat, StatFs};
+
+/// Associated platform types carried by a [`FileOperations`] context `C`.
+pub trait FileContext: Sized + 'static {
+    /// Virtual memory area descriptor passed to [`FileOperations::mmap`].
+    type VmArea;
+    /// Architecture page-table permission/attribute flags inside [`MmapRequest`].
+    type PageFlags;
+}
 
 /// `poll(2)` events a file without its own `poll` is always ready for.
 pub const POLLIN: i16 = 0x0001;
@@ -33,7 +39,7 @@ pub struct Path {
 }
 
 /// The part of a `mmap(2)` request that the generic code resolved.
-pub struct MmapRequest {
+pub struct MmapRequest<P> {
     /// Chosen user address.
     pub va: u64,
     /// Page-aligned length.
@@ -43,12 +49,12 @@ pub struct MmapRequest {
     /// `PROT_*` bits of the request.
     pub prot: u32,
     /// Page table attributes matching `prot`.
-    pub flags: PageFlags,
+    pub flags: P,
 }
 
 /// Operations of an open file. A missing operation keeps the default, which
 /// fails the way Linux fails a file without it.
-pub trait FileOperations<C>: Any + Send + Sync {
+pub trait FileOperations<C: FileContext>: Any + Send + Sync {
     /// `read(2)` into user memory at the file position.
     fn read(&self, _file: &File<C>, _cx: &mut C, _buf: usize, _count: usize) -> Result<usize, Errno> {
         Err(Errno::EINVAL)
@@ -114,7 +120,13 @@ pub trait FileOperations<C>: Any + Send + Sync {
     fn fionbio(&self, _file: &File<C>, _cx: &mut C, _nonblock: bool) {}
 
     /// Map the pages of `request` and describe the mapping in `vma`.
-    fn mmap(&self, _file: &File<C>, _cx: &mut C, _request: &MmapRequest, _vma: &mut VmArea) -> Result<(), Errno> {
+    fn mmap(
+        &self,
+        _file: &File<C>,
+        _cx: &mut C,
+        _request: &MmapRequest<C::PageFlags>,
+        _vma: &mut C::VmArea,
+    ) -> Result<(), Errno> {
         Err(Errno::ENODEV)
     }
 
@@ -157,7 +169,7 @@ pub trait FileOperations<C>: Any + Send + Sync {
 }
 
 /// An open file, shared by the descriptors that `dup` and `fork` make from it.
-pub struct File<C> {
+pub struct File<C: FileContext> {
     /// Operations and private data.
     pub f_op: Box<dyn FileOperations<C>>,
     /// Path it was opened by, when it has one.
@@ -166,7 +178,7 @@ pub struct File<C> {
     f_pos: AtomicU64,
 }
 
-impl<C: 'static> File<C> {
+impl<C: FileContext> File<C> {
     /// A new open file at position 0.
     pub fn new(f_op: Box<dyn FileOperations<C>>, f_path: Option<Path>, f_flags: i32) -> Self {
         Self {

@@ -10,10 +10,12 @@
 extern crate alloc;
 
 pub use rusnux_linux::{console, kprint, kprintln};
-#[path = "../include/linux/fs.rs"]
-pub mod fs;
-#[path = "../include/linux/net.rs"]
-pub mod net;
+pub mod fs {
+    pub use rusnux_linux::fs::{File, FileContext, FileOperations, Path, POLLIN, POLLOUT};
+    /// Resolved `mmap(2)` request carrying AArch64 page-table flags.
+    pub type MmapRequest = rusnux_linux::fs::MmapRequest<crate::arch::mmu::PageFlags>;
+}
+pub use rusnux_linux::net;
 mod cred;
 pub use rusnux_fs::binfmt_elf as elf;
 use rusnux_fs::binfmt_script;
@@ -173,8 +175,7 @@ use rusnux_lib::kfifo::ByteRing;
 
 #[path = "../arch/arm64/include/asm/uaccess.rs"]
 mod uaccess;
-#[path = "../block/ioprio.rs"]
-mod ioprio;
+pub(crate) use rusnux_fs::ext4_file;
 #[path = "../drivers/staging/android/ashmem_file.rs"]
 mod ashmem_file;
 #[path = "../drivers/android/binder/rust_binder_main.rs"]
@@ -191,8 +192,6 @@ mod eventfd;
 mod eventpoll;
 #[path = "../fs/exec.rs"]
 mod exec;
-#[path = "../fs/ext4/file.rs"]
-mod ext4_file;
 #[path = "../fs/fcntl.rs"]
 mod fcntl;
 #[path = "../fs/file.rs"]
@@ -203,8 +202,6 @@ mod file_table;
 mod vfs_file;
 #[path = "../fs/ioctl.rs"]
 mod ioctl;
-#[path = "../fs/locks.rs"]
-mod locks;
 #[path = "../fs/namei.rs"]
 mod namei;
 #[path = "../fs/namespace.rs"]
@@ -230,8 +227,6 @@ mod select;
 mod stat;
 #[path = "../fs/statfs.rs"]
 mod statfs;
-#[path = "../fs/sync.rs"]
-mod sync;
 #[path = "../fs/utimes.rs"]
 mod utimes;
 #[path = "../fs/xattr.rs"]
@@ -267,22 +262,10 @@ mod posix_timers;
 mod time;
 #[path = "trace/trace_syscalls.rs"]
 mod trace;
-#[path = "../mm/fadvise.rs"]
-mod fadvise;
-#[path = "../mm/madvise.rs"]
-mod madvise;
-#[path = "../mm/mlock.rs"]
-mod mlock;
 #[path = "../mm/mmap.rs"]
 mod mmap;
 #[path = "../mm/mprotect.rs"]
 mod mprotect;
-#[path = "../mm/mremap.rs"]
-mod mremap;
-#[path = "../mm/msync.rs"]
-mod msync;
-#[path = "../mm/readahead.rs"]
-mod readahead;
 #[path = "../mm/memfd.rs"]
 mod memfd;
 #[path = "../net/socket.rs"]

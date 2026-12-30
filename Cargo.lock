@@ -96,6 +96,9 @@ version = "0.1.0"
 [[package]]
 name = "rusnux-block"
 version = "0.1.0"
+dependencies = [
+ "rusnux-uapi",
+]
 
 [[package]]
 name = "rusnux-board-qemu-virt"
@@ -336,6 +339,7 @@ dependencies = [
  "rusnux-linux",
  "rusnux-mm",
  "rusnux-of",
+ "rusnux-security",
  "rusnux-uapi",
 ]
 
@@ -360,6 +364,7 @@ name = "rusnux-kernel-core"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
+ "rusnux-block",
  "rusnux-bpf",
  "rusnux-cgroup",
  "rusnux-char",
@@ -421,6 +426,7 @@ version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
  "rusnux-linux",
+ "rusnux-uapi",
 ]
 
 [[package]]

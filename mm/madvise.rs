@@ -1,11 +1,8 @@
-use super::KernelSyscallRuntime;
-use rusnux_linux_compat::errno::Errno;
+//! `madvise(2)` syscall implementation.
 
-pub(super) fn sys_madvise(
-    _rt: &mut KernelSyscallRuntime,
-    _addr: usize,
-    _len: usize,
-    _advice: i32,
-) -> Result<usize, Errno> {
+use rusnux_uapi::errno::Errno;
+
+/// Implements `madvise(2)`.
+pub fn sys_madvise(_addr: usize, _len: usize, _advice: i32) -> Result<usize, Errno> {
     Ok(0)
 }

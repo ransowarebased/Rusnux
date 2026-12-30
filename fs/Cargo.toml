@@ -15,11 +15,13 @@ rusnux-lib = { path = "../lib" }
 rusnux-linux = { path = "../include/linux", features = ["alloc"] }
 rusnux-mm = { path = "../mm" }
 rusnux-of = { path = "../drivers/of" }
+rusnux-security = { path = "../security" }
 rusnux-uapi = { path = "../include/uapi" }
 rusnux-drv-console = { path = "../drivers/tty/serial" }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 rusnux-arch-aarch64 = { path = "../arch/arm64", default-features = false }
+rusnux-lib = { path = "../lib", features = ["global"] }
 
 [lints]
 workspace = true

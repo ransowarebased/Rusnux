@@ -1,19 +1,13 @@
-use super::KernelSyscallRuntime;
-use rusnux_linux_compat::errno::Errno;
+//! I/O scheduling priority syscalls (`ioprio_set`, `ioprio_get`).
 
-pub(super) fn sys_ioprio_set(
-    _rt: &mut KernelSyscallRuntime,
-    _which: i32,
-    _who: i32,
-    _ioprio: i32,
-) -> Result<usize, Errno> {
+use rusnux_uapi::errno::Errno;
+
+/// Implements `ioprio_set(2)`.
+pub fn sys_ioprio_set(_which: i32, _who: i32, _ioprio: i32) -> Result<usize, Errno> {
     Ok(0)
 }
 
-pub(super) fn sys_ioprio_get(
-    _rt: &mut KernelSyscallRuntime,
-    _which: i32,
-    _who: i32,
-) -> Result<usize, Errno> {
+/// Implements `ioprio_get(2)`.
+pub fn sys_ioprio_get(_which: i32, _who: i32) -> Result<usize, Errno> {
     Ok(0)
 }

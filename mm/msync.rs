@@ -1,14 +1,11 @@
-use super::KernelSyscallRuntime;
-use rusnux_arch_aarch64::mmu::PAGE_SIZE;
-use rusnux_linux_compat::errno::Errno;
+//! `msync(2)` syscall implementation.
 
-pub(super) fn sys_msync(
-    _rt: &mut KernelSyscallRuntime,
-    addr: usize,
-    _length: usize,
-    _flags: i32,
-) -> Result<usize, Errno> {
-    if (addr & (PAGE_SIZE - 1)) != 0 {
+use super::PAGE_SIZE;
+use rusnux_uapi::errno::Errno;
+
+/// Implements `msync(2)`.
+pub fn sys_msync(addr: usize, _length: usize, _flags: i32) -> Result<usize, Errno> {
+    if (addr as u64 & (PAGE_SIZE - 1)) != 0 {
         return Err(Errno::EINVAL);
     }
     Ok(0)

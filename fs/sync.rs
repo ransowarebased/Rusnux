@@ -1,22 +1,26 @@
-use super::KernelSyscallRuntime;
-use rusnux_linux_compat::dispatch::SyscallHandler;
-use rusnux_linux_compat::errno::Errno;
+//! Filesystem sync syscalls (`sync`, `fsync`, `fdatasync`, `syncfs`).
 
-pub(super) fn sys_sync(_rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
+use rusnux_uapi::errno::Errno;
+
+/// Implements `sync(2)`.
+pub fn sys_sync() -> Result<usize, Errno> {
     Ok(0)
 }
 
-pub(super) fn sys_fsync(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize, Errno> {
-    if fd < 0 || rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+/// Implements `fsync(2)` given whether `fd` refers to an open file.
+pub fn sys_fsync(fd_open: bool) -> Result<usize, Errno> {
+    if !fd_open {
         return Err(Errno::EBADF);
     }
     Ok(0)
 }
 
-pub(super) fn sys_fdatasync(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize, Errno> {
-    rt.sys_fsync(fd)
+/// Implements `fdatasync(2)` given whether `fd` refers to an open file.
+pub fn sys_fdatasync(fd_open: bool) -> Result<usize, Errno> {
+    sys_fsync(fd_open)
 }
 
-pub(super) fn sys_syncfs(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize, Errno> {
-    rt.sys_fsync(fd)
+/// Implements `syncfs(2)` given whether `fd` refers to an open file.
+pub fn sys_syncfs(fd_open: bool) -> Result<usize, Errno> {
+    sys_fsync(fd_open)
 }

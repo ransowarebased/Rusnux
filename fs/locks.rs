@@ -1,5 +1,6 @@
-use super::KernelSyscallRuntime;
-use rusnux_linux_compat::errno::Errno;
+//! File locking syscalls (`flock`).
+
+use rusnux_uapi::errno::Errno;
 
 // `flock` operations.
 const LOCK_SH: i32 = 1;
@@ -7,12 +8,9 @@ const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
 const LOCK_UN: i32 = 8;
 
-pub(super) fn sys_flock(
-    rt: &mut KernelSyscallRuntime,
-    fd: i32,
-    operation: i32,
-) -> Result<usize, Errno> {
-    if fd < 0 || rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+/// Implements `flock(2)` given whether `fd` refers to an open file.
+pub fn sys_flock(fd_open: bool, operation: i32) -> Result<usize, Errno> {
+    if !fd_open {
         return Err(Errno::EBADF);
     }
     let op = operation & !LOCK_NB;

@@ -3,6 +3,7 @@
 
 #[path = "partitions/efi.rs"]
 pub mod gpt;
+pub mod ioprio;
 
 /// Error conditions returned by [`BlockDevice`], partition, and filesystem operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

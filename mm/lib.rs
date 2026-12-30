@@ -4,10 +4,16 @@
 
 extern crate alloc;
 
+pub mod fadvise;
 #[path = "slob.rs"]
 pub mod heap;
+pub mod madvise;
+pub mod mlock;
+pub mod mremap;
+pub mod msync;
 #[path = "page_alloc.rs"]
 pub mod pmm;
+pub mod readahead;
 #[cfg(target_arch = "aarch64")]
 pub mod shmem;
 #[path = "vma.rs"]
