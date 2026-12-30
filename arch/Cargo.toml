@@ -10,6 +10,7 @@ path = "lib.rs"
 
 [dependencies]
 rusnux-asm-generic = { path = "../include/asm-generic" }
+rusnux-uapi = { path = "../include/uapi" }
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
 rusnux-arch-aarch64 = { path = "arm64" }

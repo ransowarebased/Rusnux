@@ -12,6 +12,11 @@ mod target {
     pub const ARCH_NAME: &str = "x86-64";
     /// Default `utsname.version` banner for x86-64.
     pub const UTS_VERSION: &str = "#1 SMP PREEMPT Rusnux x86-64";
+    pub use rusnux_uapi::asm_x86::{stat::Stat, unistd_64 as syscall_nr};
+    /// Convert the kernel-internal `stat` to the userspace layout.
+    pub fn user_stat(st: rusnux_uapi::types::Stat) -> Stat {
+        st.into()
+    }
 }
 
 #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
@@ -26,8 +31,14 @@ mod target {
     pub const ARCH_NAME: &str = "AArch64";
     /// Default `utsname.version` banner for AArch64.
     pub const UTS_VERSION: &str = "#1 SMP PREEMPT Rusnux AArch64";
+    pub use rusnux_uapi::{syscall_nr, types::Stat};
+    /// The kernel-internal `stat` already has the userspace layout.
+    pub fn user_stat(st: Stat) -> Stat {
+        st
+    }
 }
 
+pub use target::{syscall_nr, user_stat, Stat};
 pub use target::{ARCH_NAME, ELF_MACHINE, UTS_MACHINE, UTS_VERSION, VDSO};
 /// Audit flag for 64-bit processes.
 pub const AUDIT_ARCH_64BIT: u32 = 0x8000_0000;

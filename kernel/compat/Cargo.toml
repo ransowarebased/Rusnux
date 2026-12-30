@@ -2,13 +2,14 @@
 name = "rusnux-linux-compat"
 version = "0.1.0"
 edition = "2021"
-description = "Clean-room AArch64 Linux syscall ABI compatibility layer for rusnux"
+description = "Clean-room Linux syscall ABI compatibility layer for rusnux"
 license = "MPL-2.0"
 
 [lib]
 path = "lib.rs"
 
 [dependencies]
+rusnux-arch = { path = "../../arch" }
 rusnux-linux = { path = "../../include/linux" }
 rusnux-uapi = { path = "../../include/uapi" }
 

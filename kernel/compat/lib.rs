@@ -1,11 +1,13 @@
 #![no_std]
-//! Clean-room AArch64 Linux syscall ABI compatibility layer.
+//! Clean-room Linux syscall ABI compatibility layer.
 //!
-//! A single import point for the errno values, ABI structures, syscall numbers
-//! ([`syscall_nr`]) and the trait-based dispatcher ([`dispatch`]).
+//! A single import point for the errno values, ABI structures, the selected
+//! architecture's syscall numbers ([`syscall_nr`]) and the trait-based
+//! dispatcher ([`dispatch`]).
 
 pub mod dispatch;
-pub use rusnux_uapi::{errno, syscall_nr, types};
+pub use rusnux_arch::abi::syscall_nr;
+pub use rusnux_uapi::{errno, types};
 
 pub use dispatch::{
     dispatch_syscall, write_default_utsname, SyscallHandler, SyscallTraceEvent,

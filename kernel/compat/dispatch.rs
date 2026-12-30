@@ -1,7 +1,7 @@
 //! Decode syscall arguments from the selected UAPI and return Linux ABI results.
 
 pub use rusnux_linux::syscalls::*;
-use rusnux_uapi::syscall_nr::*;
+use crate::syscall_nr::*;
 
 /// Dispatch a syscall after the architecture has extracted its number and arguments.
 ///

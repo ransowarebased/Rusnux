@@ -53,6 +53,7 @@ dependencies = [
  "rusnux-arch-aarch64",
  "rusnux-arch-x86",
  "rusnux-asm-generic",
+ "rusnux-uapi",
 ]
 
 [[package]]
@@ -473,6 +474,7 @@ dependencies = [
 name = "rusnux-linux-compat"
 version = "0.1.0"
 dependencies = [
+ "rusnux-arch",
  "rusnux-linux",
  "rusnux-uapi",
 ]

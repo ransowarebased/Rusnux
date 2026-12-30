@@ -5,6 +5,7 @@ use super::selinuxfs::{selinuxfs_ino, selinuxfs_rel};
 use super::{uaccess, KernelSyscallRuntime, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
 use crate::vfs::VfsError;
 use core::mem::size_of;
+use rusnux_arch::abi::user_stat;
 pub(crate) use rusnux_fs::stat::fill_vfs_stat;
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
@@ -157,7 +158,7 @@ pub(crate) fn sys_newfstatat(
         }
     }
     let st = rt.stat_path_kernel(dirfd, pathname, flags)?;
-    uaccess::write_user_val(statbuf, st)?;
+    uaccess::write_user_val(statbuf, user_stat(st))?;
     Ok(0)
 }
 
@@ -171,7 +172,7 @@ pub(crate) fn sys_fstat(
     }
     rt.mac_fd(fd, &["getattr"])?;
     let st = rt.stat_fd_kernel(fd)?;
-    uaccess::write_user_val(statbuf, st)?;
+    uaccess::write_user_val(statbuf, user_stat(st))?;
     Ok(0)
 }
 
