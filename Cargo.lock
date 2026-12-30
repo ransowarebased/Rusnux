@@ -63,6 +63,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-bpf"
+version = "0.1.0"
+
+[[package]]
+name = "rusnux-cgroup"
+version = "0.1.0"
+
+[[package]]
 name = "rusnux-drv-audio"
 version = "0.1.0"
 dependencies = [
@@ -142,6 +150,8 @@ name = "rusnux-kernel-core"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
+ "rusnux-bpf",
+ "rusnux-cgroup",
  "rusnux-fs",
  "rusnux-ipc",
  "rusnux-linux-compat",

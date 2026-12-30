@@ -21,6 +21,8 @@ rusnux-ipc = { path = "../ipc", features = ["alloc"] }
 rusnux-security = { path = "../security" }
 rusnux-fs = { path = "../fs" }
 rusnux-net = { path = "../net" }
+rusnux-bpf = { path = "bpf" }
+rusnux-cgroup = { path = "cgroup" }
 
 [lib]
 path = "lib.rs"

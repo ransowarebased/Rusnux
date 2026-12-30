@@ -7,7 +7,9 @@
 use super::{uaccess, KernelSyscallRuntime};
 use rusnux_linux_compat::dispatch::{SyscallHandler, SyscallTraceEvent};
 use rusnux_linux_compat::errno::Errno;
-use rusnux_linux_compat::syscall_nr::{SYS_FTRUNCATE, SYS_PERSONALITY, SYS_UMASK};
+use rusnux_linux_compat::syscall_nr::{
+    SYS_FTRUNCATE, SYS_PERSONALITY, SYS_PTRACE, SYS_UMASK,
+};
 use rusnux_linux_compat::types::UtsName;
 
 macro_rules! forward {
@@ -40,6 +42,7 @@ impl SyscallHandler for KernelSyscallRuntime {
             SYS_FTRUNCATE => self.sys_ftruncate(args[0] as i32, args[1] as isize),
             SYS_UMASK => self.sys_umask(args[0] as u32),
             SYS_PERSONALITY => self.sys_personality(args[0] as u64),
+            SYS_PTRACE => crate::ptrace::sys_ptrace(self, args[0], args[1] as i32),
             _ => Err(Errno::ENOSYS),
         }
     }
@@ -65,6 +68,14 @@ impl SyscallHandler for KernelSyscallRuntime {
             _sigsetsize: usize,
         );
 
+        bpf_syscall::sys_bpf(cmd: i32, attr: usize, size: u32);
+
+        mount::sys_mount(source: usize, target: usize, fstype: usize, flags: usize, data: usize);
+        mount::sys_umount2(target: usize, flags: i32);
+
+        nsproxy::sys_unshare(flags: usize);
+        nsproxy::sys_setns(fd: i32, nstype: i32);
+
         exec::sys_execve(filename: usize, _argv: usize, _envp: usize);
 
         fcntl::sys_fcntl(fd: i32, cmd: i32, arg: usize);
@@ -86,8 +97,6 @@ impl SyscallHandler for KernelSyscallRuntime {
         );
         namei::sys_mkdirat(dirfd: i32, pathname: usize, mode: u32);
         namei::sys_mknodat(dirfd: i32, pathname: usize, mode: u32, dev: u64);
-        namespace::sys_mount(source: usize, target: usize, fstype: usize, flags: usize, data: usize);
-        namespace::sys_umount2(target: usize, flags: i32);
         namei::sys_renameat2(
             olddirfd: i32,
             oldpath: usize,

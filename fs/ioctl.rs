@@ -397,6 +397,70 @@ fn parse_and_precopy_write_buf(
     Ok((cmds, pres, pos))
 }
 
+/// Drop the transactions and replies that the policy refuses, before the
+/// driver sees them. The sender is told with `BR_FAILED_REPLY`.
+fn mac_binder_filter(
+    rt: &mut KernelSyscallRuntime,
+    instance_id: u32,
+    cmds: Vec<ParsedBinderCmd>,
+    pres: &[PreCopiedTxn],
+    wakes: &mut Vec<u64>,
+) -> Result<Vec<ParsedBinderCmd>, Errno> {
+    if !rt.mac_active() {
+        return Ok(cmds);
+    }
+    let pid = rt.pid as i32;
+    let mut allowed = Vec::with_capacity(cmds.len());
+    for cmd in cmds {
+        let (target, pre_idx, reply) = match &cmd {
+            ParsedBinderCmd::Transaction { txn, pre_idx, .. } => (
+                with_binder_ctx(instance_id, |ctx| {
+                    ctx.resolve_handle(pid, txn.target as u32)
+                        .ok()
+                        .map(|node| node.owner_pid)
+                })?,
+                *pre_idx,
+                false,
+            ),
+            ParsedBinderCmd::Reply { pre_idx, .. } => (
+                with_binder_ctx(instance_id, |ctx| {
+                    ctx.proc_state(pid).and_then(|p| p.peek_reply_waiter())
+                })?,
+                *pre_idx,
+                true,
+            ),
+            _ => {
+                allowed.push(cmd);
+                continue;
+            }
+        };
+        // Without a target the driver reports its own error.
+        let Some(target) = target else {
+            allowed.push(cmd);
+            continue;
+        };
+        let target = crate::vfs::procfs::task_sid(&alloc::format!("{target}"))
+            .unwrap_or_else(|| rt.or_kernel(0));
+        let pre = &pres[pre_idx];
+        let transfer = pre.offsets_bytes.chunks_exact(8).any(|offset| {
+            let offset = u64::from_le_bytes(offset.try_into().unwrap_or_default());
+            read_pod_le::<BinderObjectHeader>(&pre.data_bytes, offset as usize)
+                .is_some_and(|header| header.obj_type != BINDER_TYPE_FD)
+        });
+        let fds: Vec<i32> = pre.duped_fds.iter().map(|&(source, _, _)| source).collect();
+        match rt.mac_binder_transaction(target, !reply, transfer, &fds) {
+            Ok(()) => allowed.push(cmd),
+            Err(_) => {
+                let waiter = with_binder_ctx(instance_id, |ctx| {
+                    ctx.fail_command(pid, reply).map_err(binder_to_errno)
+                })??;
+                wakes.extend(waiter);
+            }
+        }
+    }
+    Ok(allowed)
+}
+
 pub(super) fn sys_ioctl(
     rt: &mut KernelSyscallRuntime,
     fd: i32,
@@ -442,6 +506,7 @@ pub(super) fn sys_ioctl(
                 }
                 BINDER_SET_CONTEXT_MGR => {
                     // Android passes literal integer 0 (not a pointer) for BINDER_SET_CONTEXT_MGR.
+                    rt.mac_binder_context_mgr()?;
                     with_binder_ctx(instance_id, |ctx| {
                         ctx.set_context_mgr(pid, 0).map_err(binder_to_errno)
                     })??;
@@ -452,6 +517,7 @@ pub(super) fn sys_ioctl(
                         return Err(Errno::EFAULT);
                     }
                     let fbo: FlatBinderObject = uaccess::read_user_val(arg)?;
+                    rt.mac_binder_context_mgr()?;
                     with_binder_ctx(instance_id, |ctx| {
                         ctx.set_context_mgr(pid, fbo.flags).map_err(binder_to_errno)
                     })??;
@@ -522,6 +588,8 @@ pub(super) fn sys_ioctl(
                     let (cmds, mut pres, wconsumed) = parse_and_precopy_write_buf(rt, &write_buf)?;
                     let mut wakes: Vec<u64> = Vec::new();
                     let mut should_block = false;
+
+                    let cmds = mac_binder_filter(rt, instance_id, cmds, &pres, &mut wakes)?;
 
                     let exec_res = with_binder_ctx(instance_id, |ctx| {
                         for c in cmds {

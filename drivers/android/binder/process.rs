@@ -143,6 +143,13 @@ impl BinderProcState {
         Ok(())
     }
 
+    /// Caller PID that the next `BC_REPLY` will answer.
+    pub fn peek_reply_waiter(&self) -> Option<i32> {
+        self.reply_waiters_len
+            .checked_sub(1)
+            .and_then(|top| self.reply_waiters[top])
+    }
+
     /// Pops the most recent caller PID awaiting a `BC_REPLY`.
     pub(super) fn pop_reply_waiter(&mut self) -> Option<i32> {
         if self.reply_waiters_len == 0 {

@@ -1,5 +1,6 @@
 //! SVC dispatch and work pending on return to an EL0 process.
 use crate::log_info;
+use crate::nsproxy;
 use crate::runtime::KernelSyscallRuntime;
 use crate::signal_frame;
 use crate::task::{self, WaitReason, WaitRequest, RUN_QUEUE};
@@ -14,9 +15,17 @@ pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opti
     let orig_x0 = frame.x[0];
     let orig_elr = frame.elr;
     let nr = frame.svc_nr();
-    let args = frame.svc_args();
+    let mut args = frame.svc_args();
     let pid = rt.pid;
+    let pidns = rt.ns.pid;
     crate::vfs::procfs::set_caller(pid);
+    crate::cgroupfs::set_caller(pid, rt.euid);
+    if pidns != nsproxy::INIT_PID_NS {
+        if let Err(e) = translate_pid_args(pidns, nr, &mut args) {
+            frame.set_return_val(e.as_isize());
+            return Some(e.as_isize());
+        }
+    }
 
     if nr == SYS_RT_SIGRETURN {
         return Some(match signal_frame::rt_sigreturn(rt, frame) {
@@ -60,6 +69,21 @@ pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opti
         }
         _ => rusnux_linux_compat::dispatch::dispatch_syscall(rt, nr, args),
     };
+    // A reaped child keeps its namespace ids only until here.
+    let reaped = (nr == SYS_WAIT4 && result > 0).then_some(result as u64);
+    // Return values that are pids, in the caller's namespace. `rt` may already
+    // hold another process after clone or exit, so use the saved namespace.
+    let result = match nr {
+        SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS | SYS_GETPPID | SYS_CLONE | SYS_WAIT4
+            if result > 0 && pidns != nsproxy::INIT_PID_NS =>
+        {
+            nsproxy::vpid(pidns, result as u64) as isize
+        }
+        _ => result,
+    };
+    if let Some(child) = reaped {
+        nsproxy::reap_process(child);
+    }
 
     runner.sync_states_from_scheduler(rt);
     let pending_block = task::take_pending_block().or_else(|| {
@@ -101,6 +125,7 @@ pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opti
         }
         runner.wait_and_switch(rt, frame, req, orig_x0, orig_elr, result);
         let _ = runner.maybe_deliver_signal(rt, frame);
+        runner.enforce_cgroup(rt, frame);
         return Some(frame.x[0] as isize);
     }
 
@@ -122,5 +147,28 @@ pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opti
     }
     runner.pump_wakeups(rt, timer::uptime_ns());
     let _ = runner.maybe_deliver_signal(rt, frame);
+    runner.enforce_cgroup(rt, frame);
     Some(frame.x[0] as isize)
+}
+
+// Rewrites pid arguments given in a child pid namespace into global ids.
+// Zero and negative values (self, any child, process groups) pass through.
+fn translate_pid_args(pidns: u32, nr: usize, args: &mut [usize; 6]) -> Result<(), Errno> {
+    let which: &[usize] = match nr {
+        SYS_KILL | SYS_TKILL | SYS_WAIT4 => &[0],
+        SYS_TGKILL => &[0, 1],
+        _ => return Ok(()),
+    };
+    for &i in which {
+        let value = args[i] as i32;
+        if value > 0 {
+            let global = nsproxy::global_pid(pidns, value as u64).ok_or(if nr == SYS_WAIT4 {
+                Errno::ECHILD
+            } else {
+                Errno::ESRCH
+            })?;
+            args[i] = global as usize;
+        }
+    }
+    Ok(())
 }

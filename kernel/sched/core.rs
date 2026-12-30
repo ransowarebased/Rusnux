@@ -13,7 +13,9 @@ use rusnux_linux_compat::errno::Errno;
 use rusnux_arch_aarch64::IrqSafeSpinLock;
 use rusnux_arch_aarch64::TaskContext;
 
+use crate::cgroupfs::CGROUPS;
 use crate::mm::vmm::AddressSpace;
+use crate::nsproxy;
 pub use crate::runtime::{Creds, Task, TaskId, TaskState};
 
 /// Reason a task is blocked or sleeping on a kernel wait condition.
@@ -563,6 +565,8 @@ pub(crate) struct RunQueue {
     pub(crate) spare: Vec<Space>,
     pub(crate) trace: bool,
     pub(crate) preempt_enabled: bool,
+    /// Uptime up to which CPU time has been charged to cgroups.
+    pub(crate) charged_until_ns: u64,
 }
 
 pub(crate) static RUN_QUEUE: IrqSafeSpinLock<Option<RunQueue>> = IrqSafeSpinLock::new(None);
@@ -654,7 +658,10 @@ impl InitImage {
             spare: Vec::new(),
             trace,
             preempt_enabled,
+            charged_until_ns: timer::uptime_ns(),
         });
+        CGROUPS.lock().fork(0, 1);
+        nsproxy::register_process(1, nsproxy::NsProxy::INIT);
 
         (self.entry, self.stack_top)
     }
@@ -711,17 +718,51 @@ impl RunQueue {
         }
         for offset in 1..n {
             let idx = (self.active_idx + offset) % n;
-            if self.tasks[idx].state == TaskState::Ready && self.tasks[idx].memory.is_some() {
+            if self.tasks[idx].state == TaskState::Ready
+                && self.tasks[idx].memory.is_some()
+                && self.cgroup_runnable(idx)
+            {
                 return Some(idx);
             }
         }
         None
     }
 
+    pub(crate) fn cgroup_runnable(&self, idx: usize) -> bool {
+        CGROUPS
+            .lock()
+            .runnable(self.tasks[idx].pid, timer::uptime_ns())
+    }
+
+    // Charges the time since the last call to the running task's cgroups.
+    fn charge_current(&mut self) {
+        let now = timer::uptime_ns();
+        let delta = now.saturating_sub(self.charged_until_ns);
+        self.charged_until_ns = now;
+        CGROUPS
+            .lock()
+            .charge(self.tasks[self.active_idx].pid, delta, now);
+    }
+
+    /// Keeps a frozen or out-of-quota task off the CPU: runs something else,
+    /// or idles until it may run again.
+    pub(crate) fn enforce_cgroup(&mut self, rt: &mut KernelSyscallRuntime, frame: &mut TrapFrame) {
+        self.charge_current();
+        while !self.cgroup_runnable(self.active_idx) {
+            self.pump_wakeups(rt, timer::uptime_ns());
+            if self.switch_next(rt, frame) {
+                return;
+            }
+            timer::delay_us(500);
+            self.charged_until_ns = timer::uptime_ns();
+        }
+    }
+
     fn switch_to_idx(&mut self, rt: &mut KernelSyscallRuntime, frame: &mut TrapFrame, next: usize) {
         if next == self.active_idx {
             return;
         }
+        self.charge_current();
         let prev = self.active_idx;
         let next_mem = self.tasks[next]
             .memory
@@ -826,7 +867,9 @@ impl RunQueue {
                 self.switch_to_idx(rt, frame, next);
                 return;
             }
-            if self.tasks[self.active_idx].state == TaskState::Ready {
+            if self.tasks[self.active_idx].state == TaskState::Ready
+                && self.cgroup_runnable(self.active_idx)
+            {
                 // Current task itself woke up while no peers were ready.
                 let idx = self.active_idx;
                 self.tasks[idx].state = TaskState::Running;
@@ -864,6 +907,7 @@ pub fn on_timer_tick(frame: &mut TrapFrame) {
         if (expired || rt.scheduler.need_resched()) && runner.pick_next_ready_idx().is_some() {
             let _ = runner.switch_next(rt, frame);
         }
+        runner.enforce_cgroup(rt, frame);
         runner.maybe_deliver_signal(rt, frame)
     };
     if let Some(code) = exit_root {

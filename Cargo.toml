@@ -20,6 +20,8 @@ members = [
     "init",
     "ipc",
     "kernel",
+    "kernel/bpf",
+    "kernel/cgroup",
     "include/uapi",
     "mm",
     "net",

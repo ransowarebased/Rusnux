@@ -106,11 +106,20 @@ struct UnixSockEntry {
     so_error: i32,
     state: UnixSockState,
     refs: usize,
+    netns: u32,
 }
 
 /// Bounded in-kernel `AF_UNIX` socket table supporting `SOCK_STREAM` and `SOCK_DGRAM`.
 pub struct UnixSocketTable {
     slots: Vec<Option<UnixSockEntry>>,
+    /// Network namespace of the active process; scopes abstract names.
+    pub(crate) netns: u32,
+}
+
+// Filesystem socket names are shared by all network namespaces, abstract
+// names (leading NUL) are not.
+fn visible(entry: &UnixSockEntry, netns: u32, path: &[u8]) -> bool {
+    path.first() != Some(&0) || entry.netns == netns
 }
 
 impl Default for UnixSocketTable {
@@ -126,7 +135,10 @@ impl UnixSocketTable {
         for _ in 0..MAX_UNIX_SOCKS {
             slots.push(None);
         }
-        Self { slots }
+        Self {
+            slots,
+            netns: crate::nsproxy::INIT_NET_NS,
+        }
     }
 
     fn alloc_slot(&mut self, sock_type: i32, state: UnixSockState) -> Result<usize, Errno> {
@@ -147,6 +159,7 @@ impl UnixSocketTable {
                     so_error: 0,
                     state,
                     refs: 1,
+                    netns: self.netns,
                 });
                 return Ok(i);
             }
@@ -356,7 +369,7 @@ impl UnixSocketTable {
                 continue;
             }
             if let Some(s) = slot {
-                if s.sock_type != sock_type {
+                if s.sock_type != sock_type || !visible(s, self.netns, path) {
                     continue;
                 }
                 let bound = match &s.state {
@@ -432,7 +445,9 @@ impl UnixSocketTable {
             _ => return Err(Errno::EBADF),
         };
         if client_type == SOCK_DGRAM {
+            let netns = self.netns;
             let exists = self.slots.iter().any(|slot| {
+                slot.as_ref().is_some_and(|e| visible(e, netns, path)) &&
                 matches!(
                     slot,
                     Some(UnixSockEntry {
@@ -457,7 +472,7 @@ impl UnixSocketTable {
             .slots
             .iter()
             .position(|slot| {
-                matches!(
+                slot.as_ref().is_some_and(|e| visible(e, self.netns, path)) && matches!(
                     slot,
                     Some(UnixSockEntry {
                         state: UnixSockState::Listening { path: p, .. },
@@ -513,6 +528,29 @@ impl UnixSocketTable {
     /// Dequeues the oldest pending server-side connection from `listener_id`.
     pub fn accept(&mut self, listener_id: usize) -> Result<usize, Errno> {
         self.accept_with_peer(listener_id).map(|(id, _)| id)
+    }
+
+    /// Slot listening or receiving datagrams on `path`.
+    pub(crate) fn find_bound(&self, path: &[u8]) -> Option<usize> {
+        self.slots.iter().position(|slot| {
+            matches!(
+                slot,
+                Some(UnixSockEntry {
+                    state: UnixSockState::Listening { path: p, .. }
+                        | UnixSockState::Dgram { path: Some(p), .. },
+                    ..
+                }) if p.as_slice() == path
+            )
+        })
+    }
+
+    /// Slot at the other end of a connected socket.
+    pub(crate) fn peer_slot(&self, id: usize) -> Option<usize> {
+        match &self.slots.get(id)?.as_ref()?.state {
+            UnixSockState::Connected { peer, .. } => *peer,
+            UnixSockState::Dgram { peer_slot, .. } => *peer_slot,
+            _ => None,
+        }
     }
 
     /// Dequeues the oldest pending connection and returns `(conn_id, peer_path)`.
@@ -675,7 +713,7 @@ impl UnixSocketTable {
             self.slots
                 .iter()
                 .position(|slot| {
-                    matches!(
+                    slot.as_ref().is_some_and(|e| visible(e, self.netns, path)) && matches!(
                         slot,
                         Some(UnixSockEntry {
                             state: UnixSockState::Dgram { path: Some(p), .. },
@@ -690,7 +728,7 @@ impl UnixSocketTable {
             self.slots
                 .iter()
                 .position(|slot| {
-                    matches!(
+                    slot.as_ref().is_some_and(|e| visible(e, self.netns, &path)) && matches!(
                         slot,
                         Some(UnixSockEntry {
                             state: UnixSockState::Dgram { path: Some(p), .. },

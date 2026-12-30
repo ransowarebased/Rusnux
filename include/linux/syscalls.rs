@@ -411,6 +411,10 @@ pub trait SyscallHandler {
     fn sys_getrandom(&mut self, _buf: usize, _buflen: usize, _flags: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `bpf(cmd, attr, size)`: perform an eBPF command.
     fn sys_bpf(&mut self, _cmd: i32, _attr: usize, _size: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `unshare(flags)`: give the caller private namespaces.
+    fn sys_unshare(&mut self, _flags: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `setns(fd, nstype)`: join the namespace behind `fd`.
+    fn sys_setns(&mut self, _fd: i32, _nstype: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
 
     // ---- Memory ----
     /// Handle `brk(brk)`: query or adjust the process program break.

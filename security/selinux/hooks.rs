@@ -8,9 +8,45 @@ use crate::{
     vfs::{NodeKind, VfsError},
     KernelSyscallRuntime,
 };
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use rusnux_linux_compat::errno::Errno;
-use rusnux_security::selinux::{SelinuxMode, SECINITSID_UNLABELED};
+use rusnux_security::selinux::{
+    capability_perm, netlink_message_perm, socket_class, SelinuxMode, SelinuxState, SECINITSID_FILE, SECINITSID_KERNEL,
+    SECINITSID_UNLABELED,
+};
+
+/// `fs_use_*` behaviors as stored in the binary policy.
+const FS_USE_XATTR: u32 = 1;
+const FS_USE_TRANS: u32 = 2;
+const FS_USE_TASK: u32 = 3;
+
+/// Kinds of kernel objects whose label lives beside their table slot.
+pub(crate) const UNIX_OBJECT: u8 = 0;
+pub(crate) const NETLINK_OBJECT: u8 = 1;
+pub(crate) const INET_OBJECT: u8 = 2;
+pub(crate) const MEMFD_OBJECT: u8 = 3;
+
+/// Label of a socket or memfd. A SID of zero means it predates the policy.
+#[derive(Clone, Copy)]
+pub(crate) struct ObjectSecurity {
+    pub sid: u32,
+    pub class: &'static str,
+    /// Label of the connected peer socket.
+    pub peer: u32,
+}
+
+pub(crate) type ObjectLabels = BTreeMap<(u8, usize), ObjectSecurity>;
+
+/// Key of the label slot behind a descriptor kind.
+pub(crate) fn object_key(kind: &FdKind) -> Option<(u8, usize)> {
+    Some(match *kind {
+        FdKind::UnixSock { id } => (UNIX_OBJECT, id),
+        FdKind::NetlinkSock { id } => (NETLINK_OBJECT, id),
+        FdKind::InetSock { id } => (INET_OBJECT, id),
+        FdKind::Memfd { id, .. } => (MEMFD_OBJECT, id),
+        _ => return None,
+    })
+}
 
 pub(crate) fn class(kind: NodeKind) -> &'static str {
     match kind {
@@ -28,6 +64,33 @@ pub(crate) struct Object {
     pub kind: NodeKind,
     pub label: Option<Vec<u8>>,
     pub readonly: bool,
+    pub fstype: &'static str,
+    /// Path inside the filesystem, always starting with `/`.
+    pub path: String,
+}
+
+/// Print the `avc:` records left by the checks just made.
+pub(crate) fn audit_flush(selinux: &mut SelinuxState, pid: u64, comm: &[u8], path: Option<&str>) {
+    let comm = comm.split(|&b| b == 0).next().unwrap_or_default();
+    let comm = core::str::from_utf8(comm).unwrap_or("?");
+    for record in selinux.take_audit() {
+        let message = match path {
+            Some(path) => {
+                // Keep the contexts and `permissive=` within one log line.
+                let mut end = path.len().min(160);
+                while !path.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let path = &path[..end];
+                selinux.audit_message(
+                    &record,
+                    format_args!("pid={pid} comm=\"{comm}\" path=\"{path}\""),
+                )
+            }
+            None => selinux.audit_message(&record, format_args!("pid={pid} comm=\"{comm}\"")),
+        };
+        crate::log_info!("audit", "{}", message);
+    }
 }
 
 fn parent(path: &str) -> &str {
@@ -51,11 +114,13 @@ impl KernelSyscallRuntime {
         if !ext4 {
             if let Some(vfs) = &self.vfs {
                 match vfs.security_inode(path, follow) {
-                    Ok((fs, st)) => {
+                    Ok((fs, st, rel)) => {
                         return Ok(Object {
                             kind: st.kind,
                             label: fs.security_label(st.ino).map_err(vfs_to_errno)?,
                             readonly: false,
+                            fstype: fs.fs_type(),
+                            path: alloc::format!("/{rel}"),
                         })
                     }
                     Err(VfsError::NotFound) => (),
@@ -68,15 +133,66 @@ impl KernelSyscallRuntime {
             kind: NodeKind::Regular,
             label: backend.security_label(path, follow)?,
             readonly: true,
+            fstype: "ext4",
+            path: String::from(path),
         })
     }
 
     pub(crate) fn inode_sid(&mut self, obj: &Object) -> u32 {
         match obj.label.as_deref() {
-            None => SECINITSID_UNLABELED,
             // Invalid labels never inherit the permissions of another type.
             Some(label) => self.selinux.context_to_sid(label).unwrap_or(0),
+            None => self.default_sid(obj.fstype, &obj.path, class(obj.kind)),
         }
+    }
+
+    /// SID of an inode without a stored label, from the policy's `fs_use_*`
+    /// and `genfscon` statements.
+    pub(crate) fn default_sid(&mut self, fstype: &str, path: &str, class: &str) -> u32 {
+        let Some(class_id) = self.selinux.class_id(class) else {
+            return SECINITSID_UNLABELED;
+        };
+        match self.selinux.fs_use(fstype) {
+            Some((FS_USE_XATTR, _)) if self.selinux.has_initial_sid(SECINITSID_FILE) => {
+                SECINITSID_FILE
+            }
+            Some((FS_USE_XATTR, _)) => SECINITSID_UNLABELED,
+            Some((FS_USE_TRANS, superblock)) if path == "/" => superblock,
+            Some((FS_USE_TRANS, superblock)) => self
+                .selinux
+                .transition_sid(SECINITSID_KERNEL, superblock, class_id, None)
+                .unwrap_or(superblock),
+            Some((FS_USE_TASK, _)) => self.security.sid,
+            _ => {
+                if fstype == "proc" {
+                    let first = path.trim_start_matches('/').split('/').next();
+                    if let Some(sid) = first.and_then(crate::vfs::procfs::task_sid) {
+                        return sid;
+                    }
+                }
+                self.selinux
+                    .genfs_sid(fstype, path, class_id)
+                    .unwrap_or(SECINITSID_UNLABELED)
+            }
+        }
+    }
+
+    pub(crate) fn mac_audit(&mut self, path: Option<&str>) {
+        audit_flush(&mut self.selinux, self.pid, &self.comm, path);
+    }
+
+    /// One AVC check followed by its audit records.
+    pub(crate) fn avc_check(
+        &mut self,
+        source: u32,
+        target: u32,
+        class: &str,
+        perms: &[&str],
+        path: Option<&str>,
+    ) -> Result<(), Errno> {
+        let result = self.selinux.authorize(source, target, class, perms);
+        self.mac_audit(path);
+        result.map_err(selinux_to_errno)
     }
 
     pub(crate) fn mac_allow(
@@ -85,9 +201,7 @@ impl KernelSyscallRuntime {
         class: &str,
         perms: &[&str],
     ) -> Result<(), Errno> {
-        self.selinux
-            .authorize(self.selinux_sid, target, class, perms)
-            .map_err(selinux_to_errno)
+        self.avc_check(self.security.sid, target, class, perms, None)
     }
 
     /// Check a permission of the current domain on itself, such as `fork`.
@@ -95,7 +209,41 @@ impl KernelSyscallRuntime {
         if !self.mac_active() {
             return Ok(());
         }
-        self.mac_allow(self.selinux_sid, "process", &[perm])
+        self.mac_allow(self.security.sid, "process", &[perm])
+    }
+
+    /// Check a `process` permission of the current domain on another task.
+    pub(crate) fn mac_task(&mut self, target: u32, perm: &str) -> Result<(), Errno> {
+        if !self.mac_active() {
+            return Ok(());
+        }
+        self.mac_allow(target, "process", &[perm])
+    }
+
+    /// `kill(2)` family: the permission depends on the signal.
+    pub(crate) fn mac_signal(&mut self, target: u32, signal: u32) -> Result<(), Errno> {
+        self.mac_task(
+            target,
+            match signal {
+                0 => "signull",
+                9 => "sigkill",
+                17 => "sigchld",
+                19 => "sigstop",
+                _ => "signal",
+            },
+        )
+    }
+
+    /// SELinux side of `capable()`, applied after the DAC decision.
+    pub(crate) fn mac_capable(&mut self, capability: u32) -> Result<(), Errno> {
+        if !self.mac_active() {
+            return Ok(());
+        }
+        let Some((class, perm)) = capability_perm(capability) else {
+            return Ok(());
+        };
+        self.mac_allow(self.security.sid, class, &[perm])
+            .map_err(|_| Errno::EPERM)
     }
 
     /// A missing node passes: the caller's own lookup reports it.
@@ -112,7 +260,8 @@ impl KernelSyscallRuntime {
             Err(err) => return Err(err),
         };
         let sid = self.inode_sid(&obj);
-        self.mac_allow(sid, class_override.unwrap_or(class(obj.kind)), perms)
+        let class = class_override.unwrap_or(class(obj.kind));
+        self.avc_check(self.security.sid, sid, class, perms, Some(path))
     }
 
     /// `dir { search }` on every directory leading to `path`.
@@ -176,10 +325,28 @@ impl KernelSyscallRuntime {
         let (path, ext4) = match &entry.kind {
             FdKind::VfsFile { path, .. } => (path.clone(), false),
             FdKind::Ext4File { path, .. } => (path.clone(), true),
+            FdKind::Ashmem { .. } => (String::from("/dev/ashmem"), false),
+            FdKind::Binder { .. } => (String::from("/dev/binderfs/binder"), false),
+            kind @ (FdKind::Memfd { .. }
+            | FdKind::UnixSock { .. }
+            | FdKind::NetlinkSock { .. }
+            | FdKind::InetSock { .. }) => {
+                let object = object_key(kind).map(|key| self.object_security(key));
+                return Ok(object.map(|o| (o.sid, o.class)));
+            }
             _ => return Ok(None),
         };
         let obj = self.security_object(&path, true, ext4)?;
         Ok(Some((self.inode_sid(&obj), class(obj.kind))))
+    }
+
+    /// Objects created before the policy was loaded belong to the kernel.
+    pub(crate) fn or_kernel(&self, sid: u32) -> u32 {
+        if sid == 0 {
+            SECINITSID_KERNEL
+        } else {
+            sid
+        }
     }
 
     pub(crate) fn mac_fd(&mut self, fd: i32, perms: &[&str]) -> Result<(), Errno> {
@@ -215,16 +382,26 @@ impl KernelSyscallRuntime {
             return Ok(None);
         };
         let name = path.rsplit('/').next();
-        let sid = match self
-            .selinux
-            .transition_sid(self.selinux_sid, parent_sid, class_id, name)
-        {
-            Ok(sid) => sid,
-            Err(_) if self.selinux.mode() == SelinuxMode::Permissive => return Ok(None),
-            Err(_) => return Err(Errno::EACCES),
+        let sid = if self.security.create_sid != 0 {
+            self.security.create_sid
+        } else {
+            match self
+                .selinux
+                .transition_sid(self.security.sid, parent_sid, class_id, name)
+            {
+                Ok(sid) => sid,
+                Err(_) if self.selinux.mode() == SelinuxMode::Permissive => return Ok(None),
+                Err(_) => return Err(Errno::EACCES),
+            }
         };
-        self.mac_allow(sid, class, &["create"])?;
-        self.mac_allow(sid, class, extra)?;
+        let source = self.security.sid;
+        self.avc_check(source, sid, class, &["create"], Some(path))?;
+        self.avc_check(source, sid, class, extra, Some(path))?;
+        if let Some((_, superblock)) = self.selinux.fs_use(dir.fstype) {
+            if self.selinux.class_id("filesystem").is_some() {
+                self.avc_check(sid, superblock, "filesystem", &["associate"], Some(path))?;
+            }
+        }
         self.selinux
             .sid_to_context(sid)
             .map(Some)
@@ -236,7 +413,7 @@ impl KernelSyscallRuntime {
     pub(crate) fn label_created(&self, path: &str, label: Option<Vec<u8>>) -> Result<(), Errno> {
         let Some(label) = label else { return Ok(()) };
         let vfs = self.vfs.as_ref().ok_or(Errno::ENOENT)?;
-        let (fs, st) = vfs.security_inode(path, false).map_err(vfs_to_errno)?;
+        let (fs, st, _) = vfs.security_inode(path, false).map_err(vfs_to_errno)?;
         match fs.set_security_label(st.ino, label) {
             Ok(()) | Err(VfsError::NotSupported) => Ok(()),
             Err(err) => {
@@ -274,7 +451,8 @@ impl KernelSyscallRuntime {
         self.mac_parent(old, "remove_name")?;
         let source = self.security_object(old, false, false)?;
         let sid = self.inode_sid(&source);
-        self.mac_allow(sid, class(source.kind), &["rename"])?;
+        let current = self.security.sid;
+        self.avc_check(current, sid, class(source.kind), &["rename"], Some(old))?;
         if source.kind == NodeKind::Directory && parent(old) != parent(new) {
             self.mac_allow(sid, "dir", &["reparent"])?;
         }
@@ -314,37 +492,212 @@ impl KernelSyscallRuntime {
         Ok(())
     }
 
+    /// Label of a socket or memfd. Objects created before the policy was
+    /// loaded belong to the kernel.
+    pub(crate) fn object_security(&self, key: (u8, usize)) -> ObjectSecurity {
+        let mut object = self.objects.get(&key).copied().unwrap_or(ObjectSecurity {
+            sid: 0,
+            class: match key.0 {
+                UNIX_OBJECT => "unix_stream_socket",
+                NETLINK_OBJECT => "netlink_socket",
+                INET_OBJECT => "socket",
+                _ => "file",
+            },
+            peer: 0,
+        });
+        object.sid = self.or_kernel(object.sid);
+        object.peer = self.or_kernel(object.peer);
+        object
+    }
+
+    /// `socket { create }` for a new socket; returns the label it receives.
+    pub(crate) fn mac_socket_create(
+        &mut self,
+        domain: i32,
+        kind: i32,
+        protocol: i32,
+    ) -> Result<ObjectSecurity, Errno> {
+        let class = socket_class(domain, kind, protocol);
+        let mut sid = 0;
+        if self.mac_active() {
+            let current = self.security.sid;
+            sid = match self.selinux.class_id(class) {
+                _ if self.security.sockcreate_sid != 0 => self.security.sockcreate_sid,
+                Some(id) => self
+                    .selinux
+                    .transition_sid(current, current, id, None)
+                    .unwrap_or(current),
+                None => current,
+            };
+            self.mac_allow(sid, class, &["create"])?;
+        }
+        Ok(ObjectSecurity {
+            sid,
+            class,
+            peer: 0,
+        })
+    }
+
+    /// A permission of the socket's own class. Descriptors that are not
+    /// sockets pass, their caller reports `ENOTSOCK`.
+    pub(crate) fn mac_socket(&mut self, kind: &FdKind, perm: &str) -> Result<(), Errno> {
+        match object_key(kind) {
+            Some(key) if self.mac_active() && key.0 != MEMFD_OBJECT => {
+                let object = self.object_security(key);
+                self.mac_allow(object.sid, object.class, &[perm])
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Netlink requests also need the permission of their message type.
+    pub(crate) fn mac_netlink_send(&mut self, id: usize, data: &[u8]) -> Result<(), Errno> {
+        if !self.mac_active() {
+            return Ok(());
+        }
+        let object = self.object_security((NETLINK_OBJECT, id));
+        self.mac_allow(object.sid, object.class, &["write"])?;
+        let mut rest = data;
+        while rest.len() >= 16 {
+            let length = u32::from_ne_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+            let message = u16::from_ne_bytes([rest[4], rest[5]]);
+            if let Some(perm) = netlink_message_perm(object.class, message) {
+                self.mac_allow(object.sid, object.class, &[perm])?;
+            }
+            let step = length.max(16).next_multiple_of(4);
+            rest = rest.get(step..).unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    /// Label of the memfd created by the current task, as on its tmpfs.
+    pub(crate) fn label_memfd(&mut self, id: usize) {
+        let mut sid = 0;
+        if self.mac_active() {
+            let current = self.security.sid;
+            sid = current;
+            if let Some(class) = self.selinux.class_id("file") {
+                if let Some((_, superblock)) = self.selinux.fs_use("tmpfs") {
+                    sid = self
+                        .selinux
+                        .transition_sid(current, superblock, class, None)
+                        .unwrap_or(current);
+                }
+            }
+        }
+        self.objects.insert(
+            (MEMFD_OBJECT, id),
+            ObjectSecurity {
+                sid,
+                class: "file",
+                peer: 0,
+            },
+        );
+    }
+
+    pub(crate) fn mac_binder_context_mgr(&mut self) -> Result<(), Errno> {
+        if !self.mac_active() {
+            return Ok(());
+        }
+        self.mac_allow(self.security.sid, "binder", &["set_context_mgr"])
+    }
+
+    /// Checks for one transaction or reply from the current task toward
+    /// `target`. `fds` are the sender's descriptors carried by the parcel.
+    pub(crate) fn mac_binder_transaction(
+        &mut self,
+        target: u32,
+        call: bool,
+        transfer: bool,
+        fds: &[i32],
+    ) -> Result<(), Errno> {
+        if !self.mac_active() {
+            return Ok(());
+        }
+        if call {
+            self.mac_allow(target, "binder", &["call"])?;
+        }
+        if transfer {
+            self.mac_allow(target, "binder", &["transfer"])?;
+        }
+        let source = self.security.sid;
+        for &fd in fds {
+            if source != target {
+                self.avc_check(target, source, "fd", &["use"], None)?;
+            }
+            let access = self.file_access(fd)?;
+            if let Some((sid, class)) = self.fd_security(fd)? {
+                self.avc_check(target, sid, class, access, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Permissions implied by the access mode of a descriptor.
+    pub(crate) fn file_access(&self, fd: i32) -> Result<&'static [&'static str], Errno> {
+        let entry = self
+            .fds
+            .get(fd as usize)
+            .and_then(Option::as_ref)
+            .ok_or(Errno::EBADF)?;
+        Ok(match entry.status_flags & 3 {
+            0 => &["read"],
+            1 => &["write"],
+            _ => &["read", "write"],
+        })
+    }
+
+    /// `ptrace(2)`: `process { ptrace }` from the tracer onto the tracee.
+    pub(crate) fn mac_ptrace(&mut self, tracer: u32, tracee: u32) -> Result<(), Errno> {
+        if !self.mac_active() {
+            return Ok(());
+        }
+        self.avc_check(tracer, tracee, "process", &["ptrace"], None)
+            .map_err(|_| Errno::EPERM)
+    }
+
+    /// `mount(2)`: `capability { sys_admin }` and `dir { mounton }`.
+    pub(crate) fn mac_mount(&mut self, target: &str) -> Result<(), Errno> {
+        if !self.mac_active() {
+            return Ok(());
+        }
+        self.mac_path(target, true, &["mounton"])
+    }
+
     pub(crate) fn mac_exec(&mut self, path: &str) -> Result<u32, Errno> {
-        let current = self.selinux_sid;
+        let current = self.security.sid;
         if !self.mac_active() {
             return Ok(current);
         }
         self.mac_walk(path)?;
         let obj = self.security_object(path, true, false)?;
         let file = self.inode_sid(&obj);
-        self.mac_allow(file, "file", &["execute"])?;
+        self.avc_check(current, file, "file", &["execute"], Some(path))?;
         let Some(process) = self.selinux.class_id("process") else {
-            self.mac_allow(file, "file", &["execute_no_trans"])?;
+            self.avc_check(current, file, "file", &["execute_no_trans"], Some(path))?;
             return Ok(current);
         };
-        let next = match self.selinux.transition_sid(current, file, process, None) {
-            Ok(next) => next,
-            Err(_) if self.selinux.mode() == SelinuxMode::Permissive => return Ok(current),
-            Err(_) => return Err(Errno::EACCES),
+        let next = if self.security.exec_sid != 0 {
+            self.security.exec_sid
+        } else {
+            match self.selinux.transition_sid(current, file, process, None) {
+                Ok(next) => next,
+                Err(_) if self.selinux.mode() == SelinuxMode::Permissive => return Ok(current),
+                Err(_) => return Err(Errno::EACCES),
+            }
         };
         if current == next {
-            self.mac_allow(file, "file", &["execute_no_trans"])?;
+            self.avc_check(current, file, "file", &["execute_no_trans"], Some(path))?;
         } else {
             if self.no_new_privs {
                 return Err(Errno::EACCES);
             }
-            self.mac_allow(next, "process", &["transition"])?;
-            self.selinux
-                .authorize(next, file, "file", &["entrypoint"])
-                .map_err(selinux_to_errno)?;
-            self.selinux
-                .validate_transition(current, next, current, process)
-                .map_err(selinux_to_errno)?;
+            self.avc_check(current, next, "process", &["transition"], Some(path))?;
+            self.avc_check(next, file, "file", &["entrypoint"], Some(path))?;
+            let result = self
+                .selinux
+                .validate_transition(current, next, current, process);
+            result.map_err(selinux_to_errno)?;
         }
         Ok(next)
     }

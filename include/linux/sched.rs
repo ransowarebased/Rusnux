@@ -89,7 +89,18 @@ pub const MAX_SECCOMP_INSNS: usize = 64;
 pub const MAX_ASHMEM: usize = 8;
 /// Maximum byte size permitted for an in-kernel ashmem backing buffer.
 pub const MAX_ASHMEM_BACKING_SIZE: usize = 64 * 1024;
-pub(crate) const SELINUX_FS_PREFIX: &str = "/sys/fs/selinux/";
+pub(crate) const SELINUX_FS_PATH: &str = "/sys/fs/selinux";
+
+// Capability numbers, as in `include/uapi/linux/capability.h`.
+pub(crate) const CAP_CHOWN: u32 = 0;
+pub(crate) const CAP_SETGID: u32 = 6;
+pub(crate) const CAP_SETUID: u32 = 7;
+pub(crate) const CAP_SYS_CHROOT: u32 = 18;
+pub(crate) const CAP_SYS_ADMIN: u32 = 21;
+pub(crate) const CAP_SYS_NICE: u32 = 23;
+pub(crate) const CAP_SYS_RESOURCE: u32 = 24;
+pub(crate) const CAP_SYS_TIME: u32 = 25;
+pub(crate) const CAP_MKNOD: u32 = 27;
 
 // `rlimit` resource constants (Linux AArch64 ABI).
 pub(crate) const RLIMIT_STACK: u32 = 3;
@@ -187,8 +198,10 @@ pub struct KernelSyscallRuntime {
     pub vfs: Option<Vfs>,
     /// Linux `/sys/fs/selinux` policy and enforcement state.
     pub selinux: SelinuxState,
-    /// Active process SID. Saved on task switch separately from the shared policy.
-    pub selinux_sid: u32,
+    /// Active task SIDs. Saved on task switch separately from the shared policy.
+    pub security: rusnux_security::selinux::TaskSecurity,
+    /// SELinux labels of sockets and memfds, shared by all tasks.
+    pub(crate) objects: crate::selinux_hooks::ObjectLabels,
     /// Total number of syscalls observed via `on_syscall_enter`.
     pub syscall_count: u64,
     /// Total number of syscalls blocked by `seccomp`.
@@ -230,6 +243,12 @@ pub struct KernelSyscallRuntime {
     pub(crate) next_child_pid: u64,
     pub(crate) execve_hook: Option<ExecveHookFn>,
     pub(crate) posix: Box<PosixState>,
+    /// Namespaces of the active process.
+    pub(crate) ns: crate::nsproxy::NsProxy,
+    /// Data of every other namespace.
+    pub(crate) namespaces: crate::nsproxy::NsTables,
+    /// BPF state of `AF_INET` sockets, by socket slot.
+    pub(crate) inet_meta: alloc::collections::BTreeMap<usize, crate::bpf_syscall::SockMeta>,
 }
 
 /// Maps an [`AshmemError`] from `rusnux-ipc` to a Linux [`Errno`].

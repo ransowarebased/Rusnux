@@ -264,6 +264,10 @@ impl Filesystem for RamFs {
 
 /// Mount the read-only root and the shell's writable scratch directories.
 pub(super) fn mount(fs: RamFs) -> Result<Vfs, Errno> {
+    // The same device nodes as a disk root (see the boot profile).
+    #[cfg(feature = "android-compat")]
+    let mut vfs = runtime::init_boot_vfs();
+    #[cfg(not(feature = "android-compat"))]
     let mut vfs = runtime::init_vfs_mounts();
     vfs.mount("/", Box::new(fs)).map_err(|_| Errno::EINVAL)?;
     let _ = vfs.mount("/tmp", Box::new(TmpFs::new()));

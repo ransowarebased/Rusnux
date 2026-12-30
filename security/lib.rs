@@ -27,7 +27,9 @@ pub use seccomp::{
 };
 
 pub use selinux::{
-    parse_policydb_summary, selftest_selinux, selftest_selinux_phase2, HandleUnknown,
+    parse_policydb_summary, selftest_selinux, selftest_selinux_phase2, selinuxfs_is_transaction,
+    selinuxfs_write_permission, capability_perm, netlink_message_perm, socket_class,
+    AvcAudit, HandleUnknown, TaskSecurity,
     PolicydbSummary, SelinuxError, SelinuxMode, SelinuxPolicyInfo, SelinuxState, SelinuxStatus,
     DEFAULT_POLICYVERS, POLICYDB_CONFIG_MLS, POLICYDB_CONFIG_UNKNOWN_ALLOW,
     POLICYDB_CONFIG_UNKNOWN_DENY, POLICYDB_CONFIG_UNKNOWN_MASK, POLICYDB_CONFIG_UNKNOWN_REJECT,

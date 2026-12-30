@@ -1,5 +1,6 @@
 //! Little-endian kernel policydb format. No seeking for magic values inside
 //! the payload. Every section must end where the next section begins.
+use super::conditional::{Boolean, Cond};
 use super::*;
 use crate::selinux::{PolicydbSummary, POLICYDB_EXT_HEADER_LEN};
 
@@ -149,7 +150,7 @@ impl<'a> Reader<'a> {
         Ok(result)
     }
 
-    fn symbols(&mut self, p: &mut Policy) -> Result<BTreeMap<u32, bool>> {
+    fn symbols(&mut self, p: &mut Policy) -> Result<()> {
         let mut common = BTreeMap::new();
         let (_, count) = self.table()?;
         valid(count <= 256)?;
@@ -229,13 +230,17 @@ impl<'a> Reader<'a> {
             )?;
             self.level()?;
         }
-        let mut bools = BTreeMap::new();
         let (_, count) = self.table()?;
         for _ in 0..count {
             let [id, state] = self.words()?;
             valid(state <= 1)?;
-            self.string()?;
-            insert(&mut bools, id, state != 0)?;
+            let state = state != 0;
+            let boolean = Boolean {
+                name: self.string()?,
+                state,
+                pending: state,
+            };
+            insert(&mut p.booleans, id, boolean)?;
         }
         let (max, count) = self.table()?;
         for _ in 0..count {
@@ -255,15 +260,13 @@ impl<'a> Reader<'a> {
             valid((1..=max).contains(&id))?;
             insert(&mut p.names.categories, self.name(len)?, id)?;
         }
-        Ok(bools)
+        Ok(())
     }
 
-    fn rules(&mut self, p: &mut Policy, enabled: bool, conditional: bool) -> Result<()> {
+    fn rules(&mut self, p: &Policy, out: &mut Vec<Rule>, conditional: bool) -> Result<()> {
         let count = self.word()? as usize;
-        valid(count <= self.0.len() / 12 && p.avtab.len() + count <= 150_000)?;
-        if enabled {
-            p.avtab.try_reserve_exact(count).map_err(|_| InvalidValue)?;
-        }
+        valid(count <= self.0.len() / 12 && out.len() + count <= 150_000)?;
+        out.try_reserve_exact(count).map_err(|_| InvalidValue)?;
         for _ in 0..count {
             let (source, target, class) = (self.short()?, self.short()?, self.short()?);
             let raw = self.short()?;
@@ -289,46 +292,34 @@ impl<'a> Reader<'a> {
                 }
                 _ => return Err(InvalidValue),
             };
-            if enabled {
-                p.avtab.push(Rule {
-                    source,
-                    target,
-                    class,
-                    kind,
-                    data,
-                });
-            }
+            out.push(Rule {
+                source,
+                target,
+                class,
+                kind,
+                data,
+            });
         }
         Ok(())
     }
 
-    fn conditional(&mut self, bools: &BTreeMap<u32, bool>) -> Result<bool> {
+    fn conditional(&mut self, p: &Policy) -> Result<Cond> {
         self.word()?; // recompute the saved state from the boolean symbol table
-        let mut stack = [false; 64];
-        let mut depth = 0;
-        for _ in 0..self.word()? {
+        let count = self.word()?;
+        valid(count <= 64)?;
+        let mut expr = Vec::new();
+        for _ in 0..count {
             let [op, id] = self.words()?;
-            match op {
-                1 if depth < stack.len() => {
-                    stack[depth] = *bools.get(&id).ok_or(InvalidValue)?;
-                    depth += 1;
-                }
-                2 if depth > 0 => stack[depth - 1] = !stack[depth - 1],
-                3..=7 if depth >= 2 => {
-                    depth -= 1;
-                    let (a, b) = (stack[depth - 1], stack[depth]);
-                    stack[depth - 1] = match op {
-                        3 => a || b,
-                        4 => a && b,
-                        5 | 7 => a != b,
-                        _ => a == b,
-                    };
-                }
-                _ => return Err(InvalidValue),
-            }
+            expr.push((op, id));
         }
-        valid(depth == 1)?;
-        Ok(stack[0])
+        let mut cond = Cond {
+            expr,
+            when_true: Vec::new(),
+            when_false: Vec::new(),
+        };
+        self.rules(p, &mut cond.when_true, true)?;
+        self.rules(p, &mut cond.when_false, true)?;
+        Ok(cond)
     }
 
     fn transitions(&mut self, p: &mut Policy, version: u32) -> Result<()> {
@@ -362,14 +353,21 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// An `ocontext` label must name a context the policy itself allows.
+    fn object_context(&mut self, p: &Policy) -> Result<Context> {
+        let ctx = self.context()?;
+        valid(p.valid_context(&ctx))?;
+        Ok(ctx)
+    }
+
     fn objects(&mut self, p: &mut Policy, tables: u32) -> Result<()> {
         for table in 0..tables {
             for _ in 0..self.word()? {
                 match table {
                     0 => {
                         let sid = self.word()?;
-                        let ctx = self.context()?;
-                        valid((1..FIRST_DYNAMIC).contains(&sid) && p.valid_context(&ctx))?;
+                        let ctx = self.object_context(p)?;
+                        valid((1..FIRST_DYNAMIC).contains(&sid))?;
                         insert(&mut p.sids, sid, ctx)?;
                         continue;
                     }
@@ -384,8 +382,11 @@ impl<'a> Reader<'a> {
                         self.take(8)?;
                     }
                     5 => {
-                        self.word()?;
-                        self.string()?;
+                        let behavior = self.word()?;
+                        let fstype = self.string()?;
+                        let ctx = self.object_context(p)?;
+                        p.fs_use.push((fstype, behavior, ctx));
+                        continue;
                     }
                     6 => {
                         self.take(32)?;
@@ -403,11 +404,18 @@ impl<'a> Reader<'a> {
             }
         }
         for _ in 0..self.word()? {
-            self.string()?;
+            let fstype = self.string()?;
             for _ in 0..self.word()? {
-                self.string()?;
-                self.word()?;
-                self.context()?;
+                let path = self.string()?;
+                let class = self.word()?;
+                let context = self.object_context(p)?;
+                valid(p.genfs.len() < 65536)?;
+                p.genfs.push(Genfs {
+                    fstype: fstype.clone(),
+                    path,
+                    class,
+                    context,
+                });
             }
         }
         for _ in 0..self.word()? {
@@ -440,20 +448,25 @@ impl Policy {
             blob.get(POLICYDB_EXT_HEADER_LEN..)
                 .ok_or(SelinuxError::TruncatedPolicy)?,
         );
-        let _capabilities = r.bitmap()?;
+        let capabilities = r.bitmap()?;
         let mut policy = Self {
+            capabilities,
             mls: info.mls,
             permissive: r.bitmap()?,
             ..Self::default()
         };
-        let bools = r.symbols(&mut policy)?;
-        r.rules(&mut policy, true, false)?;
+        r.symbols(&mut policy)?;
+        let mut rules = Vec::new();
+        r.rules(&policy, &mut rules, false)?;
+        let mut total = rules.len();
         for _ in 0..r.word()? {
-            let active = r.conditional(&bools)?;
-            r.rules(&mut policy, active, true)?;
-            r.rules(&mut policy, !active, true)?;
+            let cond = r.conditional(&policy)?;
+            total += cond.when_true.len() + cond.when_false.len();
+            valid(total <= 150_000)?;
+            policy.conds.push(cond);
         }
-        policy.avtab.sort_unstable_by_key(Rule::key);
+        policy.avtab = rules;
+        policy.apply_conditions()?;
         r.transitions(&mut policy, info.version)?;
         r.objects(&mut policy, info.ocon_num)?;
         Ok(policy)

@@ -58,6 +58,8 @@ pub enum VfsError {
     Loop,
     /// Device node without a driver (`ENXIO`).
     NoDevice,
+    /// Object is in use (`EBUSY`).
+    Busy,
 }
 
 /// Classification of a VFS node.
@@ -369,8 +371,8 @@ pub trait Filesystem: Send + Sync {
 pub struct MountPoint {
     /// Normalized absolute mount path (no trailing slash except for `"/"`).
     pub path: String,
-    /// Mounted filesystem implementation.
-    pub fs: Box<dyn Filesystem>,
+    /// Mounted filesystem, shared between mount namespaces and bind mounts.
+    pub fs: Arc<dyn Filesystem>,
 }
 
 /// Mount-table VFS dispatching absolute paths by longest mount prefix with
@@ -393,13 +395,14 @@ impl Vfs {
         }
         self.mounts.push(MountPoint {
             path: normalized,
-            fs,
+            fs: Arc::from(fs),
         });
         Ok(())
     }
 
     /// Mounts `fs` on top of whatever is at `mount_path`, as `mount(2)` does.
-    /// Mounting the same filesystem type twice on one point is `AlreadyExists`.
+    /// `sysfs` and `devtmpfs` have a single instance each, so mounting one
+    /// twice on the same point is `AlreadyExists`.
     pub(crate) fn mount_over(
         &mut self,
         mount_path: &str,
@@ -407,31 +410,67 @@ impl Vfs {
     ) -> Result<(), VfsError> {
         let path = normalize_mount_path(mount_path);
         let top = self.mounts.iter().rev().find(|m| m.path == path);
-        if top.is_some_and(|m| m.fs.fs_type() == fs.fs_type()) {
+        let single = matches!(fs.fs_type(), "sysfs" | "devtmpfs");
+        if single && top.is_some_and(|m| m.fs.fs_type() == fs.fs_type()) {
             return Err(VfsError::AlreadyExists);
         }
-        self.mounts.push(MountPoint { path, fs });
+        self.mounts.push(MountPoint {
+            path,
+            fs: Arc::from(fs),
+        });
         Ok(())
     }
 
-    /// Removes the topmost filesystem mounted at `mount_path`. `NotEmpty` means
-    /// another filesystem is mounted below it.
-    pub(crate) fn umount(&mut self, mount_path: &str) -> Result<(), VfsError> {
-        let path = normalize_mount_path(mount_path);
+    /// Stacks a bind mount at `mount_path`, whatever is already there.
+    pub(crate) fn mount_bind(&mut self, mount_path: &str, fs: Box<dyn Filesystem>) {
+        self.mounts.push(MountPoint {
+            path: normalize_mount_path(mount_path),
+            fs: Arc::from(fs),
+        });
+    }
+
+    /// Copies the mount table for a new mount namespace.
+    pub fn clone_table(&self) -> Self {
+        Self {
+            mounts: self
+                .mounts
+                .iter()
+                .map(|m| MountPoint {
+                    path: m.path.clone(),
+                    fs: Arc::clone(&m.fs),
+                })
+                .collect(),
+        }
+    }
+
+    /// The filesystem and mount-relative path behind absolute `path`.
+    pub fn backing(&self, path: &str) -> Result<(Arc<dyn Filesystem>, String), VfsError> {
+        let (mp, rel) = self.resolve_follow(path, true)?;
+        Ok((Arc::clone(&mp.fs), rel))
+    }
+
+    /// Unmounts the topmost mount at exactly `path`. `detach` also drops the
+    /// mounts below it.
+    pub fn unmount(&mut self, path: &str, detach: bool) -> Result<(), VfsError> {
+        let target = normalize_mount_path(path);
+        if target == "/" {
+            return Err(VfsError::Busy);
+        }
         let index = self
             .mounts
             .iter()
-            .rposition(|m| m.path == path)
+            .rposition(|m| m.path == target)
             .ok_or(VfsError::InvalidArg)?;
         let below = |m: &MountPoint| {
             m.path
-                .strip_prefix(path.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
+                .strip_prefix(target.as_str())
+                .is_some_and(|r| r.starts_with('/'))
         };
-        if path == "/" || self.mounts.iter().any(below) {
-            return Err(VfsError::NotEmpty);
+        if !detach && self.mounts.iter().any(below) {
+            return Err(VfsError::Busy);
         }
         self.mounts.remove(index);
+        self.mounts.retain(|m| !below(m));
         Ok(())
     }
 
@@ -561,10 +600,14 @@ impl Vfs {
     }
 
     /// Resolve the same mount and inode as stat or lstat, including cross-mount links.
-    pub(crate) fn security_inode(&self, path: &str, follow: bool) -> Result<(&dyn Filesystem, Stat), VfsError> {
+    pub(crate) fn security_inode(
+        &self,
+        path: &str,
+        follow: bool,
+    ) -> Result<(&dyn Filesystem, Stat, String), VfsError> {
         let (mp, rel) = self.resolve_follow(path, follow)?;
         let stat = if follow { mp.fs.lookup(&rel)? } else { mp.fs.llookup(&rel)? };
-        Ok((mp.fs.as_ref(), stat))
+        Ok((mp.fs.as_ref(), stat, rel))
     }
 
     /// Looks up metadata for absolute `path`, following symbolic links.

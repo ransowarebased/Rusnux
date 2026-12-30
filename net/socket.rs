@@ -1,7 +1,11 @@
 use super::af_unix::{
     cmsg_align, CmsgHdr, MSG_CMSG_CLOEXEC, MSG_CTRUNC, SCM_MAX_FD, SCM_RIGHTS, SOL_SOCKET,
 };
+use crate::bpf_syscall::{deliver_len, SO_ATTACH_BPF, SO_COOKIE, SO_DETACH_FILTER};
 use super::file::FdKind;
+use super::selinux_hooks::{
+    ObjectSecurity, INET_OBJECT, NETLINK_OBJECT, UNIX_OBJECT,
+};
 use super::{
     uaccess, KernelSyscallRuntime, AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, FD_CLOEXEC,
     MAX_UNIX_PATH, SOCK_CLOEXEC,
@@ -21,6 +25,7 @@ fn net_to_errno(err: NetError) -> Errno {
 const SIOCGIFCONF: u32 = 0x8912;
 const SOCK_TYPE_MASK: i32 = 0xf;
 const SOCK_NONBLOCK: i32 = 0o4_000;
+const SO_PEERSEC: i32 = 31;
 
 pub(super) fn sys_socket(
     rt: &mut KernelSyscallRuntime,
@@ -37,9 +42,14 @@ pub(super) fn sys_socket(
     };
     let status_flags = ty & SOCK_NONBLOCK;
     let nonblock = status_flags != 0;
+    if !matches!(domain, AF_UNIX | AF_NETLINK | AF_INET | AF_INET6) {
+        return Err(Errno::EAFNOSUPPORT);
+    }
+    let label = rt.mac_socket_create(domain, sock_type, protocol)?;
     match domain {
         AF_UNIX => {
             let id = rt.unix_socks.create_with_type(sock_type)?;
+            rt.objects.insert((UNIX_OBJECT, id), label);
             if nonblock {
                 let _ = rt.unix_socks.set_nonblock(id, true);
             }
@@ -56,6 +66,7 @@ pub(super) fn sys_socket(
                 .netlink_socks
                 .create(sock_type, protocol as u32)
                 .map_err(net_to_errno)?;
+            rt.objects.insert((NETLINK_OBJECT, id), label);
             if nonblock {
                 let _ = rt.netlink_socks.set_nonblock(id, true);
             }
@@ -68,10 +79,14 @@ pub(super) fn sys_socket(
             }
         }
         AF_INET | AF_INET6 => {
+            rt.bpf_sock_create(domain, sock_type, protocol)?;
             let id = rt
                 .inet_socks
                 .create(domain as u16, sock_type, protocol)
                 .map_err(net_to_errno)?;
+            rt.objects.insert((INET_OBJECT, id), label);
+            let cookie = rt.syscall_count;
+            rt.init_inet_meta(id, cookie);
             if nonblock {
                 let _ = rt.inet_socks.set_nonblock(id, true);
             }
@@ -110,7 +125,17 @@ pub(super) fn sys_socketpair(
     };
     let status_flags = ty & SOCK_NONBLOCK;
     let nonblock = status_flags != 0;
+    let label = rt.mac_socket_create(domain, sock_type, 0)?;
     let (a, b) = rt.unix_socks.create_pair_with_type(sock_type)?;
+    for id in [a, b] {
+        rt.objects.insert(
+            (UNIX_OBJECT, id),
+            ObjectSecurity {
+                peer: label.sid,
+                ..label
+            },
+        );
+    }
     if nonblock {
         let _ = rt.unix_socks.set_nonblock(a, true);
         let _ = rt.unix_socks.set_nonblock(b, true);
@@ -147,6 +172,7 @@ pub(super) fn sys_bind(
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
+    rt.mac_socket(&kind, "bind")?;
     match kind {
         FdKind::UnixSock { id } => {
             let path = rt.read_sockaddr_un_path(addr, addrlen)?;
@@ -193,6 +219,7 @@ pub(super) fn sys_listen(
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
+    rt.mac_socket(&kind, "listen")?;
     match kind {
         FdKind::UnixSock { id } => {
             rt.unix_socks.listen(id, backlog)?;
@@ -218,10 +245,39 @@ pub(super) fn sys_connect(
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
+    rt.mac_socket(&kind, "connect")?;
     match kind {
         FdKind::UnixSock { id } => {
             let path = rt.read_sockaddr_un_path(addr, addrlen)?;
+            let client = rt.object_security((UNIX_OBJECT, id));
+            let target = rt.unix_socks.find_bound(&path);
+            let server = target.map(|slot| rt.object_security((UNIX_OBJECT, slot)));
+            let stream = client.class == "unix_stream_socket";
+            if let Some(server) = server {
+                if stream && rt.mac_active() {
+                    rt.mac_allow(server.sid, client.class, &["connectto"])?;
+                }
+            }
             rt.unix_socks.connect(id, &path)?;
+            if let Some(server) = server {
+                rt.objects.insert(
+                    (UNIX_OBJECT, id),
+                    ObjectSecurity {
+                        peer: server.sid,
+                        ..client
+                    },
+                );
+                // The server end of a stream takes the listener's label.
+                if let Some(slot) = rt.unix_socks.peer_slot(id).filter(|_| stream) {
+                    rt.objects.insert(
+                        (UNIX_OBJECT, slot),
+                        ObjectSecurity {
+                            peer: client.sid,
+                            ..server
+                        },
+                    );
+                }
+            }
             Ok(0)
         }
         FdKind::NetlinkSock { .. } => Ok(0),
@@ -255,6 +311,7 @@ pub(super) fn sys_accept4(
         0
     };
     let status_flags = flags & SOCK_NONBLOCK;
+    rt.mac_socket(&kind, "accept")?;
     match kind {
         FdKind::UnixSock { id } => {
             let (conn_id, peer) = rt.unix_socks.accept_with_peer(id)?;
@@ -274,6 +331,8 @@ pub(super) fn sys_accept4(
         }
         FdKind::InetSock { id } => {
             let (conn_id, peer) = rt.inet_socks.accept_with_peer(id).map_err(net_to_errno)?;
+            let label = rt.object_security((INET_OBJECT, id));
+            rt.objects.insert((INET_OBJECT, conn_id), label);
             if status_flags != 0 {
                 let _ = rt.inet_socks.set_nonblock(conn_id, true);
             }
@@ -282,6 +341,8 @@ pub(super) fn sys_accept4(
                     let _ = rt.write_sockaddr_inet(addr, addrlen, ia);
                 }
             }
+            let cookie = rt.syscall_count;
+            rt.init_inet_meta(conn_id, cookie);
             match rt.alloc_fd_from(0, FdKind::InetSock { id: conn_id }, fd_flags, status_flags) {
                 Ok(fd) => Ok(fd as usize),
                 Err(e) => {
@@ -312,6 +373,9 @@ pub(super) fn sys_sendto(
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
+    if !matches!(kind, FdKind::NetlinkSock { .. }) {
+        rt.mac_socket(&kind, "write")?;
+    }
     match kind {
         FdKind::UnixSock { id } => {
             let dest = if dest_addr != 0 && addrlen >= 3 {
@@ -319,6 +383,7 @@ pub(super) fn sys_sendto(
             } else {
                 None
             };
+            rt.mac_unix_sendto(id, dest.as_deref())?;
             if len == 0 {
                 return rt.unix_socks.sendto(id, &[], dest.as_deref(), flags);
             }
@@ -350,6 +415,7 @@ pub(super) fn sys_sendto(
         FdKind::NetlinkSock { id } => {
             let mut data = alloc::vec![0u8; len.min(4096)];
             uaccess::copy_from_user(buf, &mut data)?;
+            rt.mac_netlink_send(id, &data)?;
             rt.netlink_socks.send(id, &data).map_err(net_to_errno)
         }
         FdKind::InetSock { id } => {
@@ -363,9 +429,7 @@ pub(super) fn sys_sendto(
             };
             let mut data = alloc::vec![0u8; len.min(4096)];
             uaccess::copy_from_user(buf, &mut data)?;
-            rt.inet_socks
-                .sendto(id, &data, dest, flags)
-                .map_err(net_to_errno)
+            rt.inet_send(id, &data, dest, flags)
         }
         _ => Err(Errno::ENOTSOCK),
     }
@@ -388,6 +452,7 @@ pub(super) fn sys_recvfrom(
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
+    rt.mac_socket(&kind, "read")?;
     match kind {
         FdKind::UnixSock { id } => {
             if len == 0 {
@@ -463,6 +528,7 @@ pub(super) fn sys_shutdown(
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
+    rt.mac_socket(&kind, "shutdown")?;
     match kind {
         FdKind::UnixSock { id } => {
             rt.unix_socks.shutdown(id, how)?;
@@ -491,6 +557,7 @@ pub(super) fn sys_getsockname(
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
+    rt.mac_socket(&kind, "getattr")?;
     match kind {
         FdKind::UnixSock { id } => {
             let path = rt.unix_socks.getsockname(id)?;
@@ -532,6 +599,7 @@ pub(super) fn sys_getpeername(
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
+    rt.mac_socket(&kind, "getattr")?;
     match kind {
         FdKind::UnixSock { id } => {
             let peer = rt.unix_socks.getpeername(id)?;
@@ -566,6 +634,7 @@ pub(super) fn sys_setsockopt(
     if vlen > 0 && optval != 0 {
         uaccess::copy_from_user(optval, &mut val[..vlen])?;
     }
+    rt.mac_socket(&kind, "setopt")?;
     match kind {
         FdKind::UnixSock { id } => {
             rt.unix_socks.setsockopt(id, level, optname, &val[..vlen])?;
@@ -575,6 +644,14 @@ pub(super) fn sys_setsockopt(
             rt.netlink_socks
                 .setsockopt(id, level, optname, &val[..vlen])
                 .map_err(net_to_errno)?;
+            Ok(0)
+        }
+        FdKind::InetSock { id } if level == SOL_SOCKET && optname == SO_ATTACH_BPF => {
+            rt.set_socket_filter(id, true, &val[..vlen])?;
+            Ok(0)
+        }
+        FdKind::InetSock { id } if level == SOL_SOCKET && optname == SO_DETACH_FILTER => {
+            rt.set_socket_filter(id, false, &[])?;
             Ok(0)
         }
         FdKind::InetSock { id } => {
@@ -603,10 +680,20 @@ pub(super) fn sys_getsockopt(
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
+    rt.mac_socket(&kind, "getopt")?;
     let req_len: u32 = uaccess::read_user_val(optlen)?;
+    if level == SOL_SOCKET && optname == SO_PEERSEC {
+        return rt.peer_context(&kind, optval, optlen, req_len as usize);
+    }
     let mut out = [0u8; 32];
     let cap = (req_len as usize).min(out.len());
     let written = match kind {
+        FdKind::InetSock { id } if level == SOL_SOCKET && optname == SO_COOKIE => {
+            let cookie = rt.inet_meta.get(&id).map_or(0, |m| m.cookie);
+            let n = cap.min(8);
+            out[..n].copy_from_slice(&cookie.to_ne_bytes()[..n]);
+            n
+        }
         FdKind::UnixSock { id } => rt
             .unix_socks
             .getsockopt(id, level, optname, &mut out[..cap])?,
@@ -671,6 +758,10 @@ pub(super) fn sys_sendmsg(
         }
     }
     match kind {
+        FdKind::NetlinkSock { id } => rt.mac_netlink_send(id, &combined)?,
+        _ => rt.mac_socket(&kind, "write")?,
+    }
+    match kind {
         FdKind::UnixSock { id } => {
             let mut attached_fds = Vec::new();
             if msg_control != 0 && msg_controllen >= size_of::<CmsgHdr>() {
@@ -696,6 +787,12 @@ pub(super) fn sys_sendmsg(
             } else {
                 None
             };
+            if let Err(e) = rt.mac_unix_sendto(id, dest.as_deref()) {
+                for fd_kind in attached_fds {
+                    rt.drop_fd_kind(fd_kind);
+                }
+                return Err(e);
+            }
             let res = rt.unix_socks.sendto_with_fds(
                 id,
                 &combined,
@@ -719,9 +816,7 @@ pub(super) fn sys_sendmsg(
             } else {
                 None
             };
-            rt.inet_socks
-                .sendto(id, &combined, dest, flags)
-                .map_err(net_to_errno)
+            rt.inet_send(id, &combined, dest, flags)
         }
         _ => Err(Errno::ENOTSOCK),
     }
@@ -818,6 +913,13 @@ fn encode_scm_rights(
             break;
         };
         match rt.install_transferred_fd(fd_kind, cloexec) {
+            // The receiver needs access to the file it is handed.
+            Ok(fd) if rt.mac_fd(fd, &["read"]).is_err() => {
+                if let Some(entry) = rt.fds.get_mut(fd as usize).and_then(Option::take) {
+                    rt.drop_fd_kind(entry.kind);
+                }
+                *out_flags |= MSG_CTRUNC;
+            }
             Ok(fd) => installed.push(fd),
             Err(_) => {
                 *out_flags |= MSG_CTRUNC;
@@ -905,6 +1007,7 @@ pub(super) fn sys_recvmsg(
         }
         (vec.iov_base, vec.iov_len)
     };
+    rt.mac_socket(&kind, "read")?;
     let mut out_flags: i32 = 0;
     let mut written_controllen: usize = 0;
     let n = match kind {
@@ -1006,6 +1109,23 @@ pub(super) fn sys_recvmsg(
 }
 
 impl KernelSyscallRuntime {
+    // Every AF_INET send goes through the cgroup egress and ingress programs.
+    fn inet_send(
+        &mut self,
+        id: usize,
+        data: &[u8],
+        dest: Option<InetAddr>,
+        flags: i32,
+    ) -> Result<usize, Errno> {
+        self.bpf_egress(id, data)?;
+        let meta = &self.inet_meta;
+        self.inet_socks
+            .sendto_filtered(id, data, dest, flags, &mut |to, bytes| {
+                deliver_len(meta.get(&to), bytes)
+            })
+            .map_err(net_to_errno)
+    }
+
     pub(super) fn write_sockaddr_un(
         &self,
         addr: usize,
@@ -1107,5 +1227,52 @@ impl KernelSyscallRuntime {
             raw.truncate(end);
             Ok(raw)
         }
+    }
+}
+
+impl KernelSyscallRuntime {
+    /// `unix_dgram_socket { sendto }` toward the receiving socket.
+    fn mac_unix_sendto(&mut self, id: usize, dest: Option<&[u8]>) -> Result<(), Errno> {
+        if !self.mac_active() {
+            return Ok(());
+        }
+        let source = self.object_security((UNIX_OBJECT, id));
+        if source.class != "unix_dgram_socket" {
+            return Ok(());
+        }
+        let slot = match dest {
+            Some(path) => self.unix_socks.find_bound(path),
+            None => self.unix_socks.peer_slot(id),
+        };
+        let Some(slot) = slot else { return Ok(()) };
+        let target = self.object_security((UNIX_OBJECT, slot));
+        self.mac_allow(target.sid, source.class, &["sendto"])
+    }
+
+    /// `SO_PEERSEC`: the context of the connected peer, NUL included.
+    fn peer_context(
+        &mut self,
+        kind: &FdKind,
+        optval: usize,
+        optlen: usize,
+        capacity: usize,
+    ) -> Result<usize, Errno> {
+        let FdKind::UnixSock { id } = *kind else {
+            return Err(Errno::EOPNOTSUPP);
+        };
+        if !self.mac_active() || self.unix_socks.peer_slot(id).is_none() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let peer = self.object_security((UNIX_OBJECT, id)).peer;
+        let context = self
+            .selinux
+            .sid_to_context(peer)
+            .map_err(super::selinuxfs::selinux_to_errno)?;
+        uaccess::write_user_val(optlen, context.len() as u32)?;
+        if context.len() > capacity {
+            return Err(Errno::ERANGE);
+        }
+        uaccess::copy_to_user(optval, &context)?;
+        Ok(0)
     }
 }

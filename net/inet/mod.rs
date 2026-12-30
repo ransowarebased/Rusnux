@@ -411,6 +411,7 @@ struct InetEntry {
     rcvbuf: u32,
     sndbuf: u32,
     so_error: i32,
+    netns: u32,
 }
 
 fn addrs_match_target(listener: InetAddr, ipv6_v6only: bool, target: InetAddr) -> bool {
@@ -443,6 +444,7 @@ fn addrs_match_target(listener: InetAddr, ipv6_v6only: bool, target: InetAddr) -
 pub struct InetSocketTable {
     slots: Vec<Option<InetEntry>>,
     next_ephemeral: u16,
+    netns: u32,
 }
 
 impl Default for InetSocketTable {
@@ -461,7 +463,26 @@ impl InetSocketTable {
         Self {
             slots,
             next_ephemeral: EPHEMERAL_START,
+            netns: 0,
         }
+    }
+
+    /// Selects the network namespace new sockets are created in. Ports,
+    /// listeners and datagram targets are matched within one namespace.
+    pub fn set_netns(&mut self, netns: u32) {
+        self.netns = netns;
+    }
+
+    fn netns_of(&self, id: usize) -> u32 {
+        self.slots
+            .get(id)
+            .and_then(Option::as_ref)
+            .map_or(self.netns, |e| e.netns)
+    }
+
+    /// Whether slot `id` still holds a socket.
+    pub fn is_open(&self, id: usize) -> bool {
+        matches!(self.slots.get(id), Some(Some(_)))
     }
 
     fn alloc_ephemeral_port(&mut self, sock_type: i32) -> u16 {
@@ -525,6 +546,7 @@ impl InetSocketTable {
             rcvbuf: INET_STREAM_BUF_CAP as u32,
             sndbuf: INET_STREAM_BUF_CAP as u32,
             so_error: 0,
+            netns: self.netns,
         })
     }
 
@@ -596,12 +618,13 @@ impl InetSocketTable {
             addr.port()
         };
         let bound_addr = addr.with_port(port);
+        let netns = self.netns_of(id);
         for (i, slot) in self.slots.iter().enumerate() {
             if i == id {
                 continue;
             }
             if let Some(other) = slot {
-                if other.sock_type != sock_type {
+                if other.sock_type != sock_type || other.netns != netns {
                     continue;
                 }
                 if let Some(oa) = other.local {
@@ -700,11 +723,12 @@ impl InetSocketTable {
         }
 
         // Find matching listening `SOCK_STREAM` socket on loopback.
+        let netns = self.netns_of(client_id);
         let listener_id = self
             .slots
             .iter()
             .position(|slot| match slot {
-                Some(e) if e.sock_type == SOCK_STREAM => {
+                Some(e) if e.sock_type == SOCK_STREAM && e.netns == netns => {
                     if let (InetState::Listening { .. }, Some(la)) = (&e.state, e.local) {
                         addrs_match_target(la, e.ipv6_v6only, target)
                     } else {
@@ -768,6 +792,7 @@ impl InetSocketTable {
             rcvbuf: srv_rcvbuf,
             sndbuf: srv_sndbuf,
             so_error: 0,
+            netns,
         })?;
         if let Some(Some(c)) = self.slots.get_mut(client_id) {
             c.peer_addr = Some(target);
@@ -826,6 +851,19 @@ impl InetSocketTable {
         data: &[u8],
         dest: Option<InetAddr>,
         flags: i32,
+    ) -> Result<usize, NetError> {
+        self.sendto_filtered(id, data, dest, flags, &mut |_, _| usize::MAX)
+    }
+
+    /// [`Self::sendto`] with a receive filter for datagrams: `filter(receiver,
+    /// data)` returns how many bytes to deliver, 0 to drop.
+    pub fn sendto_filtered(
+        &mut self,
+        id: usize,
+        data: &[u8],
+        dest: Option<InetAddr>,
+        flags: i32,
+        filter: &mut dyn FnMut(usize, &[u8]) -> usize,
     ) -> Result<usize, NetError> {
         let _ = (flags & MSG_DONTWAIT) != 0;
         let (family, sock_type, protocol, shut_wr, peer_slot, peer_addr, src_addr) =
@@ -892,8 +930,9 @@ impl InetSocketTable {
                     port: 0,
                 },
             });
+            let netns = self.netns_of(id);
             let dst_id = self.slots.iter().position(|slot| match slot {
-                Some(e) if e.sock_type == SOCK_DGRAM => {
+                Some(e) if e.sock_type == SOCK_DGRAM && e.netns == netns => {
                     if let Some(la) = e.local {
                         addrs_match_target(la, e.ipv6_v6only, target_norm)
                     } else {
@@ -903,13 +942,18 @@ impl InetSocketTable {
                 _ => false,
             });
             if let Some(did) = dst_id {
+                let keep = filter(did, data).min(data.len());
+                if keep == 0 {
+                    // Dropped by the receiver's filter; the sender is not told.
+                    return Ok(data.len());
+                }
                 if let Some(Some(dst)) = self.slots.get_mut(did) {
                     if dst.dgram_queue.len() >= MAX_INET_DGRAM_QUEUE {
                         return Err(NetError::WouldBlock);
                     }
                     dst.dgram_queue.push(InetDgram {
                         src,
-                        data: data.to_vec(),
+                        data: data[..keep].to_vec(),
                     });
                 }
             }

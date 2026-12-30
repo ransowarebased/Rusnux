@@ -39,6 +39,7 @@ pub(super) fn sys_setgroups(
     if rt.euid != 0 {
         return Err(Errno::EPERM);
     }
+    rt.mac_capable(super::CAP_SETGID)?;
     if !(0..=64).contains(&size) {
         return Err(Errno::EINVAL);
     }

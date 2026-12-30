@@ -1,6 +1,6 @@
 //! Process creation and saved per-task state. Open pipes stay in the shared kernel table.
 use super::file::FdEntry;
-use super::{uaccess, KernelSyscallRuntime, UserPagePool};
+use super::{nsproxy, uaccess, KernelSyscallRuntime, UserPagePool};
 use crate::itimer::ItimerVal;
 use crate::mm::vmm::AddressSpace;
 use crate::task::{RunQueue, TaskState, UserTask, WaitReason, MAX_TASKS};
@@ -11,12 +11,20 @@ use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::SigAltStack;
 
+#[derive(Clone)]
+struct Identity {
+    // uid, euid, gid, egid, suid, sgid, fsuid, fsgid
+    ids: [u32; 8],
+    groups: Vec<u32>,
+    root_dir: String,
+}
+
 /// Saved syscall-visible state of a suspended or backgrounded process.
 pub struct ParentState {
     pid: u64,
     tid: u64,
     ppid: u64,
-    selinux_sid: u32,
+    security: rusnux_security::selinux::TaskSecurity,
     fds: Vec<Option<FdEntry>>,
     vmm: AddressSpace,
     brk_base: u64,
@@ -36,6 +44,8 @@ pub struct ParentState {
     sig_suspend_saved: Option<u64>,
     sig_altstack: SigAltStack,
     itimers: [ItimerVal; 3],
+    ns: crate::nsproxy::NsProxy,
+    identity: Identity,
 }
 
 impl ParentState {
@@ -108,7 +118,7 @@ pub(super) fn sys_clone(
     rt.next_child_pid += 1;
     let child_sid = rt.scheduler.spawn("clone-child", 0, stack);
     if let Some(task) = rt.scheduler.get_mut(child_sid) {
-        task.creds.selinux_sid = rt.selinux_sid;
+        task.creds.selinux_sid = rt.security.sid;
     }
     if ptid != 0 {
         uaccess::write_user_val(ptid, child_pid as u32)?;
@@ -120,6 +130,28 @@ pub(super) fn sys_clone(
 }
 
 impl KernelSyscallRuntime {
+    fn identity(&self) -> Identity {
+        let posix = &self.posix;
+        Identity {
+            ids: [
+                self.uid, self.euid, self.gid, self.egid, posix.suid, posix.sgid, posix.fsuid,
+                posix.fsgid,
+            ],
+            groups: posix.groups.clone(),
+            root_dir: posix.root_dir.clone(),
+        }
+    }
+
+    fn set_identity(&mut self, identity: Identity) {
+        let posix = &mut self.posix;
+        [
+            self.uid, self.euid, self.gid, self.egid, posix.suid, posix.sgid, posix.fsuid,
+            posix.fsgid,
+        ] = identity.ids;
+        posix.groups = identity.groups;
+        posix.root_dir = identity.root_dir;
+    }
+
     /// Records the `CLONE_CHILD_CLEARTID` address on the active process.
     pub fn set_clear_child_tid(&mut self, addr: usize) {
         self.clear_child_tid = addr;
@@ -157,7 +189,7 @@ impl KernelSyscallRuntime {
             pid: self.pid,
             tid: self.tid,
             ppid: self.ppid,
-            selinux_sid: self.selinux_sid,
+            security: self.security,
             fds,
             vmm: self.vmm.clone(),
             brk_base: self.brk_base,
@@ -177,7 +209,10 @@ impl KernelSyscallRuntime {
             sig_suspend_saved: self.posix.sig_suspend_saved.take(),
             sig_altstack: self.posix.sig_altstack,
             itimers: self.posix.itimers,
+            ns: self.ns,
+            identity: self.identity(),
         };
+        self.namespaces.get_proxy(self.ns);
         self.ppid = self.pid;
         self.pid = self.next_child_pid;
         self.tid = self.pid;
@@ -196,7 +231,7 @@ impl KernelSyscallRuntime {
         core::mem::swap(&mut self.pid, &mut other.pid);
         core::mem::swap(&mut self.tid, &mut other.tid);
         core::mem::swap(&mut self.ppid, &mut other.ppid);
-        core::mem::swap(&mut self.selinux_sid, &mut other.selinux_sid);
+        core::mem::swap(&mut self.security, &mut other.security);
         core::mem::swap(&mut self.fds, &mut other.fds);
         core::mem::swap(&mut self.vmm, &mut other.vmm);
         core::mem::swap(&mut self.brk_base, &mut other.brk_base);
@@ -220,6 +255,10 @@ impl KernelSyscallRuntime {
         );
         core::mem::swap(&mut self.posix.sig_altstack, &mut other.sig_altstack);
         core::mem::swap(&mut self.posix.itimers, &mut other.itimers);
+        core::mem::swap(&mut self.ns, &mut other.ns);
+        let identity = self.identity();
+        self.set_identity(core::mem::replace(&mut other.identity, identity));
+        self.switch_ns_data(other.ns, self.ns);
     }
 
     /// Closes all open file descriptors belonging to the active process.
@@ -235,7 +274,7 @@ impl KernelSyscallRuntime {
         self.pid = state.pid;
         self.tid = state.tid;
         self.ppid = state.ppid;
-        self.selinux_sid = state.selinux_sid;
+        self.security = state.security;
         self.fds = state.fds;
         self.vmm = state.vmm;
         self.brk_base = state.brk_base;
@@ -255,6 +294,9 @@ impl KernelSyscallRuntime {
         self.posix.sig_suspend_saved = state.sig_suspend_saved;
         self.posix.sig_altstack = state.sig_altstack;
         self.posix.itimers = state.itimers;
+        let old = core::mem::replace(&mut self.ns, state.ns);
+        self.switch_ns_data(old, state.ns);
+        self.set_identity(state.identity);
     }
 
     /// Appends a zombie `(child_pid, status)` entry to the active process.
@@ -297,7 +339,7 @@ impl KernelSyscallRuntime {
         self.pid = state.pid;
         self.tid = state.tid;
         self.ppid = state.ppid;
-        self.selinux_sid = state.selinux_sid;
+        self.security = state.security;
         self.vmm = state.vmm;
         self.brk_base = state.brk_base;
         self.brk_cur = state.brk_cur;
@@ -317,6 +359,10 @@ impl KernelSyscallRuntime {
         self.posix.sig_suspend_saved = state.sig_suspend_saved;
         self.posix.sig_altstack = state.sig_altstack;
         self.posix.itimers = state.itimers;
+        let old = core::mem::replace(&mut self.ns, state.ns);
+        self.namespaces.put_proxy(old);
+        self.switch_ns_data(old, state.ns);
+        self.set_identity(state.identity);
         child
     }
 }
@@ -362,7 +408,8 @@ impl RunQueue {
             | CLONE_SETTLS
             | CLONE_PARENT_SETTID
             | CLONE_CHILD_CLEARTID
-            | CLONE_CHILD_SETTID;
+            | CLONE_CHILD_SETTID
+            | nsproxy::CLONE_NS_MASK;
         if (flags & !known_flags) != 0 {
             return Err(Errno::EINVAL);
         }
@@ -370,6 +417,7 @@ impl RunQueue {
         if !is_vfork && (flags & CLONE_VM) != 0 {
             return Err(Errno::EINVAL);
         }
+        rt.check_new_process(flags)?;
 
         if is_vfork {
             let parent_idx = self.active_idx;
@@ -381,13 +429,16 @@ impl RunQueue {
             let child_pid = rt.pid;
             let parent_pid = rt.ppid;
             parent_frame.x[0] = child_pid;
+            let parent_ns = rt.ns.pid;
             rt.copy_sigactions_on_fork(parent_pid, child_pid);
             procfs::fork_process(child_pid, parent_pid);
+            // Cannot fail: check_new_process() already validated the flags.
+            rt.enter_child(parent_pid, flags)?;
             if (flags & CLONE_PARENT_SETTID) != 0 && ptid != 0 {
-                let _ = rt.write_user_pid(ptid, child_pid);
+                let _ = rt.write_user_pid(ptid, nsproxy::vpid(parent_ns, child_pid));
             }
             if (flags & CLONE_CHILD_SETTID) != 0 && ctid != 0 {
-                let _ = rt.write_user_pid(ctid, child_pid);
+                let _ = rt.write_user_pid(ctid, nsproxy::vpid(rt.ns.pid, child_pid));
             }
             if (flags & CLONE_CHILD_CLEARTID) != 0 && ctid != 0 {
                 rt.set_clear_child_tid(ctid);
@@ -421,7 +472,7 @@ impl RunQueue {
 
             let child_sid = rt.scheduler.spawn("vfork-child", 0, frame.sp_el0 as usize);
             if let Some(task) = rt.scheduler.get_mut(child_sid) {
-                task.creds.selinux_sid = rt.selinux_sid;
+                task.creds.selinux_sid = rt.security.sid;
             }
             for _ in 0..self.tasks.len().saturating_add(2) {
                 match rt.scheduler.pick_next() {
@@ -461,8 +512,10 @@ impl RunQueue {
         let parent_pid = rt.ppid;
         rt.copy_sigactions_on_fork(parent_pid, child_pid);
         procfs::fork_process(child_pid, parent_pid);
+        // Cannot fail: check_new_process() already validated the flags.
+        rt.enter_child(parent_pid, flags)?;
         if (flags & CLONE_CHILD_SETTID) != 0 && ctid != 0 {
-            let _ = rt.write_user_pid(ctid, child_pid);
+            let _ = rt.write_user_pid(ctid, nsproxy::vpid(rt.ns.pid, child_pid));
         }
         if (flags & CLONE_CHILD_CLEARTID) != 0 && ctid != 0 {
             rt.set_clear_child_tid(ctid);
@@ -482,14 +535,14 @@ impl RunQueue {
         rt.swap_process_state(&mut other_state);
         self.active_mem.activate()?;
         if (flags & CLONE_PARENT_SETTID) != 0 && ptid != 0 {
-            let _ = rt.write_user_pid(ptid, child_pid);
+            let _ = rt.write_user_pid(ptid, nsproxy::vpid(rt.ns.pid, child_pid));
         }
 
         let child_sid = rt
             .scheduler
             .spawn("fork-child", 0, child_frame.sp_el0 as usize);
         if let Some(task) = rt.scheduler.get_mut(child_sid) {
-            task.creds.selinux_sid = rt.selinux_sid;
+            task.creds.selinux_sid = rt.security.sid;
         }
 
         self.tasks.push(UserTask {

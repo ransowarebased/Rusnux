@@ -331,6 +331,7 @@ pub(super) fn sys_tkill(rt: &mut KernelSyscallRuntime, tid: i32, sig: i32) -> Re
     if tid != 0 && tid as u64 != rt.tid {
         return Err(Errno::ESRCH);
     }
+    rt.mac_signal(rt.security.sid, sig as u32)?;
     if sig > 0 {
         rt.posix.sig_pending |= 1u64 << ((sig - 1) as u32);
     }
@@ -470,6 +471,15 @@ impl RunQueue {
         };
         if !is_broadcast && !is_self && !is_zombie && target_idx.is_none() {
             return Err(Errno::ESRCH);
+        }
+        if !is_broadcast && !is_zombie {
+            let security = if is_self {
+                Some(rt.security)
+            } else {
+                crate::vfs::procfs::task_security(&alloc::format!("{target_pid}"))
+            };
+            let sid = security.map_or_else(|| rt.or_kernel(0), |s| s.sid);
+            rt.mac_signal(sid, sig as u32)?;
         }
         if sig == 0 || is_ignored_default_signal(sig) || is_broadcast {
             return Ok(0);

@@ -132,7 +132,7 @@ fn check_file(rt: &mut KernelSyscallRuntime) -> Result<bool, Errno> {
     }
 
     // An open descriptor loses access when its inode is relabeled.
-    let (fs, st) = rt
+    let (fs, st, _) = rt
         .vfs
         .as_ref()
         .ok_or(Errno::ENOENT)?
