@@ -21,29 +21,29 @@ pub(crate) fn syscall_count() -> u64 {
 impl KernelSyscallRuntime {
     pub(super) fn enter_syscall(&mut self, event: SyscallTraceEvent) {
         SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
-        self.seccomp_blocked = None;
-        if self.seccomp_mode != SECCOMP_MODE_DISABLED {
+        self.seccomp.blocked = None;
+        if self.seccomp.mode != SECCOMP_MODE_DISABLED {
             let verdict = self.evaluate_seccomp(event.nr, event.args);
             match seccomp_ret_action(verdict) {
                 SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => {}
                 SECCOMP_RET_ERRNO => {
-                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
+                    self.seccomp.denials = self.seccomp.denials.saturating_add(1);
                     let code = seccomp_ret_data(verdict) as i32;
-                    self.seccomp_blocked = Some(Errno::from_code(code).unwrap_or(Errno::EPERM));
+                    self.seccomp.blocked = Some(Errno::from_code(code).unwrap_or(Errno::EPERM));
                 }
                 SECCOMP_RET_TRAP => {
-                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
-                    self.seccomp_blocked = Some(Errno::EPERM);
+                    self.seccomp.denials = self.seccomp.denials.saturating_add(1);
+                    self.seccomp.blocked = Some(Errno::EPERM);
                 }
                 SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF => {
-                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
-                    self.seccomp_blocked = Some(Errno::ENOSYS);
+                    self.seccomp.denials = self.seccomp.denials.saturating_add(1);
+                    self.seccomp.blocked = Some(Errno::ENOSYS);
                 }
                 _ => {
                     // Covers SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, and fail-closed errors.
-                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
+                    self.seccomp.denials = self.seccomp.denials.saturating_add(1);
                     self.exit_status = Some(128 + 31);
-                    self.seccomp_blocked = Some(Errno::EPERM);
+                    self.seccomp.blocked = Some(Errno::EPERM);
                     if self.unwind_on_exit && usermode::is_user_mode_active() {
                         // SAFETY: `is_user_mode_active()` is true, so an active
                         // `enter_user_mode` frame exists on this CPU to unwind.
@@ -55,7 +55,7 @@ impl KernelSyscallRuntime {
     }
 
     pub(super) fn leave_syscall(&mut self, _event: SyscallTraceEvent) {
-        self.seccomp_blocked = None;
+        self.seccomp.blocked = None;
         self.deliver_uevents();
     }
 

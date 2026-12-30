@@ -335,12 +335,15 @@ pub(super) fn sys_setns(
     nstype: i32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    let entry = rt
+    let entry_kind = rt
+        .files
+        .lock()
         .fds
         .get(fd as usize)
         .and_then(Option::as_ref)
+        .map(|e| e.kind.clone())
         .ok_or(Errno::EBADF)?;
-    let FdKind::Namespace { kind, id } = entry.kind else {
+    let FdKind::Namespace { kind, id } = entry_kind else {
         return Err(Errno::EINVAL);
     };
     if nstype != 0 && nstype as u32 as usize != kind.flag() {
@@ -360,7 +363,7 @@ pub(super) fn sys_setns(
     }
     rt.switch_namespaces(ns);
     if kind == NsKind::Mnt {
-        rt.cwd = String::from("/");
+        rt.fs.lock().cwd = String::from("/");
     }
     Ok(0)
 }
@@ -417,13 +420,13 @@ impl KernelSyscallRuntime {
             if old.uts != new.uts {
                 if let Some(slot) = tables.uts.get_mut(&old.uts) {
                     slot.data = (
-                        core::mem::take(&mut self.posix.hostname),
-                        core::mem::take(&mut self.posix.domainname),
+                        core::mem::take(&mut self.uts.hostname),
+                        core::mem::take(&mut self.uts.domainname),
                     );
                 }
                 if let Some(slot) = tables.uts.get(&new.uts) {
-                    self.posix.hostname.clone_from(&slot.data.0);
-                    self.posix.domainname.clone_from(&slot.data.1);
+                    self.uts.hostname.clone_from(&slot.data.0);
+                    self.uts.domainname.clone_from(&slot.data.1);
                 }
             }
         }
@@ -462,7 +465,7 @@ impl KernelSyscallRuntime {
             }
             if flags & CLONE_NEWUTS != 0 {
                 ns.uts = tables.next_id();
-                let data = (self.posix.hostname.clone(), self.posix.domainname.clone());
+                let data = (self.uts.hostname.clone(), self.uts.domainname.clone());
                 tables.uts.insert(ns.uts, Ref { refs: 0, data });
             }
             if let Some(data) = cgroup_node {

@@ -5,6 +5,8 @@ use super::{align_up_u64, uaccess, KernelSyscallRuntime, MapPageFn};
 use crate::global::Global;
 use crate::mm::pmm::{pmm_alloc_frame_reclaim, pmm_free_frame, PMM};
 use crate::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
+use crate::runtime::MmStruct;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::mmu::{PageFlags, PAGE_SIZE};
 use rusnux_arch_aarch64::IrqSafeSpinLock;
@@ -102,6 +104,7 @@ pub(super) fn copy_to_phys_page(pa: u64, off: usize, src: &[u8]) {
 
 /// Optional page-mapping pool for `brk`/`mmap` when running without external
 /// dynamic page-table allocation callbacks.
+#[derive(Clone, Debug)]
 pub struct UserPagePool {
     pub(crate) start_pa: usize,
     pub(crate) next_pa: usize,
@@ -170,26 +173,32 @@ impl UserPagePool {
 pub(super) fn sys_brk(rt: &mut KernelSyscallRuntime, brk: usize) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     let req = brk as u64;
-    if req == 0 || req < rt.brk_base {
-        return Ok(rt.brk_cur as usize);
+    let (brk_base, brk_cur, va_limit) = {
+        let mm = rt.mm.lock();
+        (mm.brk_base, mm.brk_cur, mm.vmm.va_limit)
+    };
+    if req == 0 || req < brk_base {
+        return Ok(brk_cur as usize);
     }
-    let aligned_old = align_up_u64(rt.brk_cur, PAGE_SIZE as u64);
-    if req > rt.vmm.va_limit {
-        return Ok(rt.brk_cur as usize);
+    let aligned_old = align_up_u64(brk_cur, PAGE_SIZE as u64);
+    if req > va_limit {
+        return Ok(brk_cur as usize);
     }
     let aligned_new = align_up_u64(req, PAGE_SIZE as u64);
     if aligned_new > aligned_old
         && rt
+            .mm
+            .lock()
             .vmm
             .areas()
             .iter()
             .any(|a| a.kind != VmKind::Heap && a.overlaps(aligned_old, aligned_new))
     {
-        return Ok(rt.brk_cur as usize);
+        return Ok(brk_cur as usize);
     }
     if aligned_new > aligned_old {
         rt.map_new_user_pages(aligned_old, aligned_new, PageFlags::user_rw())?;
-        let _ = rt.vmm.add_area(VmArea::new(
+        let _ = rt.mm.lock().vmm.add_area(VmArea::new(
             aligned_old,
             aligned_new,
             VmProt::rw().union(VmProt::USER),
@@ -197,8 +206,8 @@ pub(super) fn sys_brk(rt: &mut KernelSyscallRuntime, brk: usize) -> Result<usize
             "[heap]",
         ));
     }
-    rt.brk_cur = req;
-    Ok(rt.brk_cur as usize)
+    rt.mm.lock().brk_cur = req;
+    Ok(req as usize)
 }
 
 pub(super) fn sys_mmap(
@@ -214,7 +223,8 @@ pub(super) fn sys_mmap(
     if len == 0 {
         return Err(Errno::EINVAL);
     }
-    if len as u64 > rt.vmm.va_limit {
+    let va_limit = rt.mm.lock().vmm.va_limit;
+    if len as u64 > va_limit {
         return Err(Errno::ENOMEM);
     }
     let aligned_len = align_up_u64(len as u64, PAGE_SIZE as u64);
@@ -230,16 +240,17 @@ pub(super) fn sys_mmap(
         }
         addr as u64
     } else {
-        rt.vmm
-            .find_free_gap(aligned_len, PAGE_SIZE as u64, rt.mmap_cursor)
+        let mm = rt.mm.lock();
+        mm.vmm
+            .find_free_gap(aligned_len, PAGE_SIZE as u64, mm.mmap_cursor)
             .ok_or(Errno::ENOMEM)?
     };
 
     let end = va
         .checked_add(aligned_len)
-        .filter(|&end| end <= rt.vmm.va_limit)
+        .filter(|&end| end <= va_limit)
         .ok_or(Errno::ENOMEM)?;
-    if rt.vmm.areas().iter().any(|a| {
+    if rt.mm.lock().vmm.areas().iter().any(|a| {
         a.overlaps(va, end) && matches!(a.kind, VmKind::Kernel | VmKind::Binder | VmKind::SharedMem)
     }) {
         return Err(Errno::EACCES);
@@ -287,7 +298,7 @@ pub(super) fn sys_mmap(
     } else if !is_file_backed {
         rt.map_new_user_pages(va, end, map_flags)?;
     } else {
-        let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+        let kind = match rt.files.lock().fds.get(fd as usize).and_then(|s| s.as_ref()) {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
@@ -488,7 +499,8 @@ pub(super) fn sys_mmap(
         a.prot_mask = MmapProt::READ;
         a
     } else if is_file_backed {
-        let label = match &rt.fds[fd as usize].as_ref().ok_or(Errno::EBADF)?.kind {
+        let files = rt.files.lock();
+        let label = match &files.fds[fd as usize].as_ref().ok_or(Errno::EBADF)?.kind {
             FdKind::VfsFile { path, .. } | FdKind::Ext4File { path, .. } => path.as_str(),
             _ => "[memfd]",
         };
@@ -504,24 +516,29 @@ pub(super) fn sys_mmap(
         };
         VmArea::new(va, end, vm_prot, kind, "[anon]")
     };
+    let mut mm = rt.mm.lock();
     if mflags.is_fixed() {
-        rt.vmm.remove_range(va, end);
+        mm.vmm.remove_range(va, end);
     } else {
-        rt.mmap_cursor = end;
+        mm.mmap_cursor = end;
     }
-    rt.vmm.add_area(area).map_err(|_| Errno::ENOMEM)?;
+    mm.vmm.add_area(area).map_err(|_| Errno::ENOMEM)?;
     Ok(va as usize)
 }
 
 fn unmap_backed_pages(rt: &mut KernelSyscallRuntime, start: u64, end: u64) -> Result<(), Errno> {
-    for area in rt.vmm.areas() {
-        if area.kind != VmKind::Reserved && area.overlaps(start, end) {
-            for page in (start.max(area.start)..end.min(area.end)).step_by(PAGE_SIZE) {
-                if let Some(pa) =
-                    unmap_user_page_hw(page as usize).map_err(|()| Errno::ENOMEM)?
-                {
-                    rt.fallback_pool.release(pa);
-                }
+    let mut mm = rt.mm.lock();
+    let ranges: Vec<(u64, u64)> = mm
+        .vmm
+        .areas()
+        .iter()
+        .filter(|area| area.kind != VmKind::Reserved && area.overlaps(start, end))
+        .map(|area| (start.max(area.start), end.min(area.end)))
+        .collect();
+    for (a, b) in ranges {
+        for page in (a..b).step_by(PAGE_SIZE) {
+            if let Some(pa) = unmap_user_page_hw(page as usize).map_err(|()| Errno::ENOMEM)? {
+                mm.fallback_pool.release(pa);
             }
         }
     }
@@ -538,22 +555,27 @@ pub(super) fn sys_munmap(
         return Err(Errno::EINVAL);
     }
     let start = addr as u64;
+    let va_limit = rt.mm.lock().vmm.va_limit;
     let end = start
         .checked_add(len as u64)
-        .filter(|&end| end <= rt.vmm.va_limit)
+        .filter(|&end| end <= va_limit)
         .map(|end| align_up_u64(end, PAGE_SIZE as u64))
         .ok_or(Errno::EINVAL)?;
     unmap_backed_pages(rt, start, end)?;
-    let removed: Vec<_> = rt
-        .vmm
-        .areas()
-        .iter()
-        .filter(|a| {
-            a.start >= start && a.end <= end && (a.ashmem_id.is_some() || a.binder_id.is_some())
-        })
-        .cloned()
-        .collect();
-    rt.vmm.remove_range(start, end);
+    let removed: Vec<_> = {
+        let mut mm = rt.mm.lock();
+        let removed: Vec<_> = mm
+            .vmm
+            .areas()
+            .iter()
+            .filter(|a| {
+                a.start >= start && a.end <= end && (a.ashmem_id.is_some() || a.binder_id.is_some())
+            })
+            .cloned()
+            .collect();
+        mm.vmm.remove_range(start, end);
+        removed
+    };
     for area in removed {
         if let Some(id) = area.ashmem_id {
             if let Some(entry) = crate::file::ASHMEM.lock().get_mut(id) {
@@ -575,7 +597,7 @@ pub(super) fn map_page_cb() -> Option<MapPageFn> {
 impl KernelSyscallRuntime {
     /// Returns the high-water physical address of the active user page pool.
     pub fn pool_next_pa(&self) -> usize {
-        self.fallback_pool.next_pa
+        self.mm.lock().fallback_pool.next_pa
     }
 
     /// Registers a callback that maps newly allocated 4 KiB pages into the active page table.
@@ -603,20 +625,30 @@ impl KernelSyscallRuntime {
     /// active Rust references while managed by `self`.
     pub unsafe fn set_user_page_pool(&mut self, base_pa: usize, size: usize) {
         // SAFETY: Caller upholds `UserPagePool::new`'s contract for `[base_pa, base_pa + size)`.
-        self.fallback_pool = unsafe { UserPagePool::new(base_pa, size) };
+        self.mm.lock().fallback_pool = unsafe { UserPagePool::new(base_pa, size) };
     }
 
     /// Resets heap/mmap cursors and exit status for launching a fresh EL0 process.
+    /// Detaches from any shared `MmStruct` (e.g. after `vfork`).
     pub fn reset_for_process(&mut self, brk_base: u64, mmap_base: u64) {
-        self.brk_base = brk_base;
-        self.brk_cur = brk_base;
-        self.mmap_cursor = mmap_base;
+        if Arc::strong_count(&self.mm) > 1 {
+            let mut fresh = MmStruct::new();
+            fresh.brk_base = brk_base;
+            fresh.brk_cur = brk_base;
+            fresh.mmap_cursor = mmap_base;
+            self.mm = Arc::new(IrqSafeSpinLock::new(fresh));
+        } else {
+            let mut mm = self.mm.lock();
+            mm.brk_base = brk_base;
+            mm.brk_cur = brk_base;
+            mm.mmap_cursor = mmap_base;
+            mm.vmm = AddressSpace::new_va39();
+        }
         self.exit_status = None;
-        self.vmm = AddressSpace::new_va39();
     }
 
     pub(super) fn alloc_backing_page(&mut self) -> Option<usize> {
-        if let Some(pa) = self.fallback_pool.alloc_zeroed_page() {
+        if let Some(pa) = self.mm.lock().fallback_pool.alloc_zeroed_page() {
             return Some(pa);
         }
         if crate::tty_io::TTY.lock().serial_shell {

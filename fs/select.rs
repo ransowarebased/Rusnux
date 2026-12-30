@@ -217,6 +217,8 @@ pub(super) fn sys_pselect6(
 impl KernelSyscallRuntime {
     pub(super) fn fd_poll_events(&mut self, fd: i32, requested: i16) -> i16 {
         let Some(kind) = self
+            .files
+            .lock()
             .fds
             .get(fd as usize)
             .and_then(Option::as_ref)
@@ -343,8 +345,14 @@ impl KernelSyscallRuntime {
     }
 
     pub(super) fn fd_bytes_available(&mut self, fd: i32) -> Option<usize> {
-        let entry = self.fds.get(fd as usize).and_then(Option::as_ref)?;
-        match &entry.kind {
+        let kind = self
+            .files
+            .lock()
+            .fds
+            .get(fd as usize)
+            .and_then(Option::as_ref)
+            .map(|e| e.kind.clone())?;
+        match &kind {
             FdKind::Memfd { id, offset } => {
                 let sz = crate::memfd::MEMFDS.lock().size(*id).ok()?;
                 Some(sz.saturating_sub(*offset))

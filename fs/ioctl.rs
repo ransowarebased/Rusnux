@@ -194,7 +194,8 @@ fn drop_unused_duped_fds(rt: &mut KernelSyscallRuntime, pres: &mut [PreCopiedTxn
     for pre in pres.iter_mut() {
         for &(_, dst_fd, consumed) in &pre.duped_fds {
             if !consumed {
-                if let Some(entry) = rt.fds.get_mut(dst_fd as usize).and_then(Option::take) {
+                let taken = rt.files.lock().fds.get_mut(dst_fd as usize).and_then(Option::take);
+                if let Some(entry) = taken {
                     rt.drop_fd_kind(entry.kind);
                 }
             }
@@ -471,7 +472,7 @@ pub(super) fn sys_ioctl(
     if fd < 0 {
         return Err(Errno::EBADF);
     }
-    let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(fd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -849,13 +850,13 @@ pub(super) fn sys_ioctl(
             }
             match cmd {
                 FIOCLEX => {
-                    if let Some(Some(entry)) = rt.fds.get_mut(fd as usize) {
+                    if let Some(Some(entry)) = rt.files.lock().fds.get_mut(fd as usize) {
                         entry.fd_flags |= FD_CLOEXEC;
                     }
                     Ok(0)
                 }
                 FIONCLEX => {
-                    if let Some(Some(entry)) = rt.fds.get_mut(fd as usize) {
+                    if let Some(Some(entry)) = rt.files.lock().fds.get_mut(fd as usize) {
                         entry.fd_flags &= !FD_CLOEXEC;
                     }
                     Ok(0)
@@ -865,7 +866,7 @@ pub(super) fn sys_ioctl(
                         return Err(Errno::EFAULT);
                     }
                     let on: i32 = uaccess::read_user_val(arg)?;
-                    if let Some(Some(entry)) = rt.fds.get_mut(fd as usize) {
+                    if let Some(Some(entry)) = rt.files.lock().fds.get_mut(fd as usize) {
                         if on != 0 {
                             entry.status_flags |= O_NONBLOCK;
                         } else {
@@ -893,13 +894,13 @@ pub(super) fn sys_ioctl(
         FdKind::Stdin | FdKind::Stdout | FdKind::Stderr => rt.tty_ioctl(fd, cmd, arg),
         _ => match cmd {
             FIOCLEX => {
-                if let Some(Some(entry)) = rt.fds.get_mut(fd as usize) {
+                if let Some(Some(entry)) = rt.files.lock().fds.get_mut(fd as usize) {
                     entry.fd_flags |= FD_CLOEXEC;
                 }
                 Ok(0)
             }
             FIONCLEX => {
-                if let Some(Some(entry)) = rt.fds.get_mut(fd as usize) {
+                if let Some(Some(entry)) = rt.files.lock().fds.get_mut(fd as usize) {
                     entry.fd_flags &= !FD_CLOEXEC;
                 }
                 Ok(0)
@@ -910,7 +911,7 @@ pub(super) fn sys_ioctl(
                 }
                 let on: i32 = uaccess::read_user_val(arg)?;
                 let nb = on != 0;
-                let kind_copy = if let Some(Some(entry)) = rt.fds.get_mut(fd as usize) {
+                let kind_copy = if let Some(Some(entry)) = rt.files.lock().fds.get_mut(fd as usize) {
                     if nb {
                         entry.status_flags |= O_NONBLOCK;
                     } else {

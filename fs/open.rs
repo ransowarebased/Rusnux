@@ -36,7 +36,7 @@ pub(super) fn sys_chdir(rt: &mut KernelSyscallRuntime, ptr: usize) -> Result<usi
         return Err(Errno::ENOTDIR);
     }
     rt.mac_path(&path, true, &["search"])?;
-    rt.cwd = path;
+    rt.fs.lock().cwd = path;
     Ok(0)
 }
 
@@ -50,7 +50,7 @@ pub(super) fn sys_openat(
     rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
     if path.starts_with("/proc/") && (path.ends_with("/maps") || path.ends_with("/smaps")) {
-        crate::vfs::procfs::update_maps(rt.pid, rt.vmm.format_proc_maps());
+        crate::vfs::procfs::update_maps(rt.pid, rt.mm.lock().vmm.format_proc_maps());
     }
     if path.starts_with("/proc/") && path.ends_with("/mounts") {
         if let Some(vfs) = &rt.vfs {
@@ -157,7 +157,7 @@ pub(super) fn sys_openat(
                 return Ok(fd as usize);
             }
             Err(VfsError::NotFound) if (flags & O_CREAT) != 0 => {
-                let create_mode = (mode & 0o7777) & !rt.umask;
+                let create_mode = (mode & 0o7777) & !rt.fs.lock().umask;
                 let excl = (flags & O_EXCL) != 0;
                 let perms: &[&str] = match (read, write) {
                     (true, true) => &["open", "read", "write"],
@@ -229,11 +229,15 @@ fn open_ashmem(
 
 pub(super) fn sys_close(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    if fd < 0 || (fd as usize) >= rt.fds.len() {
-        return Err(Errno::EBADF);
-    }
-    let Some(entry) = rt.fds[fd as usize].take() else {
-        return Err(Errno::EBADF);
+    let entry = {
+        let mut files = rt.files.lock();
+        if fd < 0 || (fd as usize) >= files.fds.len() {
+            return Err(Errno::EBADF);
+        }
+        let Some(entry) = files.fds[fd as usize].take() else {
+            return Err(Errno::EBADF);
+        };
+        entry
     };
     rt.drop_fd_kind(entry.kind);
     Ok(0)
@@ -310,7 +314,7 @@ pub(super) fn sys_fallocate(
     if offset < 0 || len <= 0 {
         return Err(Errno::EINVAL);
     }
-    let kind = match rt.fds.get(fd as usize).and_then(Option::as_ref) {
+    let kind = match rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -351,7 +355,7 @@ pub(super) fn sys_fchdir(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize
     if fd < 0 {
         return Err(Errno::EBADF);
     }
-    let path = match rt.fds.get(fd as usize).and_then(Option::as_ref) {
+    let path = match rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref) {
         Some(FdEntry {
             kind: FdKind::VfsFile { path, .. },
             ..
@@ -369,7 +373,7 @@ pub(super) fn sys_fchdir(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize
         return Err(Errno::ENOTDIR);
     }
     rt.mac_fd(fd, &["search"])?;
-    rt.cwd = path;
+    rt.fs.lock().cwd = path;
     Ok(0)
 }
 
@@ -390,7 +394,7 @@ pub(super) fn sys_chroot(rt: &mut KernelSyscallRuntime, ptr: usize) -> Result<us
         return Err(Errno::ENOTDIR);
     }
     rt.mac_path(&path, true, &["search"])?;
-    rt.posix.root_dir = path;
+    rt.fs.lock().root_dir = path;
     Ok(0)
 }
 
@@ -416,7 +420,7 @@ pub(super) fn sys_fchmod(
     mode: u32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    let path = match rt.fds.get(fd as usize).and_then(Option::as_ref) {
+    let path = match rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref) {
         Some(FdEntry {
             kind: FdKind::VfsFile { path, .. },
             ..
@@ -456,7 +460,7 @@ pub(super) fn sys_fchown(
     group: u32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    let path = match rt.fds.get(fd as usize).and_then(Option::as_ref) {
+    let path = match rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref) {
         Some(FdEntry {
             kind: FdKind::VfsFile { path, .. },
             ..
@@ -513,7 +517,7 @@ pub(super) fn sys_fchownat(
 impl KernelSyscallRuntime {
     /// Resizes a `memfd`- or writable-VFS-backed file descriptor (mirrors Linux `ftruncate`).
     pub fn ftruncate_fd(&mut self, fd: i32, length: usize) -> Result<usize, Errno> {
-        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+        let kind = match self.files.lock().fds.get(fd as usize).and_then(Option::as_ref) {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };

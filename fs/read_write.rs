@@ -23,6 +23,8 @@ fn wake_pipe_sched(_rt: &mut KernelSyscallRuntime, id: usize, write: bool) {
 
 fn maybe_block_pipe(rt: &mut KernelSyscallRuntime, fd: i32, id: usize, write: bool) -> Errno {
     let nonblock = rt
+        .files
+        .lock()
         .fds
         .get(fd as usize)
         .and_then(Option::as_ref)
@@ -57,10 +59,10 @@ pub(super) fn sys_write(
     if fd < 0 {
         return Err(Errno::EBADF);
     }
-    let append = rt.fds.get(fd as usize).and_then(Option::as_ref)
+    let append = rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref)
         .is_some_and(|e| e.status_flags & O_APPEND != 0);
     rt.mac_fd(fd, &[if append { "append" } else { "write" }])?;
-    let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(fd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -137,7 +139,7 @@ pub(super) fn sys_write(
                 Ok(chunk.len())
             }
             FdKind::VfsFile { path, .. } => {
-                let (mut off, status_flags) = match rt.fds.get(fd as usize).and_then(|s| s.as_ref())
+                let (mut off, status_flags) = match rt.files.lock().fds.get(fd as usize).and_then(|s| s.as_ref())
                 {
                     Some(FdEntry {
                         kind: FdKind::VfsFile { offset, .. },
@@ -156,7 +158,7 @@ pub(super) fn sys_write(
                 if let Some(Some(FdEntry {
                     kind: FdKind::VfsFile { offset: o, .. },
                     ..
-                })) = rt.fds.get_mut(fd as usize)
+                })) = rt.files.lock().fds.get_mut(fd as usize)
                 {
                     *o = off.saturating_add(n as u64);
                 }
@@ -170,7 +172,7 @@ pub(super) fn sys_write(
                 Ok(n)
             }
             FdKind::Memfd { id, .. } => {
-                let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+                let off = match rt.files.lock().fds.get(fd as usize).and_then(|s| s.as_ref()) {
                     Some(FdEntry {
                         kind: FdKind::Memfd { offset, .. },
                         ..
@@ -181,14 +183,14 @@ pub(super) fn sys_write(
                 if let Some(Some(FdEntry {
                     kind: FdKind::Memfd { offset: o, .. },
                     ..
-                })) = rt.fds.get_mut(fd as usize)
+                })) = rt.files.lock().fds.get_mut(fd as usize)
                 {
                     *o = o.saturating_add(n);
                 }
                 Ok(n)
             }
             FdKind::Ashmem { id, .. } => {
-                let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+                let off = match rt.files.lock().fds.get(fd as usize).and_then(|s| s.as_ref()) {
                     Some(FdEntry {
                         kind: FdKind::Ashmem { offset, .. },
                         ..
@@ -220,7 +222,7 @@ pub(super) fn sys_write(
                 if let Some(Some(FdEntry {
                     kind: FdKind::Ashmem { offset: o, .. },
                     ..
-                })) = rt.fds.get_mut(fd as usize)
+                })) = rt.files.lock().fds.get_mut(fd as usize)
                 {
                     *o = o.saturating_add(n);
                 }
@@ -268,7 +270,7 @@ pub(super) fn sys_read(
         return Err(Errno::EBADF);
     }
     rt.mac_fd(fd, &["read"])?;
-    let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(fd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -318,7 +320,7 @@ pub(super) fn sys_read(
         if let Some(Some(FdEntry {
             kind: FdKind::SelinuxNode { offset: o, .. },
             ..
-        })) = rt.fds.get_mut(fd as usize)
+        })) = rt.files.lock().fds.get_mut(fd as usize)
         {
             *o = o.saturating_add(n);
         }
@@ -434,7 +436,7 @@ pub(super) fn sys_read(
                 Ok(n)
             }
             FdKind::VfsFile { path, .. } => {
-                let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+                let off = match rt.files.lock().fds.get(fd as usize).and_then(|s| s.as_ref()) {
                     Some(FdEntry {
                         kind: FdKind::VfsFile { offset, .. },
                         ..
@@ -446,7 +448,7 @@ pub(super) fn sys_read(
                 if let Some(Some(FdEntry {
                     kind: FdKind::VfsFile { offset: o, .. },
                     ..
-                })) = rt.fds.get_mut(fd as usize)
+                })) = rt.files.lock().fds.get_mut(fd as usize)
                 {
                     *o = o.saturating_add(n as u64);
                 }
@@ -460,7 +462,7 @@ pub(super) fn sys_read(
                 Ok(n)
             }
             FdKind::Memfd { id, .. } => {
-                let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+                let off = match rt.files.lock().fds.get(fd as usize).and_then(|s| s.as_ref()) {
                     Some(FdEntry {
                         kind: FdKind::Memfd { offset, .. },
                         ..
@@ -471,14 +473,14 @@ pub(super) fn sys_read(
                 if let Some(Some(FdEntry {
                     kind: FdKind::Memfd { offset: o, .. },
                     ..
-                })) = rt.fds.get_mut(fd as usize)
+                })) = rt.files.lock().fds.get_mut(fd as usize)
                 {
                     *o = o.saturating_add(n);
                 }
                 Ok(n)
             }
             FdKind::Ashmem { id, .. } => {
-                let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+                let off = match rt.files.lock().fds.get(fd as usize).and_then(|s| s.as_ref()) {
                     Some(FdEntry {
                         kind: FdKind::Ashmem { offset, .. },
                         ..
@@ -494,14 +496,14 @@ pub(super) fn sys_read(
                 if let Some(Some(FdEntry {
                     kind: FdKind::Ashmem { offset: o, .. },
                     ..
-                })) = rt.fds.get_mut(fd as usize)
+                })) = rt.files.lock().fds.get_mut(fd as usize)
                 {
                     *o = o.saturating_add(n);
                 }
                 Ok(n)
             }
             FdKind::Ext4File { path, .. } => {
-                let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+                let off = match rt.files.lock().fds.get(fd as usize).and_then(|s| s.as_ref()) {
                     Some(FdEntry {
                         kind: FdKind::Ext4File { offset, .. },
                         ..
@@ -516,7 +518,7 @@ pub(super) fn sys_read(
                 if let Some(Some(FdEntry {
                     kind: FdKind::Ext4File { offset: o, .. },
                     ..
-                })) = rt.fds.get_mut(fd as usize)
+                })) = rt.files.lock().fds.get_mut(fd as usize)
                 {
                     *o = o.saturating_add(n as u64);
                 }
@@ -563,10 +565,11 @@ pub(super) fn sys_lseek(
     if fd < 0 {
         return Err(Errno::EBADF);
     }
-    let Some(Some(entry)) = rt.fds.get(fd as usize) else {
-        return Err(Errno::EBADF);
+    let kind = match rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref) {
+        Some(entry) => entry.kind.clone(),
+        None => return Err(Errno::EBADF),
     };
-    match &entry.kind {
+    match &kind {
         FdKind::Memfd { id, offset: cur } => {
             let size = crate::memfd::MEMFDS.lock().size(*id)? as isize;
             let base = match whence {
@@ -582,7 +585,7 @@ pub(super) fn sys_lseek(
             if let Some(Some(FdEntry {
                 kind: FdKind::Memfd { offset: o, .. },
                 ..
-            })) = rt.fds.get_mut(fd as usize)
+            })) = rt.files.lock().fds.get_mut(fd as usize)
             {
                 *o = next as usize;
             }
@@ -605,7 +608,7 @@ pub(super) fn sys_lseek(
             if let Some(Some(FdEntry {
                 kind: FdKind::VfsFile { offset: o, .. },
                 ..
-            })) = rt.fds.get_mut(fd as usize)
+            })) = rt.files.lock().fds.get_mut(fd as usize)
             {
                 *o = next as u64;
             }
@@ -630,7 +633,7 @@ pub(super) fn sys_lseek(
             if let Some(Some(FdEntry {
                 kind: FdKind::Ashmem { offset: o, .. },
                 ..
-            })) = rt.fds.get_mut(fd as usize)
+            })) = rt.files.lock().fds.get_mut(fd as usize)
             {
                 *o = next as usize;
             }
@@ -651,7 +654,7 @@ pub(super) fn sys_lseek(
             if let Some(Some(FdEntry {
                 kind: FdKind::SelinuxNode { offset: o, .. },
                 ..
-            })) = rt.fds.get_mut(fd as usize)
+            })) = rt.files.lock().fds.get_mut(fd as usize)
             {
                 *o = next as usize;
             }
@@ -680,7 +683,7 @@ pub(super) fn sys_lseek(
             if let Some(Some(FdEntry {
                 kind: FdKind::Ext4File { offset: o, .. },
                 ..
-            })) = rt.fds.get_mut(fd as usize)
+            })) = rt.files.lock().fds.get_mut(fd as usize)
             {
                 *o = next as u64;
             }
@@ -742,7 +745,7 @@ pub(super) fn sys_pread64(
         return Err(Errno::EBADF);
     }
     rt.mac_fd(fd, &["read"])?;
-    let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(fd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -846,7 +849,7 @@ pub(super) fn sys_pwrite64(
         return Err(Errno::EBADF);
     }
     rt.mac_fd(fd, &["write"])?;
-    let kind = match rt.fds.get(fd as usize).and_then(Option::as_ref) {
+    let kind = match rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -1044,7 +1047,7 @@ impl KernelSyscallRuntime {
                         return Ok(total);
                     }
                     if e == Errno::EAGAIN {
-                        let pipe_id = match self.fds.get(in_fd as usize).and_then(Option::as_ref) {
+                        let pipe_id = match self.files.lock().fds.get(in_fd as usize).and_then(Option::as_ref) {
                             Some(FdEntry {
                                 kind: FdKind::PipeRead { id },
                                 ..
@@ -1094,7 +1097,7 @@ impl KernelSyscallRuntime {
         out: &mut [u8],
     ) -> Result<usize, Errno> {
         self.mac_fd(fd, &["read"])?;
-        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+        let kind = match self.files.lock().fds.get(fd as usize).and_then(Option::as_ref) {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
@@ -1120,7 +1123,7 @@ impl KernelSyscallRuntime {
 
     pub(super) fn read_kernel_seq(&mut self, fd: i32, out: &mut [u8]) -> Result<usize, Errno> {
         self.mac_fd(fd, &["read"])?;
-        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+        let kind = match self.files.lock().fds.get(fd as usize).and_then(Option::as_ref) {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
@@ -1143,7 +1146,7 @@ impl KernelSyscallRuntime {
                 if let Some(Some(FdEntry {
                     kind: FdKind::VfsFile { offset: o, .. },
                     ..
-                })) = self.fds.get_mut(fd as usize)
+                })) = self.files.lock().fds.get_mut(fd as usize)
                 {
                     *o = o.saturating_add(n as u64);
                 }
@@ -1154,7 +1157,7 @@ impl KernelSyscallRuntime {
                 if let Some(Some(FdEntry {
                     kind: FdKind::Memfd { offset: o, .. },
                     ..
-                })) = self.fds.get_mut(fd as usize)
+                })) = self.files.lock().fds.get_mut(fd as usize)
                 {
                     *o = o.saturating_add(n);
                 }
@@ -1169,7 +1172,7 @@ impl KernelSyscallRuntime {
                 if let Some(Some(FdEntry {
                     kind: FdKind::Ext4File { offset: o, .. },
                     ..
-                })) = self.fds.get_mut(fd as usize)
+                })) = self.files.lock().fds.get_mut(fd as usize)
                 {
                     *o = o.saturating_add(n as u64);
                 }
@@ -1186,7 +1189,7 @@ impl KernelSyscallRuntime {
         data: &[u8],
     ) -> Result<usize, Errno> {
         self.mac_fd(fd, &["write"])?;
-        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+        let kind = match self.files.lock().fds.get(fd as usize).and_then(Option::as_ref) {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
@@ -1208,7 +1211,7 @@ impl KernelSyscallRuntime {
 
     pub(super) fn write_kernel_seq(&mut self, fd: i32, data: &[u8]) -> Result<usize, Errno> {
         self.mac_fd(fd, &["write"])?;
-        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
+        let kind = match self.files.lock().fds.get(fd as usize).and_then(Option::as_ref) {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
@@ -1241,7 +1244,7 @@ impl KernelSyscallRuntime {
                 if let Some(Some(FdEntry {
                     kind: FdKind::VfsFile { offset: o, .. },
                     ..
-                })) = self.fds.get_mut(fd as usize)
+                })) = self.files.lock().fds.get_mut(fd as usize)
                 {
                     *o = o.saturating_add(n as u64);
                 }
@@ -1252,7 +1255,7 @@ impl KernelSyscallRuntime {
                 if let Some(Some(FdEntry {
                     kind: FdKind::Memfd { offset: o, .. },
                     ..
-                })) = self.fds.get_mut(fd as usize)
+                })) = self.files.lock().fds.get_mut(fd as usize)
                 {
                     *o = o.saturating_add(n);
                 }

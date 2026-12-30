@@ -97,7 +97,7 @@ impl KernelSyscallRuntime {
         if let Some(Some(FdEntry {
             kind: FdKind::ProcAttr { offset: o, .. },
             ..
-        })) = self.fds.get_mut(fd as usize)
+        })) = self.files.lock().fds.get_mut(fd as usize)
         {
             *o = offset + n;
         }

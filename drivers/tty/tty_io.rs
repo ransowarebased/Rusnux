@@ -136,6 +136,8 @@ impl KernelSyscallRuntime {
 
     pub(super) fn fd_is_tty_in(&self, fd: i32) -> bool {
         match self
+            .files
+            .lock()
             .fds
             .get(fd as usize)
             .and_then(Option::as_ref)
@@ -231,13 +233,13 @@ impl KernelSyscallRuntime {
             }
             TIOCSCTTY | TIOCNOTTY | TCFLSH | TCSBRK | TCXONC => Ok(0),
             FIOCLEX => {
-                if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
+                if let Some(Some(entry)) = self.files.lock().fds.get_mut(fd as usize) {
                     entry.fd_flags |= FD_CLOEXEC;
                 }
                 Ok(0)
             }
             FIONCLEX => {
-                if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
+                if let Some(Some(entry)) = self.files.lock().fds.get_mut(fd as usize) {
                     entry.fd_flags &= !FD_CLOEXEC;
                 }
                 Ok(0)
@@ -247,7 +249,7 @@ impl KernelSyscallRuntime {
                     return Err(Errno::EFAULT);
                 }
                 let on: i32 = uaccess::read_user_val(arg)?;
-                if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
+                if let Some(Some(entry)) = self.files.lock().fds.get_mut(fd as usize) {
                     if on != 0 {
                         entry.status_flags |= O_NONBLOCK;
                     } else {

@@ -7,11 +7,12 @@ pub(super) fn sys_getcwd(
     size: usize,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    let n = rt.cwd.len();
+    let fs = rt.fs.lock();
+    let n = fs.cwd.len();
     if size <= n {
         return Err(Errno::ERANGE);
     }
-    uaccess::copy_to_user(buf, rt.cwd.as_bytes())?;
+    uaccess::copy_to_user(buf, fs.cwd.as_bytes())?;
     uaccess::copy_to_user(buf + n, &[0])?;
     Ok(n + 1)
 }

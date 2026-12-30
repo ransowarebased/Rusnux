@@ -273,8 +273,8 @@ pub(super) fn sys_umount2(
         path.strip_prefix(target.as_str())
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
-    let busy = inside(&rt.cwd)
-        || rt.fds.iter().flatten().any(
+    let busy = inside(&rt.fs.lock().cwd)
+        || rt.files.lock().fds.iter().flatten().any(
             |entry| matches!(&entry.kind, FdKind::VfsFile { path, .. } if inside(path)),
         );
     if busy && flags & MNT_DETACH == 0 {

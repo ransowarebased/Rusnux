@@ -726,7 +726,7 @@ pub fn selftest_runtime_phase2() -> bool {
         Ok(fd) => fd as i32,
         Err(_) => return false,
     };
-    let ashmem_id = match rt.fds.get(afd as usize).and_then(Option::as_ref) {
+    let ashmem_id = match rt.files.lock().fds.get(afd as usize).and_then(Option::as_ref) {
         Some(entry) => match entry.kind {
             super::file::FdKind::Ashmem { id, .. } => id,
             _ => return false,
@@ -1198,7 +1198,7 @@ pub fn selftest_runtime_phase2() -> bool {
     if dispatch_syscall(&mut *rt, SYS_GETPID, [0; 6]) != Errno::EPERM.as_isize() {
         return false;
     }
-    if rt.seccomp_denials != 1 {
+    if rt.seccomp.denials != 1 {
         return false;
     }
 

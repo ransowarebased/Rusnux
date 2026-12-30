@@ -15,9 +15,10 @@ pub(super) fn sys_mprotect(
         return Err(Errno::EINVAL);
     }
     let start = addr as u64;
+    let va_limit = rt.mm.lock().vmm.va_limit;
     let end = start
         .checked_add(len as u64)
-        .filter(|&end| end <= rt.vmm.va_limit)
+        .filter(|&end| end <= va_limit)
         .map(|end| super::align_up_u64(end, PAGE_SIZE as u64))
         .ok_or(Errno::ENOMEM)?;
     let mprot = MmapProt(prot);
@@ -35,45 +36,51 @@ pub(super) fn sys_mprotect(
     }
 
     let mut cursor = start;
-    while cursor < end {
-        let area = rt.vmm.find(cursor).ok_or(Errno::ENOMEM)?;
-        if area.kind == VmKind::Kernel && mprot.contains(MmapProt::WRITE) {
-            return Err(Errno::EACCES);
+    {
+        let mm = rt.mm.lock();
+        while cursor < end {
+            let area = mm.vmm.find(cursor).ok_or(Errno::ENOMEM)?;
+            if area.kind == VmKind::Kernel && mprot.contains(MmapProt::WRITE) {
+                return Err(Errno::EACCES);
+            }
+            if area.kind == VmKind::Binder
+                && (mprot.contains(MmapProt::WRITE) || mprot.contains(MmapProt::EXEC))
+            {
+                return Err(Errno::EACCES);
+            }
+            if area.ashmem_id.is_some() {
+                // ACK rule: mprotect must never widen permissions past the ashmem
+                // region's `prot_mask` or the `MAY_*` ceiling captured at `mmap`.
+                if (req_rwx & !area.prot_mask) != 0 {
+                    return Err(Errno::EACCES);
+                }
+                if mprot.contains(MmapProt::READ) && !area.prot.contains(VmProt::MAY_READ) {
+                    return Err(Errno::EACCES);
+                }
+                if mprot.contains(MmapProt::WRITE) && !area.prot.contains(VmProt::MAY_WRITE) {
+                    return Err(Errno::EACCES);
+                }
+                if mprot.contains(MmapProt::EXEC) && !area.prot.contains(VmProt::MAY_EXEC) {
+                    return Err(Errno::EACCES);
+                }
+            }
+            cursor = area.end.min(end);
         }
-        if area.kind == VmKind::Binder
-            && (mprot.contains(MmapProt::WRITE) || mprot.contains(MmapProt::EXEC))
-        {
-            return Err(Errno::EACCES);
-        }
-        if area.ashmem_id.is_some() {
-            // ACK rule: mprotect must never widen permissions past the ashmem
-            // region's `prot_mask` or the `MAY_*` ceiling captured at `mmap`.
-            if (req_rwx & !area.prot_mask) != 0 {
-                return Err(Errno::EACCES);
-            }
-            if mprot.contains(MmapProt::READ) && !area.prot.contains(VmProt::MAY_READ) {
-                return Err(Errno::EACCES);
-            }
-            if mprot.contains(MmapProt::WRITE) && !area.prot.contains(VmProt::MAY_WRITE) {
-                return Err(Errno::EACCES);
-            }
-            if mprot.contains(MmapProt::EXEC) && !area.prot.contains(VmProt::MAY_EXEC) {
-                return Err(Errno::EACCES);
-            }
-        }
-        cursor = area.end.min(end);
     }
 
     cursor = start;
     while rt.mac_active() && cursor < end {
-        let area = rt.vmm.find(cursor).ok_or(Errno::ENOMEM)?;
-        cursor = area.end.min(end);
-        let shared = area.prot.contains(VmProt::SHARED);
+        let (next, kind, file, prot_cur) = {
+            let mm = rt.mm.lock();
+            let area = mm.vmm.find(cursor).ok_or(Errno::ENOMEM)?;
+            (area.end.min(end), area.kind, area.security, area.prot)
+        };
+        cursor = next;
+        let shared = prot_cur.contains(VmProt::SHARED);
         let write = mprot.contains(MmapProt::WRITE);
-        let execute = mprot.contains(MmapProt::EXEC) && !area.prot.contains(VmProt::EXEC);
-        let (kind, file) = (area.kind, area.security);
+        let execute = mprot.contains(MmapProt::EXEC) && !prot_cur.contains(VmProt::EXEC);
         // Only a newly added permission is checked.
-        if !execute && !(shared && write && !area.prot.contains(VmProt::WRITE)) {
+        if !execute && !(shared && write && !prot_cur.contains(VmProt::WRITE)) {
             continue;
         }
         match kind {
@@ -94,9 +101,12 @@ pub(super) fn sys_mprotect(
     };
     cursor = start;
     while cursor < end {
-        let area = rt.vmm.find(cursor).ok_or(Errno::ENOMEM)?;
-        let next = area.end.min(end);
-        if area.kind == VmKind::Reserved {
+        let (next, is_reserved) = {
+            let mm = rt.mm.lock();
+            let area = mm.vmm.find(cursor).ok_or(Errno::ENOMEM)?;
+            (area.end.min(end), area.kind == VmKind::Reserved)
+        };
+        if is_reserved {
             if req_rwx != 0 {
                 rt.map_new_user_pages(cursor, next, flags)?;
             }
@@ -108,6 +118,6 @@ pub(super) fn sys_mprotect(
         }
         cursor = next;
     }
-    rt.vmm.set_protection(start, end, vm_prot);
+    rt.mm.lock().vmm.set_protection(start, end, vm_prot);
     Ok(0)
 }

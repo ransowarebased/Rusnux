@@ -48,7 +48,7 @@ pub(super) fn sys_fstatfs(
     if buf == 0 {
         return Err(Errno::EFAULT);
     }
-    let path = match rt.fds.get(fd as usize).and_then(Option::as_ref) {
+    let path = match rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref) {
         Some(FdEntry {
             kind: FdKind::SelinuxNode { .. },
             ..

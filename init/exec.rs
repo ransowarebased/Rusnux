@@ -179,8 +179,11 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
         }
         let mmap_base = loaded.image.brk_base.saturating_add(0x0100_0000);
         rt.reset_for_process(loaded.image.brk_base, mmap_base);
-        rt.vmm = loaded.mappings.clone();
-        rt.vmm.va_limit = INIT_STACK_TOP;
+        {
+            let mut mm = rt.mm.lock();
+            mm.vmm = loaded.mappings.clone();
+            mm.vmm.va_limit = INIT_STACK_TOP;
+        }
         rusnux_kernel_core::vfs::procfs::publish_process(
             rt.pid, rt.ppid, plan.argv, files.path, &loaded,
         );

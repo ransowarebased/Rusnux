@@ -13,13 +13,18 @@ pub(super) fn sys_getdents64(
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     rt.mac_fd(fd, &["read"])?;
-    let entry = rt
-        .fds
-        .get_mut(fd as usize)
-        .and_then(Option::as_mut)
-        .ok_or(Errno::EBADF)?;
+    let kind = {
+        let files = rt.files.lock();
+        files
+            .fds
+            .get(fd as usize)
+            .and_then(Option::as_ref)
+            .ok_or(Errno::EBADF)?
+            .kind
+            .clone()
+    };
     // Directory positions of a selinuxfs node share its byte offset.
-    let (dir, mut position) = match &entry.kind {
+    let (dir, mut position) = match &kind {
         FdKind::VfsFile { path, offset } => (
             rt.vfs
                 .as_ref()
@@ -75,10 +80,12 @@ pub(super) fn sys_getdents64(
         total += size;
         position = (idx + 1) as u64;
     }
-    match &mut entry.kind {
-        FdKind::VfsFile { offset, .. } => *offset = position,
-        FdKind::SelinuxNode { offset, .. } => *offset = position as usize,
-        _ => (),
+    if let Some(Some(entry)) = rt.files.lock().fds.get_mut(fd as usize) {
+        match &mut entry.kind {
+            FdKind::VfsFile { offset, .. } => *offset = position,
+            FdKind::SelinuxNode { offset, .. } => *offset = position as usize,
+            _ => (),
+        }
     }
     Ok(total)
 }

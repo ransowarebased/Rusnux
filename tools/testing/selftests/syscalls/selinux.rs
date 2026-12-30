@@ -126,7 +126,7 @@ fn check_file(rt: &mut KernelSyscallRuntime) -> Result<bool, Errno> {
         "/tmp/se/data",
     );
     area.security = rt.fd_security(fd)?;
-    rt.vmm.add_area(area).map_err(|_| Errno::ENOMEM)?;
+    rt.mm.lock().vmm.add_area(area).map_err(|_| Errno::ENOMEM)?;
     if rt.sys_mprotect(va as usize, 4096, PROT_READ | PROT_WRITE) != denied {
         return Ok(false);
     }

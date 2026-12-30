@@ -47,13 +47,14 @@ pub(super) fn sys_epoll_ctl(
     event: usize,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    if epfd < 0 || (epfd as usize) >= rt.fds.len() {
+    if epfd < 0 || (epfd as usize) >= rt.files.lock().fds.len() {
         return Err(Errno::EBADF);
     }
+    let mut files = rt.files.lock();
     let Some(FdEntry {
         kind: FdKind::Epoll { entries },
         ..
-    }) = rt.fds[epfd as usize].as_mut()
+    }) = files.fds[epfd as usize].as_mut()
     else {
         return Err(Errno::EINVAL);
     };
@@ -111,7 +112,7 @@ pub(super) fn sys_epoll_pwait(
     if events == 0 || maxevents <= 0 {
         return Err(Errno::EINVAL);
     }
-    let snapshot: Vec<EpollEntry> = match rt.fds.get(epfd as usize).and_then(|s| s.as_ref()) {
+    let snapshot: Vec<EpollEntry> = match rt.files.lock().fds.get(epfd as usize).and_then(|s| s.as_ref()) {
         Some(FdEntry {
             kind: FdKind::Epoll { entries },
             ..
@@ -193,14 +194,17 @@ pub(super) fn sys_epoll_pwait(
 impl KernelSyscallRuntime {
     /// Returns `true` if any descriptor registered in epoll instance `epfd` is currently ready.
     pub fn epoll_has_ready(&mut self, epfd: i32) -> bool {
-        let Some(FdEntry {
-            kind: FdKind::Epoll { entries },
-            ..
-        }) = self.fds.get(epfd as usize).and_then(|s| s.as_ref())
-        else {
-            return false;
+        let snapshot = {
+            let files = self.files.lock();
+            let Some(FdEntry {
+                kind: FdKind::Epoll { entries },
+                ..
+            }) = files.fds.get(epfd as usize).and_then(|s| s.as_ref())
+            else {
+                return false;
+            };
+            entries.clone()
         };
-        let snapshot = entries.clone();
         for entry in snapshot {
             let req = (entry.events & (EPOLLIN | EPOLLPRI | EPOLLOUT)) as i16;
             let rev = self.fd_poll_events(entry.fd, req);

@@ -93,7 +93,12 @@ pub(crate) fn setup_rt_frame(
     frame.x[30] = if restorer != 0 {
         restorer as u64
     } else {
-        rt.vmm.areas().iter().find(|a| a.label() == "[vdso]")
+        rt.mm
+        .lock()
+        .vmm
+        .areas()
+        .iter()
+        .find(|a| a.label() == "[vdso]")
             .map_or(0, |a| a.start + 0x400)
     };
     frame.elr = handler as u64;

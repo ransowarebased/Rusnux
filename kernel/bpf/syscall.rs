@@ -217,7 +217,7 @@ impl KernelSyscallRuntime {
     }
 
     fn bpf_obj_fd(&self, fd: i32) -> Result<ObjRef, Errno> {
-        match self.fds.get(fd as usize).and_then(Option::as_ref) {
+        match self.files.lock().fds.get(fd as usize).and_then(Option::as_ref) {
             Some(entry) => match entry.kind {
                 FdKind::Bpf { obj } => Ok(obj),
                 _ => Err(Errno::EINVAL),
@@ -253,17 +253,21 @@ impl KernelSyscallRuntime {
 
     // The cgroup behind a directory fd of a cgroup2 mount.
     fn cgroup_fd(&self, fd: i32) -> Result<u64, Errno> {
-        let entry = self
-            .fds
-            .get(fd as usize)
-            .and_then(Option::as_ref)
-            .ok_or(Errno::EBADF)?;
-        let FdKind::VfsFile { path, .. } = &entry.kind else {
-            return Err(Errno::EBADF);
+        let path = {
+            let files = self.files.lock();
+            let entry = files
+                .fds
+                .get(fd as usize)
+                .and_then(Option::as_ref)
+                .ok_or(Errno::EBADF)?;
+            let FdKind::VfsFile { path, .. } = &entry.kind else {
+                return Err(Errno::EBADF);
+            };
+            path.clone()
         };
         let vfs = self.vfs.as_ref().ok_or(Errno::EBADF)?;
-        let magic = vfs.statfs(path).map_err(vfs_to_errno)?.fs_type;
-        let stat = vfs.stat(path).map_err(vfs_to_errno)?;
+        let magic = vfs.statfs(&path).map_err(vfs_to_errno)?.fs_type;
+        let stat = vfs.stat(&path).map_err(vfs_to_errno)?;
         if magic != CGROUP2_SUPER_MAGIC || stat.kind != NodeKind::Directory {
             return Err(Errno::EBADF);
         }
@@ -422,6 +426,8 @@ fn prog_load(rt: &mut KernelSyscallRuntime, attr: &Attr) -> Result<usize, Errno>
         .filter_map(|c| c.try_into().ok().map(Insn::from_bytes))
         .collect();
     let maps: BTreeMap<i32, u32> = rt
+        .files
+        .lock()
         .fds
         .iter()
         .enumerate()

@@ -17,7 +17,7 @@ pub(super) fn sys_utimensat(
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     let path = if pathname == 0 {
-        match rt.fds.get(dirfd as usize).and_then(Option::as_ref) {
+        match rt.files.lock().fds.get(dirfd as usize).and_then(Option::as_ref) {
             Some(FdEntry {
                 kind: FdKind::VfsFile { path, .. },
                 ..

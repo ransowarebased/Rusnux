@@ -45,11 +45,13 @@ pub(super) fn sys_fcntl(
     }
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
-            let Some(Some(old_entry)) = rt.fds.get(fd as usize) else {
-                return Err(Errno::EBADF);
+            let (old_kind, status_flags) = {
+                let files = rt.files.lock();
+                let Some(Some(old_entry)) = files.fds.get(fd as usize) else {
+                    return Err(Errno::EBADF);
+                };
+                (old_entry.kind.clone(), old_entry.status_flags)
             };
-            let old_kind = old_entry.kind.clone();
-            let status_flags = old_entry.status_flags;
             let fd_flags = if cmd == F_DUPFD_CLOEXEC {
                 FD_CLOEXEC
             } else {
@@ -65,33 +67,37 @@ pub(super) fn sys_fcntl(
             }
         }
         F_GETFD => {
-            let Some(Some(entry)) = rt.fds.get(fd as usize) else {
+            let files = rt.files.lock();
+            let Some(Some(entry)) = files.fds.get(fd as usize) else {
                 return Err(Errno::EBADF);
             };
             Ok(entry.fd_flags as usize)
         }
         F_SETFD => {
-            let Some(Some(entry)) = rt.fds.get_mut(fd as usize) else {
+            let mut files = rt.files.lock();
+            let Some(Some(entry)) = files.fds.get_mut(fd as usize) else {
                 return Err(Errno::EBADF);
             };
             entry.fd_flags = (arg as i32) & FD_CLOEXEC;
             Ok(0)
         }
         F_GETFL => {
-            let Some(Some(entry)) = rt.fds.get(fd as usize) else {
+            let files = rt.files.lock();
+            let Some(Some(entry)) = files.fds.get(fd as usize) else {
                 return Err(Errno::EBADF);
             };
             Ok(entry.status_flags as usize)
         }
         F_SETFL => {
-            let Some(Some(entry)) = rt.fds.get_mut(fd as usize) else {
+            let mut files = rt.files.lock();
+            let Some(Some(entry)) = files.fds.get_mut(fd as usize) else {
                 return Err(Errno::EBADF);
             };
             entry.status_flags = (arg as i32) & (O_NONBLOCK | O_APPEND);
             Ok(0)
         }
         F_GETLK | F_OFD_GETLK => {
-            if rt.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+            if rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref).is_none() {
                 return Err(Errno::EBADF);
             }
             if arg == 0 {
@@ -103,7 +109,7 @@ pub(super) fn sys_fcntl(
             Ok(0)
         }
         F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => {
-            if rt.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+            if rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref).is_none() {
                 return Err(Errno::EBADF);
             }
             if arg == 0 {
@@ -113,13 +119,13 @@ pub(super) fn sys_fcntl(
             Ok(0)
         }
         F_GETOWN => {
-            if rt.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+            if rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref).is_none() {
                 return Err(Errno::EBADF);
             }
             Ok(rt.pid as usize)
         }
         F_SETOWN => {
-            if rt.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+            if rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref).is_none() {
                 return Err(Errno::EBADF);
             }
             Ok(0)

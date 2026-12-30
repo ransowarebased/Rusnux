@@ -1,4 +1,4 @@
-use super::{itimer, signal, task, uaccess, KernelSyscallRuntime};
+use super::{itimer, task, uaccess, KernelSyscallRuntime};
 use crate::cgroupfs::CGROUPS;
 use crate::nsproxy;
 use crate::log_warn;

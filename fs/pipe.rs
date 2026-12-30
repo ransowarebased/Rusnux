@@ -290,7 +290,7 @@ pub(super) fn sys_pipe2(
     let wfd = match rt.alloc_fd_from(0, FdKind::PipeWrite { id: pipe_id }, fd_flags, status_flags) {
         Ok(fd) => fd,
         Err(e) => {
-            rt.fds[rfd as usize] = None;
+            rt.files.lock().fds[rfd as usize] = None;
             pipe_close_reader(pipe_id);
             pipe_close_writer(pipe_id);
             return Err(e);

@@ -13,7 +13,7 @@ pub(super) fn sys_flock(
     operation: i32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    if fd < 0 || rt.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
+    if fd < 0 || rt.files.lock().fds.get(fd as usize).and_then(Option::as_ref).is_none() {
         return Err(Errno::EBADF);
     }
     let op = operation & !LOCK_NB;

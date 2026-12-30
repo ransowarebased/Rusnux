@@ -123,6 +123,85 @@ pub type MapPageFn = fn(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()
 
 pub(crate) type ExecveHookFn = fn(path: &str) -> Result<i32, Errno>;
 
+/// Per-task seccomp state (Linux `struct seccomp`).
+pub struct Seccomp {
+    /// Active seccomp mode (`0` disabled, `1` strict, `2` filter).
+    pub mode: u32,
+    /// Total number of syscalls blocked by `seccomp`.
+    pub denials: u64,
+    pub(crate) filter: Option<Box<SeccompFilterStack<MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS>>>,
+    pub(crate) blocked: Option<Errno>,
+}
+
+impl Seccomp {
+    /// Creates a disabled seccomp state.
+    pub const fn disabled() -> Self {
+        Self {
+            mode: 0,
+            denials: 0,
+            filter: None,
+            blocked: None,
+        }
+    }
+
+    /// Clones filter state for a child process (pending verdict is not inherited).
+    pub(crate) fn clone_for_fork(&self) -> Self {
+        Self {
+            mode: self.mode,
+            denials: 0,
+            filter: self.filter.clone(),
+            blocked: None,
+        }
+    }
+}
+
+/// Process address space descriptor (Linux `struct mm_struct`).
+#[derive(Clone, Debug)]
+pub struct MmStruct {
+    /// Virtual memory area tracker for this address space.
+    pub vmm: AddressSpace,
+    /// Initial page-aligned program break virtual address.
+    pub brk_base: u64,
+    /// Current program break virtual address.
+    pub brk_cur: u64,
+    /// Next candidate virtual address for non-fixed `mmap` allocations.
+    pub mmap_cursor: u64,
+    pub(crate) fallback_pool: UserPagePool,
+}
+
+impl MmStruct {
+    /// Creates an empty address space with default break and mmap cursors.
+    pub const fn new() -> Self {
+        Self {
+            vmm: AddressSpace::new_va39(),
+            brk_base: DEFAULT_USER_BRK_BASE,
+            brk_cur: DEFAULT_USER_BRK_BASE,
+            mmap_cursor: DEFAULT_USER_MMAP_BASE,
+            fallback_pool: UserPagePool::empty(),
+        }
+    }
+}
+
+/// Process filesystem context (Linux `struct fs_struct`), shared on `CLONE_FS`.
+#[derive(Clone, Debug)]
+pub(crate) struct FsStruct {
+    pub(crate) root_dir: String,
+    pub(crate) cwd: String,
+    pub(crate) umask: u32,
+}
+
+/// Process UTS namespace strings cached for the active process.
+#[derive(Clone, Debug)]
+pub(crate) struct UtsState {
+    pub(crate) hostname: String,
+    pub(crate) domainname: String,
+}
+
+/// Open file descriptor table wrapper (Linux `struct files_struct`), shared on `CLONE_FILES`.
+pub(crate) struct FilesStruct {
+    pub(crate) fds: Vec<Option<FdEntry>>,
+}
+
 /// Signal handler table (Linux `struct sighand_struct`), shared on `CLONE_SIGHAND`.
 pub(crate) struct SighandStruct {
     pub(crate) actions: Box<[KernelSigAction; 64]>,
@@ -153,14 +232,11 @@ pub(crate) struct SignalStruct {
     pub(crate) itimers: [ItimerVal; 3],
 }
 
-pub(crate) struct PosixState {
-    pub(crate) nice: i32,
-    pub(crate) hostname: String,
-    pub(crate) domainname: String,
-    pub(crate) root_dir: String,
-}
-
-/// Active process context + fd/epoll/futex state serving Linux AArch64 syscalls.
+/// Active task descriptor and subsystem pointers serving Linux AArch64 syscalls
+/// (Linux `struct task_struct`).
+///
+/// The lightweight [`Task`] entry in `SCHEDULER` mirrors this task's identity
+/// and `cred.security.sid`.
 pub struct KernelSyscallRuntime {
     /// Process identifier (TGID) reported by `getpid`.
     pub pid: u64,
@@ -177,39 +253,29 @@ pub struct KernelSyscallRuntime {
     pub robust_list_head: usize,
     /// Length in bytes of the robust futex list head structure.
     pub robust_list_len: usize,
-    /// Initial page-aligned program break virtual address.
-    pub brk_base: u64,
-    /// Current program break virtual address.
-    pub brk_cur: u64,
-    /// Next candidate virtual address for non-fixed `mmap` allocations.
-    pub mmap_cursor: u64,
     /// Exit status recorded by `exit` or `exit_group`, once terminated.
     pub exit_status: Option<i32>,
     /// When `true`, `SYS_EXIT`/`SYS_EXIT_GROUP` unwinds via `usermode::exit_user_mode`.
     /// Set to `false` in unit/self-tests running purely in EL1.
     pub unwind_on_exit: bool,
-    /// Virtual memory area tracker for the active process.
-    pub vmm: AddressSpace,
+    /// Process address space (Linux `struct mm_struct`), shared on `CLONE_VM`.
+    pub mm: Arc<IrqSafeSpinLock<MmStruct>>,
     /// Optional mounted VFS for the active mount namespace.
     pub vfs: Option<Vfs>,
-    /// Total number of syscalls blocked by `seccomp`.
-    pub seccomp_denials: u64,
+    /// Per-task seccomp state (Linux `struct seccomp`).
+    pub seccomp: Seccomp,
     /// Path reported by `readlinkat("/proc/self/exe", ...)`.
     pub(crate) exec_path: String,
-    /// Process file-mode creation mask (`umask`).
-    pub(crate) umask: u32,
     /// Process execution domain (`personality`).
     pub(crate) personality: u32,
     pub(crate) comm: [u8; 16],
     pub(crate) dumpable: usize,
     pub(crate) no_new_privs: bool,
-    pub(crate) seccomp_mode: u32,
-    pub(crate) seccomp_stack:
-        Option<Box<SeccompFilterStack<MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS>>>,
-    pub(crate) seccomp_blocked: Option<Errno>,
-    pub(crate) fds: Vec<Option<FdEntry>>,
-    pub(crate) fallback_pool: UserPagePool,
-    pub(crate) cwd: String,
+    pub(crate) nice: i32,
+    /// Open file descriptor table (Linux `struct files_struct`), shared on `CLONE_FILES`.
+    pub(crate) files: Arc<IrqSafeSpinLock<FilesStruct>>,
+    /// Filesystem context (Linux `struct fs_struct`), shared on `CLONE_FS`.
+    pub(crate) fs: Arc<IrqSafeSpinLock<FsStruct>>,
     pub(crate) zombies: Vec<(u64, i32)>,
     /// Per-thread blocked signal mask.
     pub(crate) sig_mask: u64,
@@ -223,7 +289,8 @@ pub struct KernelSyscallRuntime {
     pub(crate) signal: Arc<IrqSafeSpinLock<SignalStruct>>,
     /// Signal handler table (Linux `struct sighand_struct`), shared on `CLONE_SIGHAND`.
     pub(crate) sighand: Arc<IrqSafeSpinLock<SighandStruct>>,
-    pub(crate) posix: Box<PosixState>,
+    /// Cached UTS namespace strings for the active process.
+    pub(crate) uts: UtsState,
     /// Namespaces of the active process.
     pub(crate) ns: crate::nsproxy::NsProxy,
 }

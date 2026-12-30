@@ -86,15 +86,23 @@ impl KernelSyscallRuntime {
 
     /// Install a new image and honor close-on-exec.
     pub fn commit_exec(&mut self, path: &str, brk: u64) {
-        for i in 0..self.fds.len() {
-            if self.fds[i]
-                .as_ref()
-                .is_some_and(|fd| fd.fd_flags & FD_CLOEXEC != 0)
-            {
-                if let Some(entry) = self.fds[i].take() {
-                    self.drop_fd_kind(entry.kind);
+        let cloexec: Vec<_> = {
+            let mut files = self.files.lock();
+            let mut out = Vec::new();
+            for slot in files.fds.iter_mut() {
+                if slot
+                    .as_ref()
+                    .is_some_and(|fd| fd.fd_flags & FD_CLOEXEC != 0)
+                {
+                    if let Some(entry) = slot.take() {
+                        out.push(entry.kind);
+                    }
                 }
             }
+            out
+        };
+        for kind in cloexec {
+            self.drop_fd_kind(kind);
         }
         crate::tty_io::TTY.lock().serial_shell = true;
         self.set_exec_path(path);

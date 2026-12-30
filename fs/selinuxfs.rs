@@ -199,7 +199,7 @@ impl KernelSyscallRuntime {
         if let Some(Some(FdEntry {
             kind: FdKind::SelinuxNode { reply, offset, .. },
             ..
-        })) = self.fds.get_mut(fd as usize)
+        })) = self.files.lock().fds.get_mut(fd as usize)
         {
             *reply = result;
             *offset = 0;

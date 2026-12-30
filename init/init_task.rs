@@ -2,10 +2,7 @@
 
 use crate::file::{FdEntry, FdKind};
 use crate::itimer::ItimerVal;
-use crate::mm::vmm::AddressSpace;
 use crate::runtime::*;
-use crate::SECCOMP_MODE_DISABLED;
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -31,17 +28,6 @@ impl SignalStruct {
             sid: 1,
             rlimits,
             itimers: [ItimerVal::default(); 3],
-        }
-    }
-}
-
-impl PosixState {
-    fn new() -> Self {
-        Self {
-            nice: 0,
-            hostname: String::from(rusnux_linux_compat::DEFAULT_COMPAT_NODENAME),
-            domainname: String::from(rusnux_linux_compat::DEFAULT_COMPAT_DOMAIN),
-            root_dir: String::from("/"),
         }
     }
 }
@@ -96,26 +82,23 @@ impl KernelSyscallRuntime {
             clear_child_tid: 0,
             robust_list_head: 0,
             robust_list_len: 0,
-            brk_base: DEFAULT_USER_BRK_BASE,
-            brk_cur: DEFAULT_USER_BRK_BASE,
-            mmap_cursor: DEFAULT_USER_MMAP_BASE,
             exit_status: None,
             unwind_on_exit: true,
-            vmm: AddressSpace::new_va39(),
+            mm: Arc::new(IrqSafeSpinLock::new(MmStruct::new())),
             vfs: None,
-            seccomp_denials: 0,
+            seccomp: Seccomp::disabled(),
             exec_path: String::from("/init"),
-            umask: 0o022,
             personality: 0,
             comm,
             dumpable: 1,
             no_new_privs: false,
-            seccomp_mode: SECCOMP_MODE_DISABLED,
-            seccomp_stack: None,
-            seccomp_blocked: None,
-            fds,
-            fallback_pool: UserPagePool::empty(),
-            cwd: String::from("/"),
+            nice: 0,
+            files: Arc::new(IrqSafeSpinLock::new(FilesStruct { fds })),
+            fs: Arc::new(IrqSafeSpinLock::new(FsStruct {
+                root_dir: String::from("/"),
+                cwd: String::from("/"),
+                umask: 0o022,
+            })),
             zombies: Vec::new(),
             sig_mask: 0,
             sig_pending: 0,
@@ -128,7 +111,10 @@ impl KernelSyscallRuntime {
             },
             signal: Arc::new(IrqSafeSpinLock::new(SignalStruct::new())),
             sighand: Arc::new(IrqSafeSpinLock::new(SighandStruct::new())),
-            posix: Box::new(PosixState::new()),
+            uts: UtsState {
+                hostname: String::from(rusnux_linux_compat::DEFAULT_COMPAT_NODENAME),
+                domainname: String::from(rusnux_linux_compat::DEFAULT_COMPAT_DOMAIN),
+            },
             ns: crate::nsproxy::NsProxy::INIT,
         }
     }

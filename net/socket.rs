@@ -159,7 +159,7 @@ pub(super) fn sys_socketpair(
     let fd1 = match rt.alloc_fd_from(0, FdKind::UnixSock { id: b }, fd_flags, status_flags) {
         Ok(fd) => fd,
         Err(e) => {
-            rt.fds[fd0 as usize] = None;
+            rt.files.lock().fds[fd0 as usize] = None;
             crate::af_unix::UNIX_SOCKS.lock().close(a);
             crate::af_unix::UNIX_SOCKS.lock().close(b);
             return Err(e);
@@ -176,7 +176,7 @@ pub(super) fn sys_bind(
     addrlen: u32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -223,7 +223,7 @@ pub(super) fn sys_listen(
     backlog: i32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -249,7 +249,7 @@ pub(super) fn sys_connect(
     addrlen: u32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -313,7 +313,7 @@ pub(super) fn sys_accept4(
     flags: i32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -381,7 +381,7 @@ pub(super) fn sys_sendto(
     if buf == 0 && len > 0 {
         return Err(Errno::EFAULT);
     }
-    let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -460,7 +460,7 @@ pub(super) fn sys_recvfrom(
     if buf == 0 && len > 0 {
         return Err(Errno::EFAULT);
     }
-    let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -536,7 +536,7 @@ pub(super) fn sys_shutdown(
     how: i32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -565,7 +565,7 @@ pub(super) fn sys_getsockname(
     if addr == 0 || addrlen == 0 {
         return Err(Errno::EFAULT);
     }
-    let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -607,7 +607,7 @@ pub(super) fn sys_getpeername(
     if addr == 0 || addrlen == 0 {
         return Err(Errno::EFAULT);
     }
-    let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -637,7 +637,7 @@ pub(super) fn sys_setsockopt(
     optlen: u32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -688,7 +688,7 @@ pub(super) fn sys_getsockopt(
     if optlen == 0 || optval == 0 {
         return Err(Errno::EFAULT);
     }
-    let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
+    let kind = match rt.files.lock().fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -734,7 +734,7 @@ pub(super) fn sys_sendmsg(
     if msg == 0 {
         return Err(Errno::EFAULT);
     }
-    let kind = match rt.fds.get(sockfd as usize).and_then(Option::as_ref) {
+    let kind = match rt.files.lock().fds.get(sockfd as usize).and_then(Option::as_ref) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
@@ -927,7 +927,8 @@ fn encode_scm_rights(
         match rt.install_transferred_fd(fd_kind, cloexec) {
             // The receiver needs access to the file it is handed.
             Ok(fd) if rt.mac_fd(fd, &["read"]).is_err() => {
-                if let Some(entry) = rt.fds.get_mut(fd as usize).and_then(Option::take) {
+                let taken = rt.files.lock().fds.get_mut(fd as usize).and_then(Option::take);
+                if let Some(entry) = taken {
                     rt.drop_fd_kind(entry.kind);
                 }
                 *out_flags |= MSG_CTRUNC;
@@ -964,7 +965,8 @@ fn encode_scm_rights(
     }
     if let Err(e) = uaccess::copy_to_user(msg_control, &buf) {
         for fd in installed {
-            if let Some(entry) = rt.fds.get_mut(fd as usize).and_then(Option::take) {
+            let taken = rt.files.lock().fds.get_mut(fd as usize).and_then(Option::take);
+            if let Some(entry) = taken {
                 rt.drop_fd_kind(entry.kind);
             }
         }
@@ -983,7 +985,7 @@ pub(super) fn sys_recvmsg(
     if msg == 0 {
         return Err(Errno::EFAULT);
     }
-    let kind = match rt.fds.get(sockfd as usize).and_then(Option::as_ref) {
+    let kind = match rt.files.lock().fds.get(sockfd as usize).and_then(Option::as_ref) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };

@@ -325,12 +325,17 @@ impl KernelSyscallRuntime {
         if !self.mac_active() {
             return Ok(None);
         }
-        let entry = self
-            .fds
-            .get(fd as usize)
-            .and_then(Option::as_ref)
-            .ok_or(Errno::EBADF)?;
-        let (path, ext4) = match &entry.kind {
+        let kind = {
+            let files = self.files.lock();
+            files
+                .fds
+                .get(fd as usize)
+                .and_then(Option::as_ref)
+                .ok_or(Errno::EBADF)?
+                .kind
+                .clone()
+        };
+        let (path, ext4) = match &kind {
             FdKind::VfsFile { path, .. } => (path.clone(), false),
             FdKind::Ext4File { path, .. } => (path.clone(), true),
             FdKind::Ashmem { .. } => (String::from("/dev/ashmem"), false),
@@ -644,12 +649,16 @@ impl KernelSyscallRuntime {
 
     /// Permissions implied by the access mode of a descriptor.
     pub(crate) fn file_access(&self, fd: i32) -> Result<&'static [&'static str], Errno> {
-        let entry = self
-            .fds
-            .get(fd as usize)
-            .and_then(Option::as_ref)
-            .ok_or(Errno::EBADF)?;
-        Ok(match entry.status_flags & 3 {
+        let status_flags = {
+            let files = self.files.lock();
+            files
+                .fds
+                .get(fd as usize)
+                .and_then(Option::as_ref)
+                .ok_or(Errno::EBADF)?
+                .status_flags
+        };
+        Ok(match status_flags & 3 {
             0 => &["read"],
             1 => &["write"],
             _ => &["read", "write"],

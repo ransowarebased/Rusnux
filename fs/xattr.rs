@@ -41,17 +41,20 @@ fn xattr(
     rt.seccomp_guard()?;
     let (path, follow, ext4) = match target {
         Target::Path(ptr, follow) => (rt.resolve_at(AT_FDCWD, ptr)?, follow, false),
-        Target::Fd(fd) => match &rt
-            .fds
-            .get(fd as usize)
-            .and_then(Option::as_ref)
-            .ok_or(Errno::EBADF)?
-            .kind
-        {
-            FdKind::VfsFile { path, .. } => (path.clone(), true, false),
-            FdKind::Ext4File { path, .. } => (path.clone(), true, true),
-            _ => return Err(Errno::EOPNOTSUPP),
-        },
+        Target::Fd(fd) => {
+            let files = rt.files.lock();
+            match &files
+                .fds
+                .get(fd as usize)
+                .and_then(Option::as_ref)
+                .ok_or(Errno::EBADF)?
+                .kind
+            {
+                FdKind::VfsFile { path, .. } => (path.clone(), true, false),
+                FdKind::Ext4File { path, .. } => (path.clone(), true, true),
+                _ => return Err(Errno::EOPNOTSUPP),
+            }
+        }
     };
     rt.mac_walk(&path)?;
     let obj = rt.security_object(&path, follow, ext4)?;

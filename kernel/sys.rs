@@ -77,7 +77,7 @@ pub(super) fn sys_prctl(
             uaccess::copy_to_user(arg2, &rt.comm)?;
             Ok(0)
         }
-        PR_GET_SECCOMP => Ok(rt.seccomp_mode as usize),
+        PR_GET_SECCOMP => Ok(rt.seccomp.mode as usize),
         PR_SET_SECCOMP => match arg2 as u32 {
             SECCOMP_MODE_STRICT => rt.sys_seccomp(SECCOMP_SET_MODE_STRICT, 0, 0),
             SECCOMP_MODE_FILTER => rt.install_seccomp_filter(0, arg3),
@@ -185,8 +185,8 @@ pub(super) fn sys_uname(rt: &mut KernelSyscallRuntime, buf: usize) -> Result<usi
     let mut uts = UtsName::default();
     write_default_utsname(&mut uts);
     UtsName::copy_field(&mut uts.release, compat_release());
-    UtsName::copy_field(&mut uts.nodename, &rt.posix.hostname);
-    UtsName::copy_field(&mut uts.domainname, &rt.posix.domainname);
+    UtsName::copy_field(&mut uts.nodename, &rt.uts.hostname);
+    UtsName::copy_field(&mut uts.domainname, &rt.uts.domainname);
     rt.write_user_utsname(buf, &uts)?;
     Ok(0)
 }
@@ -228,8 +228,9 @@ pub(super) fn sys_getegid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno>
 
 pub(super) fn sys_umask(rt: &mut KernelSyscallRuntime, mask: u32) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    let prev = rt.umask;
-    rt.umask = mask & 0o777;
+    let mut fs = rt.fs.lock();
+    let prev = fs.umask;
+    fs.umask = mask & 0o777;
     Ok(prev as usize)
 }
 
@@ -284,7 +285,7 @@ pub(super) fn sys_getpriority(
         return Err(Errno::EINVAL);
     }
     // Linux syscall returns (20 - nice) in [1..=40].
-    Ok((20 - rt.posix.nice).clamp(1, 40) as usize)
+    Ok((20 - rt.nice).clamp(1, 40) as usize)
 }
 
 pub(super) fn sys_setpriority(
@@ -297,10 +298,10 @@ pub(super) fn sys_setpriority(
     if !matches!(which, PRIO_PROCESS | PRIO_PGRP | PRIO_USER) {
         return Err(Errno::EINVAL);
     }
-    if prio.clamp(-20, 19) < rt.posix.nice {
+    if prio.clamp(-20, 19) < rt.nice {
         rt.mac_capable(CAP_SYS_NICE)?;
     }
-    rt.posix.nice = prio.clamp(-20, 19);
+    rt.nice = prio.clamp(-20, 19);
     Ok(0)
 }
 
@@ -537,8 +538,8 @@ pub(super) fn sys_sethostname(
     let mut buf = [0u8; 64];
     uaccess::copy_from_user(name, &mut buf[..len])?;
     let s = core::str::from_utf8(&buf[..len]).map_err(|_| Errno::EINVAL)?;
-    rt.posix.hostname.clear();
-    rt.posix.hostname.push_str(s);
+    rt.uts.hostname.clear();
+    rt.uts.hostname.push_str(s);
     Ok(0)
 }
 
@@ -558,8 +559,8 @@ pub(super) fn sys_setdomainname(
     let mut buf = [0u8; 64];
     uaccess::copy_from_user(name, &mut buf[..len])?;
     let s = core::str::from_utf8(&buf[..len]).map_err(|_| Errno::EINVAL)?;
-    rt.posix.domainname.clear();
-    rt.posix.domainname.push_str(s);
+    rt.uts.domainname.clear();
+    rt.uts.domainname.push_str(s);
     Ok(0)
 }
 

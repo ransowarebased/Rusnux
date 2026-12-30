@@ -62,18 +62,25 @@ pub(super) fn sys_close_range(
         return Err(Errno::EINVAL);
     }
     let cloexec_only = (flags & 4) != 0; // CLOSE_RANGE_CLOEXEC
-    let start = first as usize;
-    let end = (last as usize).min(rt.fds.len().saturating_sub(1));
-    if start <= end {
-        for fd in start..=end {
-            if cloexec_only {
-                if let Some(Some(entry)) = rt.fds.get_mut(fd) {
-                    entry.fd_flags |= FD_CLOEXEC;
+    let mut to_drop = Vec::new();
+    {
+        let mut files = rt.files.lock();
+        let start = first as usize;
+        let end = (last as usize).min(files.fds.len().saturating_sub(1));
+        if start <= end {
+            for fd in start..=end {
+                if cloexec_only {
+                    if let Some(Some(entry)) = files.fds.get_mut(fd) {
+                        entry.fd_flags |= FD_CLOEXEC;
+                    }
+                } else if let Some(entry) = files.fds.get_mut(fd).and_then(Option::take) {
+                    to_drop.push(entry.kind);
                 }
-            } else if let Some(entry) = rt.fds.get_mut(fd).and_then(Option::take) {
-                rt.drop_fd_kind(entry.kind);
             }
         }
+    }
+    for kind in to_drop {
+        rt.drop_fd_kind(kind);
     }
     Ok(0)
 }
@@ -83,11 +90,13 @@ pub(super) fn sys_dup(rt: &mut KernelSyscallRuntime, oldfd: i32) -> Result<usize
     if oldfd < 0 {
         return Err(Errno::EBADF);
     }
-    let Some(Some(old_entry)) = rt.fds.get(oldfd as usize) else {
-        return Err(Errno::EBADF);
+    let (old_kind, status_flags) = {
+        let files = rt.files.lock();
+        let Some(Some(old_entry)) = files.fds.get(oldfd as usize) else {
+            return Err(Errno::EBADF);
+        };
+        (old_entry.kind.clone(), old_entry.status_flags)
     };
-    let old_kind = old_entry.kind.clone();
-    let status_flags = old_entry.status_flags;
     let new_kind = rt.clone_fd_ref(&old_kind);
     match rt.alloc_fd_from(0, new_kind.clone(), 0, status_flags) {
         Ok(fd) => Ok(fd as usize),
@@ -105,27 +114,30 @@ pub(super) fn sys_dup3(
     flags: i32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    if oldfd < 0 || newfd < 0 || (newfd as usize) >= rt.fds.len() {
-        return Err(Errno::EBADF);
-    }
-    if oldfd == newfd || (flags & !O_CLOEXEC) != 0 {
-        return Err(Errno::EINVAL);
-    }
-    let Some(Some(old_entry)) = rt.fds.get(oldfd as usize) else {
-        return Err(Errno::EBADF);
+    let (old_kind, status_flags) = {
+        let files = rt.files.lock();
+        if oldfd < 0 || newfd < 0 || (newfd as usize) >= files.fds.len() {
+            return Err(Errno::EBADF);
+        }
+        if oldfd == newfd || (flags & !O_CLOEXEC) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let Some(Some(old_entry)) = files.fds.get(oldfd as usize) else {
+            return Err(Errno::EBADF);
+        };
+        (old_entry.kind.clone(), old_entry.status_flags)
     };
-    let old_kind = old_entry.kind.clone();
-    let status_flags = old_entry.status_flags;
     let fd_flags = if (flags & O_CLOEXEC) != 0 {
         FD_CLOEXEC
     } else {
         0
     };
     let new_kind = rt.clone_fd_ref(&old_kind);
-    if let Some(prev) = rt.fds[newfd as usize].take() {
+    let prev = rt.files.lock().fds[newfd as usize].take();
+    if let Some(prev) = prev {
         rt.drop_fd_kind(prev.kind);
     }
-    rt.fds[newfd as usize] = Some(FdEntry::new(new_kind, fd_flags, status_flags));
+    rt.files.lock().fds[newfd as usize] = Some(FdEntry::new(new_kind, fd_flags, status_flags));
     Ok(newfd as usize)
 }
 
@@ -140,7 +152,7 @@ impl KernelSyscallRuntime {
         if src_fd < 0 {
             return Err(Errno::EBADF);
         }
-        let kind = match self.fds.get(src_fd as usize).and_then(Option::as_ref) {
+        let kind = match self.files.lock().fds.get(src_fd as usize).and_then(Option::as_ref) {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
         };
@@ -156,10 +168,13 @@ impl KernelSyscallRuntime {
         cloexec: bool,
     ) -> Result<i32, Errno> {
         let fd_flags = if cloexec { FD_CLOEXEC } else { 0 };
-        for i in 0..self.fds.len() {
-            if self.fds[i].is_none() {
-                self.fds[i] = Some(FdEntry::new(kind, fd_flags, 0));
-                return Ok(i as i32);
+        {
+            let mut files = self.files.lock();
+            for i in 0..files.fds.len() {
+                if files.fds[i].is_none() {
+                    files.fds[i] = Some(FdEntry::new(kind, fd_flags, 0));
+                    return Ok(i as i32);
+                }
             }
         }
         self.drop_fd_kind(kind);
@@ -173,12 +188,13 @@ impl KernelSyscallRuntime {
         fd_flags: i32,
         status_flags: i32,
     ) -> Result<i32, Errno> {
-        if min_fd >= self.fds.len() {
+        let mut files = self.files.lock();
+        if min_fd >= files.fds.len() {
             return Err(Errno::EINVAL);
         }
-        for i in min_fd..self.fds.len() {
-            if self.fds[i].is_none() {
-                self.fds[i] = Some(FdEntry::new(kind, fd_flags, status_flags));
+        for i in min_fd..files.fds.len() {
+            if files.fds[i].is_none() {
+                files.fds[i] = Some(FdEntry::new(kind, fd_flags, status_flags));
                 return Ok(i as i32);
             }
         }

@@ -1,22 +1,16 @@
 //! Process creation and saved per-task state. Open pipes stay in the shared kernel table.
-use super::file::FdEntry;
-use super::{
-    nsproxy, uaccess, KernelSyscallRuntime, UserPagePool, MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS,
-};
+use super::{nsproxy, uaccess, KernelSyscallRuntime, UserPagePool};
 use crate::global::Global;
 use crate::itimer::ItimerVal;
-use crate::mm::vmm::AddressSpace;
-use crate::runtime::{SighandStruct, SignalStruct};
+use crate::runtime::{FilesStruct, FsStruct, MmStruct, Seccomp, SighandStruct, SignalStruct, UtsState};
 use crate::task::{RunQueue, TaskState, UserTask, WaitReason, MAX_TASKS};
 use crate::vfs::procfs;
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg, IrqSafeSpinLock};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::SigAltStack;
-use rusnux_security::seccomp::SeccompFilterStack;
 
 /// Next process id to hand out; 1 is the initial process.
 pub(crate) static NEXT_PID: Global<u64> = Global::new(|| 2);
@@ -34,31 +28,26 @@ pub struct ParentState {
     tid: u64,
     ppid: u64,
     cred: Arc<crate::cred::Cred>,
-    root_dir: String,
-    fds: Vec<Option<FdEntry>>,
-    vmm: AddressSpace,
-    brk_base: u64,
-    brk_cur: u64,
-    mmap_cursor: u64,
-    pool: UserPagePool,
-    cwd: String,
+    mm: Arc<IrqSafeSpinLock<MmStruct>>,
+    files: Arc<IrqSafeSpinLock<FilesStruct>>,
+    fs: Arc<IrqSafeSpinLock<FsStruct>>,
     path: String,
     comm: [u8; 16],
     clear_tid: usize,
     robust: (usize, usize),
     zombies: Vec<(u64, i32)>,
-    umask: u32,
     exit_status: Option<i32>,
+    nice: i32,
     sig_mask: u64,
     sig_pending: u64,
     sig_suspend_saved: Option<u64>,
     sig_altstack: SigAltStack,
     signal: Arc<IrqSafeSpinLock<SignalStruct>>,
     sighand: Arc<IrqSafeSpinLock<SighandStruct>>,
+    uts: UtsState,
     ns: crate::nsproxy::NsProxy,
     no_new_privs: bool,
-    seccomp_mode: u32,
-    seccomp_stack: Option<Box<SeccompFilterStack<MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS>>>,
+    seccomp: Seccomp,
 }
 
 impl ParentState {
@@ -160,66 +149,90 @@ impl KernelSyscallRuntime {
         uaccess::write_user_val(addr, pid as u32)
     }
 
-    /// Save parent state and move the child's allocator into the copied address space.
+    /// Save parent state and move the child into a copied address space (plain `fork`).
     ///
     /// # Safety
     /// Both bases identify equal-sized, private identity-mapped arenas. The entire
     /// current user pool must be contained in the first and copied to the second.
     pub unsafe fn fork_process(&mut self, src: usize, dst: usize) -> ParentState {
-        let fds = self.fds.clone();
-        for fd in fds.iter().flatten() {
-            self.clone_fd_ref(&fd.kind);
-        }
-        let pool = &self.fallback_pool;
-        let child_pool = UserPagePool {
-            start_pa: dst + (pool.start_pa - src),
-            next_pa: dst + (pool.next_pa - src),
-            end_pa: dst + (pool.end_pa - src),
-            // A vfork child (`src == dst`) shares the parent's arena, so it
-            // must not hand out pages the parent still lists as free.
-            free: if src == dst {
-                Vec::new()
-            } else {
-                pool.free.iter().map(|&pa| dst + (pa - src)).collect()
-            },
-        };
+        // SAFETY: Caller guarantees the arena contract for `(src, dst)`.
+        unsafe { self.fork_process_with_flags(src, dst, 0) }
+    }
+
+    /// Save parent state and share or copy `mm`, `fs`, `files`, `signal`, and
+    /// `sighand` according to Linux `clone(2)` flags.
+    ///
+    /// # Safety
+    /// When `CLONE_VM` is clear, both bases identify equal-sized, private
+    /// identity-mapped arenas with the current pool copied to the second.
+    pub unsafe fn fork_process_with_flags(
+        &mut self,
+        src: usize,
+        dst: usize,
+        flags: usize,
+    ) -> ParentState {
         let state = ParentState {
             pid: self.pid,
             tid: self.tid,
             ppid: self.ppid,
             cred: Arc::clone(&self.cred),
-            root_dir: self.posix.root_dir.clone(),
-            fds,
-            vmm: self.vmm.clone(),
-            brk_base: self.brk_base,
-            brk_cur: self.brk_cur,
-            mmap_cursor: self.mmap_cursor,
-            pool: core::mem::replace(&mut self.fallback_pool, child_pool),
-            cwd: self.cwd.clone(),
+            mm: Arc::clone(&self.mm),
+            files: Arc::clone(&self.files),
+            fs: Arc::clone(&self.fs),
             path: self.exec_path.clone(),
             comm: self.comm,
             clear_tid: self.clear_child_tid,
             robust: (self.robust_list_head, self.robust_list_len),
             zombies: core::mem::take(&mut self.zombies),
-            umask: self.umask,
             exit_status: self.exit_status,
+            nice: self.nice,
             sig_mask: self.sig_mask,
             sig_pending: self.sig_pending,
             sig_suspend_saved: self.sig_suspend_saved.take(),
             sig_altstack: self.sig_altstack,
             signal: Arc::clone(&self.signal),
             sighand: Arc::clone(&self.sighand),
+            uts: self.uts.clone(),
             ns: self.ns,
             no_new_privs: self.no_new_privs,
-            seccomp_mode: self.seccomp_mode,
-            // The child gets its own stack; filters it adds stay with it.
-            seccomp_stack: self.seccomp_stack.clone(),
+            seccomp: self.seccomp.clone_for_fork(),
         };
-        let mut child_sig = self.signal.lock().clone();
-        child_sig.itimers = [ItimerVal::default(); 3];
-        self.signal = Arc::new(IrqSafeSpinLock::new(child_sig));
-        let child_sh = self.sighand.lock().clone();
-        self.sighand = Arc::new(IrqSafeSpinLock::new(child_sh));
+
+        if (flags & CLONE_FILES) == 0 {
+            let fds = self.files.lock().fds.clone();
+            for fd in fds.iter().flatten() {
+                self.clone_fd_ref(&fd.kind);
+            }
+            self.files = Arc::new(IrqSafeSpinLock::new(FilesStruct { fds }));
+        }
+        if (flags & CLONE_FS) == 0 {
+            let fs = self.fs.lock().clone();
+            self.fs = Arc::new(IrqSafeSpinLock::new(fs));
+        }
+        if (flags & CLONE_VM) == 0 {
+            let mut child_mm = self.mm.lock().clone();
+            let pool = &child_mm.fallback_pool;
+            child_mm.fallback_pool = UserPagePool {
+                start_pa: dst + (pool.start_pa - src),
+                next_pa: dst + (pool.next_pa - src),
+                end_pa: dst + (pool.end_pa - src),
+                free: if src == dst {
+                    Vec::new()
+                } else {
+                    pool.free.iter().map(|&pa| dst + (pa - src)).collect()
+                },
+            };
+            self.mm = Arc::new(IrqSafeSpinLock::new(child_mm));
+        }
+        if (flags & CLONE_THREAD) == 0 {
+            let mut child_sig = self.signal.lock().clone();
+            child_sig.itimers = [ItimerVal::default(); 3];
+            self.signal = Arc::new(IrqSafeSpinLock::new(child_sig));
+        }
+        if (flags & CLONE_SIGHAND) == 0 {
+            let child_sh = self.sighand.lock().clone();
+            self.sighand = Arc::new(IrqSafeSpinLock::new(child_sh));
+        }
         nsproxy::NS_TABLES.lock().get_proxy(self.ns);
         self.ppid = self.pid;
         self.pid = alloc_pid();
@@ -238,38 +251,37 @@ impl KernelSyscallRuntime {
         core::mem::swap(&mut self.tid, &mut other.tid);
         core::mem::swap(&mut self.ppid, &mut other.ppid);
         core::mem::swap(&mut self.cred, &mut other.cred);
-        core::mem::swap(&mut self.posix.root_dir, &mut other.root_dir);
-        core::mem::swap(&mut self.fds, &mut other.fds);
-        core::mem::swap(&mut self.vmm, &mut other.vmm);
-        core::mem::swap(&mut self.brk_base, &mut other.brk_base);
-        core::mem::swap(&mut self.brk_cur, &mut other.brk_cur);
-        core::mem::swap(&mut self.mmap_cursor, &mut other.mmap_cursor);
-        core::mem::swap(&mut self.fallback_pool, &mut other.pool);
-        core::mem::swap(&mut self.cwd, &mut other.cwd);
+        core::mem::swap(&mut self.mm, &mut other.mm);
+        core::mem::swap(&mut self.files, &mut other.files);
+        core::mem::swap(&mut self.fs, &mut other.fs);
         core::mem::swap(&mut self.exec_path, &mut other.path);
         core::mem::swap(&mut self.comm, &mut other.comm);
         core::mem::swap(&mut self.clear_child_tid, &mut other.clear_tid);
         core::mem::swap(&mut self.robust_list_head, &mut other.robust.0);
         core::mem::swap(&mut self.robust_list_len, &mut other.robust.1);
         core::mem::swap(&mut self.zombies, &mut other.zombies);
-        core::mem::swap(&mut self.umask, &mut other.umask);
         core::mem::swap(&mut self.exit_status, &mut other.exit_status);
+        core::mem::swap(&mut self.nice, &mut other.nice);
         core::mem::swap(&mut self.sig_mask, &mut other.sig_mask);
         core::mem::swap(&mut self.sig_pending, &mut other.sig_pending);
         core::mem::swap(&mut self.sig_suspend_saved, &mut other.sig_suspend_saved);
         core::mem::swap(&mut self.sig_altstack, &mut other.sig_altstack);
         core::mem::swap(&mut self.signal, &mut other.signal);
         core::mem::swap(&mut self.sighand, &mut other.sighand);
+        core::mem::swap(&mut self.uts, &mut other.uts);
         core::mem::swap(&mut self.ns, &mut other.ns);
         core::mem::swap(&mut self.no_new_privs, &mut other.no_new_privs);
-        core::mem::swap(&mut self.seccomp_mode, &mut other.seccomp_mode);
-        core::mem::swap(&mut self.seccomp_stack, &mut other.seccomp_stack);
+        core::mem::swap(&mut self.seccomp, &mut other.seccomp);
         self.switch_ns_data(other.ns, self.ns);
     }
 
-    /// Closes all open file descriptors belonging to the active process.
+    /// Closes all open file descriptors belonging to the active process if this
+    /// is the last task referencing its `files_struct`.
     pub fn close_process_fds(&mut self) {
-        let fds = core::mem::take(&mut self.fds);
+        if Arc::strong_count(&self.files) > 1 {
+            return;
+        }
+        let fds = core::mem::take(&mut self.files.lock().fds);
         for fd in fds.into_iter().flatten() {
             self.drop_fd_kind(fd.kind);
         }
@@ -281,30 +293,25 @@ impl KernelSyscallRuntime {
         self.tid = state.tid;
         self.ppid = state.ppid;
         self.cred = state.cred;
-        self.posix.root_dir = state.root_dir;
-        self.fds = state.fds;
-        self.vmm = state.vmm;
-        self.brk_base = state.brk_base;
-        self.brk_cur = state.brk_cur;
-        self.mmap_cursor = state.mmap_cursor;
-        self.fallback_pool = state.pool;
-        self.cwd = state.cwd;
+        self.mm = state.mm;
+        self.files = state.files;
+        self.fs = state.fs;
         self.exec_path = state.path;
         self.comm = state.comm;
         self.clear_child_tid = state.clear_tid;
         (self.robust_list_head, self.robust_list_len) = state.robust;
         self.zombies = state.zombies;
-        self.umask = state.umask;
         self.exit_status = state.exit_status;
+        self.nice = state.nice;
         self.sig_mask = state.sig_mask;
         self.sig_pending = state.sig_pending;
         self.sig_suspend_saved = state.sig_suspend_saved;
         self.sig_altstack = state.sig_altstack;
         self.signal = state.signal;
         self.sighand = state.sighand;
+        self.uts = state.uts;
         self.no_new_privs = state.no_new_privs;
-        self.seccomp_mode = state.seccomp_mode;
-        self.seccomp_stack = state.seccomp_stack;
+        self.seccomp = state.seccomp;
         let old = core::mem::replace(&mut self.ns, state.ns);
         self.switch_ns_data(old, state.ns);
     }
@@ -340,40 +347,36 @@ impl KernelSyscallRuntime {
     /// Close the child's descriptors, restore the parent and enqueue a wait status.
     pub fn reap_child(&mut self, state: ParentState, status: i32) -> u64 {
         let child = self.pid;
-        for fd in core::mem::replace(&mut self.fds, state.fds)
-            .into_iter()
-            .flatten()
-        {
-            self.drop_fd_kind(fd.kind);
+        let outgoing_files = core::mem::replace(&mut self.files, state.files);
+        if Arc::strong_count(&outgoing_files) == 1 {
+            let fds = core::mem::take(&mut outgoing_files.lock().fds);
+            for fd in fds.into_iter().flatten() {
+                self.drop_fd_kind(fd.kind);
+            }
         }
         self.pid = state.pid;
         self.tid = state.tid;
         self.ppid = state.ppid;
         self.cred = state.cred;
-        self.posix.root_dir = state.root_dir;
-        self.vmm = state.vmm;
-        self.brk_base = state.brk_base;
-        self.brk_cur = state.brk_cur;
-        self.mmap_cursor = state.mmap_cursor;
-        self.fallback_pool = state.pool;
-        self.cwd = state.cwd;
+        self.mm = state.mm;
+        self.fs = state.fs;
         self.exec_path = state.path;
         self.comm = state.comm;
         self.clear_child_tid = state.clear_tid;
         (self.robust_list_head, self.robust_list_len) = state.robust;
-        self.umask = state.umask;
         self.zombies = state.zombies;
         self.zombies.push((child, status));
         self.exit_status = None;
+        self.nice = state.nice;
         self.sig_mask = state.sig_mask;
         self.sig_pending = state.sig_pending;
         self.sig_suspend_saved = state.sig_suspend_saved;
         self.sig_altstack = state.sig_altstack;
         self.signal = state.signal;
         self.sighand = state.sighand;
+        self.uts = state.uts;
         self.no_new_privs = state.no_new_privs;
-        self.seccomp_mode = state.seccomp_mode;
-        self.seccomp_stack = state.seccomp_stack;
+        self.seccomp = state.seccomp;
         let old = core::mem::replace(&mut self.ns, state.ns);
         nsproxy::NS_TABLES.lock().put_proxy(old);
         self.switch_ns_data(old, state.ns);
@@ -438,8 +441,8 @@ impl RunQueue {
             let mut parent_frame = *frame;
             let parent_tls = sysreg::read_tpidr_el0();
             let base = self.active_mem.base;
-            // SAFETY: vfork shares the active Space with the parent until execve or _exit.
-            let parent_state = unsafe { rt.fork_process(base, base) };
+            // SAFETY: vfork shares the active Space and MmStruct with the parent until execve or _exit.
+            let parent_state = unsafe { rt.fork_process_with_flags(base, base, flags) };
             let child_pid = rt.pid;
             let parent_pid = rt.ppid;
             parent_frame.x[0] = child_pid;
@@ -524,7 +527,7 @@ impl RunQueue {
         child_space.activate()?;
 
         // SAFETY: copy_to duplicated the active prefix including the current pool.
-        let mut other_state = unsafe { rt.fork_process(parent_base, child_base) };
+        let mut other_state = unsafe { rt.fork_process_with_flags(parent_base, child_base, flags) };
         let child_pid = rt.pid;
         let parent_pid = rt.ppid;
         procfs::fork_process(child_pid, parent_pid);

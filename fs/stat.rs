@@ -60,14 +60,22 @@ pub(super) fn sys_readlinkat(
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
-    let fd_path = path.strip_prefix("/proc/self/fd/")
+    let fd_path = path
+        .strip_prefix("/proc/self/fd/")
         .and_then(|n| n.parse::<usize>().ok())
-        .and_then(|fd| rt.fds.get(fd)?.as_ref())
-        .and_then(|entry| match &entry.kind {
-            FdKind::Ext4File { path, .. } | FdKind::VfsFile { path, .. } => Some(path.as_str()),
-            _ => None,
+        .and_then(|fd| {
+            let files = rt.files.lock();
+            match &files.fds.get(fd)?.as_ref()?.kind {
+                FdKind::Ext4File { path, .. } | FdKind::VfsFile { path, .. } => {
+                    Some(path.clone())
+                }
+                _ => None,
+            }
         });
-    if let Some(target) = fd_path.or_else(|| (path == "/proc/self/exe").then_some(rt.exec_path.as_str())) {
+    if let Some(target) = fd_path
+        .as_deref()
+        .or_else(|| (path == "/proc/self/exe").then_some(rt.exec_path.as_str()))
+    {
         let target = target.as_bytes();
         let n = target.len().min(bufsiz);
         if n > 0 {
@@ -230,16 +238,22 @@ pub(super) fn sys_fstat(
         return Err(if fd < 0 { Errno::EBADF } else { Errno::EFAULT });
     }
     rt.mac_fd(fd, &["getattr"])?;
-    let slot = rt.fds.get(fd as usize).and_then(|s| s.as_ref());
-    let Some(entry) = slot else {
-        return Err(Errno::EBADF);
+    let kind = {
+        let files = rt.files.lock();
+        files
+            .fds
+            .get(fd as usize)
+            .and_then(|s| s.as_ref())
+            .ok_or(Errno::EBADF)?
+            .kind
+            .clone()
     };
     let mut st = AbiStat {
         st_nlink: 1,
         st_blksize: 4096,
         ..AbiStat::default()
     };
-    match &entry.kind {
+    match &kind {
         FdKind::Stdin | FdKind::Stdout | FdKind::Stderr => {
             if let Some(vst) = rt.vfs.as_ref().and_then(|v| v.stat("/dev/console").ok()) {
                 st.st_ino = vst.ino;
@@ -413,16 +427,22 @@ impl KernelSyscallRuntime {
         if fd < 0 {
             return Err(Errno::EBADF);
         }
-        let slot = self.fds.get(fd as usize).and_then(|s| s.as_ref());
-        let Some(entry) = slot else {
-            return Err(Errno::EBADF);
+        let kind = {
+            let files = self.files.lock();
+            files
+                .fds
+                .get(fd as usize)
+                .and_then(|s| s.as_ref())
+                .ok_or(Errno::EBADF)?
+                .kind
+                .clone()
         };
         let mut st = AbiStat {
             st_nlink: 1,
             st_blksize: 4096,
             ..AbiStat::default()
         };
-        match &entry.kind {
+        match &kind {
             FdKind::Stdin | FdKind::Stdout | FdKind::Stderr => {
                 if let Some(vst) = self.vfs.as_ref().and_then(|v| v.stat("/dev/console").ok()) {
                     st.st_ino = vst.ino;
