@@ -1,5 +1,5 @@
 //! Independent page tables and fixed physical slots on small EFI VMs.
-use core::{arch::asm, ptr::addr_of_mut};
+use core::{arch::asm, cell::UnsafeCell};
 #[cfg(feature = "disk-root")]
 pub(crate) mod init;
 pub(crate) const BASE: usize = 1 << 32;
@@ -18,12 +18,31 @@ const NX: u64 = 1 << 63;
 
 #[repr(C, align(4096))]
 struct Pages<T>(T);
+
+#[repr(transparent)]
+pub(super) struct StaticPages<T>(UnsafeCell<Pages<T>>);
+
+impl<T> StaticPages<T> {
+    pub(super) const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(Pages(value)))
+    }
+
+    pub(super) fn as_ptr(&self) -> *mut T {
+        self.0.get().cast::<T>()
+    }
+}
+
+// SAFETY: Each backing array slot is claimed once on the sole CPU during early boot:
+// page tables and RAM by distinct `Space::install(slot)` calls, heap by `init::run`,
+// and kernel stack by `init::enter`.
+unsafe impl<T> Sync for StaticPages<T> {}
+
 pub(crate) const SLOTS: usize = 5;
 // execve builds a replacement image before discarding the old mappings.
 const SPACES: usize = SLOTS + cfg!(feature = "disk-root") as usize;
-static mut RAM: [Pages<[u8; SIZE]>; SPACES] = [const { Pages([0; SIZE]) }; SPACES];
-static mut TABLES: [Pages<[[u64; 512]; TABLE_COUNT]>; SPACES] =
-    [const { Pages([[0; 512]; TABLE_COUNT]) }; SPACES];
+static RAM: [StaticPages<[u8; SIZE]>; SPACES] = [const { StaticPages::new([0; SIZE]) }; SPACES];
+static TABLES: [StaticPages<[[u64; 512]; TABLE_COUNT]>; SPACES] =
+    [const { StaticPages::new([[0; 512]; TABLE_COUNT]) }; SPACES];
 
 pub(crate) struct Space {
     root: usize,
@@ -31,12 +50,16 @@ pub(crate) struct Space {
     pt: &'static mut [u64],
 }
 impl Space {
-    /// Called once per distinct slot, with interrupts masked and EFI identity mappings still active.
+    /// Initializes and activates the page tables for a distinct address-space slot.
+    ///
+    /// # Safety
+    /// Must be called once per distinct `slot` with interrupts masked and EFI
+    /// identity mappings still active.
     pub(crate) unsafe fn install(slot: usize) -> Self {
         // SAFETY: install is called exactly once per backing slot.
-        let ram = unsafe { &mut *addr_of_mut!(RAM[slot].0) };
+        let ram = unsafe { &mut *RAM[slot].as_ptr() };
         // SAFETY: the same slot uniquely owns these page-aligned tables.
-        let t = unsafe { &mut *addr_of_mut!(TABLES[slot].0) };
+        let t = unsafe { &mut *TABLES[slot].as_ptr() };
         let root = t.as_ptr() as usize;
         let table = |n: usize| (root + n * PAGE) as u64 | 7;
         let sp: usize;
@@ -47,13 +70,13 @@ impl Space {
         // Identity-map the low 4 GiB for kernel use only.
         for i in 0..4 {
             t[1][i] = table(i + 2) & !4;
-            for j in 0..512 {
-                t[i + 2][j] = (((i * 512 + j) << 21) as u64) | 0x83;
+            for (j, entry) in t[i + 2].iter_mut().enumerate() {
+                *entry = (((i * 512 + j) << 21) as u64) | 0x83;
             }
         }
         t[1][4] = table(6);
-        for i in 0..LEAF_TABLES {
-            t[6][i] = table(7 + i);
+        for (i, entry) in t[6].iter_mut().enumerate().take(LEAF_TABLES) {
+            *entry = table(7 + i);
         }
         let pt = t[7..].as_flattened_mut();
         // SAFETY: the new PML4 maps the stack, kernel and all low device addresses.
@@ -80,14 +103,14 @@ impl Space {
     }
     pub(crate) fn put(&mut self, addr: usize, data: &[u8]) -> Result<(), isize> {
         self.user(addr, data.len(), true)
-            .ok_or(-14isize)?
+            .ok_or(rusnux_uapi::errno::Errno::EFAULT.as_isize())?
             .copy_from_slice(data);
         Ok(())
     }
     pub(crate) fn get<const N: usize>(&mut self, addr: usize) -> Result<[u8; N], isize> {
         Ok(self
             .user(addr, N, false)
-            .ok_or(-14isize)?
+            .ok_or(rusnux_uapi::errno::Errno::EFAULT.as_isize())?
             .try_into()
             .unwrap())
     }

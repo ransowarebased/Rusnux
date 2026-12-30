@@ -48,12 +48,12 @@ impl Signals {
         len: usize,
     ) -> Result<usize, isize> {
         if len != 8 || !(1..=64).contains(&n) || (p != 0 && matches!(n, 9 | 19)) {
-            return Err(-22);
+            return Err(Errno::EINVAL.as_isize());
         }
         let a = &mut self.actions[n - 1];
         let data = if p != 0 { Some(vm.get::<32>(p)?) } else { None };
         if old != 0 {
-            let out = vm.user(old, 32, true).ok_or(-14isize)?;
+            let out = vm.user(old, 32, true).ok_or(Errno::EFAULT.as_isize())?;
             for (v, slot) in [a.handler, a.flags, a.restorer, a.mask]
                 .iter()
                 .zip(out.chunks_exact_mut(8))
@@ -84,7 +84,7 @@ impl Signals {
         len: usize,
     ) -> Result<usize, isize> {
         if len != 8 {
-            return Err(-22);
+            return Err(Errno::EINVAL.as_isize());
         }
         let mut mask = self.mask;
         if p != 0 {
@@ -93,18 +93,18 @@ impl Signals {
                 0 => mask | bits,
                 1 => mask & !bits,
                 2 => bits,
-                _ => return Err(-22),
+                _ => return Err(Errno::EINVAL.as_isize()),
             };
         }
         if old != 0 {
-            vm.put(old, &self.mask.to_le_bytes())?
+            vm.put(old, &self.mask.to_le_bytes())?;
         }
         self.mask = mask & !UNMASKABLE;
         Ok(0)
     }
     pub(crate) fn suspend(&mut self, vm: &mut Space, p: usize, len: usize) -> Result<usize, isize> {
         if len != 8 {
-            return Err(-22);
+            return Err(Errno::EINVAL.as_isize());
         }
         if self.suspended.is_none() {
             let temp = usize::from_le_bytes(vm.get(p)?);
@@ -153,8 +153,8 @@ impl Signals {
             return Some(n);
         }
         if *blocked {
-            c.regs[0] = (-4isize) as usize;
-            *blocked = false
+            c.regs[0] = Errno::EINTR.as_isize() as usize;
+            *blocked = false;
         }
         let sp = (c.regs[16].saturating_sub(512) & !15).saturating_sub(8);
         let Some(frame) = vm.user(sp, 384, true) else {

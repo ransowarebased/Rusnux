@@ -1,5 +1,6 @@
 //! Minimal ELF64 PIE loader for the x86-64 bring-up harness.
 use crate::mm::{Space, BASE, END, PAGE};
+use rusnux_uapi::types::{AuxvType, MmapProt};
 
 #[cfg(feature = "disk-root")]
 pub(crate) const LOADER_PATH: &str = "/lib64/ld-linux-x86-64.so.2";
@@ -62,14 +63,15 @@ fn load(vm: &mut Space, data: &[u8], base: usize) -> Option<Image> {
             continue;
         }
         let prot = (h[4] & 7).reverse_bits() >> 5;
-        if prot & 6 == 6 {
+        let wx = (MmapProt::WRITE | MmapProt::EXEC) as u8;
+        if prot & wx == wx {
             return None;
         }
         if at <= off && off + len <= at + size {
-            phdr = Some(base + addr + (off - at))
+            phdr = Some(base + addr + (off - at));
         }
-        if (addr..addr + mem).contains(&entry) && prot & 4 != 0 {
-            executable = true
+        if (addr..addr + mem).contains(&entry) && prot & (MmapProt::EXEC as u8) != 0 {
+            executable = true;
         }
         vm.map(base + addr, mem, prot as usize)?;
         let dst = vm.bytes(base + addr, mem)?;
@@ -121,8 +123,36 @@ pub(crate) fn prepare(
     top -= 16;
     super::abi::random(vm.bytes(top, 16)?).ok()?;
     let aux = [
-        3, app.phdr, 4, 56, 5, app.count, 6, PAGE, 7, ld, 9, app.entry, 11, 0, 12, 0, 13, 0, 14, 0,
-        17, 100, 23, 0, 25, top, 31, argv[0], 0, 0,
+        AuxvType::AT_PHDR,
+        app.phdr,
+        AuxvType::AT_PHENT,
+        56,
+        AuxvType::AT_PHNUM,
+        app.count,
+        AuxvType::AT_PAGESZ,
+        PAGE,
+        AuxvType::AT_BASE,
+        ld,
+        AuxvType::AT_ENTRY,
+        app.entry,
+        AuxvType::AT_UID,
+        0,
+        AuxvType::AT_EUID,
+        0,
+        AuxvType::AT_GID,
+        0,
+        AuxvType::AT_EGID,
+        0,
+        AuxvType::AT_CLKTCK,
+        100,
+        AuxvType::AT_SECURE,
+        0,
+        AuxvType::AT_RANDOM,
+        top,
+        AuxvType::AT_EXECFN,
+        argv[0],
+        AuxvType::AT_NULL,
+        0,
     ];
     let sp = (top - 8 * (args.len() + env.len() + 3 + aux.len())) & !15;
     for (i, v) in [args.len()]

@@ -2,7 +2,8 @@
 use super::{halt, hex, serial};
 use core::{
     arch::{asm, global_asm},
-    ptr::addr_of_mut,
+    cell::UnsafeCell,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 const EFER: u32 = 0xc0000080;
@@ -10,6 +11,10 @@ pub(crate) fn fs(base: usize) {
     // SAFETY: the scheduler passes zero or a canonical address in the user range.
     unsafe { msr(0xc0000100, base as u64) }
 }
+/// Writes `value` to the architectural MSR identified by `id`.
+///
+/// # Safety
+/// Caller must run at CPL0 and supply a supported MSR index and valid value.
 unsafe fn msr(id: u32, value: u64) {
     // SAFETY: callers supply supported MSRs and valid values at CPL0.
     unsafe {
@@ -23,9 +28,30 @@ struct Descriptor {
     base: usize,
 }
 #[repr(align(16))]
-struct Stack([u8; 65536]);
-static mut FAULT_STACK: Stack = Stack([0; 65536]);
-static mut GDT: [u64; 7] = [
+struct FaultStack(UnsafeCell<[u8; 65536]>);
+
+// SAFETY: Single-CPU ring-0 fault stack referenced by TSS RSP0/IST1 after `install()`.
+unsafe impl Sync for FaultStack {}
+
+#[repr(transparent)]
+struct BootTable<T>(UnsafeCell<T>);
+
+impl<T> BootTable<T> {
+    const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(value))
+    }
+
+    fn as_ptr(&self) -> *mut T {
+        self.0.get()
+    }
+}
+
+// SAFETY: Single-CPU ring-0 tables initialized once in `install()` with interrupts
+// disabled before any user entry or timer interrupt runs.
+unsafe impl<T> Sync for BootTable<T> {}
+
+static FAULT_STACK: FaultStack = FaultStack(UnsafeCell::new([0; 65536]));
+static GDT: BootTable<[u64; 7]> = BootTable::new([
     0,
     0x00af9a000000ffff,
     0x00cf92000000ffff,
@@ -33,9 +59,9 @@ static mut GDT: [u64; 7] = [
     0x00affa000000ffff,
     0,
     0,
-];
-static mut TSS: [u8; 104] = [0; 104];
-static mut IDT: [u128; 256] = [0; 256];
+]);
+static TSS: BootTable<[u8; 104]> = BootTable::new([0; 104]);
+static IDT: BootTable<[u128; 256]> = BootTable::new([0; 256]);
 
 unsafe extern "sysv64" {
     pub(crate) fn enter(ctx: *mut Context) -> usize;
@@ -46,36 +72,44 @@ unsafe extern "sysv64" {
     fn fault_plain();
 }
 
+/// Installs the single-CPU GDT, TSS, IDT, and `SYSCALL` MSRs.
+///
+/// # Safety
+/// Must be called once on the sole CPU with interrupts disabled.
 pub(crate) unsafe fn install() {
     // SAFETY: interrupts are disabled on the only CPU and these tables are static.
     unsafe {
-        let tss = addr_of_mut!(TSS) as u64;
-        let stack = addr_of_mut!(FAULT_STACK.0) as usize + 65536;
-        TSS[4..12].copy_from_slice(&stack.to_le_bytes());
-        TSS[36..44].copy_from_slice(&stack.to_le_bytes());
-        TSS[102..104].copy_from_slice(&104u16.to_le_bytes());
-        GDT[5] = 103 | ((tss & 0xffffff) << 16) | (0x89 << 40) | ((tss & 0xff000000) << 32);
-        GDT[6] = tss >> 32;
-        for n in 0..32 {
+        let tss_ptr = TSS.as_ptr();
+        let tss = tss_ptr as u64;
+        let tss_bytes = &mut *tss_ptr;
+        let gdt_table = &mut *GDT.as_ptr();
+        let idt_table = &mut *IDT.as_ptr();
+        let stack = FAULT_STACK.0.get().cast::<u8>() as usize + 65536;
+        tss_bytes[4..12].copy_from_slice(&stack.to_le_bytes());
+        tss_bytes[36..44].copy_from_slice(&stack.to_le_bytes());
+        tss_bytes[102..104].copy_from_slice(&104u16.to_le_bytes());
+        gdt_table[5] = 103 | ((tss & 0xffffff) << 16) | (0x89 << 40) | ((tss & 0xff000000) << 32);
+        gdt_table[6] = tss >> 32;
+        for (n, slot) in idt_table.iter_mut().enumerate().take(32) {
             let f = match n {
                 8 | 10..=14 | 17 | 21 | 29 | 30 => fault_error,
                 _ => fault_plain,
             } as *const () as u128;
-            IDT[n] = (f & 0xffff) | (8 << 16) | (0x8e01 << 32) | ((f >> 16) << 48);
+            *slot = (f & 0xffff) | (8 << 16) | (0x8e01 << 32) | ((f >> 16) << 48);
         }
         for (n, f) in [
             (48, timer_entry as *const () as u128),
             (255, spurious as *const () as u128),
         ] {
-            IDT[n] = (f & 0xffff) | (8 << 16) | (0x8e00 << 32) | ((f >> 16) << 48);
+            idt_table[n] = (f & 0xffff) | (8 << 16) | (0x8e00 << 32) | ((f >> 16) << 48);
         }
         let gdt = Descriptor {
             limit: 55,
-            base: addr_of_mut!(GDT) as usize,
+            base: gdt_table.as_ptr() as usize,
         };
         let idt = Descriptor {
             limit: 4095,
-            base: addr_of_mut!(IDT) as usize,
+            base: idt_table.as_ptr() as usize,
         };
         asm!("lgdt [{}]","lidt [{}]","push 8","lea rax, [rip + 2f]","push rax","retfq",
              "2:","mov ax,16","mov ss,ax","mov ds,ax","mov es,ax","mov ax,40","ltr ax",
@@ -203,7 +237,7 @@ spurious:
 timer_entry:
  push rax
  push rcx
- mov rax,[rip+apic_eoi]
+ mov rax,[rip+APIC_EOI]
  mov dword ptr [rax],0
  test byte ptr [rsp+24],3
  jnz user_tick
@@ -242,9 +276,12 @@ fault_error:
 );
 
 #[unsafe(no_mangle)]
-static mut apic_eoi: usize = 0;
-/// Calibrate the legacy xAPIC countdown against the EFI-calibrated TSC.
-/// Return false if the required timer is unavailable.
+static APIC_EOI: AtomicUsize = AtomicUsize::new(0);
+/// Calibrates the legacy xAPIC countdown against the EFI-calibrated TSC.
+/// Returns `false` if the required timer is unavailable.
+///
+/// # Safety
+/// The IDT must already be installed and interrupts masked on the sole CPU.
 pub(crate) unsafe fn timer(clock: &crate::kernel::Clock) -> bool {
     // SAFETY: the IDT is live. Verify xAPIC mode and a low MMIO base before access.
     unsafe {
@@ -259,7 +296,7 @@ pub(crate) unsafe fn timer(clock: &crate::kernel::Clock) -> bool {
             |offset: usize, v: u32| core::ptr::write_volatile((base + offset) as *mut u32, v);
         crate::out(0x21, 255);
         crate::out(0xa1, 255);
-        apic_eoi = base + 0xb0;
+        APIC_EOI.store(base + 0xb0, Ordering::Release);
         write(0xf0, 0x1ff);
         write(0x320, 0x10030);
         write(0x3e0, 3);

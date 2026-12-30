@@ -22,7 +22,7 @@ const EMPTY: Pipe = Pipe {
 };
 pub(crate) struct Io {
     #[cfg(feature = "disk-root")]
-    pub files: syscall::Files,
+    pub files: Files,
     pipes: [Pipe; PIPES],
     pub screen: console::Screen,
     keyboard: console::Keyboard,
@@ -47,7 +47,7 @@ impl Io {
         term[16..25].copy_from_slice(&[0, 3, 28, 127, 21, 4, 0, 1, 0]);
         Self {
             #[cfg(feature = "disk-root")]
-            files: syscall::Files::mount(_clock),
+            files: Files::mount(_clock),
             pipes: [EMPTY; PIPES],
             screen,
             keyboard: Default::default(),
@@ -141,31 +141,31 @@ impl Io {
         }
     }
     pub(crate) fn pipe(&mut self, t: &mut Task, addr: usize, flags: usize) -> Result<usize, isize> {
-        if flags & !0x80000 != 0 {
-            return Err(-22);
+        if flags & !(fcntl::O_CLOEXEC as usize) != 0 {
+            return Err(Errno::EINVAL.as_isize());
         }
         let i = self
             .pipes
             .iter()
             .position(|p| !p.readers && !p.writers)
-            .ok_or(-23isize)?;
+            .ok_or(Errno::ENFILE.as_isize())?;
         let mut free = t.fd.iter().enumerate().filter(|(_, v)| **v == NONE);
-        let a = free.next().ok_or(-24isize)?.0;
-        let b = free.next().ok_or(-24isize)?.0;
-        let buf = t.vm.user(addr, 8, true).ok_or(-14isize)?;
+        let a = free.next().ok_or(Errno::EMFILE.as_isize())?.0;
+        let b = free.next().ok_or(Errno::EMFILE.as_isize())?.0;
+        let buf = t.vm.user(addr, 8, true).ok_or(Errno::EFAULT.as_isize())?;
         buf[..4].copy_from_slice(&(a as u32).to_le_bytes());
         buf[4..].copy_from_slice(&(b as u32).to_le_bytes());
         self.pipes[i] = EMPTY;
         t.fd[a] = FIRST + 2 * i as u8;
         t.fd[b] = t.fd[a] + 1;
         if flags != 0 {
-            t.cloexec |= 1 << a | 1 << b
+            t.cloexec |= 1 << a | 1 << b;
         }
         Ok(0)
     }
     pub(crate) fn read(&mut self, obj: u8, buf: &mut [u8]) -> Result<usize, isize> {
         #[cfg(feature = "disk-root")]
-        if syscall::file(obj) {
+        if file(obj) {
             return self.files.read(obj, buf, None);
         }
         if obj == NULL || buf.is_empty() {
@@ -183,7 +183,7 @@ impl Io {
             return Ok(n);
         }
         if obj == NONE || obj % 2 != 0 {
-            return Err(-9);
+            return Err(Errno::EBADF.as_isize());
         }
         let p = &mut self.pipes[((obj - FIRST) / 2) as usize];
         if p.len == 0 && p.writers {
@@ -192,14 +192,14 @@ impl Io {
         let n = buf.len().min(p.len);
         for b in &mut buf[..n] {
             *b = p.bytes[p.start];
-            p.start = (p.start + 1) % CAP
+            p.start = (p.start + 1) % CAP;
         }
         p.len -= n;
         Ok(n)
     }
     pub(crate) fn write(&mut self, obj: u8, data: &[u8]) -> Result<usize, isize> {
         #[cfg(feature = "disk-root")]
-        if syscall::file(obj) {
+        if file(obj) {
             return self.files.write(obj, data, None);
         }
         if obj == NULL {
@@ -210,14 +210,14 @@ impl Io {
         }
         if obj < 3 {
             if self.interactive {
-                self.screen.print(data)
+                self.screen.print(data);
             } else {
                 serial(data);
                 if obj == 1 {
                     let end = self.written + data.len();
                     self.output
                         .get_mut(self.written..end)
-                        .ok_or(-28isize)?
+                        .ok_or(Errno::ENOSPC.as_isize())?
                         .copy_from_slice(data);
                     self.written = end;
                 }
@@ -225,11 +225,11 @@ impl Io {
             return Ok(data.len());
         }
         if obj == NONE || obj == LIB || obj % 2 == 0 {
-            return Err(-9);
+            return Err(Errno::EBADF.as_isize());
         }
         let p = &mut self.pipes[((obj - FIRST) / 2) as usize];
         if !p.readers {
-            return Err(-32);
+            return Err(Errno::EPIPE.as_isize());
         }
         let n = data.len().min(CAP - p.len);
         if n == 0 || (data.len() <= CAP && n < data.len()) {
@@ -237,7 +237,7 @@ impl Io {
         }
         for &b in &data[..n] {
             p.bytes[(p.start + p.len) % CAP] = b;
-            p.len += 1
+            p.len += 1;
         }
         Ok(n)
     }
@@ -253,7 +253,7 @@ impl Io {
             0x540f => vm.put(arg, &(self.foreground as u32).to_le_bytes())?,
             0x5410 => self.foreground = u32::from_le_bytes(vm.get(arg)?) as usize,
             0x5413 => vm.put(arg, &self.screen.size())?,
-            _ => return Err(-25),
+            _ => return Err(Errno::ENOTTY.as_isize()),
         }
         Ok(0)
     }
@@ -269,11 +269,11 @@ impl Task {
     ) -> Result<usize, isize> {
         const POLLIN: u16 = 0x41; // POLLIN and POLLRDNORM
         const POLLOUT: u16 = 0x104; // POLLOUT and POLLWRNORM
-        const POLLERR: u16 = 8;
-        const POLLHUP: u16 = 16;
+        const POLLERR: u16 = rusnux_uapi::poll::POLLERR as u16;
+        const POLLHUP: u16 = rusnux_uapi::poll::POLLHUP as u16;
         const POLLNVAL: u16 = 32;
         if n > FDS {
-            return Err(-22);
+            return Err(Errno::EINVAL.as_isize());
         }
         let now = clock.ns();
         if !self.blocked {
@@ -285,7 +285,7 @@ impl Task {
         }
         let mut ready = 0;
         for i in 0..n {
-            let at = p.checked_add(i * 8).ok_or(-14isize)?;
+            let at = p.checked_add(i * 8).ok_or(Errno::EFAULT.as_isize())?;
             let item = self.vm.get::<8>(at)?;
             let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
             let req = u16::from_le_bytes(item[4..6].try_into().unwrap());
@@ -322,13 +322,13 @@ impl Task {
     }
     pub(crate) fn close(&mut self, n: usize) -> Result<usize, isize> {
         if self.fd(n) == NONE {
-            return Err(-9);
+            return Err(Errno::EBADF.as_isize());
         }
         self.fd[n] = NONE;
         self.cloexec &= !(1 << n);
         #[cfg(not(feature = "disk-root"))]
         if !self.fd.contains(&LIB) {
-            self.offset = None
+            self.offset = None;
         }
         Ok(0)
     }
@@ -340,12 +340,14 @@ impl Task {
         clo: bool,
     ) -> Result<usize, isize> {
         if self.fd(a) == NONE || b >= FDS {
-            return Err(-9);
+            return Err(Errno::EBADF.as_isize());
         }
         let new = if exact {
             b
         } else {
-            (b..FDS).find(|&i| self.fd[i] == NONE).ok_or(-24isize)?
+            (b..FDS)
+                .find(|&i| self.fd[i] == NONE)
+                .ok_or(Errno::EMFILE.as_isize())?
         };
         if new != a {
             let _ = self.close(new);

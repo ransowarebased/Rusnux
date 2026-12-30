@@ -1,6 +1,6 @@
 //! Standalone x86-64 bring-up image. No ARM64 workspace crates are linked yet.
 
-use core::{arch::asm, panic::PanicInfo, ptr};
+use core::{arch::asm, cell::UnsafeCell, panic::PanicInfo};
 
 #[cfg(feature = "userspace")]
 use crate::kernel;
@@ -44,8 +44,12 @@ struct BootServices {
 }
 
 #[repr(align(16))]
-struct Map([u8; 128 * 1024]);
-static mut MAP: Map = Map([0; 128 * 1024]);
+struct MapBuf(UnsafeCell<[u8; 128 * 1024]>);
+
+// SAFETY: Only the single-CPU UEFI entry accesses `MAP` before handing off to the kernel.
+unsafe impl Sync for MapBuf {}
+
+static MAP: MapBuf = MapBuf(UnsafeCell::new([0; 128 * 1024]));
 
 pub(crate) fn out(port: u16, value: u8) {
     // SAFETY: only the boot CPU programs COM1 and the legacy PIC at CPL0.
@@ -84,6 +88,12 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
     halt()
 }
 
+/// UEFI application entry point that initializes serial logging, exits boot
+/// services, and hands control to the x86-64 kernel.
+///
+/// # Safety
+/// Must be called once by UEFI firmware with a valid `image` handle and
+/// non-null `table` pointing to live boot and runtime services tables.
 #[no_mangle]
 unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> usize {
     out(COM1 + 1, 0);
@@ -104,15 +114,15 @@ unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> u
             kernel::Clock::start((*(*table).runtime).get_time, boot.stall),
         )
     };
-    // SAFETY: this single EFI entry owns the static scratch area.
-    let map = unsafe { ptr::addr_of_mut!(MAP.0).cast::<u8>() };
+    // This single EFI entry exclusively owns the static scratch buffer.
+    let map = MAP.0.get().cast::<u8>();
     for _ in 0..3 {
-        let mut size = size_of::<Map>();
+        let mut size = size_of::<MapBuf>();
         let (mut key, mut stride, mut version) = (0, 0, 0);
         // SAFETY: size describes the entire aligned buffer and the outputs are local.
         let status = unsafe { (boot.get_map)(&mut size, map, &mut key, &mut stride, &mut version) };
         if status != 0
-            || size > size_of::<Map>()
+            || size > size_of::<MapBuf>()
             || stride < 40
             || size < stride
             || !size.is_multiple_of(stride)

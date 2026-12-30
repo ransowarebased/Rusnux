@@ -8,6 +8,10 @@ pub(crate) struct Clock {
     hz: u64,
 }
 impl Clock {
+    /// Samples wall-clock time and calibrates the TSC before `ExitBootServices`.
+    ///
+    /// # Safety
+    /// `time` and `stall` must be valid UEFI runtime/boot services callbacks.
     pub(crate) unsafe fn start(
         time: unsafe extern "efiapi" fn(*mut u16, usize) -> usize,
         stall: unsafe extern "efiapi" fn(usize) -> usize,
@@ -61,7 +65,7 @@ impl Clock {
     ) -> Result<usize, isize> {
         let ns = self.ns();
         if tv != 0 {
-            let buf = vm.user(tv, 16, true).ok_or(-14isize)?;
+            let buf = vm.user(tv, 16, true).ok_or(Errno::EFAULT.as_isize())?;
             buf[..8].copy_from_slice(&(self.epoch + ns / 1_000_000_000).to_le_bytes());
             buf[8..].copy_from_slice(&(ns / 1000 % 1_000_000).to_le_bytes());
         }
@@ -79,7 +83,7 @@ impl Clock {
         let epoch = match id {
             0 | 5 => self.epoch,
             1 | 4 | 6 | 7 => 0,
-            _ => return Err(-22),
+            _ => return Err(Errno::EINVAL.as_isize()),
         };
         let ns = self.ns();
         let mut ts = [0; 16];
@@ -92,7 +96,7 @@ impl Clock {
 
 pub(crate) fn random(dst: &mut [u8]) -> Result<usize, isize> {
     if __cpuid(1).ecx & (1 << 30) == 0 {
-        return Err(-11);
+        return Err(Errno::EAGAIN.as_isize());
     }
     for block in dst.chunks_mut(8) {
         let mut ok = 0u8;
@@ -107,7 +111,7 @@ pub(crate) fn random(dst: &mut [u8]) -> Result<usize, isize> {
             }
         }
         if ok == 0 {
-            return Err(-11);
+            return Err(Errno::EAGAIN.as_isize());
         }
         block.copy_from_slice(&word.to_le_bytes()[..block.len()]);
     }
@@ -130,23 +134,24 @@ impl Registration {
         flags: usize,
         sig: usize,
     ) -> Result<usize, isize> {
+        let einval = Errno::EINVAL.as_isize();
         if len != 32 || p == 0 || p % 32 != 0 || flags > 1 {
-            return Err(-22);
+            return Err(einval);
         }
         if flags == 1 {
             if self.rseq != p {
-                return Err(-22);
+                return Err(einval);
             }
             if self.signature != sig {
-                return Err(-1);
+                return Err(Errno::EPERM.as_isize());
             }
             vm.put(p, &[0, 0, 0, 0, 255, 255, 255, 255])?;
             self.rseq = 0;
         } else {
             if self.rseq != 0 {
-                return Err(-16);
+                return Err(Errno::EBUSY.as_isize());
             }
-            let area = vm.user(p, len, true).ok_or(-14isize)?;
+            let area = vm.user(p, len, true).ok_or(Errno::EFAULT.as_isize())?;
             area[..8].fill(0);
             self.rseq = p;
             self.signature = sig;
@@ -166,7 +171,7 @@ impl Registration {
         let desc = vm.get::<32>(ptr)?;
         let word = |i: usize| usize::from_le_bytes(desc[i..i + 8].try_into().unwrap());
         if word(0) & 0xffffffff != 0 {
-            return Err(-22);
+            return Err(Errno::EINVAL.as_isize());
         }
         let flags = (word(0) >> 32) | u32::from_le_bytes(vm.get(self.rseq + 16)?) as usize;
         let (start, len, abort) = (word(8), word(16), word(24));
@@ -179,7 +184,7 @@ impl Registration {
             if !(BASE..END).contains(&abort)
                 || u32::from_le_bytes(vm.get(abort - 4)?) != self.signature as u32
             {
-                return Err(-22);
+                return Err(Errno::EINVAL.as_isize());
             }
             *ip = abort;
         }

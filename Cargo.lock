@@ -78,6 +78,7 @@ dependencies = [
  "rusnux-fonts",
  "rusnux-isofs",
  "rusnux-overlayfs",
+ "rusnux-uapi",
 ]
 
 [[package]]

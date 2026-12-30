@@ -8,12 +8,13 @@ license = "MIT OR Apache-2.0"
 [features]
 default = []
 uefi-boot = ["dep:rusnux-fonts"]
-userspace = ["uefi-boot"]
+userspace = ["uefi-boot", "dep:rusnux-uapi"]
 disk-root = ["userspace", "dep:rusnux-ahci", "dep:rusnux-overlayfs", "dep:rusnux-isofs", "dep:rusnux-block", "dep:linked_list_allocator"]
 
 [dependencies]
 rusnux-asm-generic = { path = "../../include/asm-generic" }
 rusnux-fonts = { path = "../../lib/fonts", optional = true }
+rusnux-uapi = { path = "../../include/uapi", optional = true }
 rusnux-ahci = { path = "../../drivers/ata", optional = true }
 rusnux-overlayfs = { path = "../../fs/overlayfs", optional = true }
 rusnux-isofs = { path = "../../fs/isofs", optional = true }

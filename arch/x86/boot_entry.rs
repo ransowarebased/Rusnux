@@ -4,7 +4,6 @@
 //! module paths downward with zero cross-directory `../` `#[path]` directives.
 #![no_std]
 #![no_main]
-#![allow(unsafe_op_in_unsafe_fn, missing_docs, clippy::all)]
 
 #[cfg(feature = "disk-root")]
 extern crate alloc;

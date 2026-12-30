@@ -2,6 +2,7 @@
 //! arguments until an endpoint, child or signal changes their outcome.
 use super::*;
 use crate::mm::SLOTS;
+use rusnux_uapi::types::CloneFlags;
 struct Scheduler {
     tasks: [Task; SLOTS],
     io: Io,
@@ -12,11 +13,21 @@ struct Scheduler {
 }
 impl Scheduler {
     fn fork(&mut self, i: usize, args: [usize; 7]) -> Result<usize, isize> {
+        const ALLOWED_CLONE_FLAGS: u64 = CloneFlags::CLONE_CHILD_SETTID
+            | CloneFlags::CLONE_CHILD_CLEARTID
+            | CloneFlags::CLONE_VFORK
+            | CloneFlags::CLONE_VM
+            | CloneFlags::CSIGNAL;
         let [nr, flags, stack, _, ctid, ..] = args;
-        if nr == 56 && (flags & !(0x1200000 | 0x4100 | 0xff) != 0 || stack != 0) {
-            return Err(-22);
+        let cflags = flags as u64;
+        if nr == 56 && (cflags & !ALLOWED_CLONE_FLAGS != 0 || stack != 0) {
+            return Err(Errno::EINVAL.as_isize());
         }
-        let j = self.tasks.iter().position(|t| t.pid == 0).ok_or(-11isize)?;
+        let j = self
+            .tasks
+            .iter()
+            .position(|t| t.pid == 0)
+            .ok_or(Errno::EAGAIN.as_isize())?;
         let [parent, child] = self.tasks.get_disjoint_mut([i, j]).unwrap();
         let pid = self.next_pid;
         self.next_pid += 1;
@@ -29,12 +40,14 @@ impl Scheduler {
         child.signals.fork();
         child.ctx.regs[0] = 0;
         if nr == 56 {
-            if flags & 0x1000000 != 0 && child.vm.put(ctid, &(pid as u32).to_le_bytes()).is_err() {
+            if cflags & CloneFlags::CLONE_CHILD_SETTID != 0
+                && child.vm.put(ctid, &(pid as u32).to_le_bytes()).is_err()
+            {
                 child.pid = 0;
-                return Err(-14);
+                return Err(Errno::EFAULT.as_isize());
             }
-            if flags & 0x200000 != 0 {
-                child.reg.clear_tid = ctid
+            if cflags & CloneFlags::CLONE_CHILD_CLEARTID != 0 {
+                child.reg.clear_tid = ctid;
             }
         }
         Ok(pid)
@@ -62,7 +75,7 @@ impl Scheduler {
         usage: usize,
     ) -> Result<usize, isize> {
         if flags & !11 != 0 {
-            return Err(-22);
+            return Err(Errno::EINVAL.as_isize());
         }
         let mut exists = false;
         let t = &self.tasks[i];
@@ -92,7 +105,7 @@ impl Scheduler {
             }
         }
         if !exists {
-            Err(-10)
+            Err(Errno::ECHILD.as_isize())
         } else if flags & 1 != 0 {
             Ok(0)
         } else {
@@ -101,7 +114,7 @@ impl Scheduler {
     }
     fn send(&mut self, i: usize, target: i32, sig: usize) -> Result<usize, isize> {
         if sig > 64 {
-            return Err(-22);
+            return Err(Errno::EINVAL.as_isize());
         }
         let group = self.tasks[i].group;
         let mut found = false;
@@ -121,7 +134,7 @@ impl Scheduler {
         if found {
             Ok(0)
         } else {
-            Err(-3)
+            Err(Errno::ESRCH.as_isize())
         }
     }
     fn step(&mut self, i: usize) {
@@ -173,7 +186,7 @@ impl Scheduler {
                     task.group = if b == 0 { pid } else { b };
                     Ok(0)
                 } else {
-                    Err(-3)
+                    Err(Errno::ESRCH.as_isize())
                 }
             }
             _ => t.call(&mut self.io, &self.clock, args),
@@ -227,6 +240,10 @@ impl Scheduler {
         }
     }
 }
+/// Installs CPU tables, starts the xAPIC timer, and runs the x86-64 scheduler forever.
+///
+/// # Safety
+/// Must be called once after `ExitBootServices` on the sole CPU with interrupts masked.
 pub(crate) unsafe fn run(screen: console::Screen, clock: Clock) -> ! {
     // SAFETY: the EFI handoff excludes other CPUs and interrupts at this point.
     unsafe { entry::install() };

@@ -11,8 +11,8 @@ use rusnux_arch_x86::SpinLock;
 const HEAP_SIZE: usize = 96 << 20;
 const STACK_SIZE: usize = 2 << 20;
 
-static mut MEMORY: super::Pages<[u8; HEAP_SIZE]> = super::Pages([0; HEAP_SIZE]);
-static mut STACK: super::Pages<[u8; STACK_SIZE]> = super::Pages([0; STACK_SIZE]);
+static MEMORY: super::StaticPages<[u8; HEAP_SIZE]> = super::StaticPages::new([0; HEAP_SIZE]);
+static STACK: super::StaticPages<[u8; STACK_SIZE]> = super::StaticPages::new([0; STACK_SIZE]);
 
 struct Allocator(SpinLock<Heap>);
 #[global_allocator]
@@ -32,6 +32,10 @@ unsafe impl GlobalAlloc for Allocator {
     }
 }
 
+/// Initializes the kernel heap on the new stack and transfers control to `kernel::run`.
+///
+/// # Safety
+/// Must be called once via [`enter`] with `args` pointing to a live `(Screen, Clock)`.
 unsafe extern "sysv64" fn run(args: *const (Screen, Clock)) -> ! {
     // SAFETY: enter passes a live copyable pair. This is the sole heap initialization.
     unsafe {
@@ -39,16 +43,19 @@ unsafe extern "sysv64" fn run(args: *const (Screen, Clock)) -> ! {
         ALLOCATOR
             .0
             .lock()
-            .init(ptr::addr_of_mut!(MEMORY.0).cast::<u8>(), HEAP_SIZE);
+            .init(MEMORY.as_ptr().cast::<u8>(), HEAP_SIZE);
         kernel::run(screen, clock)
     }
 }
 
-/// Enter on a 16-byte aligned kernel stack, retaining the EFI arguments until copied.
+/// Enters on a 16-byte aligned kernel stack, retaining the EFI arguments until copied.
+///
+/// # Safety
+/// Must be called once after `ExitBootServices` on the boot CPU with interrupts masked.
 pub(crate) unsafe fn enter(screen: Screen, clock: Clock) -> ! {
     let args = (screen, clock);
-    // SAFETY: STACK belongs exclusively to the boot CPU and is page aligned.
-    let sp = unsafe { ptr::addr_of_mut!(STACK.0) as usize + STACK_SIZE };
+    // STACK belongs exclusively to the boot CPU and is page aligned.
+    let sp = STACK.as_ptr() as usize + STACK_SIZE;
     // SAFETY: the stack grows down, RDI carries the pair and run never returns.
     unsafe {
         asm!("mov rsp, {sp}","call {run}",sp=in(reg) sp,run=sym run,in("rdi") &args,options(noreturn))

@@ -36,6 +36,10 @@ pub(crate) struct Screen {
 }
 const W: usize = font::FONT_WIDTH * 2;
 const H: usize = font::FONT_HEIGHT * 2 + 4;
+/// Queries the UEFI Graphics Output Protocol before `ExitBootServices`.
+///
+/// # Safety
+/// `locate` must be the active UEFI `LocateProtocol` boot service callback.
 pub(crate) unsafe fn locate(
     locate: unsafe extern "efiapi" fn(*const u32, usize, *mut usize) -> usize,
 ) -> Screen {
