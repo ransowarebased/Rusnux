@@ -2,7 +2,7 @@
 //! each with its own close-on-exec flag.
 
 use alloc::vec::Vec;
-use rusnux_uapi::fcntl::FD_CLOEXEC;
+use rusnux_arch::abi::fcntl::FD_CLOEXEC;
 #[derive(Clone)]
 pub struct FdEntry<F> {
     pub file: F,

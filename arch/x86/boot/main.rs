@@ -1,19 +1,33 @@
-//! Standalone x86-64 bring-up image. No ARM64 workspace crates are linked yet.
+//! `BOOTX64.EFI`: the x86-64 UEFI entry (Linux `arch/x86/boot/main.c`).
+//!
+//! A package of its own, outside `rusnux-arch-x86`, so the boot image can link
+//! the crates that depend on the architecture HAL.
+#![no_std]
+#![no_main]
 
-use core::{arch::asm, cell::UnsafeCell, panic::PanicInfo};
-
+#[cfg(feature = "disk-root")]
+extern crate alloc;
+// The modules of the image are siblings of `boot/`.
 #[cfg(feature = "userspace")]
-use crate::kernel;
-
+#[path = "../entry/mod.rs"]
+mod entry;
 #[cfg(feature = "userspace")]
-pub(crate) fn hex(v: usize) {
-    for n in (0..16).rev() {
-        serial(&[b"0123456789abcdef"[(v >> (n * 4)) & 15]])
-    }
-    serial(b" ");
-}
+#[path = "../kernel/mod.rs"]
+mod kernel;
+#[cfg(feature = "userspace")]
+#[path = "../mm/mod.rs"]
+mod mm;
+#[cfg(feature = "disk-root")]
+#[path = "../pci/mod.rs"]
+mod pci;
+mod tty;
 
-const COM1: u16 = 0x3f8;
+use core::{cell::UnsafeCell, panic::PanicInfo};
+use rusnux_arch_x86::{irqflags, power::park_cpu as halt};
+#[cfg(feature = "userspace")]
+use tty::hex;
+use tty::serial;
+
 const INVALID_PARAMETER: usize = (1 << 63) | 2;
 
 #[repr(C)]
@@ -51,32 +65,6 @@ unsafe impl Sync for MapBuf {}
 
 static MAP: MapBuf = MapBuf(UnsafeCell::new([0; 128 * 1024]));
 
-pub(crate) fn out(port: u16, value: u8) {
-    // SAFETY: only the boot CPU programs COM1 and the legacy PIC at CPL0.
-    unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nostack)) }
-}
-
-pub(crate) fn serial(bytes: &[u8]) {
-    for &byte in bytes {
-        for _ in 0..100_000 {
-            let status: u8;
-            // SAFETY: the guest exposes the COM1 line status register at this port.
-            unsafe { asm!("in al, dx", in("dx") COM1 + 5, out("al") status, options(nostack)) }
-            if status & 0x20 != 0 {
-                out(COM1, byte);
-                break;
-            }
-        }
-    }
-}
-
-pub(crate) fn halt() -> ! {
-    loop {
-        // SAFETY: the CPU is in kernel mode and will never resume this context.
-        unsafe { asm!("cli", "hlt", options(nostack)) }
-    }
-}
-
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
     #[cfg(feature = "disk-root")]
@@ -96,13 +84,7 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
 /// non-null `table` pointing to live boot and runtime services tables.
 #[no_mangle]
 unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> usize {
-    out(COM1 + 1, 0);
-    out(COM1 + 3, 0x80);
-    out(COM1, 1);
-    out(COM1 + 1, 0);
-    out(COM1 + 3, 3);
-    out(COM1 + 2, 7);
-    out(COM1 + 4, 3);
+    tty::init();
     serial(b"Rusnux x86_64 X1.0 UEFI\r\n");
     // SAFETY: the entry ABI supplies a valid table until ExitBootServices succeeds.
     let boot = unsafe { &*(*table).boot };
@@ -134,8 +116,8 @@ unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> u
         // SAFETY: image and key belong to this still-active boot services instance.
         match unsafe { (boot.exit)(image, key) } {
             0 => {
-                // SAFETY: kernel mode is active and its IDT has not been installed yet.
-                unsafe { asm!("cli", options(nostack)) };
+                // The kernel has no IDT yet.
+                irqflags::disable_irq();
                 // SAFETY: the successful call filled exactly size bytes of MAP.
                 let descriptors = unsafe { core::slice::from_raw_parts(map, size) };
                 if descriptors
@@ -151,7 +133,7 @@ unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> u
                     #[cfg(feature = "disk-root")]
                     // SAFETY: firmware has released the CPU. The boot image owns the new stack.
                     unsafe {
-                        crate::mm::init::enter(screen, clock)
+                        mm::init::enter(screen, clock)
                     }
                 } else {
                     serial(b"No conventional RAM\r\n");

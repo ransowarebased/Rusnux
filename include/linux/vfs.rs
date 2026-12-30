@@ -3,6 +3,7 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use rusnux_arch::abi::fcntl;
 
 /// Maximum number of symlink expansions performed during path resolution.
 pub const MAX_SYMLINK_DEPTH: usize = 16;
@@ -83,9 +84,9 @@ impl OpenFlags {
     /// Use non-blocking I/O (`O_NONBLOCK`).
     pub const O_NONBLOCK: Self = Self(0o4000);
     /// Fail if the path is not a directory (`O_DIRECTORY`).
-    pub const O_DIRECTORY: Self = Self(0o40000);
+    pub const O_DIRECTORY: Self = Self(fcntl::O_DIRECTORY as u32);
     /// Do not follow a trailing symbolic link (`O_NOFOLLOW`).
-    pub const O_NOFOLLOW: Self = Self(0o100000);
+    pub const O_NOFOLLOW: Self = Self(fcntl::O_NOFOLLOW as u32);
 }
 
 /// Inode metadata returned by [`Filesystem::lookup`].

@@ -1,22 +1,23 @@
 //! PCI configuration mechanism 1 for single-CPU EFI guests.
-use core::arch::asm;
+use rusnux_arch_x86::io::{inl, outl, outw};
+
+const CONFIG_ADDRESS: u16 = 0xcf8;
+const CONFIG_DATA: u16 = 0xcfc;
 
 fn read(addr: u32) -> u32 {
-    let result: u32;
     // SAFETY: the boot CPU serializes CF8/CFC accesses with interrupts masked.
     unsafe {
-        asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") addr, options(nostack));
-        asm!("in eax, dx", in("dx") 0xcfcu16, out("eax") result, options(nostack));
+        outl(CONFIG_ADDRESS, addr);
+        inl(CONFIG_DATA)
     }
-    result
 }
 fn enable(addr: u32) {
     let cmd = read(addr | 4) as u16 | 6;
     // SAFETY: the selected PCI function has been identified as the guest HBA.
     unsafe {
-        asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") addr | 4, options(nostack));
+        outl(CONFIG_ADDRESS, addr | 4);
         // A word write leaves the W1C status register untouched.
-        asm!("out dx, ax", in("dx") 0xcfcu16, in("ax") cmd, options(nostack));
+        outw(CONFIG_DATA, cmd);
     }
 }
 

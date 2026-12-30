@@ -1,5 +1,6 @@
 use super::*;
-use core::arch::x86_64::{__cpuid, _rdtsc};
+use core::arch::x86_64::__cpuid;
+use rusnux_arch_x86::timer::rdtsc;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Clock {
@@ -19,12 +20,10 @@ impl Clock {
         let mut data = [0u16; 8];
         // SAFETY: this firmware callback receives space for a complete EFI_TIME.
         let ok = unsafe { time(data.as_mut_ptr(), 0) } == 0;
-        // SAFETY: the boot CPU supports RDTSC at CPL0.
-        let start = unsafe { _rdtsc() };
+        let start = rdtsc();
         // SAFETY: the boot services table still owns this function pointer.
         unsafe { stall(20000) };
-        // SAFETY: the same CPU measures the interval across the firmware delay.
-        let hz = (unsafe { _rdtsc() } - start) * 50;
+        let hz = (rdtsc() - start) * 50;
         let y = u64::from(data[0]);
         let m = u64::from(data[1] & 255);
         let day = u64::from(data[1] >> 8);
@@ -79,8 +78,7 @@ impl Clock {
         Ok(0)
     }
     pub(crate) fn ns(&self) -> u64 {
-        // SAFETY: the boot CPU reads its calibrated TSC at CPL0.
-        let ticks = unsafe { _rdtsc() }.wrapping_sub(self.start);
+        let ticks = rdtsc().wrapping_sub(self.start);
         (u128::from(ticks) * 1_000_000_000 / u128::from(self.hz)) as u64
     }
     pub(crate) fn read(&self, vm: &mut Space, id: usize, p: usize) -> Result<usize, isize> {

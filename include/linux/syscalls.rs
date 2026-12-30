@@ -85,6 +85,8 @@ pub trait SyscallHandler {
     fn sys_dup(&mut self, _oldfd: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `dup3(oldfd, newfd, flags)`: duplicate `oldfd` onto `newfd` with flags.
     fn sys_dup3(&mut self, _oldfd: i32, _newfd: i32, _flags: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `dup2(oldfd, newfd)`: like `dup3`, but `oldfd` may equal `newfd`.
+    fn sys_dup2(&mut self, _oldfd: i32, _newfd: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `fcntl(fd, cmd, arg)`: perform control operations on a file descriptor.
     fn sys_fcntl(&mut self, _fd: i32, _cmd: i32, _arg: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `inotify_init1(flags)`: create an inotify event queue descriptor.
@@ -185,8 +187,10 @@ pub trait SyscallHandler {
     fn sys_chdir(&mut self, _path: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `fchmod(fd, mode)`: change permission bits of an open file.
     fn sys_fchmod(&mut self, _fd: i32, _mode: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
-    /// Handle `fchmodat(dirfd, pathname, mode, flags)`: change permission bits relative to `dirfd`.
-    fn sys_fchmodat(&mut self, _dirfd: i32, _pathname: usize, _mode: u32, _flags: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `fchmodat(dirfd, pathname, mode)`: change permission bits relative to `dirfd`.
+    fn sys_fchmodat(&mut self, _dirfd: i32, _pathname: usize, _mode: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `fchmodat2(dirfd, pathname, mode, flags)`: `fchmodat` with `AT_*` flags.
+    fn sys_fchmodat2(&mut self, _dirfd: i32, _pathname: usize, _mode: u32, _flags: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `fchownat(dirfd, pathname, owner, group, flags)`: change ownership relative to `dirfd`.
     fn sys_fchownat(&mut self, _dirfd: i32, _pathname: usize, _owner: u32, _group: u32, _flags: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `fchown(fd, owner, group)`: change ownership of an open file.
@@ -215,6 +219,8 @@ pub trait SyscallHandler {
     fn sys_pwrite64(&mut self, _fd: i32, _buf: usize, _count: usize, _offset: isize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `ppoll(fds, nfds, tmo_p, sigmask, sigsetsize)`: poll descriptors with timeout and signal mask.
     fn sys_ppoll(&mut self, _fds: usize, _nfds: usize, _tmo_p: usize, _sigmask: usize, _sigsetsize: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `poll(fds, nfds, timeout)`: poll descriptors with a timeout in milliseconds.
+    fn sys_poll(&mut self, _fds: usize, _nfds: usize, _timeout: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `signalfd4(ufd, user_mask, sizemask, flags)`: create or update a signal file descriptor.
     fn sys_signalfd4(&mut self, _ufd: i32, _user_mask: usize, _sizemask: usize, _flags: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `readlinkat(dirfd, pathname, buf, bufsiz)`: read the target of a symbolic link.
@@ -400,6 +406,12 @@ pub trait SyscallHandler {
     fn sys_sysinfo(&mut self, _info: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `clone(flags, stack, ptid, tls, ctid)`: create a child process or thread.
     fn sys_clone(&mut self, _flags: usize, _stack: usize, _ptid: usize, _tls: usize, _ctid: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `fork()`: create a child process with a copied address space.
+    fn sys_fork(&mut self) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `vfork()`: create a child that borrows the address space until it execs or exits.
+    fn sys_vfork(&mut self) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `arch_prctl(option, arg)`: set or read x86-64 segment bases.
+    fn sys_arch_prctl(&mut self, _option: usize, _arg: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `clone3(uargs, size)`: create a child process or thread using `struct clone_args`.
     fn sys_clone3(&mut self, _uargs: usize, _size: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `execve(filename, argv, envp)`: execute a new program image.

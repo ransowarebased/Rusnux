@@ -1,7 +1,7 @@
 use super::{itimer, task, uaccess, KernelSyscallRuntime};
 use crate::cgroupfs::CGROUPS;
-use crate::nsproxy;
 use crate::log_warn;
+use crate::nsproxy;
 use crate::runtime::{exit_devices, RUNTIME};
 use crate::signal::SIGSEGV;
 use crate::task::{RunQueue, TaskState, WaitReason, RUN_QUEUE};
@@ -171,8 +171,7 @@ impl RunQueue {
         let doomed = nsproxy::exit_process(exiting_pid);
         for task in self.tasks.iter_mut().filter(|t| doomed.contains(&t.pid)) {
             task.pending_kill = true;
-            if !task.vfork_waiting
-                && matches!(task.state, TaskState::Blocked | TaskState::Sleeping)
+            if !task.vfork_waiting && matches!(task.state, TaskState::Blocked | TaskState::Sleeping)
             {
                 task.woke_by_signal = true;
                 task.state = TaskState::Ready;
@@ -333,7 +332,7 @@ impl RunQueue {
             }
         }
         if self.tasks[next_idx].wait_reason != WaitReason::None {
-            apply_wakeup_result(&mut self.tasks[next_idx], frame);
+            apply_wakeup_result(rt, &mut self.tasks[next_idx], frame);
         }
         self.update_ready_count();
         None

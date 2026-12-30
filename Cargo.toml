@@ -50,7 +50,7 @@ members = [
     "include/linux",
     "include/uapi",
     "init",
-    "init/x86_64",
+    "arch/x86/boot",
     "kernel",
     "kernel/bpf",
     "kernel/cgroup",

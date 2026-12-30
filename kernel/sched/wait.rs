@@ -90,7 +90,12 @@ pub(crate) fn wake_tid_hook(tid: u64) -> bool {
     false
 }
 
-pub(crate) fn apply_wakeup_result(task: &mut UserTask, frame: &mut TrapFrame) {
+/// Sets the result of the call `task` blocked in. `rt` holds the state of `task`.
+pub(crate) fn apply_wakeup_result(
+    rt: &mut KernelSyscallRuntime,
+    task: &mut UserTask,
+    frame: &mut TrapFrame,
+) {
     let reason = task.wait_reason;
     let timed_out = task.woke_by_timeout;
     let signaled = task.woke_by_signal;
@@ -117,7 +122,7 @@ pub(crate) fn apply_wakeup_result(task: &mut UserTask, frame: &mut TrapFrame) {
                 frame.set_return_val(0);
             }
         }
-        WaitReason::Epoll { .. } | WaitReason::Poll => {
+        WaitReason::Epoll { .. } => {
             if signaled {
                 frame.set_return_val(Errno::EINTR.as_isize());
             } else if timed_out {
@@ -126,8 +131,10 @@ pub(crate) fn apply_wakeup_result(task: &mut UserTask, frame: &mut TrapFrame) {
                 task.blocked_syscall.restore(frame);
             }
         }
-        WaitReason::WaitChild { .. } | WaitReason::Pipe { .. } => {
+        // A timed out `poll` restarts too: it writes its empty result itself.
+        WaitReason::WaitChild { .. } | WaitReason::Pipe { .. } | WaitReason::Poll => {
             if signaled {
+                rt.poll_end_ns = None;
                 frame.set_return_val(Errno::EINTR.as_isize());
             } else {
                 task.blocked_syscall.restore(frame);

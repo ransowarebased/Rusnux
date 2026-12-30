@@ -1,9 +1,9 @@
 use super::{task, uaccess, KernelSyscallRuntime};
 use crate::runtime::SighandStruct;
-use crate::arch_signal::setup_rt_frame;
 use crate::task::{RunQueue, TaskState};
 use alloc::sync::Arc;
 use rusnux_arch::exceptions::TrapFrame;
+use rusnux_arch::signal::{self as arch_signal, KSignal, MINSIGSTKSZ};
 use rusnux_arch::{usermode, IrqSafeSpinLock};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{KernelSigAction, SigAltStack, Timespec};
@@ -15,13 +15,14 @@ const SIG_SETMASK: i32 = 2;
 
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
-pub(crate) const SA_ONSTACK: usize = 0x0800_0000;
+const SA_ONSTACK: usize = 0x0800_0000;
 const SA_RESTART: usize = 0x1000_0000;
-pub(crate) const SS_ONSTACK: i32 = 1;
-pub(crate) const SS_DISABLE: i32 = 2;
-pub(crate) const SS_AUTODISARM: i32 = i32::MIN;
+const SA_NODEFER: usize = 0x4000_0000;
+const SA_RESETHAND: usize = 0x8000_0000;
+const SS_ONSTACK: i32 = 1;
+const SS_DISABLE: i32 = 2;
+const SS_AUTODISARM: i32 = i32::MIN;
 const SS_FLAG_BITS: i32 = SS_AUTODISARM;
-const SS_KNOWN_FLAGS: i32 = SS_ONSTACK | SS_DISABLE | SS_AUTODISARM;
 const MAX_SIG: u32 = 64;
 
 const SIGKILL: u32 = 9;
@@ -37,95 +38,56 @@ const SIGWINCH: u32 = 28;
 const SIGSYS: u32 = 31;
 const UNBLOCKABLE_MASK: u64 = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
 
-/// Result of choosing where to place a signal frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SignalStackChoice {
-    /// Stay on the current user stack pointer.
-    Current(u64),
-    /// Switch to the alternate signal stack `[base, top)`.
-    AltStack { base: u64, top: u64 },
+/// A task without an alternate signal stack (Linux `sas_ss_reset`).
+pub(crate) const NO_ALTSTACK: SigAltStack = SigAltStack {
+    ss_sp: 0,
+    ss_flags: SS_DISABLE,
+    _pad: 0,
+    ss_size: 0,
+};
+
+/// Whether `sp` is on `alt`. The stack grows down, so its top counts and its
+/// base does not. An `SS_AUTODISARM` stack is disarmed while it is in use, so a
+/// task is never on it.
+fn on_sig_stack(alt: &SigAltStack, sp: usize) -> bool {
+    alt.ss_flags & SS_AUTODISARM == 0 && sp > alt.ss_sp && sp - alt.ss_sp <= alt.ss_size
 }
 
-/// Returns `true` if `sp` lies inside the enabled alternate stack `[ss_sp, ss_sp + ss_size)`.
-#[inline]
-pub(crate) fn on_sig_stack(alt: &SigAltStack, sp: usize) -> bool {
-    if (alt.ss_flags & SS_DISABLE) != 0 || alt.ss_size == 0 {
-        return false;
-    }
-    let Some(end) = alt.ss_sp.checked_add(alt.ss_size) else {
-        return false;
-    };
-    sp >= alt.ss_sp && sp < end
-}
-
-/// Returns the `uc_stack` snapshot for interrupted stack pointer `sp`.
-#[inline]
-pub(crate) fn current_uc_stack(alt: &SigAltStack, sp: usize) -> SigAltStack {
-    if (alt.ss_flags & SS_DISABLE) != 0 {
-        *alt
+/// `ss_flags` that `sigaltstack` reports for a task running on `sp`.
+fn sas_ss_flags(alt: &SigAltStack, sp: usize) -> i32 {
+    if alt.ss_size == 0 {
+        SS_DISABLE
     } else if on_sig_stack(alt, sp) {
-        SigAltStack {
-            ss_sp: alt.ss_sp,
-            ss_flags: (alt.ss_flags & !SS_DISABLE) | SS_ONSTACK,
-            _pad: 0,
-            ss_size: alt.ss_size,
-        }
+        SS_ONSTACK
     } else {
-        SigAltStack {
-            ss_sp: alt.ss_sp,
-            ss_flags: alt.ss_flags & !SS_ONSTACK,
-            _pad: 0,
-            ss_size: alt.ss_size,
-        }
+        0
     }
 }
 
-/// Selects the stack for delivering a signal frame of at least `min_size` bytes.
-///
-/// Returns `None` if `SA_ONSTACK` selects an enabled alternate stack that is
-/// missing a base, overflows, or is smaller than `min_size`.
-pub(crate) fn select_signal_stack(
-    alt: &SigAltStack,
-    current_sp: u64,
-    sa_flags: usize,
-    min_size: usize,
-) -> Option<SignalStackChoice> {
-    if (sa_flags & SA_ONSTACK) == 0 || (alt.ss_flags & SS_DISABLE) != 0 {
-        return Some(SignalStackChoice::Current(current_sp));
+/// Stack for a handler that interrupts `sp`, and the lowest address its frame
+/// may use: the base of the alternate stack, or 0 on the ordinary one.
+fn sigsp(alt: &SigAltStack, sp: u64, sa_flags: usize) -> (u64, u64) {
+    let floor = alt.ss_sp as u64;
+    if sa_flags & SA_ONSTACK != 0 && sas_ss_flags(alt, sp as usize) == 0 {
+        (floor.wrapping_add(alt.ss_size as u64), floor)
+    } else if on_sig_stack(alt, sp as usize) {
+        (sp, floor)
+    } else {
+        (sp, 0)
     }
-    if on_sig_stack(alt, current_sp as usize) {
-        return Some(SignalStackChoice::Current(current_sp));
-    }
-    if alt.ss_sp == 0 || alt.ss_size < min_size {
-        return None;
-    }
-    let top = alt.ss_sp.checked_add(alt.ss_size)?;
-    Some(SignalStackChoice::AltStack {
-        base: alt.ss_sp as u64,
-        top: top as u64,
-    })
 }
 
-/// Decoded delivery disposition for a pending signal.
+/// What a pending signal does to the task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SignalDisposition {
-    /// Ignore the signal without stopping or terminating the process.
+enum SignalDisposition {
+    /// Nothing.
     Ignore,
-    /// Terminate the process due to `sig`.
-    Terminate(u32),
-    /// Stop the process due to `sig`.
-    Stop(u32),
-    /// Invoke a userspace signal handler via a signal frame.
-    Handle {
-        /// Handler entry virtual address.
-        handler: usize,
-        /// Restorer trampoline virtual address (`SA_RESTORER`).
-        restorer: usize,
-        /// Signal action flags (`SA_*`).
-        flags: usize,
-        /// Additional signals blocked while executing the handler.
-        mask: u64,
-    },
+    /// Terminates the process.
+    Terminate,
+    /// Stops the process.
+    Stop,
+    /// Runs a userspace handler.
+    Handle(KernelSigAction),
 }
 
 fn get_sigaction(sighand: &Arc<IrqSafeSpinLock<SighandStruct>>, sig: u32) -> KernelSigAction {
@@ -135,11 +97,7 @@ fn get_sigaction(sighand: &Arc<IrqSafeSpinLock<SighandStruct>>, sig: u32) -> Ker
     sighand.lock().actions[(sig - 1) as usize]
 }
 
-fn set_sigaction(
-    sighand: &Arc<IrqSafeSpinLock<SighandStruct>>,
-    sig: u32,
-    act: KernelSigAction,
-) {
+fn set_sigaction(sighand: &Arc<IrqSafeSpinLock<SighandStruct>>, sig: u32, act: KernelSigAction) {
     if !(1..=MAX_SIG).contains(&sig) {
         return;
     }
@@ -148,7 +106,10 @@ fn set_sigaction(
 
 /// Returns `true` if `sighand` has a handler installed for `SIGCHLD`.
 pub(crate) fn catches_sigchld(sighand: &Arc<IrqSafeSpinLock<SighandStruct>>) -> bool {
-    !matches!(get_sigaction(sighand, SIGCHLD).sa_handler, SIG_DFL | SIG_IGN)
+    !matches!(
+        get_sigaction(sighand, SIGCHLD).sa_handler,
+        SIG_DFL | SIG_IGN
+    )
 }
 
 /// Returns `true` if `deliverable` holds only a `SIGCHLD` with `SA_RESTART`.
@@ -181,32 +142,37 @@ pub(crate) fn take_next_pending_sig(rt: &mut KernelSyscallRuntime) -> Option<u32
     Some(bit + 1)
 }
 
-/// Resolves the action for signal `sig` according to installed `rt_sigaction` and POSIX defaults.
-pub(crate) fn build_signal_frame_info(rt: &KernelSyscallRuntime, sig: u32) -> SignalDisposition {
-    if !(1..=MAX_SIG).contains(&sig) {
-        return SignalDisposition::Ignore;
+/// Resolves what `sig` does, from its installed action or its default.
+fn signal_disposition(
+    sighand: &Arc<IrqSafeSpinLock<SighandStruct>>,
+    sig: u32,
+) -> SignalDisposition {
+    match sig {
+        SIGKILL => return SignalDisposition::Terminate,
+        SIGSTOP => return SignalDisposition::Stop,
+        _ => {}
     }
-    if sig == SIGKILL {
-        return SignalDisposition::Terminate(sig);
-    }
-    if sig == SIGSTOP {
-        return SignalDisposition::Stop(sig);
-    }
-    let act = get_sigaction(&rt.sighand, sig);
+    let act = get_sigaction(sighand, sig);
     match act.sa_handler {
         SIG_IGN => SignalDisposition::Ignore,
         SIG_DFL => match sig {
             SIGCHLD | SIGCONT | SIGURG | SIGWINCH => SignalDisposition::Ignore,
-            SIGTSTP | SIGTTIN | SIGTTOU => SignalDisposition::Stop(sig),
-            _ => SignalDisposition::Terminate(sig),
+            SIGTSTP | SIGTTIN | SIGTTOU => SignalDisposition::Stop,
+            _ => SignalDisposition::Terminate,
         },
-        handler => SignalDisposition::Handle {
-            handler,
-            restorer: act.sa_restorer,
-            flags: act.sa_flags,
-            mask: act.sa_mask & !UNBLOCKABLE_MASK,
-        },
+        _ => SignalDisposition::Handle(act),
     }
+}
+
+/// Whether sending `sig` has no effect (Linux `sig_ignored`). A blocked signal
+/// stays pending because its action can change before it is unblocked.
+fn sig_ignored(sighand: &Arc<IrqSafeSpinLock<SighandStruct>>, blocked: u64, sig: u32) -> bool {
+    blocked & (1u64 << (sig - 1)) == 0
+        && matches!(
+            signal_disposition(sighand, sig),
+            // There is no job control stop state yet.
+            SignalDisposition::Ignore | SignalDisposition::Stop
+        )
 }
 
 pub(super) fn sys_rt_sigaction(
@@ -216,7 +182,7 @@ pub(super) fn sys_rt_sigaction(
     oldact: usize,
     sigsetsize: usize,
 ) -> Result<usize, Errno> {
-    if sigsetsize != 8 && sigsetsize != 0 {
+    if sigsetsize != 8 {
         return Err(Errno::EINVAL);
     }
     if !(1..=MAX_SIG as i32).contains(&sig) {
@@ -226,13 +192,15 @@ pub(super) fn sys_rt_sigaction(
     if act != 0 && (signum == SIGKILL || signum == SIGSTOP) {
         return Err(Errno::EINVAL);
     }
-    if oldact != 0 {
-        uaccess::write_user_val(oldact, get_sigaction(&rt.sighand, signum))?;
-    }
+    // `act` and `oldact` may be the same buffer.
+    let prev = get_sigaction(&rt.sighand, signum);
     if act != 0 {
         let mut next: KernelSigAction = uaccess::read_user_val(act)?;
         next.sa_mask &= !UNBLOCKABLE_MASK;
         set_sigaction(&rt.sighand, signum, next);
+    }
+    if oldact != 0 {
+        uaccess::write_user_val(oldact, prev)?;
     }
     Ok(0)
 }
@@ -244,11 +212,11 @@ pub(super) fn sys_rt_sigprocmask(
     oldset: usize,
     sigsetsize: usize,
 ) -> Result<usize, Errno> {
-    if sigsetsize != 8 && sigsetsize != 0 {
+    if sigsetsize != 8 {
         return Err(Errno::EINVAL);
     }
     let prev = rt.sig_mask;
-    if set != 0 && sigsetsize == 8 {
+    if set != 0 {
         let val: u64 = uaccess::read_user_val(set)?;
         match how {
             SIG_BLOCK => rt.sig_mask = (prev | val) & !UNBLOCKABLE_MASK,
@@ -257,106 +225,127 @@ pub(super) fn sys_rt_sigprocmask(
             _ => return Err(Errno::EINVAL),
         }
     }
-    if oldset != 0 && sigsetsize == 8 {
+    if oldset != 0 {
         uaccess::write_user_val(oldset, prev)?;
     }
     Ok(0)
 }
 
-/// Validates and normalizes a requested alternate signal stack change.
-fn validate_altstack(
-    current: &SigAltStack,
+/// Installs `next` as the alternate stack of a task running on `sp`.
+fn do_sigaltstack(
+    rt: &mut KernelSyscallRuntime,
     next: SigAltStack,
-    current_sp: usize,
-) -> Result<SigAltStack, Errno> {
-    if on_sig_stack(current, current_sp) {
+    sp: usize,
+) -> Result<(), Errno> {
+    if on_sig_stack(&rt.sig_altstack, sp) {
         return Err(Errno::EPERM);
     }
-    if (next.ss_flags & !SS_KNOWN_FLAGS) != 0 {
+    let mode = next.ss_flags & !SS_FLAG_BITS;
+    if !matches!(mode, 0 | SS_ONSTACK | SS_DISABLE) {
         return Err(Errno::EINVAL);
     }
-    if (next.ss_flags & SS_DISABLE) != 0 {
-        return Ok(SigAltStack {
-            ss_sp: 0,
-            ss_flags: SS_DISABLE,
-            _pad: 0,
-            ss_size: 0,
-        });
-    }
-    if next.ss_size < crate::arch_signal::MIN_ALTSTACK_SIZE {
-        return Err(Errno::ENOMEM);
-    }
-    if next.ss_sp == 0 || next.ss_sp.checked_add(next.ss_size).is_none() {
-        return Err(Errno::EINVAL);
-    }
-    Ok(SigAltStack {
-        ss_sp: next.ss_sp,
-        ss_flags: next.ss_flags & SS_FLAG_BITS,
-        _pad: 0,
-        ss_size: next.ss_size,
-    })
+    rt.sig_altstack = if mode == SS_DISABLE {
+        SigAltStack {
+            ss_flags: next.ss_flags,
+            ..NO_ALTSTACK
+        }
+    } else {
+        if next.ss_size < MINSIGSTKSZ {
+            return Err(Errno::ENOMEM);
+        }
+        SigAltStack { _pad: 0, ..next }
+    };
+    Ok(())
 }
 
-/// Disarms `alt` when a signal handler is entered on an `SS_AUTODISARM` stack.
-pub(crate) fn maybe_disarm_altstack(
-    alt: &mut SigAltStack,
-    interrupted_sp: usize,
-    sa_flags: usize,
-) {
-    if (sa_flags & SA_ONSTACK) != 0
-        && (alt.ss_flags & SS_DISABLE) == 0
-        && (alt.ss_flags & SS_AUTODISARM) != 0
-        && !on_sig_stack(alt, interrupted_sp)
-    {
-        *alt = SigAltStack {
-            ss_sp: 0,
-            ss_flags: SS_DISABLE,
-            _pad: 0,
-            ss_size: 0,
-        };
-    }
-}
-
-/// Restores `uc.uc_stack` during `rt_sigreturn` (matching Linux `restore_altstack()`).
-/// Invalid, undersized, overflowing, or on-stack values are ignored silently.
-pub(crate) fn restore_altstack(
-    rt: &mut KernelSyscallRuntime,
-    uc_stack: SigAltStack,
-    restored_sp: usize,
-) {
-    if let Ok(validated) = validate_altstack(&rt.sig_altstack, uc_stack, restored_sp) {
-        rt.sig_altstack = validated;
-    }
-}
-
-pub(crate) fn sys_sigaltstack_with_sp(
+pub(crate) fn sys_sigaltstack(
     rt: &mut KernelSyscallRuntime,
     ss: usize,
     old_ss: usize,
-    current_sp: usize,
+    sp: usize,
 ) -> Result<usize, Errno> {
-    let old = current_uc_stack(&rt.sig_altstack, current_sp);
-    let next = if ss != 0 {
-        let raw: SigAltStack = uaccess::read_user_val(ss)?;
-        Some(validate_altstack(&rt.sig_altstack, raw, current_sp)?)
-    } else {
-        None
+    let alt = rt.sig_altstack;
+    let old = SigAltStack {
+        ss_flags: sas_ss_flags(&alt, sp) | (alt.ss_flags & SS_FLAG_BITS),
+        ..alt
     };
+    if ss != 0 {
+        let next = uaccess::read_user_val(ss)?;
+        do_sigaltstack(rt, next, sp)?;
+    }
     if old_ss != 0 {
         uaccess::write_user_val(old_ss, old)?;
-    }
-    if let Some(validated) = next {
-        rt.sig_altstack = validated;
     }
     Ok(0)
 }
 
-pub(super) fn sys_sigaltstack(
+/// Delivers `sig` to the handler of `act`: pushes the frame and blocks signals
+/// while the handler runs.
+fn handle_signal(
     rt: &mut KernelSyscallRuntime,
-    ss: usize,
-    old_ss: usize,
-) -> Result<usize, Errno> {
-    sys_sigaltstack_with_sp(rt, ss, old_ss, 0)
+    frame: &mut TrapFrame,
+    sig: u32,
+    act: KernelSigAction,
+) -> Result<(), Errno> {
+    let (sp, stack_floor) = sigsp(
+        &rt.sig_altstack,
+        frame.user_stack_pointer() as u64,
+        act.sa_flags,
+    );
+    let vdso = rt
+        .mm
+        .lock()
+        .vmm
+        .areas()
+        .iter()
+        .find(|a| a.label() == "[vdso]")
+        .map(|a| a.start);
+    let ksig = KSignal {
+        sig,
+        handler: act.sa_handler,
+        restorer: act.sa_restorer,
+        flags: act.sa_flags,
+        sp,
+        stack_floor,
+        uc_stack: rt.sig_altstack,
+        vdso,
+    };
+    // After `rt_sigsuspend`, `rt_sigreturn` restores the caller's mask.
+    let blocked = rt.sig_mask;
+    let set = rt.take_suspend_mask().unwrap_or(blocked);
+    arch_signal::setup_rt_frame(&ksig, set, frame)?;
+    // A `poll` the handler interrupts or starts gets its own deadline.
+    rt.poll_end_ns = None;
+
+    let own = if act.sa_flags & SA_NODEFER == 0 {
+        1 << (sig - 1)
+    } else {
+        0
+    };
+    rt.sig_mask = (blocked | act.sa_mask | own) & !UNBLOCKABLE_MASK;
+    if rt.sig_altstack.ss_flags & SS_AUTODISARM != 0 {
+        rt.sig_altstack = NO_ALTSTACK;
+    }
+    Ok(())
+}
+
+/// Returns from a handler. A bad frame raises `SIGSEGV`.
+pub(crate) fn sys_rt_sigreturn(
+    rt: &mut KernelSyscallRuntime,
+    frame: &mut TrapFrame,
+) -> Result<isize, Errno> {
+    match arch_signal::rt_sigreturn(frame) {
+        Ok(ret) => {
+            rt.sig_mask = ret.mask & !UNBLOCKABLE_MASK;
+            // Like Linux `restore_altstack`, a bad `uc_stack` changes nothing.
+            let _ = do_sigaltstack(rt, ret.uc_stack, frame.user_stack_pointer());
+            Ok(frame.return_val())
+        }
+        Err(e) => {
+            rt.force_signal(SIGSEGV as u32);
+            Err(e)
+        }
+    }
 }
 
 pub(super) fn sys_rt_sigpending(
@@ -393,7 +382,8 @@ pub(super) fn sys_rt_sigsuspend(
     let deliverable = rt.sig_pending & !new_mask;
     if deliverable == 0
         && in_user_mode
-        && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
+        && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid)
+            || task::has_other_runnable_task(rt.tid))
     {
         task::request_block(task::WaitRequest {
             reason: task::WaitReason::Sleep,
@@ -455,6 +445,29 @@ impl KernelSyscallRuntime {
         self.sig_suspend_saved.take()
     }
 
+    /// Installs the temporary mask of `ppoll`, `pselect6` or `epoll_pwait`.
+    pub(crate) fn set_user_sigmask(&mut self, mask: usize, size: usize) -> Result<(), Errno> {
+        if mask == 0 {
+            return Ok(());
+        }
+        if size != 8 {
+            return Err(Errno::EINVAL);
+        }
+        let next: u64 = uaccess::read_user_val(mask)?;
+        // A restarted call may still hold the caller's mask.
+        self.sig_suspend_saved.get_or_insert(self.sig_mask);
+        self.sig_mask = next & !UNBLOCKABLE_MASK;
+        Ok(())
+    }
+
+    /// Ends [`Self::set_user_sigmask`]. An `interrupted` call keeps the
+    /// temporary mask until its signal is delivered on the way out.
+    pub(crate) fn restore_saved_sigmask_unless(&mut self, interrupted: bool) {
+        if !(interrupted && usermode::is_user_mode_active()) {
+            self.restore_suspend_mask();
+        }
+    }
+
     fn restore_suspend_mask(&mut self) {
         if let Some(mask) = self.take_suspend_mask() {
             self.sig_mask = mask;
@@ -482,22 +495,6 @@ impl KernelSyscallRuntime {
         take_next_pending_sig(self)
     }
 
-    /// Returns `(kind, handler, restorer, flags, mask)` for `sig`, where `kind` is:
-    /// `0 = Ignore`, `1 = Terminate`, `2 = Stop`, `3 = Handle`.
-    pub fn signal_disposition(&self, sig: u32) -> (u8, usize, usize, usize, u64) {
-        match build_signal_frame_info(self, sig) {
-            SignalDisposition::Ignore => (0, 0, 0, 0, 0),
-            SignalDisposition::Terminate(_) => (1, 0, 0, 0, 0),
-            SignalDisposition::Stop(_) => (2, 0, 0, 0, 0),
-            SignalDisposition::Handle {
-                handler,
-                restorer,
-                flags,
-                mask,
-            } => (3, handler, restorer, flags, mask),
-        }
-    }
-
     /// Unshares `sighand` if needed and resets caught signal handlers to `SIG_DFL` on `execve`,
     /// preserving `SIG_IGN`.
     pub fn reset_sigactions_on_exec(&mut self, _pid: u64) {
@@ -512,12 +509,6 @@ impl KernelSyscallRuntime {
             }
         }
     }
-}
-
-fn is_ignored_default_signal(sig: i32) -> bool {
-    // Include stop signals (19..=22) since our runner has no job-control stop state
-    // (otherwise `killall5` calling `kill(-1, SIGSTOP)` would exit 128+19 = 147).
-    matches!(sig, 17 | 18 | 19 | 20 | 21 | 22 | 23 | 28)
 }
 
 impl RunQueue {
@@ -537,34 +528,26 @@ impl RunQueue {
             return None;
         }
         while let Some(sig) = rt.take_next_pending_signal() {
-            let (kind, handler, restorer, flags, mask) = rt.signal_disposition(sig);
-            match kind {
-                0 | 2 => continue, // Ignore / Stop (no job control stop state)
-                1 => {
-                    // Terminate default action
-                    return self.finish_current_task(
-                        rt,
-                        frame,
-                        (sig as i32) & 0x7f,
-                        Some(128 + sig as i32),
-                    );
+            match signal_disposition(&rt.sighand, sig) {
+                // There is no job control stop state yet.
+                SignalDisposition::Ignore | SignalDisposition::Stop => {}
+                SignalDisposition::Terminate => {
+                    let sig = sig as i32;
+                    return self.finish_current_task(rt, frame, sig, Some(128 + sig));
                 }
-                3 => {
-                    if handler == 0 {
-                        return self.finish_current_task(
-                            rt,
-                            frame,
-                            (sig as i32) & 0x7f,
-                            Some(128 + sig as i32),
-                        );
+                SignalDisposition::Handle(act) => {
+                    if act.sa_flags & SA_RESETHAND != 0 {
+                        let reset = KernelSigAction {
+                            sa_handler: SIG_DFL,
+                            ..act
+                        };
+                        set_sigaction(&rt.sighand, sig, reset);
                     }
-
-                    if !setup_rt_frame(rt, frame, sig, handler, restorer, mask, flags) {
+                    if handle_signal(rt, frame, sig, act).is_err() {
                         return self.finish_current_task(rt, frame, SIGSEGV, Some(128 + SIGSEGV));
                     }
                     return None;
                 }
-                _ => continue,
             }
         }
         rt.restore_suspend_mask();
@@ -603,7 +586,7 @@ impl RunQueue {
             let sid = security.map_or_else(|| rt.or_kernel(0), |s| s.sid);
             rt.mac_signal(sid, sig as u32)?;
         }
-        if sig == 0 || is_ignored_default_signal(sig) || is_broadcast {
+        if sig == 0 || is_broadcast {
             return Ok(0);
         }
         if is_self {
@@ -616,13 +599,18 @@ impl RunQueue {
                 }
                 return Ok(frame.return_val());
             }
-            rt.add_sig_pending(sig as u32);
+            if !sig_ignored(&rt.sighand, rt.sig_mask, sig as u32) {
+                rt.add_sig_pending(sig as u32);
+            }
             return Ok(0);
         }
         if let Some(idx) = target_idx {
             if sig == SIGKILL as i32 {
                 self.tasks[idx].pending_kill = true;
             } else if let Some(t_rt) = self.tasks[idx].runtime.as_mut() {
+                if sig_ignored(t_rt.sighand(), t_rt.sig_mask(), sig as u32) {
+                    return Ok(0);
+                }
                 t_rt.set_pending_signal(sig as u32);
             }
             if !self.tasks[idx].vfork_waiting
@@ -646,222 +634,115 @@ impl RunQueue {
 mod tests {
     use super::*;
 
-    const NORMAL_SP: usize = 0x0000_007f_ffff_8000;
-    const ALT_BASE: usize = 0x0000_007f_0010_0000;
-    const ALT_SIZE: usize = 16384;
+    const NORMAL_SP: usize = 0x7f_ffff_8000;
+    const BASE: usize = 0x7f_0010_0000;
+    const SIZE: usize = 16384;
 
-    fn enabled_alt() -> SigAltStack {
-        SigAltStack {
-            ss_sp: ALT_BASE,
-            ss_flags: 0,
-            _pad: 0,
-            ss_size: ALT_SIZE,
-        }
+    const ALT: SigAltStack = SigAltStack {
+        ss_sp: BASE,
+        ss_flags: 0,
+        _pad: 0,
+        ss_size: SIZE,
+    };
+
+    fn set(rt: &mut KernelSyscallRuntime, next: SigAltStack, sp: usize) -> Result<usize, Errno> {
+        sys_sigaltstack(rt, &next as *const _ as usize, 0, sp)
     }
 
-    #[test]
-    fn sigaltstack_reports_ss_onstack_in_old_ss() {
-        let mut rt = KernelSyscallRuntime::new();
-        rt.sig_altstack = enabled_alt();
+    fn get(rt: &mut KernelSyscallRuntime, sp: usize) -> SigAltStack {
         let mut old = SigAltStack::default();
-
-        // Calling on the alternate stack with ss == NULL succeeds and sets SS_ONSTACK.
-        let on_sp = ALT_BASE + ALT_SIZE / 2;
         assert_eq!(
-            sys_sigaltstack_with_sp(&mut rt, 0, &mut old as *mut _ as usize, on_sp),
+            sys_sigaltstack(rt, 0, &mut old as *mut _ as usize, sp),
             Ok(0)
         );
-        assert_eq!(old.ss_sp, ALT_BASE);
-        assert_eq!(old.ss_size, ALT_SIZE);
-        assert_eq!(old.ss_flags, SS_ONSTACK);
-
-        // Calling off the alternate stack clears SS_ONSTACK.
-        assert_eq!(
-            sys_sigaltstack_with_sp(&mut rt, 0, &mut old as *mut _ as usize, NORMAL_SP),
-            Ok(0)
-        );
-        assert_eq!(old.ss_flags, 0);
+        old
     }
 
     #[test]
-    fn sigaltstack_rejects_invalid_flags_size_overflow_and_onstack_change() {
+    fn altstack_range_includes_its_top_but_not_its_base() {
+        assert!(on_sig_stack(&ALT, BASE + SIZE));
+        assert!(on_sig_stack(&ALT, BASE + 1));
+        assert!(!on_sig_stack(&ALT, BASE));
+        assert!(!on_sig_stack(&ALT, BASE + SIZE + 1));
+        assert!(!on_sig_stack(&NO_ALTSTACK, BASE));
+    }
+
+    #[test]
+    fn sigaltstack_reports_ss_onstack() {
         let mut rt = KernelSyscallRuntime::new();
-        let initial = enabled_alt();
-        rt.sig_altstack = initial;
+        assert_eq!(get(&mut rt, NORMAL_SP), NO_ALTSTACK);
+        assert_eq!(set(&mut rt, ALT, NORMAL_SP), Ok(0));
+        assert_eq!(get(&mut rt, NORMAL_SP), ALT);
+        assert_eq!(get(&mut rt, BASE + 64).ss_flags, SS_ONSTACK);
+    }
 
-        let sentinel = SigAltStack {
-            ss_sp: 0xdead,
-            ss_flags: 0x55,
+    #[test]
+    fn sigaltstack_validates_like_linux() {
+        let mut rt = KernelSyscallRuntime::new();
+        assert_eq!(set(&mut rt, ALT, NORMAL_SP), Ok(0));
+        let next = |ss_flags, ss_size| SigAltStack {
+            ss_sp: BASE + 0x1_0000,
+            ss_flags,
             _pad: 0,
-            ss_size: 0xbeef,
+            ss_size,
         };
-        let mut old = sentinel;
-
-        // Invalid flags -> EINVAL.
-        for bad_flags in [0x4, 0x100, SS_DISABLE | 0x4] {
-            let req = SigAltStack {
-                ss_sp: ALT_BASE + 0x1_0000,
-                ss_flags: bad_flags,
-                _pad: 0,
-                ss_size: ALT_SIZE,
-            };
+        for flags in [4, 0x100, SS_DISABLE | 4, SS_ONSTACK | SS_DISABLE] {
             assert_eq!(
-                sys_sigaltstack_with_sp(
-                    &mut rt,
-                    &req as *const _ as usize,
-                    &mut old as *mut _ as usize,
-                    NORMAL_SP
-                ),
+                set(&mut rt, next(flags, SIZE), NORMAL_SP),
                 Err(Errno::EINVAL)
             );
-            assert_eq!(rt.sig_altstack, initial);
-            assert_eq!(old, sentinel);
         }
-
-        // Undersized stack -> ENOMEM.
-        for bad_size in [0, crate::arch_signal::MIN_ALTSTACK_SIZE - 1] {
-            let req = SigAltStack {
-                ss_sp: ALT_BASE + 0x1_0000,
-                ss_flags: 0,
-                _pad: 0,
-                ss_size: bad_size,
-            };
+        for size in [0, MINSIGSTKSZ - 1] {
+            assert_eq!(set(&mut rt, next(0, size), NORMAL_SP), Err(Errno::ENOMEM));
+        }
+        // Not even `SS_DISABLE` may change the stack in use.
+        for flags in [0, SS_DISABLE] {
             assert_eq!(
-                sys_sigaltstack_with_sp(
-                    &mut rt,
-                    &req as *const _ as usize,
-                    &mut old as *mut _ as usize,
-                    NORMAL_SP
-                ),
-                Err(Errno::ENOMEM)
+                set(&mut rt, next(flags, SIZE), BASE + 64),
+                Err(Errno::EPERM)
             );
-            assert_eq!(rt.sig_altstack, initial);
-            assert_eq!(old, sentinel);
         }
-
-        // Overflow or null base when enabled -> EINVAL.
-        let overflow = SigAltStack {
-            ss_sp: usize::MAX - 16,
-            ss_flags: 0,
-            _pad: 0,
-            ss_size: ALT_SIZE,
-        };
-        assert_eq!(
-            sys_sigaltstack_with_sp(&mut rt, &overflow as *const _ as usize, 0, NORMAL_SP),
-            Err(Errno::EINVAL)
-        );
-        let null_base = SigAltStack {
-            ss_sp: 0,
-            ss_flags: 0,
-            _pad: 0,
-            ss_size: ALT_SIZE,
-        };
-        assert_eq!(
-            sys_sigaltstack_with_sp(&mut rt, &null_base as *const _ as usize, 0, NORMAL_SP),
-            Err(Errno::EINVAL)
-        );
-        assert_eq!(rt.sig_altstack, initial);
-
-        // Changing altstack while executing on it -> EPERM (even for SS_DISABLE).
-        let disable = SigAltStack {
-            ss_sp: 0,
-            ss_flags: SS_DISABLE,
-            _pad: 0,
-            ss_size: 0,
-        };
-        assert_eq!(
-            sys_sigaltstack_with_sp(
-                &mut rt,
-                &disable as *const _ as usize,
-                &mut old as *mut _ as usize,
-                ALT_BASE + 128
-            ),
-            Err(Errno::EPERM)
-        );
-        assert_eq!(rt.sig_altstack, initial);
-        assert_eq!(old, sentinel);
+        assert_eq!(rt.sig_altstack, ALT);
+        assert_eq!(set(&mut rt, next(SS_ONSTACK, SIZE), NORMAL_SP), Ok(0));
+        assert_eq!(set(&mut rt, next(SS_DISABLE, 7), NORMAL_SP), Ok(0));
+        assert_eq!(rt.sig_altstack, NO_ALTSTACK);
     }
 
     #[test]
-    fn sigaltstack_disable_clears_fields_and_strips_onstack_on_enable() {
-        let mut rt = KernelSyscallRuntime::new();
-        let req_with_onstack = SigAltStack {
-            ss_sp: ALT_BASE,
-            ss_flags: SS_ONSTACK,
-            _pad: 0,
-            ss_size: ALT_SIZE,
-        };
-        assert_eq!(
-            sys_sigaltstack_with_sp(
-                &mut rt,
-                &req_with_onstack as *const _ as usize,
-                0,
-                NORMAL_SP
-            ),
-            Ok(0)
-        );
-        assert_eq!(rt.sig_altstack.ss_flags, 0);
-        assert_eq!(rt.sig_altstack.ss_sp, ALT_BASE);
-        assert_eq!(rt.sig_altstack.ss_size, ALT_SIZE);
-
-        let mut old = SigAltStack::default();
-        let disable_dirty = SigAltStack {
-            ss_sp: 0x1234,
-            ss_flags: SS_DISABLE | SS_AUTODISARM,
-            _pad: 0,
-            ss_size: 42,
-        };
-        assert_eq!(
-            sys_sigaltstack_with_sp(
-                &mut rt,
-                &disable_dirty as *const _ as usize,
-                &mut old as *mut _ as usize,
-                NORMAL_SP
-            ),
-            Ok(0)
-        );
-        assert_eq!(old, enabled_alt());
-        assert_eq!(
-            rt.sig_altstack,
-            SigAltStack {
-                ss_sp: 0,
-                ss_flags: SS_DISABLE,
-                _pad: 0,
-                ss_size: 0,
-            }
-        );
+    fn sigsp_selects_the_alternate_stack() {
+        let sp = NORMAL_SP as u64;
+        let (base, top) = (BASE as u64, (BASE + SIZE) as u64);
+        assert_eq!(sigsp(&ALT, sp, SA_ONSTACK), (top, base));
+        assert_eq!(sigsp(&ALT, sp, 0), (sp, 0));
+        assert_eq!(sigsp(&NO_ALTSTACK, sp, SA_ONSTACK), (sp, 0));
+        // A nested signal stays on the stack it interrupts.
+        assert_eq!(sigsp(&ALT, base + 64, SA_ONSTACK), (base + 64, base));
     }
 
     #[test]
-    fn sigaltstack_autodisarm_and_restore_altstack() {
+    fn autodisarm_stack_is_never_in_use() {
         let mut rt = KernelSyscallRuntime::new();
-        let autodisarm = SigAltStack {
-            ss_sp: ALT_BASE,
+        let alt = SigAltStack {
             ss_flags: SS_AUTODISARM,
-            _pad: 0,
-            ss_size: ALT_SIZE,
+            ..ALT
         };
-        assert_eq!(
-            sys_sigaltstack_with_sp(&mut rt, &autodisarm as *const _ as usize, 0, NORMAL_SP),
-            Ok(0)
-        );
-        assert_eq!(rt.sig_altstack.ss_flags, SS_AUTODISARM);
+        assert_eq!(set(&mut rt, alt, NORMAL_SP), Ok(0));
+        assert_eq!(get(&mut rt, BASE + 64), alt);
+        assert_eq!(set(&mut rt, ALT, BASE + 64), Ok(0));
+    }
 
-        // Entering without SA_ONSTACK or already on stack must not disarm.
-        maybe_disarm_altstack(&mut rt.sig_altstack, NORMAL_SP, 0);
-        assert_eq!(rt.sig_altstack, autodisarm);
-        maybe_disarm_altstack(&mut rt.sig_altstack, ALT_BASE + 64, SA_ONSTACK);
-        assert_eq!(rt.sig_altstack, autodisarm);
-
-        // Entering with SA_ONSTACK from normal stack disarms.
-        let saved_uc = current_uc_stack(&rt.sig_altstack, NORMAL_SP);
-        maybe_disarm_altstack(&mut rt.sig_altstack, NORMAL_SP, SA_ONSTACK);
-        assert_eq!(rt.sig_altstack.ss_flags, SS_DISABLE);
-        assert_eq!(rt.sig_altstack.ss_sp, 0);
-        assert_eq!(rt.sig_altstack.ss_size, 0);
-
-        // Returning via rt_sigreturn re-arms the saved SS_AUTODISARM stack.
-        restore_altstack(&mut rt, saved_uc, NORMAL_SP);
-        assert_eq!(rt.sig_altstack, autodisarm);
+    #[test]
+    fn sigaction_accepts_one_buffer_for_both_actions() {
+        let mut rt = KernelSyscallRuntime::new();
+        let mut act = KernelSigAction {
+            sa_handler: 0x1000,
+            sa_mask: u64::MAX,
+            ..KernelSigAction::default()
+        };
+        let p = &mut act as *mut _ as usize;
+        assert_eq!(sys_rt_sigaction(&mut rt, 10, p, p, 8), Ok(0));
+        assert_eq!(act.sa_handler, SIG_DFL);
+        let now = get_sigaction(&rt.sighand, 10);
+        assert_eq!((now.sa_handler, now.sa_mask), (0x1000, !UNBLOCKABLE_MASK));
     }
 }

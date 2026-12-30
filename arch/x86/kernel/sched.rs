@@ -59,7 +59,7 @@ impl Scheduler {
         let (pid, parent) = (t.pid, t.parent);
         for other in &mut self.tasks {
             if other.live() && other.pid == parent {
-                other.signals.send(17)
+                other.signals.send(signal::SIGCHLD)
             }
             if other.pid != 0 && other.parent == pid {
                 other.parent = 1
@@ -141,19 +141,21 @@ impl Scheduler {
         let t = &mut self.tasks[i];
         t.vm.activate();
         let s = &mut t.state;
-        if let Some(sig) = s.signals.deliver(&mut t.vm, &mut s.ctx, &mut s.blocked) {
+        if let Some(sig) = s.signals.deliver(&mut s.ctx, &mut s.blocked) {
             self.finish(i, sig);
             return;
         }
         if !s.blocked {
-            entry::fs(s.fs);
+            // SAFETY: `fs` is zero or the user address the task set.
+            unsafe { processor::set_user_tls(s.fs as u64) };
             // SAFETY: the selected task owns its active page tables and saved register frame.
             let tick = unsafe { entry::enter(&mut s.ctx) };
-            entry::fs(0);
+            // SAFETY: the kernel does not address memory through `FS`.
+            unsafe { processor::set_user_tls(0) };
             if tick != 0 {
                 self.ticks += 1;
                 if s.reg.preempt(&mut t.vm, &mut s.ctx.regs[13]).is_err() {
-                    self.finish(i, 11)
+                    self.finish(i, signal::SIGSEGV)
                 }
                 return;
             }
@@ -176,7 +178,7 @@ impl Scheduler {
             x86_nr::SYS_TGKILL => self.send(i, b as i32, c),
             x86_nr::SYS_RT_SIGRETURN => {
                 if !s.signals.restore(&mut s.ctx) {
-                    self.finish(i, 11)
+                    self.finish(i, signal::SIGSEGV)
                 }
                 return;
             }
@@ -213,7 +215,7 @@ impl Scheduler {
             if self.io.poll() {
                 for t in &mut self.tasks {
                     if t.live() && t.group == self.io.foreground {
-                        t.signals.send(2)
+                        t.signals.send(signal::SIGINT)
                     }
                 }
             }

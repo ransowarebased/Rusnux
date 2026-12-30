@@ -7,11 +7,6 @@ extern crate alloc;
 mod kernel;
 pub use kernel::lib::*;
 
-// Per-architecture objects, the role of Linux `arch/$(SRCARCH)/Makefile`.
-// Hosted tests use the AArch64 ABI.
-#[cfg_attr(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")), path = "arch/x86/kernel/signal.rs")]
-#[cfg_attr(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))), path = "arch/arm64/kernel/signal.rs")]
-mod arch_signal;
 pub(crate) use kernel::adapters::{
     bpf_syscall, cgroupfs, memory, mm as mmap, net as socket, reset_keys, uaccess,
 };
@@ -227,6 +222,6 @@ mod tty_runtime {
     }
 }
 
-use rusnux_uapi::asm_generic::fcntl as fcntl_flags;
+use rusnux_arch::abi::fcntl as fcntl_flags;
 use rusnux_uapi::asm_generic::poll as poll_flags;
 use rusnux_uapi::linux::stat as stat_flags;

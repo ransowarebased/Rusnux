@@ -52,6 +52,15 @@ impl SyscallHandler for KernelSyscallRuntime {
         }
     }
 
+    fn sys_arch_prctl(&mut self, option: usize, arg: usize) -> Result<usize, Errno> {
+        rusnux_arch::abi::do_arch_prctl_64(option, arg, uaccess::write_user_val)
+    }
+
+    /// Without a trap frame there is no user stack to be on.
+    fn sys_sigaltstack(&mut self, ss: usize, old_ss: usize) -> Result<usize, Errno> {
+        super::signal::sys_sigaltstack(self, ss, old_ss, 0)
+    }
+
     fn sys_ioprio_get(&mut self, which: i32, who: i32) -> Result<usize, Errno> {
         rusnux_block::ioprio::sys_ioprio_get(which, who)
     }
@@ -130,15 +139,15 @@ impl SyscallHandler for KernelSyscallRuntime {
 
         eventfd::sys_eventfd2(initval: u32, flags: i32);
 
-        eventpoll::sys_epoll_create1(_flags: i32);
+        eventpoll::sys_epoll_create1(flags: i32);
         eventpoll::sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: usize);
         eventpoll::sys_epoll_pwait(
             epfd: i32,
             events: usize,
             maxevents: i32,
             timeout: i32,
-            _sigmask: usize,
-            _sigsetsize: usize,
+            sigmask: usize,
+            sigsetsize: usize,
         );
 
         bpf_syscall::sys_bpf(cmd: i32, attr: usize, size: u32);
@@ -155,6 +164,7 @@ impl SyscallHandler for KernelSyscallRuntime {
 
         file::sys_close_range(first: u32, last: u32, flags: u32);
         file::sys_dup(oldfd: i32);
+        file::sys_dup2(oldfd: i32, newfd: i32);
         file::sys_dup3(oldfd: i32, newfd: i32, flags: i32);
 
         ioctl::sys_ioctl(fd: i32, cmd: u32, arg: usize);
@@ -185,7 +195,8 @@ impl SyscallHandler for KernelSyscallRuntime {
         open::sys_fallocate(fd: i32, mode: i32, offset: isize, len: isize);
         open::sys_fchdir(fd: i32);
         open::sys_fchmod(fd: i32, mode: u32);
-        open::sys_fchmodat(dirfd: i32, pathname: usize, mode: u32, _flags: i32);
+        open::sys_fchmodat(dirfd: i32, pathname: usize, mode: u32);
+        open::sys_fchmodat2(dirfd: i32, pathname: usize, mode: u32, flags: i32);
         open::sys_fchown(fd: i32, owner: u32, group: u32);
         open::sys_fchownat(dirfd: i32, pathname: usize, owner: u32, group: u32, flags: i32);
         open::sys_ftruncate(fd: i32, length: isize);
@@ -215,6 +226,7 @@ impl SyscallHandler for KernelSyscallRuntime {
 
         readdir::sys_getdents64(fd: i32, dirp: usize, count: usize);
 
+        select::sys_poll(fds: usize, nfds: usize, timeout_ms: i32);
         select::sys_ppoll(fds: usize, nfds: usize, tmo_p: usize, sigmask: usize, sigsetsize: usize);
         select::sys_pselect6(
             nfds: i32,
@@ -222,7 +234,7 @@ impl SyscallHandler for KernelSyscallRuntime {
             writefds: usize,
             exceptfds: usize,
             timeout: usize,
-            _sigmask: usize,
+            sigmask: usize,
         );
 
         stat::sys_fstat(fd: i32, statbuf: usize);
@@ -296,7 +308,6 @@ impl SyscallHandler for KernelSyscallRuntime {
         signal::sys_rt_sigprocmask(how: i32, set: usize, oldset: usize, sigsetsize: usize);
         signal::sys_rt_sigsuspend(mask: usize, sigsetsize: usize);
         signal::sys_rt_sigtimedwait(set: usize, _info: usize, _timeout: usize, sigsetsize: usize);
-        signal::sys_sigaltstack(ss: usize, old_ss: usize);
         signal::sys_tkill(tid: i32, sig: i32);
 
         sys::sys_getcpu(cpu: usize, node: usize, _tcache: usize);

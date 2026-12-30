@@ -2,7 +2,9 @@
 use super::{nsproxy, uaccess, KernelSyscallRuntime, UserPagePool};
 use crate::global::Global;
 use crate::itimer::ItimerVal;
-use crate::runtime::{FilesStruct, FsStruct, MmStruct, Seccomp, SighandStruct, SignalStruct, UtsState};
+use crate::runtime::{
+    FilesStruct, FsStruct, MmStruct, Seccomp, SighandStruct, SignalStruct, UtsState,
+};
 use crate::task::{RunQueue, TaskState, UserTask, WaitReason, MAX_TASKS};
 use crate::vfs::procfs;
 use alloc::string::String;
@@ -44,6 +46,7 @@ pub struct ParentState {
     sig_mask: u64,
     sig_pending: u64,
     sig_suspend_saved: Option<u64>,
+    poll_end_ns: Option<u64>,
     sig_altstack: SigAltStack,
     signal: Arc<IrqSafeSpinLock<SignalStruct>>,
     sighand: Arc<IrqSafeSpinLock<SighandStruct>>,
@@ -97,6 +100,10 @@ impl ParentState {
     /// restart after their handler (`SIGCHLD` with `SA_RESTART`).
     pub(crate) fn pending_signal_interrupts(&self) -> bool {
         !crate::signal::restarts_syscall(&self.sighand, self.sig_pending & !self.sig_mask)
+    }
+
+    pub(crate) fn sig_mask(&self) -> u64 {
+        self.sig_mask
     }
 
     pub(crate) fn sighand(&self) -> &Arc<IrqSafeSpinLock<SighandStruct>> {
@@ -190,6 +197,7 @@ impl KernelSyscallRuntime {
             sig_mask: self.sig_mask,
             sig_pending: self.sig_pending,
             sig_suspend_saved: self.sig_suspend_saved.take(),
+            poll_end_ns: self.poll_end_ns.take(),
             sig_altstack: self.sig_altstack,
             signal: Arc::clone(&self.signal),
             sighand: Arc::clone(&self.sighand),
@@ -200,12 +208,10 @@ impl KernelSyscallRuntime {
         };
 
         if (flags & CLONE_FILES) == 0 {
-            let fds = self.files.lock().fds.clone();
-            self.files = Arc::new(IrqSafeSpinLock::new(FilesStruct { fds }));
+            self.copy_files();
         }
         if (flags & CLONE_FS) == 0 {
-            let fs = self.fs.lock().clone();
-            self.fs = Arc::new(IrqSafeSpinLock::new(fs));
+            self.copy_fs();
         }
         if (flags & CLONE_VM) == 0 {
             let mut child_mm = self.mm.lock().clone();
@@ -242,6 +248,31 @@ impl KernelSyscallRuntime {
         state
     }
 
+    /// Gives the process its own descriptor table if it shares one.
+    pub(crate) fn unshare_files(&mut self) {
+        if Arc::strong_count(&self.files) > 1 {
+            self.copy_files();
+        }
+    }
+
+    /// Gives the process its own root, working directory and umask if it
+    /// shares them.
+    pub(crate) fn unshare_fs(&mut self) {
+        if Arc::strong_count(&self.fs) > 1 {
+            self.copy_fs();
+        }
+    }
+
+    fn copy_files(&mut self) {
+        let fds = self.files.lock().fds.clone();
+        self.files = Arc::new(IrqSafeSpinLock::new(FilesStruct { fds }));
+    }
+
+    fn copy_fs(&mut self) {
+        let fs = self.fs.lock().clone();
+        self.fs = Arc::new(IrqSafeSpinLock::new(fs));
+    }
+
     /// Swaps the active process-local state in `self` with `other` without cloning
     /// or dropping file descriptors.
     pub fn swap_process_state(&mut self, other: &mut ParentState) {
@@ -263,6 +294,7 @@ impl KernelSyscallRuntime {
         core::mem::swap(&mut self.sig_mask, &mut other.sig_mask);
         core::mem::swap(&mut self.sig_pending, &mut other.sig_pending);
         core::mem::swap(&mut self.sig_suspend_saved, &mut other.sig_suspend_saved);
+        core::mem::swap(&mut self.poll_end_ns, &mut other.poll_end_ns);
         core::mem::swap(&mut self.sig_altstack, &mut other.sig_altstack);
         core::mem::swap(&mut self.signal, &mut other.signal);
         core::mem::swap(&mut self.sighand, &mut other.sighand);
@@ -304,6 +336,7 @@ impl KernelSyscallRuntime {
         self.sig_mask = state.sig_mask;
         self.sig_pending = state.sig_pending;
         self.sig_suspend_saved = state.sig_suspend_saved;
+        self.poll_end_ns = state.poll_end_ns;
         self.sig_altstack = state.sig_altstack;
         self.signal = state.signal;
         self.sighand = state.sighand;
@@ -369,6 +402,7 @@ impl KernelSyscallRuntime {
         self.sig_mask = state.sig_mask;
         self.sig_pending = state.sig_pending;
         self.sig_suspend_saved = state.sig_suspend_saved;
+        self.poll_end_ns = state.poll_end_ns;
         self.sig_altstack = state.sig_altstack;
         self.signal = state.signal;
         self.sighand = state.sighand;
@@ -400,6 +434,7 @@ impl RunQueue {
         &mut self,
         rt: &mut KernelSyscallRuntime,
         frame: &mut TrapFrame,
+        args: CloneArgs,
     ) -> Result<isize, Errno> {
         rt.mac_self("fork")?;
         if self.tasks.len() >= MAX_TASKS {
@@ -411,7 +446,7 @@ impl RunQueue {
             parent_tid: ptid,
             child_tid: ctid,
             tls,
-        } = frame.clone_args();
+        } = args;
         if (flags & CLONE_THREAD) != 0 {
             return Err(Errno::EAGAIN);
         }
@@ -432,6 +467,9 @@ impl RunQueue {
         let is_vfork = (flags & CLONE_VFORK) != 0 && (flags & CLONE_VM) != 0;
         if !is_vfork && (flags & CLONE_VM) != 0 {
             return Err(Errno::EINVAL);
+        }
+        if (flags & CLONE_SETTLS) != 0 && !rusnux_arch::abi::user_tls_ok(tls) {
+            return Err(Errno::EPERM);
         }
         rt.check_new_process(flags)?;
 

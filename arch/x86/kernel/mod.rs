@@ -7,7 +7,7 @@ mod io;
 mod sched;
 #[cfg(feature = "disk-root")]
 mod setup;
-mod signal_boot;
+mod signal;
 #[cfg(feature = "disk-root")]
 mod syscall;
 pub(crate) use abi::Clock;
@@ -25,12 +25,13 @@ use crate::{
 
 #[cfg(feature = "disk-root")]
 use files::{file, Cwd, Files};
+use rusnux_arch_x86::processor;
 #[cfg(feature = "disk-root")]
 use rusnux_uapi::types::{FutexOp, Rlimit};
 use rusnux_uapi::{
+    asm_generic::fcntl,
     asm_x86::unistd_64 as x86_nr,
     errno::Errno,
-    fcntl,
     types::{MmapFlags, MmapProt, UtsName, UTS_FIELD_LEN},
 };
 
@@ -56,7 +57,7 @@ struct State {
     zombie: Option<usize>,
     blocked: bool,
     poll_until: u64,
-    signals: signal_boot::Signals,
+    signals: signal::Signals,
     reg: abi::Registration,
     brk: usize,
     next: usize,
@@ -83,7 +84,7 @@ impl State {
             zombie: None,
             blocked: false,
             poll_until: 0,
-            signals: signal_boot::Signals::new(),
+            signals: signal::Signals::new(),
             reg: Default::default(),
             brk: HEAP,
             next: POOL,
@@ -204,7 +205,7 @@ impl Task {
             self.vm.user(p, n, false).ok_or(Errno::EFAULT.as_isize())?,
         );
         if result == Err(Errno::EPIPE.as_isize()) {
-            self.signals.send(13);
+            self.signals.send(signal::SIGPIPE);
         }
         result
     }
@@ -238,7 +239,9 @@ impl Task {
             #[cfg(feature = "disk-root")]
             x86_nr::SYS_PRCTL => Err(einval),
             #[cfg(feature = "disk-root")]
-            x86_nr::SYS_PRLIMIT64 if (a == 0 || a == self.pid) && matches!(b, 4 | 6 | 7) && c == 0 => {
+            x86_nr::SYS_PRLIMIT64
+                if (a == 0 || a == self.pid) && matches!(b, 4 | 6 | 7) && c == 0 =>
+            {
                 let limit = match b {
                     4 => 0,
                     6 => crate::mm::SLOTS as u64,
@@ -391,9 +394,20 @@ impl Task {
                 }
                 Ok(self.brk)
             }
-            x86_nr::SYS_ARCH_PRCTL if a == 0x1002 && (BASE..END).contains(&b) => {
-                self.fs = b;
-                Ok(0)
+            x86_nr::SYS_ARCH_PRCTL => {
+                // The shared handler works on the live `FS` base, which holds the
+                // task's value only while it runs.
+                // SAFETY: `fs` is zero or the user address the task set.
+                unsafe { processor::set_user_tls(self.fs as u64) };
+                let rc = rusnux_arch::abi::do_arch_prctl_64(a, b, |at, value| {
+                    self.vm
+                        .put(at, &value.to_le_bytes())
+                        .map_err(|_| Errno::EFAULT)
+                });
+                self.state.fs = processor::get_user_tls() as usize;
+                // SAFETY: the kernel does not address memory through `FS`.
+                unsafe { processor::set_user_tls(0) };
+                rc.map_err(Errno::as_isize)
             }
             #[cfg(not(feature = "disk-root"))]
             x86_nr::SYS_OPENAT | x86_nr::SYS_OPEN => {
@@ -468,7 +482,8 @@ impl Task {
                     || self.vm.user(b, 1, false).ok_or(fault)?[0] != 0 =>
             {
                 let mut buf = [0; 256];
-                let name = self.string(if nr == x86_nr::SYS_NEWFSTATAT { b } else { a }, &mut buf)?;
+                let name =
+                    self.string(if nr == x86_nr::SYS_NEWFSTATAT { b } else { a }, &mut buf)?;
                 let (ino, mode, size) = if name == "/" || name == "/bin" || name == "/usr/bin" {
                     (1usize, 0o40755u32, 0usize)
                 } else if let Some((i, (_, file))) =
@@ -525,11 +540,7 @@ impl Task {
                 let anon = (d as u32) & MmapFlags::ANONYMOUS != 0;
                 let addr = if fixed { a } else { self.next };
                 let end = addr.checked_add(len).ok_or(enomem)?;
-                if addr < POOL
-                    || addr % PAGE != 0
-                    || end > TOP
-                    || len == 0
-                    || (c as u32) & wx == wx
+                if addr < POOL || addr % PAGE != 0 || end > TOP || len == 0 || (c as u32) & wx == wx
                 {
                     #[cfg(feature = "disk-root")]
                     {

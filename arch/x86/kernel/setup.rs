@@ -3,6 +3,7 @@
 use super::{halt, hex, serial, Clock};
 use alloc::{format, vec::Vec};
 use rusnux_ahci::{Controller, Port};
+use rusnux_arch_x86::timer::rdtsc;
 use rusnux_block::{bio::Media, BlockDevice};
 use rusnux_overlayfs::{Root, DIR, FILE, LINK};
 
@@ -11,10 +12,6 @@ fn trace(label: &str, n: usize) {
     serial(b" ");
     hex(n);
     serial(b"\r\n")
-}
-fn ticks() -> u64 {
-    // SAFETY: the boot CPU supports the TSC and the caller runs at CPL0.
-    unsafe { core::arch::x86_64::_rdtsc() }
 }
 fn required<T, E: core::fmt::Debug>(label: &str, r: core::result::Result<T, E>) -> T {
     match r {
@@ -31,7 +28,7 @@ pub(super) fn mount(clock: &Clock) -> Root<Port, Port> {
     trace("AHCI BAR5", bar);
     // SAFETY: PCI supplied the mapped BAR. This CPU exclusively owns the HBA.
     let mut hba = required("AHCI", unsafe {
-        Controller::new(bar, ticks, clock.timeout())
+        Controller::new(bar, rdtsc, clock.timeout())
     });
     trace("AHCI ports", hba.ports() as usize);
     // Port 0 is the ESP. Only the optical drive and save disk are claimed.

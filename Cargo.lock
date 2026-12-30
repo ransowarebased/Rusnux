@@ -156,6 +156,7 @@ version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
  "rusnux-ahci",
+ "rusnux-arch",
  "rusnux-arch-x86",
  "rusnux-block",
  "rusnux-fonts",

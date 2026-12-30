@@ -62,9 +62,6 @@ pub(crate) const RLIM_NLIMITS: usize = 16;
 pub(crate) const RLIMIT_NOFILE_IDX: usize = RLIMIT_NOFILE as usize;
 pub(crate) const RLIMIT_STACK_IDX: usize = RLIMIT_STACK as usize;
 
-// `sigaltstack` flags.
-pub(crate) const SS_DISABLE: i32 = 2;
-
 /// Maximum number of stacked classic BPF seccomp filters per runtime.
 pub const MAX_SECCOMP_FILTERS: usize = 8;
 /// Maximum instructions per seccomp filter installed into the runtime.
@@ -273,8 +270,11 @@ pub struct KernelSyscallRuntime {
     pub(crate) sig_mask: u64,
     /// Per-thread pending signals.
     pub(crate) sig_pending: u64,
-    /// Mask to restore once `rt_sigsuspend` has delivered its signal.
+    /// Mask to restore once a call with a temporary one has delivered its
+    /// signal (Linux `saved_sigmask`).
     pub(crate) sig_suspend_saved: Option<u64>,
+    /// When a restarted `poll` or `select` ends (Linux `restart_block.poll`).
+    pub(crate) poll_end_ns: Option<u64>,
     /// Per-thread alternate signal stack.
     pub(crate) sig_altstack: SigAltStack,
     /// Thread-group signal/rlimit/itimer state (Linux `struct signal_struct`).
@@ -409,12 +409,8 @@ impl KernelSyscallRuntime {
             sig_mask: 0,
             sig_pending: 0,
             sig_suspend_saved: None,
-            sig_altstack: SigAltStack {
-                ss_sp: 0,
-                ss_flags: SS_DISABLE,
-                _pad: 0,
-                ss_size: 0,
-            },
+            poll_end_ns: None,
+            sig_altstack: crate::signal::NO_ALTSTACK,
             signal: Arc::new(IrqSafeSpinLock::new(SignalStruct::new())),
             sighand: Arc::new(IrqSafeSpinLock::new(SighandStruct::new())),
             uts: UtsState {

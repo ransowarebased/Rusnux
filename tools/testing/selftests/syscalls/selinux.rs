@@ -105,7 +105,7 @@ fn check_file(rt: &mut KernelSyscallRuntime) -> Result<bool, Errno> {
     let refused = open(rt, b"/tmp/se/data\0", O_RDWR) == denied
         && open(rt, b"/tmp/se/data\0", O_WRONLY | O_TRUNC) == denied
         && rt.sys_truncate(data, 0) == denied
-        && rt.sys_fchmodat(AT_FDCWD, data, 0o777, 0) == denied
+        && rt.sys_fchmodat(AT_FDCWD, data, 0o777) == denied
         && rt.sys_faccessat(AT_FDCWD, data, 4, 0) == Ok(0)
         && rt.sys_faccessat(AT_FDCWD, data, 2, 0) == denied
         && rt.sys_ioctl(fd, 0x1234, 0) == denied

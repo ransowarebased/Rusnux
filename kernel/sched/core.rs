@@ -1,8 +1,8 @@
 //! Task representation, POSIX credentials, and round-robin scheduler.
 
-use crate::runtime::{exit_devices, KernelSyscallRuntime, ParentState, RUNTIME};
 use crate::itimer;
 use crate::memory::{Space, UserLayout};
+use crate::runtime::{exit_devices, KernelSyscallRuntime, ParentState, RUNTIME};
 use crate::vfs::procfs;
 use crate::wait::{apply_wakeup_result, wake_hook, wake_tid_hook};
 use alloc::collections::VecDeque;
@@ -777,8 +777,7 @@ impl RunQueue {
         let doomed = nsproxy::exit_process(dead.pid);
         for task in self.tasks.iter_mut().filter(|t| doomed.contains(&t.pid)) {
             task.pending_kill = true;
-            if !task.vfork_waiting
-                && matches!(task.state, TaskState::Blocked | TaskState::Sleeping)
+            if !task.vfork_waiting && matches!(task.state, TaskState::Blocked | TaskState::Sleeping)
             {
                 task.woke_by_signal = true;
                 task.state = TaskState::Ready;
@@ -916,7 +915,7 @@ impl RunQueue {
         }
 
         if self.tasks[next].wait_reason != WaitReason::None {
-            apply_wakeup_result(&mut self.tasks[next], frame);
+            apply_wakeup_result(rt, &mut self.tasks[next], frame);
         }
         self.update_ready_count();
         true
@@ -973,7 +972,7 @@ impl RunQueue {
                 let idx = self.active_idx;
                 self.tasks[idx].state = TaskState::Running;
                 let _ = SCHEDULER.lock().pick_next();
-                apply_wakeup_result(&mut self.tasks[idx], frame);
+                apply_wakeup_result(rt, &mut self.tasks[idx], frame);
                 self.update_ready_count();
                 return;
             }
@@ -1164,11 +1163,15 @@ mod tests {
 
     #[test]
     fn wake_wait_child_wakes_matching_waiter_and_preserves_reason() {
-        let mut matching = UserTask::new(10, 1, 999, TrapFrame::empty_user(), 0, TaskState::Blocked);
+        let mut matching =
+            UserTask::new(10, 1, 999, TrapFrame::empty_user(), 0, TaskState::Blocked);
         matching.wait_reason = WaitReason::WaitChild { target_pid: 42 };
         wake_wait_child(&mut matching, 42);
         assert_eq!(matching.state, TaskState::Ready);
-        assert_eq!(matching.wait_reason, WaitReason::WaitChild { target_pid: 42 });
+        assert_eq!(
+            matching.wait_reason,
+            WaitReason::WaitChild { target_pid: 42 }
+        );
 
         let mut any = UserTask::new(11, 1, 998, TrapFrame::empty_user(), 0, TaskState::Blocked);
         any.wait_reason = WaitReason::WaitChild { target_pid: -1 };
@@ -1397,7 +1400,10 @@ mod tests {
         active_rt.swap_process_state(&mut saved_parent);
 
         let sched = SCHEDULER.lock();
-        assert_eq!(sched.get(parent_sid).expect("parent sched").state, TaskState::Ready);
+        assert_eq!(
+            sched.get(parent_sid).expect("parent sched").state,
+            TaskState::Ready
+        );
         let victim = sched.get(child_sid).expect("child sched");
         assert_eq!(victim.state, TaskState::Zombie);
         assert_sigkill_status(victim.exit_code);
@@ -1417,8 +1423,7 @@ mod tests {
 
         active_rt.swap_process_state(&mut parent_state);
         // Simulate vfork child sharing files (CLONE_FILES).
-        let (child_state, child_pid) =
-            fork_child_state(&mut active_rt, nsproxy::CLONE_FILES, None);
+        let (child_state, child_pid) = fork_child_state(&mut active_rt, nsproxy::CLONE_FILES, None);
         active_rt.swap_process_state(&mut parent_state);
 
         let active_sid = spawn_sched_task("init");
@@ -1473,7 +1478,10 @@ mod tests {
         rq.quarantine_task(&mut active_rt, true, 2, "vfork child failure");
 
         assert_eq!(rq.tasks.len(), 2);
-        assert!(rq.spare.is_empty(), "vfork Space must return to parent, not spare");
+        assert!(
+            rq.spare.is_empty(),
+            "vfork Space must return to parent, not spare"
+        );
 
         let parent = &mut rq.tasks[1];
         assert_eq!(parent.pid, parent_pid);
@@ -1497,7 +1505,10 @@ mod tests {
         active_rt.swap_process_state(&mut saved_parent);
 
         let sched = SCHEDULER.lock();
-        assert_eq!(sched.get(parent_sid).expect("parent sched").state, TaskState::Ready);
+        assert_eq!(
+            sched.get(parent_sid).expect("parent sched").state,
+            TaskState::Ready
+        );
         let victim = sched.get(child_sid).expect("child sched");
         assert_eq!(victim.state, TaskState::Zombie);
         assert_sigkill_status(victim.exit_code);
@@ -1563,7 +1574,9 @@ mod tests {
         assert!(active_rt.zombies.is_empty());
 
         let sched = SCHEDULER.lock();
-        let victim = sched.get(child_sid).expect("orphan sched descriptor retained");
+        let victim = sched
+            .get(child_sid)
+            .expect("orphan sched descriptor retained");
         assert_eq!(victim.state, TaskState::Zombie);
         assert_sigkill_status(victim.exit_code);
     }
@@ -1615,7 +1628,11 @@ mod tests {
         assert!(rq.spare.is_empty());
         assert!(active_rt.zombies.is_empty());
         assert_eq!(
-            SCHEDULER.lock().get(active_sid).expect("active sched").state,
+            SCHEDULER
+                .lock()
+                .get(active_sid)
+                .expect("active sched")
+                .state,
             TaskState::Ready
         );
     }

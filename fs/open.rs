@@ -1,15 +1,4 @@
-use rusnux_uapi::fcntl::*;
-
-// Open / descriptor flags (Linux AArch64 ABI).
-const O_ACCMODE: i32 = 0o3;
-const O_WRONLY: i32 = 0o1;
-pub const O_CREAT: i32 = 0o100;
-pub const O_EXCL: i32 = 0o200;
-pub const O_TRUNC: i32 = 0o1_000;
-// AArch64 values; other architectures put `O_DIRECT` and `O_LARGEFILE` here.
-pub const O_DIRECTORY: i32 = 0o40_000;
-pub const O_NOFOLLOW: i32 = 0o100_000;
-pub const O_PATH: i32 = 0o10_000_000;
+use rusnux_arch::abi::fcntl::*;
 
 pub struct OpenFlags {
     pub fd_flags: i32,

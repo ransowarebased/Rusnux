@@ -7,6 +7,7 @@ pub mod android {
 #[allow(missing_docs)]
 pub mod bpf;
 pub mod capability;
+pub mod eventpoll;
 pub mod fs;
 pub mod msm_kgsl;
 pub mod prctl;

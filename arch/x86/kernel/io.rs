@@ -1,4 +1,5 @@
 use super::*;
+use rusnux_uapi::ioctls;
 pub(crate) const FDS: usize = 32;
 pub(crate) const NONE: u8 = 255;
 pub(crate) const LIB: u8 = 3;
@@ -247,12 +248,13 @@ impl Io {
         request: usize,
         arg: usize,
     ) -> Result<usize, isize> {
-        match request {
-            0x5401 => vm.put(arg, &self.term)?,
-            0x5402..=0x5404 => self.term = vm.get(arg)?,
-            0x540f => vm.put(arg, &(self.foreground as u32).to_le_bytes())?,
-            0x5410 => self.foreground = u32::from_le_bytes(vm.get(arg)?) as usize,
-            0x5413 => vm.put(arg, &self.screen.size())?,
+        // The `ioctl` command is an `unsigned int`.
+        match request as u32 {
+            ioctls::TCGETS => vm.put(arg, &self.term)?,
+            ioctls::TCSETS..=ioctls::TCSETSF => self.term = vm.get(arg)?,
+            ioctls::TIOCGPGRP => vm.put(arg, &(self.foreground as u32).to_le_bytes())?,
+            ioctls::TIOCSPGRP => self.foreground = u32::from_le_bytes(vm.get(arg)?) as usize,
+            ioctls::TIOCGWINSZ => vm.put(arg, &self.screen.size())?,
             _ => return Err(Errno::ENOTTY.as_isize()),
         }
         Ok(0)

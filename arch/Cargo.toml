@@ -21,5 +21,8 @@ rusnux-arm64-traps = { path = "arm64/traps" }
 [target.'cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))'.dependencies]
 rusnux-arch-x86 = { path = "x86" }
 
+[dev-dependencies]
+rusnux-arch-x86 = { path = "x86" }
+
 [lints]
 workspace = true

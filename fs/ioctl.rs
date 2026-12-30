@@ -4,8 +4,9 @@
 //! `FIONREAD`), checks the LSM hook, and forwards everything else to the open
 //! file's `unlocked_ioctl`.
 use crate::file::DescriptorHost;
+use rusnux_arch::abi::fcntl::O_NONBLOCK;
 use rusnux_uapi::errno::Errno;
-use rusnux_uapi::{fcntl::O_NONBLOCK, ioctls::*};
+use rusnux_uapi::ioctls::*;
 
 pub fn sys_ioctl<C: DescriptorHost>(
     rt: &mut C,

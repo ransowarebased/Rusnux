@@ -101,10 +101,7 @@ impl KernelSyscallRuntime {
         self.clear_child_tid = 0;
         self.robust_list_head = 0;
         self.robust_list_len = 0;
-        self.sig_altstack = rusnux_linux_compat::types::SigAltStack {
-            ss_flags: crate::runtime::SS_DISABLE,
-            ..Default::default()
-        };
+        self.sig_altstack = crate::signal::NO_ALTSTACK;
         self.reset_for_process(brk, 0x0200_0000);
     }
 

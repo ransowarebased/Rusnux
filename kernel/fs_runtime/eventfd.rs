@@ -6,7 +6,7 @@ use crate::fs::{FileOperations, POLLIN, POLLOUT};
 use crate::global::Global;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use rusnux_fs::eventfd::EventFdTable;
+use rusnux_fs::eventfd::{EventFdState, EventFdTable};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Stat;
 
@@ -16,7 +16,6 @@ const EFD_CLOEXEC: i32 = O_CLOEXEC;
 const EFD_NONBLOCK: i32 = O_NONBLOCK;
 
 pub(crate) static EVENTFDS: Global<EventFdTable> = Global::new(|| EventFdTable::new(MAX_EVENTFDS));
-
 
 pub(crate) fn sys_eventfd2(
     rt: &mut KernelSyscallRuntime,
@@ -82,12 +81,7 @@ impl FileOperations<KernelSyscallRuntime> for EventFd {
             return Err(Errno::EINVAL);
         }
         let val: u64 = uaccess::read_user_val(buf)?;
-        if val == u64::MAX {
-            return Err(Errno::EINVAL);
-        }
-        let mut tbl = EVENTFDS.lock();
-        let slot = tbl.get_mut(self.0)?;
-        slot.counter = slot.counter.checked_add(val).ok_or(Errno::EAGAIN)?;
+        EVENTFDS.lock().get_mut(self.0)?.add(val)?;
         Ok(size_of::<u64>())
     }
 
@@ -98,7 +92,7 @@ impl FileOperations<KernelSyscallRuntime> for EventFd {
             if (requested & POLLIN) != 0 && ev.counter > 0 {
                 events |= POLLIN;
             }
-            if (requested & POLLOUT) != 0 && ev.counter < u64::MAX - 1 {
+            if (requested & POLLOUT) != 0 && ev.counter < EventFdState::MAX {
                 events |= POLLOUT;
             }
         }

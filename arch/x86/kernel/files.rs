@@ -5,8 +5,8 @@ use alloc::{format, string::String, vec::Vec};
 use rusnux_ahci::Port;
 use rusnux_overlayfs::{Error, Node, Open, Root, Stat, DIR, FILE};
 use rusnux_uapi::{
+    asm_generic::fcntl,
     errno::Errno,
-    fcntl,
     linux::fs::{SEEK_CUR, SEEK_END, SEEK_SET},
     types::{LinuxDirent64, MmapFlags},
 };
@@ -18,20 +18,18 @@ const COUNT: usize = FDS * crate::mm::SLOTS;
 pub(super) const MAX_PATH: usize = 4096;
 const LIMIT: usize = 8 << 20;
 
-// Flags shared with `syscall.rs` (x86-64 ABI values; cannot reuse
-// `rusnux_fs::open` because it currently hardcodes AArch64 `O_DIRECTORY` /
-// `O_NOFOLLOW` / `O_PATH` values).
-pub(super) const O_ACCMODE: usize = 3;
-pub(super) const O_CREAT: usize = 0x40;
-pub(super) const O_EXCL: usize = 0x80;
-pub(super) const O_TRUNC: usize = 0x200;
+// `open` flags as register values.
+pub(super) const O_ACCMODE: usize = fcntl::O_ACCMODE as usize;
+pub(super) const O_CREAT: usize = fcntl::O_CREAT as usize;
+pub(super) const O_EXCL: usize = fcntl::O_EXCL as usize;
+pub(super) const O_TRUNC: usize = fcntl::O_TRUNC as usize;
 pub(super) const O_APPEND: usize = fcntl::O_APPEND as usize;
 pub(super) const O_NONBLOCK: usize = fcntl::O_NONBLOCK as usize;
-pub(super) const O_DSYNC: usize = 0x1000;
-pub(super) const O_DIRECTORY: usize = 0x1_0000;
-pub(super) const O_NOFOLLOW: usize = 0x2_0000;
+pub(super) const O_DSYNC: usize = fcntl::O_DSYNC as usize;
+pub(super) const O_DIRECTORY: usize = fcntl::O_DIRECTORY as usize;
+pub(super) const O_NOFOLLOW: usize = fcntl::O_NOFOLLOW as usize;
 pub(super) const O_CLOEXEC: usize = fcntl::O_CLOEXEC as usize;
-pub(super) const O_PATH: usize = 0x20_0000;
+pub(super) const O_PATH: usize = fcntl::O_PATH as usize;
 
 const DT_DIR: u8 = 4;
 

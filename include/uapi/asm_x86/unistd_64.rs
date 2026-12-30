@@ -1,8 +1,7 @@
 //! x86-64 Linux system call number table.
 //!
-//! Covers 0..=334 and 424..=440, the range of the `asm-generic` table. Unlike
-//! AArch64, x86-64 also keeps the legacy non-`*at` calls (`open`, `stat`,
-//! `fork`, ...).
+//! Covers 0..=334, 424..=440, and 452 (`fchmodat2`). Unlike AArch64, x86-64
+//! also keeps the legacy non-`*at` calls (`open`, `stat`, `fork`, ...).
 
 /// `read(fd, buf, count)` — read bytes from a file descriptor into `buf`.
 pub const SYS_READ: usize = 0;
@@ -709,6 +708,8 @@ pub const SYS_PIDFD_GETFD: usize = 438;
 pub const SYS_FACCESSAT2: usize = 439;
 /// `process_madvise(pidfd, iovec, vlen, advice, flags)` — give paging advice for another process's mappings.
 pub const SYS_PROCESS_MADVISE: usize = 440;
+/// `fchmodat2(dirfd, pathname, mode, flags)` — change permission bits relative to `dirfd` with flags.
+pub const SYS_FCHMODAT2: usize = 452;
 
 /// Human-readable name for an x86-64 Linux syscall number.
 pub const fn syscall_name(nr: usize) -> &'static str {
@@ -1065,6 +1066,7 @@ pub const fn syscall_name(nr: usize) -> &'static str {
         SYS_PIDFD_GETFD => "pidfd_getfd",
         SYS_FACCESSAT2 => "faccessat2",
         SYS_PROCESS_MADVISE => "process_madvise",
+        SYS_FCHMODAT2 => "fchmodat2",
         _ => "unknown",
     }
 }

@@ -45,3 +45,43 @@ pub struct EventFdState {
     pub counter: u64,
     pub semaphore: bool,
 }
+
+impl EventFdState {
+    /// The highest value the counter takes.
+    pub const MAX: u64 = u64::MAX - 1;
+
+    /// Adds the value of one `write`. A sum past [`Self::MAX`] is `EAGAIN` and
+    /// leaves the counter as it was.
+    pub fn add(&mut self, value: u64) -> Result<(), Errno> {
+        if value == u64::MAX {
+            return Err(Errno::EINVAL);
+        }
+        self.counter = self
+            .counter
+            .checked_add(value)
+            .filter(|&sum| sum <= Self::MAX)
+            .ok_or(Errno::EAGAIN)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counter_stops_below_u64_max() {
+        let mut state = EventFdState {
+            counter: 0,
+            semaphore: false,
+        };
+        assert_eq!(state.add(u64::MAX), Err(Errno::EINVAL));
+        assert_eq!(state.add(u64::MAX - 2), Ok(()));
+        assert_eq!(state.add(2), Err(Errno::EAGAIN));
+        assert_eq!(state.counter, u64::MAX - 2);
+        assert_eq!(state.add(1), Ok(()));
+        assert_eq!(state.counter, EventFdState::MAX);
+        assert_eq!(state.add(0), Ok(()));
+        assert_eq!(state.add(1), Err(Errno::EAGAIN));
+    }
+}

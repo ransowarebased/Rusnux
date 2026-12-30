@@ -12,6 +12,7 @@ use crate::fs::Path;
 use crate::vfs::char_dev::device_ops;
 use crate::vfs::{NodeKind, VfsError, ASHMEM_CHAR_RDEV};
 use alloc::string::String;
+use rusnux_arch::abi::fcntl::{O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_PATH, O_TRUNC};
 use rusnux_fs::open::*;
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
@@ -329,10 +330,33 @@ pub(crate) fn sys_fchmodat(
     dirfd: i32,
     pathname: usize,
     mode: u32,
-    _flags: i32,
 ) -> Result<usize, Errno> {
+    sys_fchmodat2(rt, dirfd, pathname, mode, 0)
+}
+
+pub(crate) fn sys_fchmodat2(
+    rt: &mut KernelSyscallRuntime,
+    dirfd: i32,
+    pathname: usize,
+    mode: u32,
+    flags: i32,
+) -> Result<usize, Errno> {
+    if (flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if (flags & AT_EMPTY_PATH) != 0 && rt.read_cstr(pathname, 256)?.is_empty() {
+        return sys_fchmod(rt, dirfd, mode);
+    }
     let path = rt.resolve_at(dirfd, pathname)?;
-    rt.mac_path(&path, true, &["setattr"])?;
+    let follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+    rt.mac_path(&path, follow, &["setattr"])?;
+    // Symbolic links have no mode of their own.
+    if !follow {
+        let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
+        if vfs.lstat(&path).map_err(vfs_to_errno)?.kind == NodeKind::Symlink {
+            return Err(Errno::EOPNOTSUPP);
+        }
+    }
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     vfs.chmod(&path, mode & 0o7777).map_err(vfs_to_errno)?;
     Ok(0)

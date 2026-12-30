@@ -226,18 +226,6 @@ pub struct Rlimit {
 /// Sentinel value indicating no limit in [`Rlimit`].
 pub const RLIM_INFINITY: u64 = u64::MAX;
 
-/// Linux AArch64 `struct epoll_event` (16 bytes; naturally aligned, NOT packed unlike x86_64).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EpollEvent {
-    /// Bitmask of epoll events (`EPOLL*`).
-    pub events: u32,
-    /// Natural 8-byte alignment padding required by the AArch64 ABI.
-    pub _pad: u32,
-    /// Opaque user data (`epoll_data_t`).
-    pub data: u64,
-}
-
 /// Linux AArch64 kernel ABI `struct sigaction` used by `rt_sigaction` (32 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -653,7 +641,6 @@ const _: () = {
     assert!(size_of::<IoVec>() == 16);
     assert!(size_of::<Sysinfo>() == 112);
     assert!(size_of::<Rlimit>() == 16);
-    assert!(size_of::<EpollEvent>() == 16);
     assert!(size_of::<KernelSigAction>() == 32);
     assert!(size_of::<SigAltStack>() == 24);
 };

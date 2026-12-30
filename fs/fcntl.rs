@@ -1,7 +1,7 @@
 use crate::file::DescriptorHost;
 use core::mem::size_of;
 use rusnux_uapi::errno::Errno;
-use rusnux_uapi::fcntl::*;
+use rusnux_arch::abi::fcntl::*;
 
 // `fcntl` commands.
 const F_DUPFD: i32 = 0;

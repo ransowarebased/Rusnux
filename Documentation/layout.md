@@ -15,8 +15,9 @@ Each Cargo manifest names its entry file directly.
 Rusnux builds two kernel images. The ARM64 build links the enabled platforms
 into one generic `out/rusnux.Image` and selects the active platform from the
 bootloader DTB. The x86-64 build is a UEFI executable, `BOOTX64.EFI`, built
-from [arch/x86](../arch/x86). It does not link the generic kernel core yet and
-shares only the storage and font crates with ARM64.
+from [arch/x86](../arch/x86). It does not link the generic kernel core yet. It
+shares the storage, font and userspace ABI crates with ARM64, and takes signal
+frames and `arch_prctl` from the [architecture facade](../arch/lib.rs).
 
 ## Feature flags
 
@@ -36,7 +37,8 @@ as a unified multiplatform image (default) or without vendor/board crates:
 
 [rusnux.rs](../rusnux.rs) is the integration crate root. It registers task-bound
 modules from each subsystem and exports the [kernel API](../kernel/lib.rs).
-Signal frames live in `arch/*/kernel/signal.rs`, selected by [rusnux.rs](../rusnux.rs),
+Signal frames live in [signal.rs](../arch/arm64/kernel/signal.rs) and
+[signal_64.rs](../arch/x86/kernel/signal_64.rs), selected by [arch/lib.rs](../arch/lib.rs),
 and private address spaces in [kernel/adapters/memory.rs](../kernel/adapters/memory.rs). [Memory](../kernel/adapters/mm.rs) and [network](../kernel/adapters/net.rs) adapters implement
 the services that their syscall handlers need from the calling task.
 
@@ -44,7 +46,7 @@ the services that their syscall handlers need from the calling task.
 | --- | --- |
 | `arch/` | architecture facade (`lib.rs`), userspace ABI selection |
 | `arch/arm64/` | `kernel/` (head, entry, traps, irq, process, signal, sys, syscall, smp, setup, devtree, vDSO), `mm/`, `include/asm/`, `boards/` |
-| `arch/x86/` | `boot/` (EFI), `entry/`, `kernel/` (scheduler, system calls, ELF, signals, console), `mm/`, `pci/` |
+| `arch/x86/` | `boot/` (the `BOOTX64` package), `entry/`, `include/asm/`, `kernel/` (scheduler, system calls, ELF, signals, console, TSC, reboot), `mm/`, `pci/` |
 | `block/` | block device trait, `bio` byte reads, `ioprio`, `partitions/efi` |
 | `drivers/` | `android/` (Binder, ashmem), `ata/` (AHCI), `dma-buf/ion/`, `base/`, `block/brd`, `char/`, `clk/`, `clocksource/`, `crypto/msm/`, `firmware/`, `gpu/{msm,drm/msm}/`, `i2c/busses/`, `iio/`, `input/`, `iommu/`, `irqchip/`, `md/`, `misc/`, `mmc/{core,host}/`, `net/` (including `wireless/qcom/qcacld-3.0/`), `of/`, `phy/qualcomm/`, `power/supply/`, `rpmsg/`, `rtc/`, `soc/qcom/`, `spmi/`, `tty/`, `usb/{dwc3,gadget}/`, `video/{backlight,fbdev}/`, `watchdog/` |
 | `fs/` | VFS and syscall handlers, `proc/`, `sysfs/`, `ext4/`, `f2fs/`, `isofs/`, `squashfs/`, `overlayfs/`, `crypto/`, `pstore/` |
@@ -62,8 +64,8 @@ the services that their syscall handlers need from the calling task.
 
 | Area | Entry points |
 | --- | --- |
-| x86-64 EFI entry and ring transitions | [boot/efi.rs](../arch/x86/boot/efi.rs), [entry](../arch/x86/entry/mod.rs), [boot_entry.rs](../arch/x86/boot_entry.rs) |
-| x86-64 processes and system calls | [kernel/mod.rs](../arch/x86/kernel/mod.rs), [sched.rs](../arch/x86/kernel/sched.rs), [syscall.rs](../arch/x86/kernel/syscall.rs), [elf.rs](../arch/x86/kernel/elf.rs), [signal.rs](../arch/x86/kernel/signal.rs), [mm](../arch/x86/mm/mod.rs) |
+| x86-64 EFI entry and ring transitions | [boot/main.rs](../arch/x86/boot/main.rs), [boot/tty.rs](../arch/x86/boot/tty.rs), [entry](../arch/x86/entry/mod.rs) |
+| x86-64 processes and system calls | [kernel/mod.rs](../arch/x86/kernel/mod.rs), [sched.rs](../arch/x86/kernel/sched.rs), [syscall.rs](../arch/x86/kernel/syscall.rs), [elf.rs](../arch/x86/kernel/elf.rs), [signal.rs](../arch/x86/kernel/signal.rs), [signal_64.rs](../arch/x86/kernel/signal_64.rs), [mm](../arch/x86/mm/mod.rs) |
 | x86-64 storage and root filesystem | [pci/direct.rs](../arch/x86/pci/direct.rs), [ahci.rs](../drivers/ata/ahci.rs), [bio.rs](../block/bio.rs), [isofs](../fs/isofs/inode.rs), [squashfs](../fs/squashfs/super.rs), [overlayfs](../fs/overlayfs/namei.rs), [setup.rs](../arch/x86/kernel/setup.rs) |
 | Boot sequence, root discovery and first process | [init/main.rs](../init/main.rs), [init/do_mounts.rs](../init/do_mounts.rs), [init/exec.rs](../init/exec.rs) |
 | Initial executable, ELF parsing and loading | [init/elf_files.rs](../init/elf_files.rs), [fs/binfmt_elf.rs](../fs/binfmt_elf.rs), [fs/elf_load.rs](../fs/elf_load.rs) |
@@ -113,7 +115,7 @@ to the syscall handler and transfer helpers in [fs/read_write.rs](../fs/read_wri
 | --- | --- |
 | Identity, resource limits, groups, capabilities | [kernel/sys.rs](../kernel/sys.rs), [groups.rs](../kernel/groups.rs), [capability.rs](../kernel/capability.rs) |
 | Process creation, image replacement, exit and wait | [kernel/fork.rs](../kernel/fork.rs), [fs/exec.rs](../fs/exec.rs), [kernel/exit.rs](../kernel/exit.rs) |
-| Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), signal frames ([ARM64](../arch/arm64/kernel/signal.rs), [x86-64](../arch/x86/kernel/signal.rs)), [futex](../kernel/futex/) |
+| Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), signal frames ([ARM64](../arch/arm64/kernel/signal.rs), [x86-64](../arch/x86/kernel/signal_64.rs)), [futex](../kernel/futex/) |
 | Clocks, sleep and interval timers | [posix_timers.rs](../kernel/time/posix_timers.rs), [hrtimer.rs](../kernel/time/hrtimer.rs), [itimer.rs](../kernel/time/itimer.rs) |
 | Syscall filters and tracing | [kernel/seccomp.rs](../kernel/seccomp.rs), [kernel/trace/trace_syscalls.rs](../kernel/trace/trace_syscalls.rs) |
 | Namespaces, cgroups and BPF | [nsproxy.rs](../kernel/nsproxy.rs), [kernel/cgroup](../kernel/cgroup), [kernel/bpf](../kernel/bpf) |
@@ -141,7 +143,7 @@ signature in `forward!`. Add a regression case in
 
 ### x86-64
 
-The firmware loads [efi_main](../arch/x86/boot/efi.rs), which sets up COM1,
+The firmware loads [efi_main](../arch/x86/boot/main.rs), which sets up COM1,
 takes the memory map and exits boot services. Without the `userspace` feature
 it stops there. The RAM profile then runs the ELF files compiled into the
 image. The `disk-root` profile [sets up its heap and stack](../arch/x86/mm/init.rs),

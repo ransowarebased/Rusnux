@@ -6,6 +6,9 @@ use rusnux_linux_compat::errno::Errno;
 
 pub(crate) type FdEntry = rusnux_fs::file::FdEntry<FileRef>;
 
+const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+
 pub(crate) fn fd_is_open(rt: &KernelSyscallRuntime, fd: i32) -> bool {
     fd >= 0
         && rt
@@ -22,10 +25,13 @@ pub(crate) fn sys_close_range(
     last: u32,
     flags: u32,
 ) -> Result<usize, Errno> {
-    if first > last {
+    if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
         return Err(Errno::EINVAL);
     }
-    let cloexec_only = (flags & 4) != 0; // CLOSE_RANGE_CLOEXEC
+    if flags & CLOSE_RANGE_UNSHARE != 0 {
+        rt.unshare_files();
+    }
+    let cloexec_only = flags & CLOSE_RANGE_CLOEXEC != 0;
     let to_put = {
         let mut files = rt.files.lock();
         rusnux_fs::file::close_range(&mut files.fds, first, last, cloexec_only)
@@ -41,17 +47,29 @@ pub(crate) fn sys_dup(rt: &mut KernelSyscallRuntime, oldfd: i32) -> Result<usize
     rt.fd_install(file, 0).map(|fd| fd as usize)
 }
 
+/// Unlike `dup3`, `dup2(fd, fd)` only checks that `fd` is open.
+pub(crate) fn sys_dup2(
+    rt: &mut KernelSyscallRuntime,
+    oldfd: i32,
+    newfd: i32,
+) -> Result<usize, Errno> {
+    if oldfd == newfd {
+        return rt.fdget(oldfd).map(|_| oldfd as usize);
+    }
+    sys_dup3(rt, oldfd, newfd, 0)
+}
+
 pub(crate) fn sys_dup3(
     rt: &mut KernelSyscallRuntime,
     oldfd: i32,
     newfd: i32,
     flags: i32,
 ) -> Result<usize, Errno> {
-    if oldfd < 0 || newfd < 0 || (newfd as usize) >= rt.files.lock().fds.len() {
-        return Err(Errno::EBADF);
-    }
-    if oldfd == newfd || (flags & !O_CLOEXEC) != 0 {
+    if (flags & !O_CLOEXEC) != 0 || oldfd == newfd {
         return Err(Errno::EINVAL);
+    }
+    if newfd < 0 || (newfd as usize) >= rt.files.lock().fds.len() {
+        return Err(Errno::EBADF);
     }
     let file = rt.fget(oldfd)?;
     let fd_flags = if (flags & O_CLOEXEC) != 0 {

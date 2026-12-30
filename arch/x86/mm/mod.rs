@@ -1,5 +1,6 @@
 //! Independent page tables and fixed physical slots on small EFI VMs.
 use core::{arch::asm, cell::UnsafeCell};
+use rusnux_arch_x86::tlbflush::{tlb_flush_all, tlb_flush_page};
 #[cfg(feature = "disk-root")]
 pub(crate) mod init;
 pub(crate) const BASE: usize = 1 << 32;
@@ -121,8 +122,7 @@ impl Space {
                 *pte = 0
             }
         }
-        // SAFETY: the active root is valid. Reloading CR3 flushes old user translations.
-        unsafe { asm!("mov rax, cr3","mov cr3, rax",out("rax") _) };
+        tlb_flush_all();
     }
     pub(crate) fn bytes(&mut self, addr: usize, len: usize) -> Option<&mut [u8]> {
         let i = addr.checked_sub(BASE)?;
@@ -156,8 +156,7 @@ impl Space {
             } else {
                 pa as u64 | 5 | (prot as u64 & 2) | if prot & 4 == 0 { NX } else { 0 }
             };
-            // SAFETY: the checked page index lies within this canonical user mapping.
-            unsafe { asm!("invlpg [{}]",in(reg) (BASE+n*PAGE),options(nostack)) };
+            tlb_flush_page(BASE + n * PAGE);
         }
         Some(())
     }

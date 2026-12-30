@@ -13,8 +13,8 @@
 pub unsafe fn switch_mm(root_pa: usize) -> bool {
     #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
     {
-        const EFER: u32 = 0xC000_0080;
-        const EFER_NXE: u32 = 1 << 11;
+        use crate::msr::{rdmsr, wrmsr};
+        use crate::msr_index::{EFER_NXE, MSR_EFER};
         const CR4_PGE: u64 = 1 << 7;
         const CR4_LA57: u64 = 1 << 12;
         let cr4: u64;
@@ -28,12 +28,9 @@ pub unsafe fn switch_mm(root_pa: usize) -> bool {
         // SAFETY: Ring 0 on x86-64, where `EFER` exists and NX is architecturally
         // available; only NXE changes.
         unsafe {
-            let (lo, hi): (u32, u32);
-            core::arch::asm!("rdmsr", in("ecx") EFER, out("eax") lo, out("edx") hi,
-                options(nomem, nostack, preserves_flags));
-            if lo & EFER_NXE == 0 {
-                core::arch::asm!("wrmsr", in("ecx") EFER, in("eax") lo | EFER_NXE, in("edx") hi,
-                    options(nostack, preserves_flags));
+            let efer = rdmsr(MSR_EFER);
+            if efer & EFER_NXE == 0 {
+                wrmsr(MSR_EFER, efer | EFER_NXE);
             }
         }
         // SAFETY: The caller guarantees the tree maps everything the kernel is using.

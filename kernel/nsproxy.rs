@@ -9,9 +9,9 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::global::Global;
 use rusnux_arch::IrqSafeSpinLock;
 use rusnux_cgroup::V2_ROOT;
-use crate::global::Global;
 use rusnux_linux_compat::errno::Errno;
 
 use crate::cgroupfs::CGROUPS;
@@ -31,12 +31,8 @@ pub(crate) const CLONE_NEWIPC: usize = 0x0800_0000;
 pub(crate) const CLONE_NEWPID: usize = 0x2000_0000;
 pub(crate) const CLONE_NEWNET: usize = 0x4000_0000;
 /// Namespace flags this kernel implements.
-pub(crate) const CLONE_NS_MASK: usize = CLONE_NEWNS
-    | CLONE_NEWCGROUP
-    | CLONE_NEWUTS
-    | CLONE_NEWIPC
-    | CLONE_NEWPID
-    | CLONE_NEWNET;
+pub(crate) const CLONE_NS_MASK: usize =
+    CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWNET;
 
 /// Initial namespace ids match the inode numbers Linux reports.
 pub(crate) const INIT_PID_NS: u32 = 4_026_531_836;
@@ -148,7 +144,13 @@ impl NsTables {
             uts: BTreeMap::new(),
             cgroup: BTreeMap::new(),
         };
-        tables.mnt.insert(init.mnt, Ref { refs: 1, data: None });
+        tables.mnt.insert(
+            init.mnt,
+            Ref {
+                refs: 1,
+                data: None,
+            },
+        );
         tables.uts.insert(
             init.uts,
             Ref {
@@ -156,7 +158,13 @@ impl NsTables {
                 data: (String::new(), String::new()),
             },
         );
-        tables.cgroup.insert(init.cgroup, Ref { refs: 1, data: V2_ROOT });
+        tables.cgroup.insert(
+            init.cgroup,
+            Ref {
+                refs: 1,
+                data: V2_ROOT,
+            },
+        );
         tables
     }
 
@@ -322,11 +330,18 @@ pub(crate) fn global_pid(ns: u32, id: u64) -> Option<u64> {
 }
 
 pub(super) fn sys_unshare(rt: &mut KernelSyscallRuntime, flags: usize) -> Result<usize, Errno> {
-    // fs, files and sysvsem are already private to a single-threaded process.
     if flags & !(CLONE_NS_MASK | CLONE_FS | CLONE_FILES | CLONE_SYSVSEM) != 0 {
         return Err(Errno::EINVAL);
     }
+    // Linux unshares the filesystem context with the mount namespace.
+    let unshare_fs = flags & (CLONE_FS | CLONE_NEWNS) != 0;
     rt.unshare_namespaces(flags & CLONE_NS_MASK)?;
+    if unshare_fs {
+        rt.unshare_fs();
+    }
+    if flags & CLONE_FILES != 0 {
+        rt.unshare_files();
+    }
     Ok(0)
 }
 
@@ -395,7 +410,13 @@ impl FileOperations<KernelSyscallRuntime> for NsFile {
         0
     }
 
-    fn getattr(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
+    fn getattr(
+        &self,
+        _file: &File,
+        _rt: &mut KernelSyscallRuntime,
+        _fd: i32,
+        stat: &mut Stat,
+    ) -> Result<(), Errno> {
         stat.st_ino = u64::from(self.id);
         stat.st_mode = 0o100_444;
         Ok(())
@@ -518,10 +539,7 @@ impl KernelSyscallRuntime {
         if dead {
             return Err(Errno::ENOMEM);
         }
-        CGROUPS
-            .lock()
-            .can_fork(self.pid)
-            .map_err(|_| Errno::EAGAIN)
+        CGROUPS.lock().can_fork(self.pid).map_err(|_| Errno::EAGAIN)
     }
 
     /// Finishes creating the running process as a child of `parent`.
@@ -541,4 +559,3 @@ impl KernelSyscallRuntime {
         self.unshare_namespaces(flags & CLONE_NS_MASK & !CLONE_NEWPID)
     }
 }
-

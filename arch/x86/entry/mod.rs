@@ -5,22 +5,12 @@ use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicUsize, Ordering},
 };
-
-const EFER: u32 = 0xc0000080;
-pub(crate) fn fs(base: usize) {
-    // SAFETY: the scheduler passes zero or a canonical address in the user range.
-    unsafe { msr(0xc0000100, base as u64) }
-}
-/// Writes `value` to the architectural MSR identified by `id`.
-///
-/// # Safety
-/// Caller must run at CPL0 and supply a supported MSR index and valid value.
-unsafe fn msr(id: u32, value: u64) {
-    // SAFETY: callers supply supported MSRs and valid values at CPL0.
-    unsafe {
-        asm!("wrmsr",in("ecx")id,in("eax")value as u32,in("edx")(value>>32) as u32, options(nostack))
-    };
-}
+use rusnux_arch_x86::exceptions::{FxState, TrapFrame};
+use rusnux_arch_x86::io::outb;
+use rusnux_arch_x86::msr::{rdmsr, wrmsr};
+use rusnux_arch_x86::msr_index::{
+    EFER_NXE, EFER_SCE, MSR_EFER, MSR_IA32_APICBASE, MSR_LSTAR, MSR_STAR, MSR_SYSCALL_MASK,
+};
 
 #[repr(C, packed)]
 struct Descriptor {
@@ -114,13 +104,10 @@ pub(crate) unsafe fn install() {
         asm!("lgdt [{}]","lidt [{}]","push 8","lea rax, [rip + 2f]","push rax","retfq",
              "2:","mov ax,16","mov ss,ax","mov ds,ax","mov es,ax","mov ax,40","ltr ax",
              in(reg)&gdt,in(reg)&idt,out("rax") _);
-        let lo: u32;
-        let hi: u32;
-        asm!("rdmsr",in("ecx") EFER,out("eax")lo,out("edx")hi);
-        msr(EFER, (u64::from(hi) << 32) | u64::from(lo) | 0x801);
-        msr(0xc0000081, (16 << 48) | (8 << 32));
-        msr(0xc0000082, syscall_entry as *const () as u64);
-        msr(0xc0000084, 0x47700);
+        wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_SCE | EFER_NXE);
+        wrmsr(MSR_STAR, (16 << 48) | (8 << 32));
+        wrmsr(MSR_LSTAR, syscall_entry as *const () as u64);
+        wrmsr(MSR_SYSCALL_MASK, 0x47700);
     }
 }
 
@@ -151,6 +138,29 @@ impl Context {
         c.fp[..2].copy_from_slice(&0x37fu16.to_le_bytes());
         c.fp[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
         c
+    }
+
+    /// The registers as a `TrapFrame`, for the shared signal frame code.
+    /// `regs` holds what `enter` pops, the `iretq` frame, `rcx` and `r11`.
+    pub(crate) fn trap_frame(&self) -> TrapFrame {
+        let r = self.regs.map(|v| v as u64);
+        let mut f = TrapFrame::empty_user();
+        [f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9] =
+            [r[0], r[1], r[2], r[3], r[4], r[5], r[6]];
+        [f.rbp, f.rbx, f.r12, f.r13, f.r14, f.r15] = [r[7], r[8], r[9], r[10], r[11], r[12]];
+        [f.rip, f.cs, f.eflags, f.rsp, f.ss] = [r[13], r[14], r[15], r[16], r[17]];
+        [f.rcx, f.r11] = [r[18], r[19]];
+        f.fx = FxState(self.fp);
+        f
+    }
+
+    pub(crate) fn set_trap_frame(&mut self, f: &TrapFrame) {
+        self.regs = [
+            f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9, f.rbp, f.rbx, f.r12, f.r13, f.r14,
+            f.r15, f.rip, f.cs, f.eflags, f.rsp, f.ss, f.rcx, f.r11,
+        ]
+        .map(|v| v as usize);
+        self.fp = f.fx.0;
     }
 }
 global_asm!(
@@ -285,17 +295,16 @@ static APIC_EOI: AtomicUsize = AtomicUsize::new(0);
 pub(crate) unsafe fn timer(clock: &crate::kernel::Clock) -> bool {
     // SAFETY: the IDT is live. Verify xAPIC mode and a low MMIO base before access.
     unsafe {
-        let low: u32;
-        let high: u32;
-        asm!("rdmsr",in("ecx")0x1bu32,out("eax")low,out("edx")high);
+        let apic = rdmsr(MSR_IA32_APICBASE);
+        let (low, high) = (apic as u32, (apic >> 32) as u32);
         if high != 0 || low & 0xc00 != 0x800 {
             return false;
         }
         let base = (low as usize) & !4095;
         let write =
             |offset: usize, v: u32| core::ptr::write_volatile((base + offset) as *mut u32, v);
-        crate::out(0x21, 255);
-        crate::out(0xa1, 255);
+        outb(0x21, 255);
+        outb(0xa1, 255);
         APIC_EOI.store(base + 0xb0, Ordering::Release);
         write(0xf0, 0x1ff);
         write(0x320, 0x10030);

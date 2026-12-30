@@ -3,9 +3,9 @@ use crate::entry::SyscallEntry;
 use crate::log_info;
 use crate::nsproxy;
 use crate::runtime::KernelSyscallRuntime;
-use crate::arch_signal;
+use crate::signal;
 use crate::task::{self, RunQueue, WaitReason, WaitRequest, RUN_QUEUE};
-use rusnux_arch::{exceptions::TrapFrame, timer};
+use rusnux_arch::{abi, exceptions::TrapFrame, timer};
 use rusnux_linux_compat::{errno::Errno, syscall_nr::*};
 
 /// Handle a syscall that may replace the active trap frame. Return None when
@@ -33,28 +33,26 @@ pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opt
     }
 
     if nr == SYS_RT_SIGRETURN {
-        return Some(match arch_signal::rt_sigreturn(rt, frame) {
-            Ok(result) => {
-                if runner.trace {
-                    log_info!("svc", "pid={} rt_sigreturn() -> {}", pid, result);
-                }
-                result
-            }
-            Err(e) => {
-                frame.set_return_val(e.as_isize());
-                e.as_isize()
-            }
-        });
+        let result = signal::sys_rt_sigreturn(rt, frame).unwrap_or_else(Errno::as_isize);
+        if runner.trace {
+            log_info!("svc", "pid={} rt_sigreturn() -> {}", pid, result);
+        }
+        frame.set_return_val(result);
+        // The restored mask may unblock a signal.
+        let _ = runner.maybe_deliver_signal(rt, frame);
+        return Some(frame.return_val());
     }
 
+    let clone_args = abi::clone_args(nr, frame);
+    let is_clone = clone_args.is_some();
     let mut wait_child_block: Option<i32> = None;
     let result = match nr {
-        SYS_CLONE => runner
-            .clone_task(rt, frame)
+        _ if is_clone => clone_args
+            .map_or(Err(Errno::ENOSYS), |args| {
+                runner.clone_task(rt, frame, args)
+            })
             .unwrap_or_else(Errno::as_isize),
-        SYS_EXECVE => runner
-            .execve(rt, frame)
-            .unwrap_or_else(Errno::as_isize),
+        SYS_EXECVE => runner.execve(rt, frame).unwrap_or_else(Errno::as_isize),
         SYS_WAIT4 => runner.wait4(rt, args, &mut wait_child_block),
         SYS_KILL | SYS_TKILL => runner
             .kill_call(rt, frame, args[0] as i32, args[1] as i32)
@@ -69,14 +67,11 @@ pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opt
                 .kill_call(rt, frame, target, args[2] as i32)
                 .unwrap_or_else(Errno::as_isize)
         }
-        SYS_SIGALTSTACK => crate::signal::sys_sigaltstack_with_sp(
-            rt,
-            args[0],
-            args[1],
-            frame.user_stack_pointer(),
-        )
-        .map(|v| v as isize)
-        .unwrap_or_else(Errno::as_isize),
+        SYS_SIGALTSTACK => {
+            signal::sys_sigaltstack(rt, args[0], args[1], frame.user_stack_pointer())
+                .map(|v| v as isize)
+                .unwrap_or_else(Errno::as_isize)
+        }
         _ => rusnux_linux_compat::dispatch::invoke_syscall(rt, nr, args),
     };
     // A reaped child keeps its namespace ids only until here.
@@ -84,9 +79,9 @@ pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opt
     // Return values that are pids, in the caller's namespace. `rt` may already
     // hold another process after clone or exit, so use the saved namespace.
     let result = match nr {
-        SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS | SYS_GETPPID | SYS_CLONE | SYS_WAIT4
-            if result > 0 && pidns != nsproxy::INIT_PID_NS =>
-        {
+        _ if result <= 0 || pidns == nsproxy::INIT_PID_NS => result,
+        _ if is_clone => nsproxy::vpid(pidns, result as u64) as isize,
+        SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS | SYS_GETPPID | SYS_WAIT4 => {
             nsproxy::vpid(pidns, result as u64) as isize
         }
         _ => result,
@@ -128,6 +123,7 @@ pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opt
 
     if let Some(req) = pending_block {
         if rt.has_unmasked_pending_signal() {
+            rt.poll_end_ns = None;
             let err = Errno::EINTR.as_isize();
             frame.set_return_val(err);
             let _ = runner.maybe_deliver_signal(rt, frame);
@@ -170,7 +166,13 @@ fn refuse_syscall(
     entry: SyscallEntry,
 ) -> isize {
     if runner.trace {
-        log_info!("svc", "pid={} {} refused: {:?}", rt.pid, syscall_name(nr), entry);
+        log_info!(
+            "svc",
+            "pid={} {} refused: {:?}",
+            rt.pid,
+            syscall_name(nr),
+            entry
+        );
     }
     runner.sync_states_from_scheduler(rt);
     match entry {

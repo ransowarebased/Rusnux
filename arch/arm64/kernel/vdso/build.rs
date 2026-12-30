@@ -1,7 +1,7 @@
 //! Assemble the arm64 vDSO as a standalone, position-independent ELF image.
 use std::{env, path::PathBuf, process::Command};
 
-pub(super) fn assemble() {
+pub(crate) fn assemble() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let src = "arm64/kernel/vdso";
     println!("cargo:rerun-if-changed={src}");

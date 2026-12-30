@@ -4,7 +4,7 @@
 
 use crate::read_write::UserIo;
 use rusnux_linux::fs::{File, FileContext, FileOperations, MmapRequest};
-use rusnux_uapi::fcntl::O_APPEND;
+use rusnux_arch::abi::fcntl::O_APPEND;
 pub trait VfsHost: FileContext + UserIo {
     fn mounted_vfs(&self) -> Option<&Vfs>;
     fn generic_file_mmap(

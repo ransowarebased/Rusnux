@@ -24,7 +24,7 @@ use rusnux_linux::socket::{AF_UNIX, SOCK_CLOEXEC, SOCK_STREAM};
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{IoVec, MmapFlags, MmapProt, Rlimit, Stat as AbiStat, Timespec};
-use rusnux_uapi::asm_generic::fcntl::{
+use rusnux_arch::abi::fcntl::{
     AT_EMPTY_PATH, AT_FDCWD, FD_CLOEXEC, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
     O_CLOEXEC, O_NONBLOCK,
 };

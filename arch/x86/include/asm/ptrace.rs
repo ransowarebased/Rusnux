@@ -505,12 +505,18 @@ pub struct SigContext {
     pub reserved1: [u64; 8],
 }
 
-/// Places a signal frame of `frame_bytes` below the red zone of `rsp`.
+/// Places a signal frame of `frame_bytes` below `sp`, skipping the red zone if
+/// `sp` is the interrupted stack.
 ///
 /// Returns `(frame, fpstate)`: `fpstate` is 64-byte aligned and `frame` leaves
 /// `rsp % 16 == 8` on handler entry, as after a `call`.
-pub fn signal_stack(rsp: u64, frame_bytes: usize) -> Option<(u64, u64)> {
-    let fpstate = rsp.checked_sub(RED_ZONE + size_of::<FxState>() as u64)? & !63;
+pub fn signal_stack(sp: u64, red_zone: bool, frame_bytes: usize) -> Option<(u64, u64)> {
+    let sp = if red_zone {
+        sp.checked_sub(RED_ZONE)?
+    } else {
+        sp
+    };
+    let fpstate = sp.checked_sub(size_of::<FxState>() as u64)? & !63;
     let frame = (fpstate.checked_sub(frame_bytes as u64)? & !15).checked_sub(8)?;
     Some((frame, fpstate))
 }
@@ -613,14 +619,19 @@ mod tests {
     #[test]
     fn signal_stack_alignment_and_red_zone() {
         for rsp in 0x7fff_0000u64..0x7fff_0040 {
-            let (frame, fpstate) = signal_stack(rsp, 440).unwrap();
-            assert_eq!(frame % 16, 8);
-            assert_eq!(fpstate % 64, 0);
-            assert!(frame + 440 <= fpstate);
-            assert!(fpstate + 512 <= rsp - 128);
+            for (red_zone, skip) in [(true, 128), (false, 0)] {
+                let (frame, fpstate) = signal_stack(rsp, red_zone, 440).unwrap();
+                assert_eq!(frame % 16, 8);
+                assert_eq!(fpstate % 64, 0);
+                assert!(frame + 440 <= fpstate);
+                // The highest aligned slot below the skipped bytes.
+                assert_eq!(fpstate, (rsp - skip - 512) & !63);
+            }
         }
-        assert_eq!(signal_stack(0, 440), None);
-        assert_eq!(signal_stack(700, 440), None);
+        for red_zone in [true, false] {
+            assert_eq!(signal_stack(0, red_zone, 440), None);
+            assert_eq!(signal_stack(700, red_zone, 440), None);
+        }
     }
 
     #[test]

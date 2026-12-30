@@ -1,12 +1,31 @@
 //! Task-binding runtime adapters for [`rusnux_fs::select`].
 
-use super::{signal, task, uaccess, KernelSyscallRuntime, POLLHUP};
-use crate::fs::{POLLIN, POLLOUT};
+use super::{signal, task, uaccess, KernelSyscallRuntime};
+use crate::fs::POLLIN;
+use alloc::vec::Vec;
 use core::mem::size_of;
 use rusnux_arch::{timer, usermode};
-use rusnux_fs::select::{PollFd, POLLNVAL};
+use rusnux_fs::select::{fd_set_words, timeout_ns, FdSets, PollFd, POLLNVAL};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Timespec;
+
+/// How long a call that cannot block waits before it gives up.
+const BUSY_WAIT_NS: u64 = 50_000_000;
+
+pub(crate) fn sys_poll(
+    rt: &mut KernelSyscallRuntime,
+    fds: usize,
+    nfds: usize,
+    timeout_ms: i32,
+) -> Result<usize, Errno> {
+    let restarted = rt.poll_end_ns.take();
+    let end = restarted.or_else(|| {
+        u64::try_from(timeout_ms)
+            .ok()
+            .map(|ms| timer::uptime_ns().saturating_add(ms * 1_000_000))
+    });
+    do_sys_poll(rt, fds, nfds, end).map(|ready| ready.unwrap_or(0))
+}
 
 pub(crate) fn sys_ppoll(
     rt: &mut KernelSyscallRuntime,
@@ -16,94 +35,12 @@ pub(crate) fn sys_ppoll(
     sigmask: usize,
     sigsetsize: usize,
 ) -> Result<usize, Errno> {
-    if nfds > 1024 {
-        return Err(Errno::EINVAL);
-    }
-    if fds == 0 && nfds > 0 {
-        return Err(Errno::EFAULT);
-    }
-    let saved_mask = if sigmask != 0 && sigsetsize == 8 {
-        let prev = rt.sig_mask;
-        let next: u64 = uaccess::read_user_val(sigmask)?;
-        rt.sig_mask = next;
-        Some(prev)
-    } else {
-        None
-    };
-    let deadline_ns: Option<u64> = if tmo_p != 0 {
-        let ts: Timespec = uaccess::read_user_val(tmo_p)?;
-        if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
-            if let Some(prev) = saved_mask {
-                rt.sig_mask = prev;
-            }
-            return Err(Errno::EINVAL);
-        }
-        let dur_ns = (ts.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec as u64);
-        Some(timer::uptime_ns().saturating_add(dur_ns))
-    } else {
-        None
-    };
-    let wait_enabled = crate::tty_io::TTY.lock().serial_shell && usermode::is_user_mode_active();
-    let other_runnable = crate::task::SCHEDULER.lock().has_runnable_other(rt.tid)
-        || task::has_other_runnable_task(rt.tid);
-    let mut interrupted = false;
-    let ready = loop {
-        let mut ready = 0usize;
-        let mut watches_stdin = false;
-        for i in 0..nfds {
-            let addr = fds
-                .checked_add(i.checked_mul(size_of::<PollFd>()).ok_or(Errno::EFAULT)?)
-                .ok_or(Errno::EFAULT)?;
-            let mut pfd: PollFd = uaccess::read_user_val(addr)?;
-            if pfd.fd >= 0 && rt.fd_is_tty_in(pfd.fd) && (pfd.events & POLLIN) != 0 {
-                watches_stdin = true;
-            }
-            pfd.update(|fd, events| rt.fd_poll_events(fd, events));
-            if pfd.revents != 0 {
-                ready += 1;
-            }
-            uaccess::write_user_val(addr, pfd)?;
-        }
-        if ready > 0 {
-            break ready;
-        }
-        if let Some(deadline) = deadline_ns {
-            if timer::uptime_ns() >= deadline {
-                break ready;
-            }
-        }
-        if signal::has_unmasked_pending(rt) {
-            interrupted = true;
-            break 0;
-        }
-        if rt.unwind_on_exit && other_runnable && (deadline_ns.is_some() || watches_stdin) {
-            task::request_block(task::WaitRequest {
-                reason: task::WaitReason::Poll,
-                deadline_ns,
-            });
-            break 0;
-        }
-        if !wait_enabled {
-            break ready;
-        }
-        if deadline_ns.is_none() && !watches_stdin {
-            // Avoid single-core infinite spin when no console input fd is being polled.
-            break ready;
-        }
-        if watches_stdin {
-            let _ = crate::tty_io::stdin_has_byte();
-        }
-        core::hint::spin_loop();
-    };
-    if let Some(prev) = saved_mask {
-        rt.sig_mask = prev;
-    }
-    if interrupted {
-        return Err(Errno::EINTR);
-    }
-    Ok(ready)
+    let restarted = rt.poll_end_ns.take();
+    let timeout = read_timeout(tmo_p)?;
+    let end = restarted.or_else(|| end_after(timeout));
+    with_sigmask(rt, sigmask, sigsetsize, |rt| {
+        do_sys_poll(rt, fds, nfds, end)
+    })
 }
 
 pub(crate) fn sys_pselect6(
@@ -112,85 +49,177 @@ pub(crate) fn sys_pselect6(
     readfds: usize,
     writefds: usize,
     exceptfds: usize,
-    timeout: usize,
-    _sigmask: usize,
+    tsp: usize,
+    sig: usize,
 ) -> Result<usize, Errno> {
-    if !(0..=1024).contains(&nfds) {
+    let restarted = rt.poll_end_ns.take();
+    // `{ const sigset_t *ss; size_t ss_len; }`
+    let [sigmask, sigsetsize]: [usize; 2] = if sig == 0 {
+        [0, 0]
+    } else {
+        uaccess::read_user_val(sig)?
+    };
+    let timeout = read_timeout(tsp)?;
+    let end = restarted.or_else(|| end_after(timeout));
+    with_sigmask(rt, sigmask, sigsetsize, |rt| {
+        do_select(rt, nfds, [readfds, writefds, exceptfds], end)
+    })
+}
+
+fn read_timeout(ptr: usize) -> Result<Option<u64>, Errno> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    timeout_ns(uaccess::read_user_val::<Timespec>(ptr)?).map(Some)
+}
+
+fn end_after(timeout: Option<u64>) -> Option<u64> {
+    timeout.map(|ns| timer::uptime_ns().saturating_add(ns))
+}
+
+/// Runs `op` under the temporary signal mask of `ppoll` or `pselect6`. `None`
+/// from `op` means the call blocked and keeps the mask while it waits.
+fn with_sigmask(
+    rt: &mut KernelSyscallRuntime,
+    mask: usize,
+    size: usize,
+    op: impl FnOnce(&mut KernelSyscallRuntime) -> Result<Option<usize>, Errno>,
+) -> Result<usize, Errno> {
+    rt.set_user_sigmask(mask, size)?;
+    let result = op(rt);
+    rt.restore_saved_sigmask_unless(matches!(result, Ok(None) | Err(Errno::EINTR)));
+    result.map(|ready| ready.unwrap_or(0))
+}
+
+/// Scans `ufds` until one is ready or `end` passes. `None` means it blocked.
+fn do_sys_poll(
+    rt: &mut KernelSyscallRuntime,
+    ufds: usize,
+    nfds: usize,
+    end: Option<u64>,
+) -> Result<Option<usize>, Errno> {
+    if nfds > 1024 {
         return Err(Errno::EINVAL);
     }
-    let nbytes = (nfds as usize).div_ceil(8).clamp(8, 128);
-    let mut rbits = [0u8; 128];
-    let mut wbits = [0u8; 128];
-    if readfds != 0 {
-        uaccess::copy_from_user(readfds, &mut rbits[..nbytes])?;
-    }
-    if writefds != 0 {
-        uaccess::copy_from_user(writefds, &mut wbits[..nbytes])?;
-    }
-    let mut rout = [0u8; 128];
-    let mut wout = [0u8; 128];
-    let mut ready = 0usize;
-    for fd in 0..(nfds as usize) {
-        let byte = fd / 8;
-        let bit = 1u8 << (fd % 8);
-        let want_r = readfds != 0 && (rbits[byte] & bit) != 0;
-        let want_w = writefds != 0 && (wbits[byte] & bit) != 0;
-        if !want_r && !want_w {
-            continue;
-        }
-        let req = (if want_r { POLLIN } else { 0 }) | (if want_w { POLLOUT } else { 0 });
-        let rev = rt.fd_poll_events(fd as i32, req);
-        if (rev & POLLNVAL) != 0 {
-            return Err(Errno::EBADF);
-        }
-        if want_r && (rev & (POLLIN | POLLHUP)) != 0 {
-            rout[byte] |= bit;
-            ready += 1;
-        }
-        if want_w && (rev & POLLOUT) != 0 {
-            wout[byte] |= bit;
-            ready += 1;
-        }
-    }
-    if readfds != 0 {
-        uaccess::copy_to_user(readfds, &rout[..nbytes])?;
-    }
-    if writefds != 0 {
-        uaccess::copy_to_user(writefds, &wout[..nbytes])?;
-    }
-    if exceptfds != 0 {
-        let zeros = [0u8; 128];
-        uaccess::copy_to_user(exceptfds, &zeros[..nbytes])?;
-    }
-    if ready == 0 && timeout != 0 {
-        let ts: Timespec = uaccess::read_user_val(timeout)?;
-        if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
-            return Err(Errno::EINVAL);
-        }
-        let dur_ns = (ts.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec as u64);
-        if dur_ns > 0 {
-            if signal::has_unmasked_pending(rt) {
-                return Err(Errno::EINTR);
+    wait_for_events(rt, end, |rt| {
+        let mut ready = 0usize;
+        let mut watches_stdin = false;
+        for i in 0..nfds {
+            let addr = i
+                .checked_mul(size_of::<PollFd>())
+                .and_then(|offset| ufds.checked_add(offset))
+                .ok_or(Errno::EFAULT)?;
+            let mut pfd: PollFd = uaccess::read_user_val(addr)?;
+            if pfd.fd >= 0 && (pfd.events & POLLIN) != 0 && rt.fd_is_tty_in(pfd.fd) {
+                watches_stdin = true;
             }
-            if rt.unwind_on_exit
-                && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid)
-                    || task::has_other_runnable_task(rt.tid))
-            {
-                task::request_block(task::WaitRequest {
-                    reason: task::WaitReason::Poll,
-                    deadline_ns: Some(timer::uptime_ns().saturating_add(dur_ns)),
-                });
-            } else {
-                let us = (dur_ns / 1_000).min(50_000);
-                if us > 0 {
-                    timer::delay_us(us);
-                }
+            pfd.update(|fd, events| rt.fd_poll_events(fd, events));
+            if pfd.revents != 0 {
+                ready += 1;
+            }
+            uaccess::write_user_val(addr, pfd)?;
+        }
+        Ok((ready, watches_stdin))
+    })
+}
+
+/// `select` on the user sets `sets`. The result sets are written only when the
+/// call returns, since a restart reads them again.
+fn do_select(
+    rt: &mut KernelSyscallRuntime,
+    nfds: i32,
+    sets: [usize; 3],
+    end: Option<u64>,
+) -> Result<Option<usize>, Errno> {
+    let nfds = usize::try_from(nfds).map_err(|_| Errno::EINVAL)?;
+    // Like Linux, ignore bits past the end of the descriptor table.
+    let nfds = nfds.min(rt.files.lock().fds.len());
+    let mut wanted = FdSets::new(nfds);
+    let buffers = [&mut wanted.input, &mut wanted.output, &mut wanted.except];
+    for (ptr, words) in sets.into_iter().zip(buffers) {
+        if ptr != 0 {
+            read_fd_set(ptr, words)?;
+        }
+    }
+    let mut ready = FdSets::new(nfds);
+    let found = wait_for_events(rt, end, |rt| {
+        let (result, count) = wanted.scan(nfds, |fd, events| rt.fd_poll_events(fd, events))?;
+        ready = result;
+        let watches_stdin = (0..nfds)
+            .any(|fd| wanted.input[fd / 64] & (1 << (fd % 64)) != 0 && rt.fd_is_tty_in(fd as i32));
+        Ok((count, watches_stdin))
+    })?;
+    if found.is_some() {
+        for (ptr, words) in sets
+            .into_iter()
+            .zip([&ready.input, &ready.output, &ready.except])
+        {
+            if ptr != 0 {
+                write_fd_set(ptr, words)?;
             }
         }
     }
-    Ok(ready)
+    Ok(found)
+}
+
+fn read_fd_set(ptr: usize, words: &mut [u64]) -> Result<(), Errno> {
+    let mut bytes: Vec<u8> = alloc::vec![0; fd_set_words(words.len() * 64) * 8];
+    uaccess::copy_from_user(ptr, &mut bytes)?;
+    for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(8)) {
+        *word = u64::from_le_bytes(chunk.try_into().map_err(|_| Errno::EFAULT)?);
+    }
+    Ok(())
+}
+
+fn write_fd_set(ptr: usize, words: &[u64]) -> Result<(), Errno> {
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    uaccess::copy_to_user(ptr, &bytes)
+}
+
+/// Repeats `scan`, which returns how much is ready and whether it watches the
+/// console, until something is ready, `end` passes or a signal arrives.
+/// `None` means the task blocked and the call will restart.
+fn wait_for_events(
+    rt: &mut KernelSyscallRuntime,
+    end: Option<u64>,
+    mut scan: impl FnMut(&mut KernelSyscallRuntime) -> Result<(usize, bool), Errno>,
+) -> Result<Option<usize>, Errno> {
+    let wait_enabled = crate::tty_io::TTY.lock().serial_shell && usermode::is_user_mode_active();
+    let other_runnable = crate::task::SCHEDULER.lock().has_runnable_other(rt.tid)
+        || task::has_other_runnable_task(rt.tid);
+    loop {
+        let (ready, watches_stdin) = scan(rt)?;
+        let now = timer::uptime_ns();
+        if ready > 0 || end.is_some_and(|end| now >= end) {
+            return Ok(Some(ready));
+        }
+        if signal::has_unmasked_pending(rt) {
+            return Err(Errno::EINTR);
+        }
+        if rt.unwind_on_exit && other_runnable {
+            rt.poll_end_ns = end;
+            task::request_block(task::WaitRequest {
+                reason: task::WaitReason::Poll,
+                deadline_ns: end,
+            });
+            return Ok(None);
+        }
+        if !wait_enabled {
+            // Nothing else can run: let part of a finite timeout pass.
+            if let Some(end) = end {
+                timer::delay_us((end - now).min(BUSY_WAIT_NS) / 1_000);
+            }
+            return Ok(Some(0));
+        }
+        if end.is_none() && !watches_stdin {
+            // Avoid single-core infinite spin when no console input fd is being polled.
+            return Ok(Some(0));
+        }
+        if watches_stdin {
+            let _ = crate::tty_io::stdin_has_byte();
+        }
+        core::hint::spin_loop();
+    }
 }
 
 impl KernelSyscallRuntime {
@@ -200,8 +229,8 @@ impl KernelSyscallRuntime {
             .unwrap_or(POLLNVAL)
     }
 
-    fn fd_is_tty_in(&self, fd: i32) -> bool {
-        self.fdget(fd)
-            .is_ok_and(|e| e.file.f_op.is_tty_input(&e.file))
+    fn fd_is_tty_in(&mut self, fd: i32) -> bool {
+        self.with_file(fd, |_, file| Ok(file.f_op.is_tty_input(file)))
+            .unwrap_or(false)
     }
 }

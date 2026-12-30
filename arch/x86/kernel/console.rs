@@ -1,6 +1,7 @@
 //! EFI framebuffer and polled AT keyboard for the virtual console.
 use crate::serial;
-use core::{arch::asm, ptr};
+use core::ptr;
+use rusnux_arch_x86::io::inb;
 use rusnux_fonts as font;
 #[repr(C)]
 struct Info {
@@ -148,10 +149,8 @@ impl Screen {
     }
 }
 pub(crate) fn input(port: u16) -> u8 {
-    let byte: u8;
     // SAFETY: port reads run only in kernel mode on the CPU owning the console.
-    unsafe { asm!("in al,dx",in("dx")port,out("al")byte,options(nostack)) };
-    byte
+    unsafe { inb(port) }
 }
 #[derive(Default)]
 pub(crate) struct Keyboard {

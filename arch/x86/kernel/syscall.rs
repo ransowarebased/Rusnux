@@ -7,19 +7,15 @@ use super::files::{
 use super::*;
 use alloc::{format, string::String};
 use rusnux_overlayfs::{Open, Stat, DIR, FILE, LINK};
-use rusnux_uapi::{asm_x86::unistd_64 as nr, errno::Errno, fcntl, types::StatFs};
+use rusnux_uapi::{asm_generic::fcntl, asm_x86::unistd_64 as nr, errno::Errno, types::StatFs};
 
 pub(super) const AT_FDCWD: usize = fcntl::AT_FDCWD as isize as usize;
 const AT_SYMLINK_NOFOLLOW: usize = fcntl::AT_SYMLINK_NOFOLLOW as usize;
-const AT_REMOVEDIR: usize = 0x200;
+const AT_REMOVEDIR: usize = fcntl::AT_REMOVEDIR as usize;
 const AT_EMPTY_PATH: usize = fcntl::AT_EMPTY_PATH as usize;
-const RENAME_NOREPLACE: usize = 1;
-const UTIME_NOW: i64 = 0x3fff_ffff;
-const UTIME_OMIT: i64 = 0x3fff_fffe;
+const RENAME_NOREPLACE: usize = fcntl::RENAME_NOREPLACE as usize;
 const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
 const PROC_SUPER_MAGIC: i64 = 0x9fa0;
-// Not yet listed in `rusnux_uapi::asm_x86::unistd_64` (which stops at 440).
-const SYS_FCHMODAT2: usize = 452;
 
 impl Task {
     pub(super) fn absolute(&self, fs: &Files, fd: usize, name: &str) -> Result<String> {
@@ -176,7 +172,7 @@ impl Task {
             nr::SYS_OPEN | nr::SYS_CREAT | nr::SYS_OPENAT => {
                 let (dir, addr, flags, mode) = match call {
                     nr::SYS_OPENAT => (a, b, c, d),
-                    nr::SYS_CREAT => (AT_FDCWD, a, 1 | O_CREAT | O_TRUNC, b),
+                    nr::SYS_CREAT => (AT_FDCWD, a, fcntl::O_WRONLY as usize | O_CREAT | O_TRUNC, b),
                     _ => (AT_FDCWD, a, b, c),
                 };
                 let path = self.pathname(fs, dir, addr)?;
@@ -391,8 +387,8 @@ impl Task {
                 self.vm.put(out, &target.as_bytes()[..count])?;
                 Ok(count)
             }
-            nr::SYS_CHMOD | nr::SYS_FCHMOD | nr::SYS_FCHMODAT | SYS_FCHMODAT2 => {
-                if call == SYS_FCHMODAT2 && d & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+            nr::SYS_CHMOD | nr::SYS_FCHMOD | nr::SYS_FCHMODAT | nr::SYS_FCHMODAT2 => {
+                if call == nr::SYS_FCHMODAT2 && d & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
                     return Err(einval);
                 }
                 let (fd, p, mode, flags) = match call {
@@ -415,8 +411,8 @@ impl Task {
                         let sec = i64::from_le_bytes(pair[..8].try_into().unwrap());
                         let ns = i64::from_le_bytes(pair[8..].try_into().unwrap());
                         match ns {
-                            UTIME_NOW => Ok(Some(fs.root.time())),
-                            UTIME_OMIT => Ok(None),
+                            fcntl::UTIME_NOW => Ok(Some(fs.root.time())),
+                            fcntl::UTIME_OMIT => Ok(None),
                             0..=999_999_999 => Ok(Some(
                                 u32::try_from(sec).map_err(|_| Errno::EOVERFLOW.as_isize())?,
                             )),
