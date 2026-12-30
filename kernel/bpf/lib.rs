@@ -12,9 +12,8 @@
 
 extern crate alloc;
 
-// Opcode and helper constants keep their uapi names, which are their docs.
-#[allow(missing_docs)]
-pub mod insn;
+pub use rusnux_uapi::linux::bpf as insn;
+#[path = "core.rs"]
 mod interp;
 mod map;
 mod registry;

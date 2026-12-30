@@ -20,12 +20,12 @@
 
 | Component | Stock / Hardware Fact | Status | Source Crate / Path | Verification Method |
 |---|---|---|---|---|
-| ARM64 Linux `Image` boot header | `ARM\x64` magic at `0x38`, `text_offset=0x80000`, unpacked via `mkbootimg.py` | `Scaffold` | `arch/arm64/kernel/boot.rs` | QEMU `virt` boot; `llvm-objdump` header check; later `fastboot boot` |
+| ARM64 Linux `Image` boot header | `ARM\x64` magic at `0x38`, `text_offset=0x80000`, unpacked via `mkbootimg.py` | `Scaffold` | `arch/arm64/kernel/head.rs` | QEMU `virt` boot; `llvm-objdump` header check; later `fastboot boot` |
 | Entry Exception Level (**EL1**) | EL2 owned by signed Qualcomm `hyp` / QHEE (`ro.boot.secureboot=1`); `hyp_region@45700000` | `Scaffold` | `arch/arm64/include/asm/sysreg.rs` | QEMU `virt` (`-M virt`) + `fastboot boot` EL readout |
-| SMCCC / PSCI client | `smc #0` / `hvc #0` (`Conduit::Smc` on `ginkgo`, `Hvc` on QEMU); `CPU_ON`/`OFF`, `SYSTEM_RESET`/`OFF` | `Scaffold` | `arch/arm64/kernel/smccc-call.rs`, `drivers/firmware/psci/psci.rs`, `arch/arm64/kernel/psci.rs` | QEMU `virt` PSCI shutdown/reboot; `fastboot boot` SMP bring-up |
+| SMCCC / PSCI client | `smc #0` / `hvc #0` (`Conduit::Smc` on `ginkgo`, `Hvc` on QEMU); `CPU_ON`/`OFF`, `SYSTEM_RESET`/`OFF` | `Scaffold` | `arch/arm64/kernel/smccc-call.rs`, `drivers/firmware/psci.rs`, `arch/arm64/kernel/psci.rs` | QEMU `virt` PSCI shutdown/reboot; `fastboot boot` SMP bring-up |
 | Reserved memory protection | Exclude `hyp_region@45700000`, `xbl_aop_mem@45e00000`, `smem@46000000`, `modem_region@4b000000`, `pil_video_region@52e00000`, `wlan_msa_region@53300000`, `cdsp_regions@53500000`, `pil_adsp_region@55300000`, `ipa_gsi_region@57510000`, `gpu_region@57515000`, `cont_splash_region@5c000000`, `qseecom_region@5e400000`, `ramoops@61600000` | `Scaffold` | `mm/page_alloc.rs`, `arch/arm64/boards/sm6125-ginkgo/` | `parse_dtb.py` cross-check against `stock_boot/dtb` (idx 8); PMM selftest in QEMU |
 | Early console (`ttyMSM0` / PL011) | PL011 (`0x0900_0000`) on QEMU; Qualcomm QUPv3 GENI SE UART on `ginkgo` | `Scaffold` (PL011) / `Needs RE / HardwareBringup` (GENI) | `drivers/tty/serial/` | QEMU `virt` serial log; `parse_dtb.py` + `fastboot boot` |
-| Persistent crash log (`ramoops`) | `ramoops@61600000`, Linux `pstore`/`DBGC` compatible ring buffer | `Scaffold` | `fs/pstore/ramoops.rs` (`rusnux_fs::ramoops`) | In-memory buffer test in QEMU; reboot/recovery inspection on device |
+| Persistent crash log (`ramoops`) | `ramoops@61600000`, Linux `pstore`/`DBGC` compatible ring buffer | `Scaffold` | `fs/pstore/ram.rs` (`rusnux_fs::ramoops`) | In-memory buffer test in QEMU; reboot/recovery inspection on device |
 
 ---
 
@@ -34,11 +34,11 @@
 | Component | Stock / Hardware Fact | Status | Source Crate / Path | Verification Method |
 |---|---|---|---|---|
 | CPU topology (`8x Kryo 260`) | Cluster 0: 4x little (`0x51:0x801`); Cluster 1: 4x big (`0x51:0x800`); `fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid` | `Scaffold` | `arch/arm64/kernel/smp.rs` | QEMU `-smp 8` smoke test; `fastboot boot` `MIDR_EL1`/`MPIDR_EL1` dump |
-| Exception vectors & `TrapFrame` | 16-entry 2 KiB-aligned `VBAR_EL1` table; `EC == 0x15` AArch64 `SVC` dispatch hook | `Scaffold` | `arch/arm64/kernel/exceptions.rs` | QEMU `virt` fault/SVC test |
+| Exception vectors & `TrapFrame` | 16-entry 2 KiB-aligned `VBAR_EL1` table; `EC == 0x15` AArch64 `SVC` dispatch hook | `Scaffold` | `arch/arm64/kernel/entry.rs` | QEMU `virt` fault/SVC test |
 | 4K-page MMU (`VA_BITS=39`) | 3-level page tables (`PGTABLE_LEVELS=3`), `MAIR_EL1` (Normal WB, Device-nGnRnE, NC), `SW_TTBR0_PAN` & KPTI equivalents | `Scaffold` | `arch/arm64/mm/mmu.rs` | QEMU `virt` identity + MMIO map test |
 | Interrupt Controller (`GICv2`/`GICv3`) | `GICv2` (`GICD`/`GICC`) for QEMU `virt`; `GICv3` (`GICD`/`GICR` + `ICC_*_EL1`) for `SM6125` | `Scaffold` | `drivers/irqchip/`, `arch/arm64/kernel/irq.rs` | QEMU `virt` IRQ test; `parse_dtb.py` + `fastboot boot` on `ginkgo` |
 | ARM Generic Timer | `CNTFRQ_EL0`, `CNTVCT_EL0`, `CNTPCT_EL0`, virtual timer IRQ; `BogoMIPS=38.40` (19.2 MHz counter) | `Scaffold` | `arch/arm64/include/asm/arch_timer.rs`, `drivers/clocksource/arm_arch_timer.rs`, `kernel/time/tick-common.rs` | QEMU `virt` monotonic timer & tick selftest |
-| Context switch & scheduler | Callee-saved `TaskContext`, round-robin queue, `Creds` (`uid`/`gid`/`caps`/`selinux_sid`) | `Scaffold` | `arch/arm64/kernel/context.rs`, `kernel/sched/core.rs` | QEMU `virt` multi-task switch test |
+| Context switch & scheduler | Callee-saved `TaskContext`, round-robin queue, `Creds` (`uid`/`gid`/`caps`/`selinux_sid`) | `Scaffold` | `arch/arm64/include/asm/processor.rs`, `kernel/sched/core.rs` | QEMU `virt` multi-task switch test |
 | Errata & mitigations | Cortex/Kryo errata `819472`..`1188873`, `WORKAROUND_REPEAT_TLBI`, `STRICT_KERNEL_RWX`, `ARM64_TAGGED_ADDR_ABI` | `Needs RE / HardwareBringup` | `arch/arm64/`, `mm/` | IDA 9.5 check of stock `Image` + hardware bring-up |
 
 ---
@@ -48,7 +48,7 @@
 | Component | Stock / Hardware Fact | Status | Source Crate / Path | Verification Method |
 |---|---|---|---|---|
 | Linux `errno` table (`EPERM`..`EHWPOISON`) | Negative `-errno` returns in `x0` (`-4095..=-1`), `from_code`, `name`, aliases | `Implemented` | `include/uapi/asm-generic/errno.rs` | `cargo check --target aarch64-unknown-none` |
-| AArch64 syscall numbers (`asm-generic`) | `0..=294`, `424..=440` (`io_setup`..`clone3`, `faccessat2`, `process_madvise`), `syscall_name()` | `Implemented` | `arch/arm64/include/uapi/asm/unistd.rs` | `cargo check --target aarch64-unknown-none` |
+| AArch64 syscall numbers (`asm-generic`) | `0..=294`, `424..=440` (`io_setup`..`clone3`, `faccessat2`, `process_madvise`), `syscall_name()` | `Implemented` | `include/uapi/asm-generic/unistd.rs` | `cargo check --target aarch64-unknown-none` |
 | ABI-exact `#[repr(C)]` structs & ioctl codecs | `UtsName` (390B), `Timespec` (16B), `Timeval` (16B), `Stat` (128B arm64), `StatFs` (120B), `IoVec` (16B), `Sysinfo` (112B), `LinuxDirent64`, `Rlimit` (16B), `EpollEvent` (16B aligned), `KernelSigAction` (32B), `SigAltStack` (24B), `AuxvType`, `CloneFlags`, `MmapProt`, `MmapFlags`, `FutexOp`, `_IO`/`_IOR`/`_IOW`/`_IOWR` | `Implemented` | `include/uapi/linux/types.rs` | Compile-time `size_of` assertions on `aarch64-unknown-none` |
 | Syscall dispatcher & trace hooks | `SyscallHandler` trait, `dispatch_syscall(handler, nr, args)`, default `Rusnux` `uname`, enter/exit hooks | `Implemented` (dispatch layer) / `Scaffold` (kernel backends) | `kernel/compat/dispatch.rs`, `kernel/compat/syscalls.rs`, `kernel/trace/trace_syscalls.rs` | Unit/QEMU SVC dispatch test; bionic static binary smoke test |
 | `/dev`, `/proc`, `/sys` ABI contracts | Generic core/Android/QCOM node specs + separate MIUI V12.5.2.0 device profile (18 `/dev/*`, 11 `/proc/*`, 7 `/sys/*`) | `Implemented` (docs, devtmpfs, sysfs, uevents) / `Scaffold` (class drivers for the listed nodes) | `Documentation/ABI/`, `Documentation/boards/sm6125-ginkgo/miui-v12.5.2-profile.md`, `drivers/base/`, `fs/sysfs/` | Cross-check vs `devices/redminote8/docs/kernel-and-mitigations.md` |
@@ -56,7 +56,7 @@
 | Userspace `[vdso]` | `AT_SYSINFO_EHDR`, versioned time and signal functions | Fixed RX page, virtual counter timebase, no vvar | `arch/arm64/kernel/vdso/` | Rusnux OS `scripts/test-elf-dynamic.py` checks the clock fast path, syscall fallback and signal return |
 | ASLR (`mmap_rnd_bits=18`) & KASLR | Stock uses `CONFIG_ARCH_MMAP_RND_BITS=18`, `CONFIG_RANDOMIZE_BASE=y`, `chosen/kaslr-seed` | `Needs RE / HardwareBringup` | `mm/mmap.rs`, `arch/arm64/` | Verify randomized `/proc/self/maps` across runs |
 | `futex`, `epoll`, signals, `clone`/`execve`, `prctl` | Core Android ART / bionic runtime primitives | `Scaffold` (ABI decoded) / `Needs RE / HardwareBringup` (runtime) | `kernel/futex.rs`, `fs/eventpoll.rs`, `kernel/signal.rs`, `kernel/fork.rs`, `fs/exec.rs`, `kernel/sys.rs` | Execute bionic test suite / Android `init` stage 1 |
-| `bpf` (`BPF_SYSCALL`), `io_uring`, `perf_event_open` | Used by Android 11 `netd`/`statsd`/traffic accounting (`CONFIG_BPF_SYSCALL=y`, `BPF_JIT_ALWAYS_ON=y`) | `Needs RE / HardwareBringup` | `arch/arm64/include/uapi/asm/unistd.rs`, `kernel/` | Test Android 11 `netd` & `bpfloader` startup |
+| `bpf` (`BPF_SYSCALL`), `io_uring`, `perf_event_open` | Used by Android 11 `netd`/`statsd`/traffic accounting (`CONFIG_BPF_SYSCALL=y`, `BPF_JIT_ALWAYS_ON=y`) | `Needs RE / HardwareBringup` | `include/uapi/asm-generic/unistd.rs`, `kernel/` | Test Android 11 `netd` & `bpfloader` startup |
 
 ---
 
@@ -64,9 +64,9 @@
 
 | Component | Stock / Hardware Fact | Status | Source Crate / Path | Verification Method |
 |---|---|---|---|---|
-| Binder / HwBinder / VndBinder (`binderfs`) | `/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder` symlinks → `/dev/binderfs/*`; protocol 8, magic `b'b'`. Pure-Rust `no_std` modular engine implements `range_alloc`, `allocation`, `page_range`, `thread` (looper & call stack), `node/` (refs & death notifications), `transaction` (`BC_TRANSACTION_SG`/`BC_REPLY_SG` + callback-decoupled `BINDER_TYPE_FD`/`BINDER_TYPE_FDA` translation), `deferred_close`, `freeze` (`BINDER_FREEZE`/`BINDER_GET_FROZEN_INFO`, `BR_FROZEN_REPLY`), `binderfs` (`BINDER_CTL_ADD`), `stats`, and `debug` summary, with `BINDER_FREEZE`/`BINDER_GET_FROZEN_INFO`/`BINDER_CTL_ADD` wired in `fs/ioctl.rs`. Pending full multi-process VM/scheduler wiring: blocking scheduler wakeups, zero-copy physical page sharing across `TTBR0`, and real `fs/` FD-table `dup` callback. | `Implemented` (modular `no_std` engine + ioctls) / `Scaffold` (multi-process VM/scheduler wiring) | `drivers/android/binder/`, `drivers/android/binder/file.rs`, `include/uapi/linux/android/binder.rs`, `fs/ioctl.rs` | `selftest_binder` (all modules) + `test_devfs_binderfs_separation()` + QEMU `BINDER_VERSION` / round-trip test |
-| `ashmem` (`/dev/ashmem`) | `crw-rw-rw- root:root`, magic `0x77` (`__ASHMEMIOC`), pin/unpin/purge | `Scaffold` | `drivers/android/ashmem.rs` | QEMU userspace mmap + pin/unpin test |
-| ION / `dma-buf` (`/dev/ion`) | `crw-rw-r-- system:system`, magic `b'I'`, generic `IonHeapProfile::new(name, heaps)`; SM6125 heaps (`SM6125_ION_HEAPS`, `ION_FLAG_CP_*`, `sm6125_ion_profile()`) isolated in board code | `Scaffold` | `drivers/dma-buf/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | QEMU alloc/share test; on-device secure heap check |
+| Binder / HwBinder / VndBinder (`binderfs`) | `/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder` symlinks → `/dev/binderfs/*`; protocol 8, magic `b'b'`. Pure-Rust `no_std` modular engine implements `range_alloc`, `allocation`, `page_range`, `thread` (looper & call stack), `node/` (refs & death notifications), `transaction` (`BC_TRANSACTION_SG`/`BC_REPLY_SG` + callback-decoupled `BINDER_TYPE_FD`/`BINDER_TYPE_FDA` translation), `deferred_close`, `freeze` (`BINDER_FREEZE`/`BINDER_GET_FROZEN_INFO`, `BR_FROZEN_REPLY`), `binderfs` (`BINDER_CTL_ADD`), `stats`, and `debug` summary, with `BINDER_FREEZE`/`BINDER_GET_FROZEN_INFO`/`BINDER_CTL_ADD` wired in `fs/ioctl.rs`. Pending full multi-process VM/scheduler wiring: blocking scheduler wakeups, zero-copy physical page sharing across `TTBR0`, and real `fs/` FD-table `dup` callback. | `Implemented` (modular `no_std` engine + ioctls) / `Scaffold` (multi-process VM/scheduler wiring) | `drivers/android/binder/`, `drivers/android/binder/rust_binder_main.rs`, `include/uapi/linux/android/binder.rs`, `fs/ioctl.rs` | `selftest_binder` (all modules) + `test_devfs_binderfs_separation()` + QEMU `BINDER_VERSION` / round-trip test |
+| `ashmem` (`/dev/ashmem`) | `crw-rw-rw- root:root`, magic `0x77` (`__ASHMEMIOC`), pin/unpin/purge | `Scaffold` | `drivers/staging/android/ashmem.rs` | QEMU userspace mmap + pin/unpin test |
+| ION / `dma-buf` (`/dev/ion`) | `crw-rw-r-- system:system`, magic `b'I'`, generic `IonHeapProfile::new(name, heaps)`; SM6125 heaps (`SM6125_ION_HEAPS`, `ION_FLAG_CP_*`, `sm6125_ion_profile()`) isolated in board code | `Scaffold` | `drivers/staging/android/ion/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | QEMU alloc/share test; on-device secure heap check |
 | `memfd_create` & Unix domain sockets | Used by Android 11 Framework, `logd`, `lmkd`, Zygote | `Needs RE / HardwareBringup` | `mm/shmem.rs`, `net/socket.rs`, `net/unix/af_unix.rs` | Bionic socket/memfd test |
 
 ---
@@ -80,7 +80,7 @@
 | `ext4` (`/`, `/vendor`, `/metadata`) | `/` & `/vendor` `ro`, `/metadata` `rw`, `seclabel`, `discard` | `Scaffold` (superblock reader) / `Needs RE / HardwareBringup` (full VFS RW) | `fs/ext4/` | `RamBlockDevice` ext4 probe; mount real `/system` |
 | `f2fs` (`/data` = `mmcblk0p87`) | `rw`, `seclabel`, `inlinecrypt`; stock fstab `fileencryption=ice,wrappedkey` | `Scaffold` (superblock probe) / `Needs RE / HardwareBringup` (full F2FS + FBE) | `fs/f2fs/` | Superblock probe in QEMU; live mount requires ICE and wrapped keys |
 | fscrypt v1 (software) | AES-256-XTS contents, AES-256-CTS names, raw keys | Partial: context parsing, key derivation and both ciphers. No keyring, `FS_IOC_*` ioctls, filesystem hookup or wrapped keys, so it cannot read stock `/data` | `fs/crypto/`, `lib/crypto/` | Host `cargo test -p rusnux-fs`; QEMU `fscrypt` selftest |
-| `dm-verity` & AVB 1.1 | `ro.boot.veritymode=enforcing`; `vbmeta` describes the `/vendor` hashtree with `sha1` | Partial: SHA-256 and SHA-1 verification, table line parsing, `ignore_zero_blocks`. No device-mapper ioctls, FEC or vbmeta wiring | `drivers/md/dm-verity.rs` | Host `cargo test -p rusnux-fs`; QEMU `verity` selftest. Not yet run against the stock vendor image |
+| `dm-verity` & AVB 1.1 | `ro.boot.veritymode=enforcing`; `vbmeta` describes the `/vendor` hashtree with `sha1` | Partial: SHA-256 and SHA-1 verification, table line parsing, `ignore_zero_blocks`. No device-mapper ioctls, FEC or vbmeta wiring | `drivers/md/dm-verity-target.rs` | Host `cargo test -p rusnux-fs`; QEMU `verity` selftest. Not yet run against the stock vendor image |
 | `exfat` (external SD) | Stock loads out-of-tree `exfat.ko` (`143360` bytes) | `Needs RE / HardwareBringup` | `drivers/mmc/host/` | Optional post-boot milestone |
 
 ---
@@ -89,13 +89,13 @@
 
 | Component | Stock / Hardware Fact | Status | Source Crate / Path | Verification Method |
 |---|---|---|---|---|
-| Qualcomm SCM (EL1 → EL2/EL3) | `CONFIG_QCOM_SCM=y`, `QCOM_SCM_64=y`; PAS/PIL auth, mem-protect via SMCCC | `Scaffold` | `drivers/firmware/qcom/` | IDA 9.5 analysis of `hyp.mbn` / stock `Image` + `fastboot boot` |
-| QSEECOM (`/dev/qseecom`) | `crw-rw---- system:drmrpc`, magic `0x97`, `qseecom_region@5e400000`, `46d00000.qseecom` | `Scaffold` | `drivers/firmware/qcom/` | IDA 9.5 (`qseecom`) + `keymaster-4-0` / `gatekeeper-1-0` handshake |
-| `smcinvoke` (`/dev/smcinvoke`) | `crw-rw---- system:drmrpc`; magic `0x98` (verified on SM6125 stock Image) | `Needs RE / HardwareBringup` | `drivers/firmware/qcom/`, `Documentation/ABI/testing/dev-qcom-platform` | RE of stock `smcinvoke` driver |
-| Qualcomm Crypto Engine (`/dev/qce`) | `crw-rw---- system:drmrpc`; FBE / Keymaster / `QTI_CRYPTO_TZ=y`; magic `0x87` (verified on SM6125 stock Image) | `Needs RE / HardwareBringup` | `drivers/firmware/qcom/`, `Documentation/ABI/testing/dev-qcom-platform` | RE of stock `qce` / `qcrypto` |
-| TrustZone log (`c125720.tz-log`) | `CONFIG_MSM_TZ_LOG=y` | `Scaffold` | `drivers/firmware/qcom/` | `parse_dtb.py` + `fastboot boot` buffer dump |
-| SELinux compatibility layer | Stock `Enforcing`, `DEVELOP=y`, `CHECKREQPROT_VALUE=0`; `/sys/fs/selinux` | Partial: binary `policydb` 15-33, AVC with `avc:` records, MLS constraints, booleans, `genfscon` and `fs_use_*`, `/proc/<pid>/attr`, selinuxfs, `security.selinux` xattrs and hooks for files, exec, mmap, fork, sockets, Netlink, Binder, signals, capabilities, ashmem, memfd and mount (`ptrace` only checks permissions). Not implemented: `file_contexts` (userspace), pipes, `fd { use }` across exec, `sock_file` on UNIX paths, network object labeling, netlink notifications and the status page | `security/selinux/`, `fs/selinuxfs.rs`, `fs/proc/attr.rs`, `fs/xattr.rs`, `fs/ext4/xattr.rs` | `tools/testing/run-selinux.ps1` (EL0 in QEMU, GICv2/v3), host `cargo test -p rusnux-security`, QEMU `selinux_hooks` selftest |
-| `seccomp` BPF & POSIX capabilities | `CONFIG_SECCOMP_FILTER=y`; `CapEff`/`CapPrm`/`CapBnd` tracked per task | `Scaffold` (ABI + `Creds`) / `Needs RE / HardwareBringup` (BPF filter VM) | `security/seccomp.rs`, `kernel/cred.rs` | Verify Zygote/app sandboxing |
+| Qualcomm SCM (EL1 → EL2/EL3) | `CONFIG_QCOM_SCM=y`, `QCOM_SCM_64=y`; PAS/PIL auth, mem-protect via SMCCC | `Scaffold` | `drivers/firmware/qcom_scm.rs` | IDA 9.5 analysis of `hyp.mbn` / stock `Image` + `fastboot boot` |
+| QSEECOM (`/dev/qseecom`) | `crw-rw---- system:drmrpc`, magic `0x97`, `qseecom_region@5e400000`, `46d00000.qseecom` | `Scaffold` | `drivers/misc/qseecom.rs` | IDA 9.5 (`qseecom`) + `keymaster-4-0` / `gatekeeper-1-0` handshake |
+| `smcinvoke` (`/dev/smcinvoke`) | `crw-rw---- system:drmrpc`; magic `0x98` (verified on SM6125 stock Image) | `Needs RE / HardwareBringup` | `drivers/soc/qcom/smcinvoke.rs`, `Documentation/ABI/testing/dev-qcom-platform` | RE of stock `smcinvoke` driver |
+| Qualcomm Crypto Engine (`/dev/qce`) | `crw-rw---- system:drmrpc`; FBE / Keymaster / `QTI_CRYPTO_TZ=y`; magic `0x87` (verified on SM6125 stock Image) | `Needs RE / HardwareBringup` | `drivers/crypto/msm/qcedev.rs`, `Documentation/ABI/testing/dev-qcom-platform` | RE of stock `qce` / `qcrypto` |
+| TrustZone log (`c125720.tz-log`) | `CONFIG_MSM_TZ_LOG=y` | `Scaffold` | `drivers/firmware/qcom/tz_log.rs` | `parse_dtb.py` + `fastboot boot` buffer dump |
+| SELinux compatibility layer | Stock `Enforcing`, `DEVELOP=y`, `CHECKREQPROT_VALUE=0`; `/sys/fs/selinux` | Partial: binary `policydb` 15-33, AVC with `avc:` records, MLS constraints, booleans, `genfscon` and `fs_use_*`, `/proc/<pid>/attr`, selinuxfs, `security.selinux` xattrs and hooks for files, exec, mmap, fork, sockets, Netlink, Binder, signals, capabilities, ashmem, memfd and mount (`ptrace` only checks permissions). Not implemented: `file_contexts` (userspace), pipes, `fd { use }` across exec, `sock_file` on UNIX paths, network object labeling, netlink notifications and the status page | `security/selinux/`, `security/selinux/selinuxfs_vfs.rs`, `fs/proc/attr.rs`, `fs/xattr.rs`, `fs/ext4/xattr.rs` | `tools/testing/run-selinux.ps1` (EL0 in QEMU, GICv2/v3), host `cargo test -p rusnux-security`, QEMU `selinux_hooks` selftest |
+| `seccomp` BPF & POSIX capabilities | `CONFIG_SECCOMP_FILTER=y`; `CapEff`/`CapPrm`/`CapBnd` tracked per task | `Scaffold` (ABI + `Creds`) / `Needs RE / HardwareBringup` (BPF filter VM) | `kernel/seccomp.rs`, `kernel/cred.rs` | Verify Zygote/app sandboxing |
 
 ---
 
@@ -104,9 +104,9 @@
 | Component | Stock / Hardware Fact | Status | Source Crate / Path | Verification Method |
 |---|---|---|---|---|
 | Continuous splash framebuffer | `cont_splash_region@5c000000`, 1080×2340 linear FB (`SimpleFb` + 8×8 `FbConsole`) | `Scaffold` | `drivers/video/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | `fastboot boot` visible kernel log on Redmi Note 8 screen |
-| MDSS / SDE / DPU DRM | `msmdrm_smmu`, `sde_smmu`, `dfps_data_region@5cf00000`, `disp_rdump_region@5c000000` | `Needs RE / HardwareBringup` | `drivers/video/msm/` | `parse_dtb.py` + IDA 9.5 (`sde_kms`) |
-| Adreno 610 KGSL (`/dev/kgsl-3d0`) | `crw-rw-rw- system:system`, magic `0x09`, `gpu_region@57515000`, `59a0000.kgsl-smmu`, `soc:qcom,kgsl-hyp` | `Scaffold` | `drivers/gpu/msm/`, `drivers/iommu/arm/arm-smmu/` | IDA 9.5 (`kgsl`) + SMMU/GMU bring-up on device |
-| SurfaceFlinger / HWC / Vulkan | Requires `KGSL` + `ION` + `sync_file` fences + DRM/SDE vsync | `Needs RE / HardwareBringup` | `drivers/gpu/msm/`, `drivers/video/msm/`, `drivers/dma-buf/` | Run Android `hwcomposer` + `surfaceflinger` |
+| MDSS / SDE / DPU DRM | `msmdrm_smmu`, `sde_smmu`, `dfps_data_region@5cf00000`, `disp_rdump_region@5c000000` | `Needs RE / HardwareBringup` | `drivers/gpu/drm/msm/` | `parse_dtb.py` + IDA 9.5 (`sde_kms`) |
+| Adreno 610 KGSL (`/dev/kgsl-3d0`) | `crw-rw-rw- system:system`, magic `0x09`, `gpu_region@57515000`, `59a0000.kgsl-smmu`, `soc:qcom,kgsl-hyp` | `Scaffold` | `drivers/gpu/msm/`, `drivers/iommu/arm-smmu.rs` | IDA 9.5 (`kgsl`) + SMMU/GMU bring-up on device |
+| SurfaceFlinger / HWC / Vulkan | Requires `KGSL` + `ION` + `sync_file` fences + DRM/SDE vsync | `Needs RE / HardwareBringup` | `drivers/gpu/msm/`, `drivers/gpu/drm/msm/`, `drivers/staging/android/ion/` | Run Android `hwcomposer` + `surfaceflinger` |
 
 ---
 
@@ -116,11 +116,11 @@
 |---|---|---|---|---|
 | Touchscreens & GPIO keys | `evdev` ABI (`EV_SYN`/`EV_KEY`/`EV_ABS`); Goodix GT9886/GT9xx, Novatek NT36xxx, FocalTech FT8xxx panels | `Scaffold` | `drivers/input/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | `parse_dtb.py` (identify panel variant) + GENI I2C + `fastboot boot` |
 | Haptics / vibrator | PMIC / awinic haptic controller | `Scaffold` | `drivers/input/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | DT inspection + SPMI/I2C test |
-| Audio DSP / FastRPC (`/dev/adsprpc-smd{,-secure}`) | `pil_adsp_region@55300000`, `cdsp_regions@53500000`, `cdsp_sec_regions@5f800000`, 33 `*_dlkm` modules (`bolero_cdc`, `wcd937x`, `apr`, `q6`, `wglink`, etc.); fake DLKM state-machine stubs removed from kernel | `Scaffold` (FastRPC/APR/codec tables) / `Needs RE / HardwareBringup` (full DSP stack) | `sound/soc/qcom/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | IDA 9.5 RE of vendor `*_dlkm.ko` + `fastboot boot` |
-| Video (Venus) | `pil_video_region@52e00000`, V4L2/OMX/Codec2 HAL | `Needs RE / HardwareBringup` | `drivers/remoteproc/qcom/` (PIL descriptor only) | `parse_dtb.py` + IDA 9.5 |
+| Audio DSP / FastRPC (`/dev/adsprpc-smd{,-secure}`) | `pil_adsp_region@55300000`, `cdsp_regions@53500000`, `cdsp_sec_regions@5f800000`, 33 `*_dlkm` modules (`bolero_cdc`, `wcd937x`, `apr`, `q6`, `wglink`, etc.); fake DLKM state-machine stubs removed from kernel | `Scaffold` (FastRPC/APR/codec tables) / `Needs RE / HardwareBringup` (full DSP stack) | `sound/soc/qcom/`, `drivers/char/adsprpc.rs`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | IDA 9.5 RE of vendor `*_dlkm.ko` + `fastboot boot` |
+| Video (Venus) | `pil_video_region@52e00000`, V4L2/OMX/Codec2 HAL | `Needs RE / HardwareBringup` | `drivers/soc/qcom/` (PIL descriptor only) | `parse_dtb.py` + IDA 9.5 |
 | Camera (`cam_smmu`) | `soc:qcom,cam_smmu`, `msm_cam_smmu`, CCI/CSIPHY/IFE | `Needs RE / HardwareBringup` | *(not yet created)* | `parse_dtb.py` + IDA 9.5 |
-| Sensors (SLPI / SSC / ADSP) | `sdsp_region` / FastRPC sensor hub | `Needs RE / HardwareBringup` | `sound/soc/qcom/` (FastRPC scaffold) | `parse_dtb.py` + vendor sensor HAL trace |
-| Power, Clocks, PMIC & Thermal | `PM6125`/`PMI632` via SPMI Arbiter v5, `GCC`, `RPMh`/`AOP` (`xbl_aop_mem@45e00000`), `/sys/class/power_supply` | `Scaffold` (SPMI/GCC skeletons) / `Needs RE / HardwareBringup` (RPMh/thermal) | `drivers/bus/` | `parse_dtb.py` + IDA 9.5 + `fastboot boot` |
+| Sensors (SLPI / SSC / ADSP) | `sdsp_region` / FastRPC sensor hub | `Needs RE / HardwareBringup` | `drivers/char/adsprpc.rs` (FastRPC scaffold) | `parse_dtb.py` + vendor sensor HAL trace |
+| Power, Clocks, PMIC & Thermal | `PM6125`/`PMI632` via SPMI Arbiter v5, `GCC`, `RPMh`/`AOP` (`xbl_aop_mem@45e00000`), `/sys/class/power_supply` | `Scaffold` (SPMI/GCC skeletons) / `Needs RE / HardwareBringup` (RPMh/thermal) | `drivers/clk/`, `drivers/spmi/`, `drivers/power/` | `parse_dtb.py` + IDA 9.5 + `fastboot boot` |
 
 ---
 
@@ -129,10 +129,10 @@
 | Component | Stock / Hardware Fact | Status | Source Crate / Path | Verification Method |
 |---|---|---|---|---|
 | Core sockets & `AF_NETLINK` | Required by `netd`, `ueventd`, `wpa_supplicant`, `init` | `Scaffold` | `net/socket.rs`, `net/netlink/` | Host/QEMU netlink message codec test |
-| IPA / GSI offload | `ips_fw_region@57500000`, `ipa_gsi_region@57510000`, `soc:ipa_smmu_{ap,uc,wlan}` | `Scaffold` | `drivers/net/ipa/qcom/` | `parse_dtb.py` + IDA 9.5 |
-| WLAN (`qca_cld3` / `wlan.ko`) | Out-of-tree `wlan` (`7335936` bytes), `wlan_msa_region@53300000`; generic `nl80211` belongs in `net/wireless/` and `wpa_supplicant`/Wi-Fi HAL live in userspace (vendor-crate `Nl80211Cmd` removed; see `Rusnux OS`) | `Scaffold` / `Needs RE / HardwareBringup` | `drivers/net/wireless/qcom/` | IDA 9.5 RE of stock `wlan.ko` |
+| IPA / GSI offload | `ips_fw_region@57500000`, `ipa_gsi_region@57510000`, `soc:ipa_smmu_{ap,uc,wlan}` | `Scaffold` | `drivers/net/ipa/` | `parse_dtb.py` + IDA 9.5 |
+| WLAN (`qca_cld3` / `wlan.ko`) | Out-of-tree `wlan` (`7335936` bytes), `wlan_msa_region@53300000`; generic `nl80211` belongs in `net/wireless/` and `wpa_supplicant`/Wi-Fi HAL live in userspace (vendor-crate `Nl80211Cmd` removed; see `Rusnux OS`) | `Scaffold` / `Needs RE / HardwareBringup` | `drivers/staging/qcacld-3.0/` | IDA 9.5 RE of stock `wlan.ko` |
 | Bluetooth | Dedicated `bluetooth` partition, UART/slimbus HCI | `Needs RE / HardwareBringup` | *(not yet created)* | `parse_dtb.py` + vendor BT HAL |
-| Modem / PIL / QMI / GLINK | `modem_region@4b000000`, baseband `NICOBAR_GEN_PACK`, `subsys-pil-tz`, `/dev/diag` (`vendor_qti_diag`); `RilBridge`/`RilError` removed (RIL/`rild` belongs in userspace; see `Rusnux OS`) | `Scaffold` | `drivers/remoteproc/qcom/` | IDA 9.5 (`subsys-pil-tz`, `diag`) + SCM PIL auth |
+| Modem / PIL / QMI / GLINK | `modem_region@4b000000`, baseband `NICOBAR_GEN_PACK`, `subsys-pil-tz`, `/dev/diag` (`vendor_qti_diag`); `RilBridge`/`RilError` removed (RIL/`rild` belongs in userspace; see `Rusnux OS`) | `Scaffold` | `drivers/soc/qcom/` | IDA 9.5 (`subsys-pil-tz`, `diag`) + SCM PIL auth |
 
 ---
 

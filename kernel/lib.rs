@@ -9,24 +9,110 @@
 
 extern crate alloc;
 
-#[path = "../include/linux/console.rs"]
-pub mod console;
+pub use rusnux_linux::{console, kprint, kprintln};
+#[path = "../include/linux/fs.rs"]
+pub mod fs;
+#[path = "../include/linux/net.rs"]
+pub mod net;
 mod cred;
-#[path = "../fs/binfmt_elf.rs"]
-pub mod elf;
-#[path = "../fs/binfmt_script.rs"]
-mod binfmt_script;
-#[path = "../drivers/base/core.rs"]
-pub mod device;
-#[path = "../drivers/of/fdt.rs"]
-pub mod fdt;
-#[path = "../drivers/of/kobj.rs"]
-pub mod of_kobj;
-#[path = "printk/printk.rs"]
-pub mod log;
+pub use rusnux_fs::binfmt_elf as elf;
+use rusnux_fs::binfmt_script;
+pub use rusnux_drv_base as device;
+pub use rusnux_of::fdt;
+pub mod of_kobj {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    pub use rusnux_of::kobj::OfKobjOps;
+
+    struct KernelOfKobjOps;
+
+    impl OfKobjOps for KernelOfKobjOps {
+        fn driver_init(&self) {
+            crate::device::driver_init();
+        }
+        fn add_device(
+            &self,
+            name: String,
+            parent: String,
+            bus: &'static str,
+            env: Vec<String>,
+        ) -> Option<String> {
+            crate::device::device_add(crate::device::Device {
+                name,
+                parent,
+                subsystem: crate::device::Subsystem::Bus(bus),
+                node: None,
+                env,
+            })
+            .ok()
+        }
+        fn create_blob(&self, path: &str, mode: u32, data: &'static [u8]) {
+            let _ = crate::vfs::sysfs::create_blob(path, mode, data);
+        }
+        fn create_attr(&self, path: &str, value: &str) {
+            let _ = crate::vfs::sysfs::create_attr(path, value);
+        }
+        fn create_link(&self, path: &str, target: &str) {
+            let _ = crate::vfs::sysfs::create_link(path, target);
+        }
+        fn create_dt_dir(&self, path: &str, dt: crate::fdt::FdtNode<'static>) {
+            let _ = crate::vfs::sysfs::create_dt_dir(path, dt);
+        }
+    }
+
+    /// Publishes the firmware device tree under `/sys`. Only the first call has an effect.
+    pub fn publish_firmware_tree(blob: &'static [u8]) {
+        rusnux_of::kobj::publish_firmware_tree(blob, &KernelOfKobjOps);
+    }
+}
+pub use rusnux_printk::{log_debug, log_error, log_info, log_trace, log_warn};
+pub mod log {
+    pub use rusnux_printk::*;
+    use super::KernelSyscallRuntime;
+    use rusnux_linux_compat::errno::Errno;
+
+    pub(super) fn sys_syslog(
+        _rt: &mut KernelSyscallRuntime,
+        ty: i32,
+        _bufp: usize,
+        _len: i32,
+    ) -> Result<usize, Errno> {
+        if ty == 10 {
+            return Ok(LOG_RING_SIZE);
+        }
+        Ok(0)
+    }
+}
 pub use rusnux_mm as mm;
-#[path = "../drivers/char/random.rs"]
-pub mod rng;
+pub mod rng {
+    pub use rusnux_char::random::*;
+    use super::{uaccess, KernelSyscallRuntime};
+    use rusnux_linux_compat::errno::Errno;
+
+    pub(super) fn sys_getrandom(
+        _rt: &mut KernelSyscallRuntime,
+        buf: usize,
+        buflen: usize,
+        _flags: u32,
+    ) -> Result<usize, Errno> {
+        if buf == 0 && buflen > 0 {
+            return Err(Errno::EFAULT);
+        }
+        if buflen == 0 {
+            return Ok(0);
+        }
+        uaccess::validate_user_range(buf, buflen, true)?;
+        let mut chunk = [0u8; 256];
+        let mut total = 0usize;
+        while total < buflen {
+            let take = (buflen - total).min(chunk.len());
+            fill_random(&mut chunk[..take]);
+            uaccess::copy_to_user(buf + total, &chunk[..take])?;
+            total += take;
+        }
+        Ok(buflen)
+    }
+}
 #[path = "../include/linux/sched.rs"]
 pub mod runtime;
 #[cfg(feature = "selftests")]
@@ -34,8 +120,13 @@ pub mod runtime;
 pub mod selftest;
 #[path = "sched/core.rs"]
 pub mod task;
-#[path = "../fs/vfs.rs"]
-pub mod vfs;
+pub mod vfs {
+    pub use rusnux_drv_base::devtmpfs::{self, DevTmpFs};
+    pub use rusnux_fs::vfs::*;
+    #[path = "../../fs/proc/base.rs"]
+    pub mod procfs;
+    pub use procfs::ProcFs;
+}
 
 #[path = "../arch/arm64/kernel/entry-common.rs"]
 mod el0_entry;
@@ -71,15 +162,16 @@ use mm::align_up as align_up_u64;
 
 #[path = "../init/init_task.rs"]
 mod init_task;
-#[path = "../lib/kfifo.rs"]
-mod kfifo;
-use kfifo::ByteRing;
+use rusnux_lib::global;
+use rusnux_lib::kfifo::ByteRing;
 
 #[path = "../arch/arm64/include/asm/uaccess.rs"]
 mod uaccess;
 #[path = "../block/ioprio.rs"]
 mod ioprio;
-#[path = "../drivers/android/binder/file.rs"]
+#[path = "../drivers/staging/android/ashmem_file.rs"]
+mod ashmem_file;
+#[path = "../drivers/android/binder/rust_binder_main.rs"]
 mod binder_file;
 #[path = "../drivers/tty/tty_io.rs"]
 mod tty_io;
@@ -99,6 +191,10 @@ mod ext4_file;
 mod fcntl;
 #[path = "../fs/file.rs"]
 mod file;
+#[path = "../fs/file_table.rs"]
+mod file_table;
+#[path = "../fs/vfs_file.rs"]
+mod vfs_file;
 #[path = "../fs/ioctl.rs"]
 mod ioctl;
 #[path = "../fs/locks.rs"]
@@ -112,8 +208,6 @@ mod nsproxy;
 mod cgroupfs;
 #[path = "bpf/syscall.rs"]
 mod bpf_syscall;
-#[path = "../fs/mount.rs"]
-mod mount;
 #[path = "../fs/proc/namespaces.rs"]
 mod procns;
 #[path = "../fs/open.rs"]
@@ -154,7 +248,7 @@ mod futex;
 mod groups;
 #[path = "sched/syscalls.rs"]
 mod sched;
-mod seccomp;
+pub mod seccomp;
 mod signal;
 mod sys;
 #[path = "time/hrtimer.rs"]
@@ -189,29 +283,26 @@ mod memfd;
 mod socket;
 #[path = "../net/unix/af_unix.rs"]
 mod af_unix;
+#[path = "../net/netlink/af_netlink_file.rs"]
+mod af_netlink;
+#[path = "../net/ipv4/af_inet_file.rs"]
+mod af_inet;
+#[path = "../net/core/scm.rs"]
+mod scm;
 #[path = "../security/selinux/hooks.rs"]
 mod selinux_hooks;
-#[path = "../fs/selinuxfs.rs"]
+#[path = "../security/selinux/selinuxfs_vfs.rs"]
 mod selinuxfs;
 #[path = "../fs/proc/attr.rs"]
 mod proc_attr;
 mod ptrace;
 
-#[path = "../include/uapi/asm-generic/fcntl.rs"]
-mod fcntl_flags;
-#[path = "../include/uapi/linux/stat.rs"]
-mod stat_flags;
-#[path = "../include/uapi/asm-generic/poll.rs"]
-mod poll_flags;
-#[path = "../include/uapi/asm-generic/ioctls.rs"]
-mod ioctls;
-#[path = "../include/uapi/asm-generic/termbits.rs"]
-mod termbits;
-#[path = "../include/uapi/linux/fs.rs"]
-mod seek;
-#[path = "../include/uapi/linux/prctl.rs"]
-mod prctl;
-#[path = "../include/uapi/linux/seccomp.rs"]
-mod seccomp_flags;
-#[path = "../include/linux/socket.rs"]
-mod socket_flags;
+use rusnux_linux::socket as socket_flags;
+use rusnux_uapi::asm_generic::fcntl as fcntl_flags;
+use rusnux_uapi::asm_generic::ioctls;
+use rusnux_uapi::asm_generic::poll as poll_flags;
+use rusnux_uapi::asm_generic::termbits;
+use rusnux_uapi::linux::fs as seek;
+use rusnux_uapi::linux::prctl;
+use rusnux_uapi::linux::seccomp as seccomp_flags;
+use rusnux_uapi::linux::stat as stat_flags;

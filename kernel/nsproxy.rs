@@ -11,12 +11,15 @@ use alloc::vec::Vec;
 
 use rusnux_arch_aarch64::IrqSafeSpinLock;
 use rusnux_cgroup::V2_ROOT;
+use crate::global::Global;
 use rusnux_linux_compat::errno::Errno;
 
 use crate::cgroupfs::CGROUPS;
-use crate::file::FdKind;
+use crate::file_table::{alloc_file, File, FileRef};
+use crate::fs::FileOperations;
 use crate::runtime::KernelSyscallRuntime;
 use crate::vfs::Vfs;
+use rusnux_linux_compat::types::Stat;
 
 pub(crate) const CLONE_FS: usize = 0x0000_0200;
 pub(crate) const CLONE_FILES: usize = 0x0000_0400;
@@ -123,6 +126,9 @@ struct Ref<T> {
     refs: usize,
     data: T,
 }
+
+/// Global reference-counted namespace tables (mount, UTS, cgroup).
+pub(crate) static NS_TABLES: Global<NsTables> = Global::new(NsTables::new);
 
 /// Reference-counted namespace data for mount, UTS and cgroup namespaces.
 pub(crate) struct NsTables {
@@ -316,7 +322,6 @@ pub(crate) fn global_pid(ns: u32, id: u64) -> Option<u64> {
 }
 
 pub(super) fn sys_unshare(rt: &mut KernelSyscallRuntime, flags: usize) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     // fs, files and sysvsem are already private to a single-threaded process.
     if flags & !(CLONE_NS_MASK | CLONE_FS | CLONE_FILES | CLONE_SYSVSEM) != 0 {
         return Err(Errno::EINVAL);
@@ -330,19 +335,14 @@ pub(super) fn sys_setns(
     fd: i32,
     nstype: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    let entry = rt
-        .fds
-        .get(fd as usize)
-        .and_then(Option::as_ref)
-        .ok_or(Errno::EBADF)?;
-    let FdKind::Namespace { kind, id } = entry.kind else {
+    let file = &rt.fdget(fd)?.file;
+    let Some(&NsFile { kind, id }) = file.private::<NsFile>() else {
         return Err(Errno::EINVAL);
     };
     if nstype != 0 && nstype as u32 as usize != kind.flag() {
         return Err(Errno::EINVAL);
     }
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     let mut ns = rt.ns;
@@ -356,7 +356,7 @@ pub(super) fn sys_setns(
     }
     rt.switch_namespaces(ns);
     if kind == NsKind::Mnt {
-        rt.cwd = String::from("/");
+        rt.fs.lock().cwd = String::from("/");
     }
     Ok(0)
 }
@@ -384,54 +384,77 @@ fn lookup_ns_file(
     Some((kind, ns.ok_or(Errno::ENOENT)))
 }
 
-/// Opens `/proc/<pid>/ns/<kind>` if `path` names one, taking a reference on
-/// the namespace.
+/// An open `/proc/<pid>/ns/<kind>`, holding a reference on the namespace.
+struct NsFile {
+    kind: NsKind,
+    id: u32,
+}
+
+impl FileOperations<KernelSyscallRuntime> for NsFile {
+    fn poll(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _requested: i16) -> i16 {
+        0
+    }
+
+    fn getattr(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
+        stat.st_ino = u64::from(self.id);
+        stat.st_mode = 0o100_444;
+        Ok(())
+    }
+
+    fn release(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _put: &mut Vec<FileRef>) {
+        crate::nsproxy::NS_TABLES.lock().put(self.kind, self.id);
+    }
+}
+
+/// Opens `/proc/<pid>/ns/<kind>` if `path` names one.
 pub(crate) fn open_ns_file(
     rt: &mut KernelSyscallRuntime,
     path: &str,
-) -> Option<Result<(NsKind, u32), Errno>> {
+) -> Option<Result<FileRef, Errno>> {
     let (kind, ns) = lookup_ns_file(rt, path)?;
     Some(ns.map(|ns| {
         let id = ns.id(kind);
-        rt.namespaces.get(kind, id);
-        (kind, id)
+        crate::nsproxy::NS_TABLES.lock().get(kind, id);
+        alloc_file(NsFile { kind, id }, None, 0)
     }))
 }
 
 impl KernelSyscallRuntime {
     /// Exchanges the data of the namespaces that differ between `old` and `new`.
     pub(crate) fn switch_ns_data(&mut self, old: NsProxy, new: NsProxy) {
-        let tables = &mut self.namespaces;
-        if old.mnt != new.mnt {
-            let current = self.vfs.take();
-            if let Some(slot) = tables.mnt.get_mut(&old.mnt) {
-                slot.data = current;
+        {
+            let mut tables = NS_TABLES.lock();
+            if old.mnt != new.mnt {
+                let current = self.vfs.take();
+                if let Some(slot) = tables.mnt.get_mut(&old.mnt) {
+                    slot.data = current;
+                }
+                self.vfs = tables.mnt.get_mut(&new.mnt).and_then(|s| s.data.take());
             }
-            self.vfs = tables.mnt.get_mut(&new.mnt).and_then(|s| s.data.take());
+            if old.uts != new.uts {
+                if let Some(slot) = tables.uts.get_mut(&old.uts) {
+                    slot.data = (
+                        core::mem::take(&mut self.uts.hostname),
+                        core::mem::take(&mut self.uts.domainname),
+                    );
+                }
+                if let Some(slot) = tables.uts.get(&new.uts) {
+                    self.uts.hostname.clone_from(&slot.data.0);
+                    self.uts.domainname.clone_from(&slot.data.1);
+                }
+            }
         }
-        if old.uts != new.uts {
-            if let Some(slot) = tables.uts.get_mut(&old.uts) {
-                slot.data = (
-                    core::mem::take(&mut self.posix.hostname),
-                    core::mem::take(&mut self.posix.domainname),
-                );
-            }
-            if let Some(slot) = tables.uts.get(&new.uts) {
-                self.posix.hostname.clone_from(&slot.data.0);
-                self.posix.domainname.clone_from(&slot.data.1);
-            }
-        }
-        self.unix_socks.netns = new.net;
-        self.inet_socks.set_netns(new.net);
+        crate::af_unix::UNIX_SOCKS.lock().netns = new.net;
+        crate::socket::INET_SOCKS.lock().set_netns(new.net);
     }
 
     /// Moves the running process into `ns`.
     pub(crate) fn switch_namespaces(&mut self, ns: NsProxy) {
         let old = self.ns;
-        self.namespaces.get_proxy(ns);
+        NS_TABLES.lock().get_proxy(ns);
         self.ns = ns;
         self.switch_ns_data(old, ns);
-        self.namespaces.put_proxy(old);
+        NS_TABLES.lock().put_proxy(old);
         if let Some(p) = PIDS.lock().procs.get_mut(&self.pid) {
             p.ns = ns;
         }
@@ -442,31 +465,33 @@ impl KernelSyscallRuntime {
         if flags == 0 {
             return Ok(());
         }
-        if self.euid != 0 {
+        if self.cred.euid != 0 {
             return Err(Errno::EPERM);
         }
         let mut ns = self.ns;
-        let tables = &mut self.namespaces;
-        if flags & CLONE_NEWNS != 0 {
-            ns.mnt = tables.next_id();
-            let data = self.vfs.as_ref().map(Vfs::clone_table);
-            tables.mnt.insert(ns.mnt, Ref { refs: 0, data });
-        }
-        if flags & CLONE_NEWUTS != 0 {
-            ns.uts = tables.next_id();
-            let data = (self.posix.hostname.clone(), self.posix.domainname.clone());
-            tables.uts.insert(ns.uts, Ref { refs: 0, data });
-        }
-        if flags & CLONE_NEWCGROUP != 0 {
-            ns.cgroup = tables.next_id();
-            let data = CGROUPS.lock().v2_node(self.pid);
-            tables.cgroup.insert(ns.cgroup, Ref { refs: 0, data });
-        }
-        if flags & CLONE_NEWIPC != 0 {
-            ns.ipc = tables.next_id();
-        }
-        if flags & CLONE_NEWNET != 0 {
-            ns.net = tables.next_id();
+        let cgroup_node = (flags & CLONE_NEWCGROUP != 0).then(|| CGROUPS.lock().v2_node(self.pid));
+        {
+            let mut tables = NS_TABLES.lock();
+            if flags & CLONE_NEWNS != 0 {
+                ns.mnt = tables.next_id();
+                let data = self.vfs.as_ref().map(Vfs::clone_table);
+                tables.mnt.insert(ns.mnt, Ref { refs: 0, data });
+            }
+            if flags & CLONE_NEWUTS != 0 {
+                ns.uts = tables.next_id();
+                let data = (self.uts.hostname.clone(), self.uts.domainname.clone());
+                tables.uts.insert(ns.uts, Ref { refs: 0, data });
+            }
+            if let Some(data) = cgroup_node {
+                ns.cgroup = tables.next_id();
+                tables.cgroup.insert(ns.cgroup, Ref { refs: 0, data });
+            }
+            if flags & CLONE_NEWIPC != 0 {
+                ns.ipc = tables.next_id();
+            }
+            if flags & CLONE_NEWNET != 0 {
+                ns.net = tables.next_id();
+            }
         }
         if flags & CLONE_NEWPID != 0 {
             ns.pid_children = new_pid_ns(self.ns.pid_children);
@@ -478,7 +503,7 @@ impl KernelSyscallRuntime {
     /// Checks that `fork`/`clone(flags)` may create a process.
     pub(crate) fn check_new_process(&mut self, flags: usize) -> Result<(), Errno> {
         if flags & CLONE_NS_MASK != 0 {
-            if self.euid != 0 {
+            if self.cred.euid != 0 {
                 return Err(Errno::EPERM);
             }
             if flags & CLONE_NEWNS != 0 && flags & CLONE_FS != 0 {
@@ -509,8 +534,8 @@ impl KernelSyscallRuntime {
         } else {
             ns.pid_children
         };
-        self.namespaces.get_proxy(ns);
-        self.namespaces.put_proxy(self.ns);
+        NS_TABLES.lock().get_proxy(ns);
+        NS_TABLES.lock().put_proxy(self.ns);
         self.ns = ns;
         register_process(self.pid, ns);
         self.unshare_namespaces(flags & CLONE_NS_MASK & !CLONE_NEWPID)

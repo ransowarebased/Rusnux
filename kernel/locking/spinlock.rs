@@ -1,5 +1,6 @@
+#![no_std]
 //! Spinlocks and interrupt-safe guards.
-use crate::irqflags;
+use rusnux_asm::irqflags;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};

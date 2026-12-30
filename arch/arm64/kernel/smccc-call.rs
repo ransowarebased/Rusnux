@@ -3,6 +3,8 @@
 //! Raw [`smc_call`] / [`hvc_call`] helpers are reusable by firmware drivers
 //! implementing vendor-specific SMCCC protocols.
 
+#![no_std]
+
 use core::arch::asm;
 
 /// SMCCC conduit selected by firmware / DTB `psci/method`.

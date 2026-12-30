@@ -11,9 +11,29 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::device::{device_add, driver_init, Device, Subsystem};
 use crate::fdt::{Fdt, FdtNode, MemRange};
-use crate::vfs::sysfs;
+
+/// Host callbacks connecting firmware-tree publishing to the driver core and `sysfs`.
+pub trait OfKobjOps {
+    /// Ensures the driver core and `sysfs` skeleton are initialized.
+    fn driver_init(&self);
+    /// Publishes a platform or AMBA device and returns its path below `/sys`.
+    fn add_device(
+        &self,
+        name: String,
+        parent: String,
+        bus: &'static str,
+        env: Vec<String>,
+    ) -> Option<String>;
+    /// Exposes a static binary blob at `path` below `/sys`.
+    fn create_blob(&self, path: &str, mode: u32, data: &'static [u8]);
+    /// Exposes a read-only text attribute at `path` below `/sys`.
+    fn create_attr(&self, path: &str, value: &str);
+    /// Creates a symlink from `path` to `target` (both relative to `/sys`).
+    fn create_link(&self, path: &str, target: &str);
+    /// Creates a directory at `path` exposing the properties of `dt`.
+    fn create_dt_dir(&self, path: &str, dt: FdtNode<'static>);
+}
 
 const DT_BASE: &str = "firmware/devicetree/base";
 
@@ -74,6 +94,7 @@ fn add_platform_device(
     buses: &[FdtNode<'_>],
     parent: &str,
     of_path: &str,
+    ops: &impl OfKobjOps,
 ) -> Option<String> {
     let name = node.name.split('@').next().unwrap_or(node.name);
     let unit = node.name.split_once('@').map(|(_, unit)| unit);
@@ -107,23 +128,16 @@ fn add_platform_device(
     } else {
         "platform"
     };
-    let path = device_add(Device {
-        name: device_name,
-        parent: parent.to_string(),
-        subsystem: Subsystem::Bus(bus),
-        node: None,
-        env,
-    })
-    .ok()?;
-    let _ = sysfs::create_attr(&format!("{path}/modalias"), &format!("{modalias}\n"));
-    let _ = sysfs::create_link(&format!("{path}/of_node"), &format!("{DT_BASE}/{of_path}"));
+    let path = ops.add_device(device_name, parent.to_string(), bus, env)?;
+    ops.create_attr(&format!("{path}/modalias"), &format!("{modalias}\n"));
+    ops.create_link(&format!("{path}/of_node"), &format!("{DT_BASE}/{of_path}"));
     Some(path)
 }
 
 /// Publishes the firmware device tree. Only the first call has an effect.
-pub fn publish_firmware_tree(blob: &'static [u8]) {
+pub fn publish_firmware_tree(blob: &'static [u8], ops: &impl OfKobjOps) {
     static DONE: AtomicBool = AtomicBool::new(false);
-    driver_init();
+    ops.driver_init();
     if DONE.load(Ordering::Acquire) {
         return;
     }
@@ -133,7 +147,7 @@ pub fn publish_firmware_tree(blob: &'static [u8]) {
     DONE.store(true, Ordering::Release);
     // Nodes borrow the parsed header, which lives as long as sysfs: forever.
     let fdt: &'static Fdt<'static> = Box::leak(Box::new(fdt));
-    let _ = sysfs::create_blob("firmware/fdt", 0o400, blob);
+    ops.create_blob("firmware/fdt", 0o400, blob);
 
     // Ancestors of the node being visited, and for each the sysfs directory its
     // children are populated into (`None` below a node that is not a bus).
@@ -152,14 +166,14 @@ pub fn publish_firmware_tree(blob: &'static [u8]) {
         } else {
             format!("{DT_BASE}/{of_path}")
         };
-        let _ = sysfs::create_dt_dir(&dir, node);
+        ops.create_dt_dir(&dir, node);
 
         let mut children_bus = None;
         if depth == 0 {
             children_bus = Some("devices/platform".to_string());
         } else if let Some(Some(parent)) = buses.last() {
             if node.available() && node.has_property("compatible") {
-                let device = add_platform_device(&node, &ancestors, parent, &of_path);
+                let device = add_platform_device(&node, &ancestors, parent, &of_path, ops);
                 if SIMPLE_BUSES.iter().any(|b| node.is_compatible(b)) {
                     children_bus = device;
                 }

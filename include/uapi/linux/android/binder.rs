@@ -1,6 +1,6 @@
 //! Android Binder wire types and ioctl numbers.
 
-use crate::ioctl::{io, ior, iow, iowr};
+use crate::asm_generic::ioctl::{io, ior, iow, iowr};
 
 /// ioctl magic byte for Binder devices (`'b'`).
 pub const BINDER_IOC_MAGIC: u8 = b'b';

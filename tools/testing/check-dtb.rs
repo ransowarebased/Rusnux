@@ -2,7 +2,7 @@
 extern crate alloc;
 #[path = "../../drivers/of/fdt.rs"]
 pub mod fdt;
-#[path = "../../drivers/of/platform.rs"]
+#[path = "../../arch/arm64/kernel/devtree.rs"]
 mod platform;
 #[path = "../../arch/arm64/boards/sm6125-ginkgo/resources.rs"]
 mod resources;

@@ -48,31 +48,50 @@ See [Documentation/layout.md](Documentation/layout.md) for the source map, crate
 
 ```text
 rusnux/
-├── arch/arm64/               # Generic ARM64 HAL, kernel/, mm/, linker scripts, and boards/
-├── block/                    # BlockDevice, RAM disks, GPT
+├── arch/arm64/               # Generic ARM64 HAL, kernel/, mm/, include/asm/, and boards/
+├── block/                    # BlockDevice, ioprio, partitions/efi
 ├── drivers/                  # Generic frameworks + isolated vendor subdirs:
-│   ├── android/              # Generic Android kernel drivers (binder, ashmem)
-│   ├── clk/qcom/             # Qualcomm clock controllers
-│   ├── dma-buf/              # Buffer sharing / ION
-│   ├── firmware/qcom/        # Qualcomm SCM / QSEECOM / smcinvoke / QCE / tzlog
-│   ├── gpu/msm/              # Qualcomm Adreno KGSL / GMU / ringbuffer
-│   ├── iommu/arm/arm-smmu/   # ARM SMMU v2
-│   ├── net/ipa/qcom/         # Qualcomm IPA/GSI offload
-│   ├── net/wireless/qcom/    # Qualcomm WLAN
-│   ├── remoteproc/qcom/      # Qualcomm PIL / QMI / transport
-│   └── video/msm/            # Qualcomm MDSS/SDE display
-├── fs/                       # VFS, devfs, pseudo filesystems, ext4, f2fs and ELF
-├── include/uapi/             # Generic Linux AArch64 UAPI types and constants
-├── init/                     # Kernel entry, traps, boot profiles and checks
-├── ipc/                      # IPC crate and shared ioctl helpers
-├── kernel/                   # sched/, syscall/, compat/, printk/ and core services
-├── lib/                      # Common software routines
-├── mm/                       # Physical memory, heap and virtual memory
-├── net/                      # Buffers, Netlink and UNIX sockets
-├── security/                 # SELinux and seccomp
-├── sound/soc/qcom/           # Qualcomm ASoC / FastRPC audio
+│   ├── android/              # Generic Android kernel drivers (binder)
+│   ├── base/                 # Driver core, devtmpfs
+│   ├── block/                # RAM disk (brd)
+│   ├── char/                 # mem, random, adsprpc
+│   ├── clk/                  # Clock core + qcom/ controllers
+│   ├── clocksource/          # ARM arch timer
+│   ├── crypto/msm/           # Qualcomm Crypto Engine (qcedev)
+│   ├── firmware/             # PSCI, qcom_scm, qcom/tz_log
+│   ├── gpu/                  # msm/ (Adreno KGSL / GMU) and drm/msm/ (SDE / DSI)
+│   ├── i2c/busses/           # I2C bus drivers
+│   ├── iio/                  # Sensors
+│   ├── input/                # evdev, keyboard/, misc/, touchscreen/
+│   ├── iommu/                # ARM SMMU v2, io-pgtable-arm
+│   ├── irqchip/              # GICv2 / GICv3
+│   ├── md/                   # dm-verity
+│   ├── misc/                 # qseecom
+│   ├── mmc/                  # MMC core and SDHCI hosts
+│   ├── net/                  # loopback, ipa/
+│   ├── of/                   # FDT, address translation, kobj
+│   ├── phy/qualcomm/         # Qualcomm USB PHY
+│   ├── power/supply/         # Power supply core
+│   ├── rpmsg/                # Qualcomm GLINK
+│   ├── rtc/                  # RTC class
+│   ├── soc/qcom/             # Qualcomm SMEM, PIL, QMI, smcinvoke, APR
+│   ├── spmi/                 # SPMI bus and PMIC arbiter
+│   ├── staging/              # android/ (ashmem, ion/), qcacld-3.0/ (WLAN)
+│   ├── tty/                  # tty_io, serial/
+│   ├── usb/                  # dwc3/, gadget/
+│   ├── video/                # backlight/, fbdev/
+│   └── watchdog/             # qcom-wdt
+├── fs/                       # VFS, proc/, sysfs/, ext4/, f2fs/, crypto/, pstore/ and ELF
+├── include/                  # linux/ (internal interfaces) and uapi/ (AArch64 UAPI)
+├── init/                     # Kernel entry, mounts, initramfs, boot profiles and checks
+├── kernel/                   # sched/, time/, futex/, locking/, printk/, trace/, entry/, bpf/, cgroup/
+├── lib/                      # Common software routines (crypto/, fonts/, kfifo, once, regio)
+├── mm/                       # Physical memory, heap (slob), virtual memory, shmem
+├── net/                      # core/, ipv4/, netlink/, unix/, socket
+├── security/                 # SELinux
+├── sound/soc/qcom/           # Qualcomm ASoC codecs and audio crate
 ├── scripts/                  # Build, initramfs and lint commands
-├── tools/                    # Host tools, boards/<board>/, testing/ and re/
+├── tools/                    # Host tools, boards/<board>/, testing/selftests/ and re/
 └── Documentation/            # Layout, ABI/, compatibility matrix, and boards/<board>/
 ```
 

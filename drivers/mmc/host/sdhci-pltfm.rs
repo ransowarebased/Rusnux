@@ -1,5 +1,12 @@
 //! Board-supplied platform parameters and generic vendor-hook trait.
 
+/// [`SdhciVendorOps::read_vendor_reg`] slot: DLL status.
+pub const VENDOR_REG_DLL_STATUS: u32 = 0;
+/// [`SdhciVendorOps::read_vendor_reg`] slot: vendor specific control.
+pub const VENDOR_REG_VENDOR_SPEC: u32 = 1;
+/// [`SdhciVendorOps::read_vendor_reg`] slot: power control status.
+pub const VENDOR_REG_PWRCTL_STATUS: u32 = 2;
+
 /// Generic vendor-specific register hook interface attached to an [`SdhciProfile`].
 ///
 /// SoC vendor modules (such as Qualcomm `sdhci-msm`) implement this trait so

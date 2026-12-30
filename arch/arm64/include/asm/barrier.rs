@@ -65,6 +65,14 @@ pub fn wfi() {
     unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) };
 }
 
+/// Low-power infinite parking loop for secondary or halted CPUs.
+#[inline(always)]
+pub fn park_cpu() -> ! {
+    loop {
+        wfe();
+    }
+}
+
 /// Send Event wake-up hint (`sev`).
 #[inline(always)]
 pub fn sev() {

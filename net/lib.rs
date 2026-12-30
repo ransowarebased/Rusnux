@@ -10,11 +10,13 @@
 
 extern crate alloc;
 
+#[path = "ipv4/af_inet.rs"]
 pub mod inet;
-#[path = "core/loopback.rs"]
+#[path = "../drivers/net/loopback.rs"]
 pub mod loopback;
-#[path = "core/netbuf.rs"]
+#[path = "core/skbuff.rs"]
 pub mod netbuf;
+#[path = "netlink/af_netlink.rs"]
 pub mod netlink;
 
 pub use inet::{

@@ -10,7 +10,7 @@ use rusnux_arch_aarch64::psci::PsciClient;
 use rusnux_arch_aarch64::{cacheflush, sysreg};
 use rusnux_kernel_core::fdt;
 
-#[path = "../../../drivers/of/platform.rs"]
+#[path = "devtree.rs"]
 mod matching;
 
 #[cfg(feature = "board-sm6125-ginkgo")]
@@ -120,14 +120,18 @@ pub(super) fn psci_for(machine: &Machine, method: Option<&str>) -> PsciClient {
     }
 }
 
-/// Binds the discovered machine, exposing its console and platform hooks.
-pub(super) fn bind(machine: &Machine) {
+/// Binds the discovered machine, probes registered DT platform drivers, and
+/// exposes console and platform hooks.
+pub(super) fn bind(machine: &Machine, tree: &fdt::Fdt<'_>) {
     match machine {
         matching::Machine::Virt { uart, .. } => {
-            #[cfg(feature = "mach-qemu-virt")]
-            // SAFETY: OF matched an enabled PL011 within the identity window on virt.
-            unsafe {
-                virt::bind_console(*uart);
+            let bound = rusnux_drivers::probe_dt_drivers(tree);
+            if bound == 0 {
+                #[cfg(feature = "mach-qemu-virt")]
+                // SAFETY: OF matched an enabled PL011 within the identity window on virt.
+                unsafe {
+                    virt::bind_console(*uart);
+                }
             }
             #[cfg(not(feature = "mach-qemu-virt"))]
             let _ = uart;
@@ -135,6 +139,7 @@ pub(super) fn bind(machine: &Machine) {
             PLATFORM_KIND.store(KIND_VIRT, Ordering::Release);
         }
         matching::Machine::Board(resources) => {
+            let _ = rusnux_drivers::probe_dt_drivers(tree);
             #[cfg(feature = "board-sm6125-ginkgo")]
             // SAFETY: The boot CPU has sole ownership of the firmware-described hardware.
             unsafe {

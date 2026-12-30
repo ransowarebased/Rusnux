@@ -18,32 +18,29 @@ pub(super) struct SchedParam {
 const _: () = assert!(size_of::<SchedParam>() == 4);
 
 pub(super) fn sys_sched_yield(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if rt.unwind_on_exit
-        && (rt.scheduler.has_runnable_other(rt.tid)
+        && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid)
             || crate::task::has_other_runnable_task(rt.tid))
     {
-        rt.scheduler.set_need_resched(rt.tid);
+        crate::task::SCHEDULER.lock().set_need_resched(rt.tid);
     }
     Ok(0)
 }
 
 pub(super) fn sys_sched_setparam(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     _param: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     Ok(0)
 }
 
 pub(super) fn sys_sched_setscheduler(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     policy: i32,
     _param: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if !(SCHED_NORMAL..=SCHED_MAX_POLICY).contains(&policy) {
         return Err(Errno::EINVAL);
     }
@@ -51,19 +48,17 @@ pub(super) fn sys_sched_setscheduler(
 }
 
 pub(super) fn sys_sched_getscheduler(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     _pid: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     Ok(SCHED_NORMAL as usize)
 }
 
 pub(super) fn sys_sched_getparam(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     param: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if param == 0 {
         return Err(Errno::EINVAL);
     }
@@ -72,10 +67,9 @@ pub(super) fn sys_sched_getparam(
 }
 
 pub(super) fn sys_sched_get_priority_max(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     policy: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     match policy {
         SCHED_FIFO | SCHED_RR => Ok(99),
         SCHED_NORMAL..=SCHED_MAX_POLICY => Ok(0),
@@ -84,10 +78,9 @@ pub(super) fn sys_sched_get_priority_max(
 }
 
 pub(super) fn sys_sched_get_priority_min(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     policy: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     match policy {
         SCHED_FIFO | SCHED_RR => Ok(1),
         SCHED_NORMAL..=SCHED_MAX_POLICY => Ok(0),
@@ -96,11 +89,10 @@ pub(super) fn sys_sched_get_priority_min(
 }
 
 pub(super) fn sys_sched_rr_get_interval(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     interval: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if interval == 0 {
         return Err(Errno::EFAULT);
     }
@@ -115,19 +107,18 @@ pub(super) fn sys_sched_rr_get_interval(
 }
 
 pub(super) fn sys_sched_getaffinity(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     len: usize,
     mask: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if len < size_of::<u64>() {
         return Err(Errno::EINVAL);
     }
     if mask == 0 {
         return Err(Errno::EFAULT);
     }
-    let ncpus = rt.cpu_count.clamp(1, 64);
+    let ncpus = crate::runtime::DEFAULT_CPU_COUNT.clamp(1, 64);
     let cpu_mask: u64 = if ncpus >= 64 {
         u64::MAX
     } else {
@@ -150,11 +141,10 @@ pub(super) fn sys_sched_getaffinity(
 }
 
 pub(super) fn sys_sched_setaffinity(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     _len: usize,
     _mask: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     Ok(0)
 }

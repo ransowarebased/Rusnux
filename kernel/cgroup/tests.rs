@@ -1,4 +1,4 @@
-use crate::*;
+use super::*;
 
 fn group(cg: &mut Cgroups, name: &str) -> u64 {
     cg.write(V2_ROOT, "cgroup.subtree_control", "+pids +cpu", 1)

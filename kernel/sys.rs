@@ -65,7 +65,6 @@ pub(super) fn sys_prctl(
     _arg4: usize,
     _arg5: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     match option {
         PR_SET_NAME => {
             let mut comm = [0u8; 16];
@@ -77,7 +76,7 @@ pub(super) fn sys_prctl(
             uaccess::copy_to_user(arg2, &rt.comm)?;
             Ok(0)
         }
-        PR_GET_SECCOMP => Ok(rt.seccomp_mode as usize),
+        PR_GET_SECCOMP => Ok(rt.seccomp.mode as usize),
         PR_SET_SECCOMP => match arg2 as u32 {
             SECCOMP_MODE_STRICT => rt.sys_seccomp(SECCOMP_SET_MODE_STRICT, 0, 0),
             SECCOMP_MODE_FILTER => rt.install_seccomp_filter(0, arg3),
@@ -106,7 +105,6 @@ pub(super) fn sys_getrlimit(
     resource: u32,
     rlim: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if rlim == 0 {
         return Err(Errno::EFAULT);
     }
@@ -114,7 +112,8 @@ pub(super) fn sys_getrlimit(
     if idx >= RLIM_NLIMITS {
         return Err(Errno::EINVAL);
     }
-    uaccess::write_user_val(rlim, rt.posix.rlimits[idx])?;
+    let lim = rt.signal.lock().rlimits[idx];
+    uaccess::write_user_val(rlim, lim)?;
     Ok(0)
 }
 
@@ -123,7 +122,6 @@ pub(super) fn sys_setrlimit(
     resource: u32,
     rlim: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if rlim == 0 {
         return Err(Errno::EFAULT);
     }
@@ -135,13 +133,14 @@ pub(super) fn sys_setrlimit(
     if new_lim.rlim_cur > new_lim.rlim_max {
         return Err(Errno::EINVAL);
     }
-    if new_lim.rlim_max > rt.posix.rlimits[idx].rlim_max {
-        if rt.euid != 0 {
+    let max_cur = rt.signal.lock().rlimits[idx].rlim_max;
+    if new_lim.rlim_max > max_cur {
+        if rt.cred.euid != 0 {
             return Err(Errno::EPERM);
         }
         rt.mac_capable(CAP_SYS_RESOURCE)?;
     }
-    rt.posix.rlimits[idx] = new_lim;
+    rt.signal.lock().rlimits[idx] = new_lim;
     Ok(0)
 }
 
@@ -152,7 +151,6 @@ pub(super) fn sys_prlimit64(
     new_limit: usize,
     old_limit: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if pid != 0 && pid as u64 != rt.pid {
         return Err(Errno::ESRCH);
     }
@@ -179,60 +177,50 @@ pub fn compat_release() -> &'static str {
 }
 
 pub(super) fn sys_uname(rt: &mut KernelSyscallRuntime, buf: usize) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let mut uts = UtsName::default();
     write_default_utsname(&mut uts);
     UtsName::copy_field(&mut uts.release, compat_release());
-    UtsName::copy_field(&mut uts.nodename, &rt.posix.hostname);
-    UtsName::copy_field(&mut uts.domainname, &rt.posix.domainname);
+    UtsName::copy_field(&mut uts.nodename, &rt.uts.hostname);
+    UtsName::copy_field(&mut uts.domainname, &rt.uts.domainname);
     rt.write_user_utsname(buf, &uts)?;
     Ok(0)
 }
 
 pub(super) fn sys_getpid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     Ok(rt.pid as usize)
 }
 
 pub(super) fn sys_getppid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     Ok(rt.ppid as usize)
 }
 
 pub(super) fn sys_gettid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     Ok(rt.tid as usize)
 }
 
 pub(super) fn sys_getuid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    Ok(rt.uid as usize)
+    Ok(rt.cred.uid as usize)
 }
 
 pub(super) fn sys_geteuid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    Ok(rt.euid as usize)
+    Ok(rt.cred.euid as usize)
 }
 
 pub(super) fn sys_getgid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    Ok(rt.gid as usize)
+    Ok(rt.cred.gid as usize)
 }
 
 pub(super) fn sys_getegid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    Ok(rt.egid as usize)
+    Ok(rt.cred.egid as usize)
 }
 
 pub(super) fn sys_umask(rt: &mut KernelSyscallRuntime, mask: u32) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    let prev = rt.umask;
-    rt.umask = mask & 0o777;
+    let prev = rt.fs.lock().umask;
+    rt.fs.lock().umask = mask & 0o777;
     Ok(prev as usize)
 }
 
-pub(super) fn sys_times(rt: &mut KernelSyscallRuntime, buf: usize) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
+pub(super) fn sys_times(_rt: &mut KernelSyscallRuntime, buf: usize) -> Result<usize, Errno> {
     let ticks = (timer::uptime_ms() / 10) as i64;
     if buf != 0 {
         uaccess::write_user_val(
@@ -249,11 +237,10 @@ pub(super) fn sys_times(rt: &mut KernelSyscallRuntime, buf: usize) -> Result<usi
 }
 
 pub(super) fn sys_getrusage(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     who: i32,
     usage: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if !matches!(who, -1..=1) {
         return Err(Errno::EINVAL);
     }
@@ -277,12 +264,11 @@ pub(super) fn sys_getpriority(
     which: i32,
     _who: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if !matches!(which, PRIO_PROCESS | PRIO_PGRP | PRIO_USER) {
         return Err(Errno::EINVAL);
     }
     // Linux syscall returns (20 - nice) in [1..=40].
-    Ok((20 - rt.posix.nice).clamp(1, 40) as usize)
+    Ok((20 - rt.nice).clamp(1, 40) as usize)
 }
 
 pub(super) fn sys_setpriority(
@@ -291,14 +277,13 @@ pub(super) fn sys_setpriority(
     _who: i32,
     prio: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if !matches!(which, PRIO_PROCESS | PRIO_PGRP | PRIO_USER) {
         return Err(Errno::EINVAL);
     }
-    if prio.clamp(-20, 19) < rt.posix.nice {
+    if prio.clamp(-20, 19) < rt.nice {
         rt.mac_capable(CAP_SYS_NICE)?;
     }
-    rt.posix.nice = prio.clamp(-20, 19);
+    rt.nice = prio.clamp(-20, 19);
     Ok(0)
 }
 
@@ -307,52 +292,49 @@ pub(super) fn sys_setpgid(
     pid: i32,
     pgid: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if pid != 0 && pid as u64 != rt.pid {
         return Err(Errno::ESRCH);
     }
     if pgid < 0 {
         return Err(Errno::EINVAL);
     }
-    rt.posix.pgid = if pgid == 0 { rt.pid } else { pgid as u64 };
+    rt.signal.lock().pgid = if pgid == 0 { rt.pid } else { pgid as u64 };
     Ok(0)
 }
 
 pub(super) fn sys_getpgid(rt: &mut KernelSyscallRuntime, pid: i32) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if pid != 0 && pid as u64 != rt.pid {
         return Err(Errno::ESRCH);
     }
-    Ok(rt.posix.pgid as usize)
+    Ok(rt.signal.lock().pgid as usize)
 }
 
 pub(super) fn sys_getsid(rt: &mut KernelSyscallRuntime, pid: i32) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if pid != 0 && pid as u64 != rt.pid {
         return Err(Errno::ESRCH);
     }
-    Ok(rt.posix.sid as usize)
+    Ok(rt.signal.lock().sid as usize)
 }
 
 pub(super) fn sys_setsid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    rt.posix.pgid = rt.pid;
-    rt.posix.sid = rt.pid;
-    rt.posix.tty_pgid = rt.pid;
+    rt.signal.lock().pgid = rt.pid;
+    rt.signal.lock().sid = rt.pid;
+    crate::tty_io::TTY.lock().tty_pgid = rt.pid;
     Ok(rt.pid as usize)
 }
 
 pub(super) fn sys_setuid(rt: &mut KernelSyscallRuntime, uid: u32) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    if rt.euid == 0 && rt.mac_capable(CAP_SETUID).is_ok() {
-        rt.uid = uid;
-        rt.euid = uid;
-        rt.posix.suid = uid;
-        rt.posix.fsuid = uid;
+    if rt.cred.euid == 0 && rt.mac_capable(CAP_SETUID).is_ok() {
+        let c = rt.cred_mut();
+        c.uid = uid;
+        c.euid = uid;
+        c.suid = uid;
+        c.fsuid = uid;
         Ok(0)
-    } else if uid == rt.uid || uid == rt.posix.suid {
-        rt.euid = uid;
-        rt.posix.fsuid = uid;
+    } else if uid == rt.cred.uid || uid == rt.cred.suid {
+        let c = rt.cred_mut();
+        c.euid = uid;
+        c.fsuid = uid;
         Ok(0)
     } else {
         Err(Errno::EPERM)
@@ -360,16 +342,17 @@ pub(super) fn sys_setuid(rt: &mut KernelSyscallRuntime, uid: u32) -> Result<usiz
 }
 
 pub(super) fn sys_setgid(rt: &mut KernelSyscallRuntime, gid: u32) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    if rt.euid == 0 && rt.mac_capable(CAP_SETGID).is_ok() {
-        rt.gid = gid;
-        rt.egid = gid;
-        rt.posix.sgid = gid;
-        rt.posix.fsgid = gid;
+    if rt.cred.euid == 0 && rt.mac_capable(CAP_SETGID).is_ok() {
+        let c = rt.cred_mut();
+        c.gid = gid;
+        c.egid = gid;
+        c.sgid = gid;
+        c.fsgid = gid;
         Ok(0)
-    } else if gid == rt.gid || gid == rt.posix.sgid {
-        rt.egid = gid;
-        rt.posix.fsgid = gid;
+    } else if gid == rt.cred.gid || gid == rt.cred.sgid {
+        let c = rt.cred_mut();
+        c.egid = gid;
+        c.fsgid = gid;
         Ok(0)
     } else {
         Err(Errno::EPERM)
@@ -381,14 +364,14 @@ pub(super) fn sys_setreuid(
     ruid: u32,
     euid: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     rt.mac_new_uid(&[ruid, euid])?;
+    let c = rt.cred_mut();
     if ruid != u32::MAX {
-        rt.uid = ruid;
+        c.uid = ruid;
     }
     if euid != u32::MAX {
-        rt.euid = euid;
-        rt.posix.fsuid = euid;
+        c.euid = euid;
+        c.fsuid = euid;
     }
     Ok(0)
 }
@@ -398,14 +381,14 @@ pub(super) fn sys_setregid(
     rgid: u32,
     egid: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     rt.mac_new_gid(&[rgid, egid])?;
+    let c = rt.cred_mut();
     if rgid != u32::MAX {
-        rt.gid = rgid;
+        c.gid = rgid;
     }
     if egid != u32::MAX {
-        rt.egid = egid;
-        rt.posix.fsgid = egid;
+        c.egid = egid;
+        c.fsgid = egid;
     }
     Ok(0)
 }
@@ -416,17 +399,17 @@ pub(super) fn sys_setresuid(
     euid: u32,
     suid: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     rt.mac_new_uid(&[ruid, euid, suid])?;
+    let c = rt.cred_mut();
     if ruid != u32::MAX {
-        rt.uid = ruid;
+        c.uid = ruid;
     }
     if euid != u32::MAX {
-        rt.euid = euid;
-        rt.posix.fsuid = euid;
+        c.euid = euid;
+        c.fsuid = euid;
     }
     if suid != u32::MAX {
-        rt.posix.suid = suid;
+        c.suid = suid;
     }
     Ok(0)
 }
@@ -437,15 +420,14 @@ pub(super) fn sys_getresuid(
     euid: usize,
     suid: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if ruid != 0 {
-        uaccess::write_user_val(ruid, rt.uid)?;
+        uaccess::write_user_val(ruid, rt.cred.uid)?;
     }
     if euid != 0 {
-        uaccess::write_user_val(euid, rt.euid)?;
+        uaccess::write_user_val(euid, rt.cred.euid)?;
     }
     if suid != 0 {
-        uaccess::write_user_val(suid, rt.posix.suid)?;
+        uaccess::write_user_val(suid, rt.cred.suid)?;
     }
     Ok(0)
 }
@@ -456,17 +438,17 @@ pub(super) fn sys_setresgid(
     egid: u32,
     sgid: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     rt.mac_new_gid(&[rgid, egid, sgid])?;
+    let c = rt.cred_mut();
     if rgid != u32::MAX {
-        rt.gid = rgid;
+        c.gid = rgid;
     }
     if egid != u32::MAX {
-        rt.egid = egid;
-        rt.posix.fsgid = egid;
+        c.egid = egid;
+        c.fsgid = egid;
     }
     if sgid != u32::MAX {
-        rt.posix.sgid = sgid;
+        c.sgid = sgid;
     }
     Ok(0)
 }
@@ -477,33 +459,30 @@ pub(super) fn sys_getresgid(
     egid: usize,
     sgid: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if rgid != 0 {
-        uaccess::write_user_val(rgid, rt.gid)?;
+        uaccess::write_user_val(rgid, rt.cred.gid)?;
     }
     if egid != 0 {
-        uaccess::write_user_val(egid, rt.egid)?;
+        uaccess::write_user_val(egid, rt.cred.egid)?;
     }
     if sgid != 0 {
-        uaccess::write_user_val(sgid, rt.posix.sgid)?;
+        uaccess::write_user_val(sgid, rt.cred.sgid)?;
     }
     Ok(0)
 }
 
 pub(super) fn sys_setfsuid(rt: &mut KernelSyscallRuntime, fsuid: u32) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    let prev = rt.posix.fsuid;
-    if rt.euid == 0 || fsuid == rt.uid || fsuid == rt.euid || fsuid == rt.posix.suid {
-        rt.posix.fsuid = fsuid;
+    let prev = rt.cred.fsuid;
+    if rt.cred.euid == 0 || fsuid == rt.cred.uid || fsuid == rt.cred.euid || fsuid == rt.cred.suid {
+        rt.cred_mut().fsuid = fsuid;
     }
     Ok(prev as usize)
 }
 
 pub(super) fn sys_setfsgid(rt: &mut KernelSyscallRuntime, fsgid: u32) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    let prev = rt.posix.fsgid;
-    if rt.euid == 0 || fsgid == rt.gid || fsgid == rt.egid || fsgid == rt.posix.sgid {
-        rt.posix.fsgid = fsgid;
+    let prev = rt.cred.fsgid;
+    if rt.cred.euid == 0 || fsgid == rt.cred.gid || fsgid == rt.cred.egid || fsgid == rt.cred.sgid {
+        rt.cred_mut().fsgid = fsgid;
     }
     Ok(prev as usize)
 }
@@ -513,8 +492,7 @@ pub(super) fn sys_sethostname(
     name: usize,
     len: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     rt.mac_capable(CAP_SYS_ADMIN)?;
@@ -524,8 +502,8 @@ pub(super) fn sys_sethostname(
     let mut buf = [0u8; 64];
     uaccess::copy_from_user(name, &mut buf[..len])?;
     let s = core::str::from_utf8(&buf[..len]).map_err(|_| Errno::EINVAL)?;
-    rt.posix.hostname.clear();
-    rt.posix.hostname.push_str(s);
+    rt.uts.hostname.clear();
+    rt.uts.hostname.push_str(s);
     Ok(0)
 }
 
@@ -534,8 +512,7 @@ pub(super) fn sys_setdomainname(
     name: usize,
     len: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     rt.mac_capable(CAP_SYS_ADMIN)?;
@@ -545,18 +522,17 @@ pub(super) fn sys_setdomainname(
     let mut buf = [0u8; 64];
     uaccess::copy_from_user(name, &mut buf[..len])?;
     let s = core::str::from_utf8(&buf[..len]).map_err(|_| Errno::EINVAL)?;
-    rt.posix.domainname.clear();
-    rt.posix.domainname.push_str(s);
+    rt.uts.domainname.clear();
+    rt.uts.domainname.push_str(s);
     Ok(0)
 }
 
 pub(super) fn sys_getcpu(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     cpu: usize,
     node: usize,
     _tcache: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if cpu != 0 {
         uaccess::write_user_val(cpu, 0u32)?;
     }
@@ -566,8 +542,7 @@ pub(super) fn sys_getcpu(
     Ok(0)
 }
 
-pub(super) fn sys_sysinfo(rt: &mut KernelSyscallRuntime, info: usize) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
+pub(super) fn sys_sysinfo(_rt: &mut KernelSyscallRuntime, info: usize) -> Result<usize, Errno> {
     if info == 0 {
         return Err(Errno::EFAULT);
     }
@@ -600,7 +575,7 @@ pub(super) fn sys_sysinfo(rt: &mut KernelSyscallRuntime, info: usize) -> Result<
 impl KernelSyscallRuntime {
     /// `capability { setuid }` when a call takes an identity the task lacks.
     fn mac_new_uid(&mut self, ids: &[u32]) -> Result<(), Errno> {
-        let own = [self.uid, self.euid, self.posix.suid, u32::MAX];
+        let own = [self.cred.uid, self.cred.euid, self.cred.suid, u32::MAX];
         if ids.iter().all(|id| own.contains(id)) {
             return Ok(());
         }
@@ -608,7 +583,7 @@ impl KernelSyscallRuntime {
     }
 
     fn mac_new_gid(&mut self, ids: &[u32]) -> Result<(), Errno> {
-        let own = [self.gid, self.egid, self.posix.sgid, u32::MAX];
+        let own = [self.cred.gid, self.cred.egid, self.cred.sgid, u32::MAX];
         if ids.iter().all(|id| own.contains(id)) {
             return Ok(());
         }

@@ -19,7 +19,7 @@ mod futex_wait_wake;
 mod devices;
 
 /// Total number of core self-tests executed by [`run_selftests`].
-pub const SELFTEST_COUNT: usize = 14;
+pub const SELFTEST_COUNT: usize = 15;
 
 /// Outcome of an individual boot-time self-test.
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +75,7 @@ impl SelfTestSummary {
 /// If `dtb_ptr` is provided and points to a valid FDT, the FDT self-test
 /// validates that real device tree; otherwise it validates an embedded minimal FDT.
 pub fn run_selftests(dtb_ptr: Option<usize>) -> SelfTestSummary {
+    let _isolated = crate::init_task::isolate_subsystems();
     let results = [
         test_heap_coalescing(),
         test_pmm_reserved(),
@@ -85,6 +86,7 @@ pub fn run_selftests(dtb_ptr: Option<usize>) -> SelfTestSummary {
         test_timer_monotonic(),
         test_scheduler_rr(),
         test_runtime_syscalls(),
+        test_seccomp_fork(),
         test_devfs_core_char_devices(),
         test_devfs_binderfs_separation(),
         devices::test_devtmpfs(),
@@ -400,6 +402,72 @@ fn test_runtime_syscalls() -> SelfTestResult {
         return SelfTestResult::fail("runtime", "openat /dev/binder failed");
     }
     SelfTestResult::pass("runtime", "syscalls/epoll/futex/devfs ok")
+}
+
+// A filter or `no_new_privs` set by a child is inherited by its own children
+// and never reaches its parent, across context switches and exit.
+fn test_seccomp_fork() -> SelfTestResult {
+    use crate::seccomp::{
+        SockFilter, SockFprog, BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W,
+        SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO,
+    };
+    use rusnux_linux_compat::dispatch::{dispatch_syscall, SyscallHandler};
+    use rusnux_linux_compat::errno::Errno;
+    use rusnux_linux_compat::syscall_nr::SYS_GETPID;
+
+    let fail = |detail| SelfTestResult::fail("seccomp-fork", detail);
+    let prog = [
+        SockFilter::stmt(BPF_LD | BPF_W | BPF_ABS, 0),
+        SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_GETPID as u32, 0, 1),
+        SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | Errno::EPERM.code() as u32),
+        SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    ];
+    let fprog = SockFprog {
+        len: prog.len() as u16,
+        _pad: [0; 6],
+        filter: prog.as_ptr() as u64,
+    };
+    let fprog_ptr = core::ptr::from_ref(&fprog) as usize;
+    // PR_SET_NO_NEW_PRIVS = 38, PR_GET_NO_NEW_PRIVS = 39, PR_SET_SECCOMP = 22.
+    let state = |rt: &mut crate::runtime::KernelSyscallRuntime| {
+        (
+            rt.sys_prctl(39, 0, 0, 0, 0),
+            rt.seccomp_mode(),
+            dispatch_syscall(rt, SYS_GETPID, [0; 6]) == Errno::EPERM.as_isize(),
+        )
+    };
+    let clean = (Ok(0), 0, false);
+    let filtered = (Ok(1), 2, true);
+
+    let mut rt = Box::new(crate::runtime::KernelSyscallRuntime::new());
+    rt.unwind_on_exit = false;
+    // SAFETY: the user page pool is empty, so no memory is rebased or touched.
+    let mut parent = unsafe { rt.fork_process(0, 0) };
+    if rt.sys_prctl(38, 1, 0, 0, 0) != Ok(0)
+        || rt.sys_prctl(22, 2, fprog_ptr, 0, 0) != Ok(0)
+        || state(&mut rt) != filtered
+    {
+        return fail("child could not install a filter");
+    }
+    rt.swap_process_state(&mut parent);
+    if state(&mut rt) != clean {
+        return fail("child filter visible in parent after a switch");
+    }
+    rt.swap_process_state(&mut parent);
+    // SAFETY: as above.
+    let child = unsafe { rt.fork_process(0, 0) };
+    if state(&mut rt) != filtered {
+        return fail("filter not inherited by fork");
+    }
+    rt.reap_child(child, 0);
+    if state(&mut rt) != filtered {
+        return fail("child lost its filter after reaping");
+    }
+    rt.reap_child(parent, 0);
+    if state(&mut rt) != clean {
+        return fail("child filter left on parent after exit");
+    }
+    SelfTestResult::pass("seccomp-fork", "filters and no_new_privs are per process")
 }
 
 fn test_devfs_core_char_devices() -> SelfTestResult {

@@ -5,6 +5,9 @@ edition = "2021"
 description = "Clean-room eBPF verifier, interpreter, maps and object registry for Rusnux"
 license = "MIT OR Apache-2.0"
 
+[dependencies]
+rusnux-uapi = { path = "../../include/uapi" }
+
 [lib]
 path = "lib.rs"
 

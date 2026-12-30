@@ -5,11 +5,11 @@
 //! - `apr`: Qualcomm APR packet header codec
 //! - `codecs`: Audio codec descriptor table
 
-pub mod alsa;
-pub mod apr;
+pub use rusnux_char::adsprpc as fastrpc;
+pub use rusnux_drv_android::ioctl;
+pub use rusnux_drv_modem::apr;
+pub use rusnux_uapi::sound::asound as alsa;
 pub mod codecs;
-pub mod fastrpc;
-pub use rusnux_ipc::ioctl;
 
 pub use alsa::{
     AlsaPcmDevice, SndPcmHwParams, SndPcmInfo, SndPcmSwParams, SndXferi, SNDRV_PCM_IOCTL_DROP,

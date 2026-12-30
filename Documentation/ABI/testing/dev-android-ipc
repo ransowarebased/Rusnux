@@ -1,6 +1,6 @@
 What:        /dev/binderfs
 Date:        December 2026
-Contact:     drivers/android/binder/ (subsystem: drivers/ipc)
+Contact:     drivers/android/binder/ (subsystem: drivers/android)
 Description: Directory mount point (S_IFDIR), typical mode 0755, root:root.
              Mount point for the Android `binderfs` pseudo-filesystem, which
              provides dynamically allocated Binder IPC nodes such as
@@ -45,7 +45,7 @@ Users:       Android init, servicemanager, hwservicemanager, vndservicemanager,
 
 What:        /dev/binder, /dev/hwbinder, /dev/vndbinder
 Date:        December 2026
-Contact:     drivers/android/binder/ (subsystem: drivers/ipc)
+Contact:     drivers/android/binder/ (subsystem: drivers/android)
 Description: Compatibility symbolic links (S_IFLNK) created by userspace
              pointing to `/dev/binderfs/binder`, `/dev/binderfs/hwbinder`, and
              `/dev/binderfs/vndbinder` respectively.
@@ -60,7 +60,7 @@ Users:       Android framework, Treble HALs, vendor daemons.
 
 What:        /dev/ashmem
 Date:        December 2026
-Contact:     drivers/android/ashmem.rs (subsystem: drivers/ipc)
+Contact:     drivers/staging/android/ashmem.rs (subsystem: drivers/android)
 Description: Character special device (S_IFCHR), default mode 0666, root:root.
              Android anonymous shared memory allocator supporting pin/unpin/purge
              semantics.
@@ -69,7 +69,7 @@ Users:       Android framework, ART, media/graphics IPC consumers.
 
 What:        /dev/ion
 Date:        December 2026
-Contact:     drivers/dma-buf/ion.rs (subsystem: drivers/ipc)
+Contact:     drivers/staging/android/ion/ion.rs (subsystem: drivers/android)
 Description: Character special device (S_IFCHR), typical mode 0664.
              Legacy Android ION buffer allocator exporting `dma-buf` file
              descriptors for graphics, camera, media, and secure heaps.

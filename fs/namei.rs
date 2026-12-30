@@ -1,4 +1,3 @@
-use super::file::FdKind;
 use super::namespace::vfs_to_errno;
 use super::{KernelSyscallRuntime, AT_FDCWD, S_IFCHR, S_IFIFO, S_IFREG, S_IFSOCK};
 use crate::vfs::NodeKind;
@@ -19,7 +18,6 @@ pub(super) fn sys_mkdirat(
     pathname: usize,
     mode: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     if vfs.lstat(&path).is_ok() {
@@ -27,7 +25,8 @@ pub(super) fn sys_mkdirat(
     }
     let label = rt.mac_create(&path, NodeKind::Directory, &[])?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
-    vfs.mkdir(&path, (mode & 0o7777) & !rt.umask)
+    let umask = rt.fs.lock().umask;
+    vfs.mkdir(&path, (mode & 0o7777) & !umask)
         .map_err(vfs_to_errno)?;
     rt.label_created(&path, label)?;
     Ok(0)
@@ -39,7 +38,6 @@ pub(super) fn sys_unlinkat(
     pathname: usize,
     flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if (flags & !AT_REMOVEDIR) != 0 {
         return Err(Errno::EINVAL);
     }
@@ -62,7 +60,6 @@ pub(super) fn sys_renameat2(
     newpath: usize,
     flags: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if (flags & !RENAME_NOREPLACE) != 0 {
         return Err(Errno::EINVAL);
     }
@@ -84,7 +81,6 @@ pub(super) fn sys_symlinkat(
     newdirfd: i32,
     linkpath: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let tgt = rt.read_cstr(target, 256)?;
     if tgt.is_empty() {
         return Err(Errno::ENOENT);
@@ -109,7 +105,6 @@ pub(super) fn sys_linkat(
     newpath: usize,
     _flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let old = rt.resolve_at(olddirfd, oldpath)?;
     let new = rt.resolve_at(newdirfd, newpath)?;
     rt.mac_link(&old, &new)?;
@@ -125,7 +120,6 @@ pub(super) fn sys_mknodat(
     mode: u32,
     dev: u64,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
     let kind = match mode & S_IFMT {
         0 | S_IFREG => NodeKind::Regular,
@@ -145,7 +139,8 @@ pub(super) fn sys_mknodat(
     }
     let label = rt.mac_create(&path, kind, &[])?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
-    vfs.mknod(&path, kind, (mode & 0o7777) & !rt.umask, dev)
+    let umask = rt.fs.lock().umask;
+    vfs.mknod(&path, kind, (mode & 0o7777) & !umask, dev)
         .map_err(vfs_to_errno)?;
     rt.label_created(&path, label)?;
     Ok(0)
@@ -159,7 +154,7 @@ impl KernelSyscallRuntime {
         let mut out = if path.starts_with('/') {
             String::new()
         } else {
-            self.cwd.clone()
+            self.fs.lock().cwd.clone()
         };
         for component in path.split('/') {
             match component {
@@ -189,19 +184,13 @@ impl KernelSyscallRuntime {
         if dirfd == AT_FDCWD || name.starts_with('/') {
             return Ok(self.absolute(&name));
         }
-        let entry = self
-            .fds
-            .get(dirfd as usize)
-            .and_then(Option::as_ref)
-            .ok_or(Errno::EBADF)?;
-        let FdKind::VfsFile { path, .. } = &entry.kind else {
-            return Err(Errno::ENOTDIR);
-        };
+        let file = self.fget(dirfd)?;
+        let path = file.vfs_path().ok_or(Errno::ENOTDIR)?;
         let stat = self
             .vfs
             .as_ref()
             .ok_or(Errno::ENOENT)?
-            .stat(path)
+            .stat(&path)
             .map_err(vfs_to_errno)?;
         if stat.kind != NodeKind::Directory {
             return Err(Errno::ENOTDIR);

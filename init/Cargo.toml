@@ -35,7 +35,6 @@ android-compat = ["rusnux-kernel-core/android-ipc"]
 selftests = [
     "rusnux-kernel-core/selftests",
     "dep:rusnux-drv-display",
-    "dep:rusnux-drv-bus",
     "dep:rusnux-drv-usb",
 ]
 
@@ -43,19 +42,20 @@ selftests = [
 rusnux-arch-aarch64 = { path = "../arch/arm64" }
 rusnux-kernel-core = { path = "../kernel", default-features = false, features = ["global-alloc"] }
 rusnux-fs = { path = "../fs" }
-rusnux-ipc = { path = "../ipc" }
+rusnux-drv-android = { path = "../drivers/android" }
 rusnux-security = { path = "../security" }
-rusnux-linux-compat = { path = "../include/uapi" }
+rusnux-linux-compat = { path = "../kernel/compat" }
 rusnux-drv-console = { path = "../drivers/tty/serial" }
+rusnux-drivers = { path = "../drivers" }
 rusnux-drv-display = { path = "../drivers/video", optional = true }
 rusnux-drv-storage = { path = "../drivers/mmc" }
-rusnux-drv-bus = { path = "../drivers/bus", optional = true }
 rusnux-drv-input = { path = "../drivers/input", optional = true }
 rusnux-drv-trustzone = { path = "../drivers/firmware/qcom", optional = true }
 rusnux-drv-gpu = { path = "../drivers/gpu", optional = true }
 rusnux-drv-audio = { path = "../sound/soc/qcom", optional = true }
-rusnux-drv-modem = { path = "../drivers/remoteproc", optional = true }
+rusnux-drv-modem = { path = "../drivers/soc/qcom", optional = true }
 rusnux-drv-usb = { path = "../drivers/usb", optional = true }
+rusnux-of = { path = "../drivers/of" }
 rusnux-board-qemu-virt = { path = "../arch/arm64/boards/qemu-virt", optional = true }
 rusnux-board-sm6125-ginkgo = { path = "../arch/arm64/boards/sm6125-ginkgo", optional = true }
 

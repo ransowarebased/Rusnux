@@ -38,12 +38,12 @@ Read from the stock `recovery.img` ramdisk and `vbmeta.img`:
 
 | Path | Kind | Mode | Owner:Group | Ioctl Magic | Symlink Target | Subsystem | Notes (ginkgo / MIUI V12.5.2.0) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `/dev/binderfs` | dir | `0755` | `root:root` | `'b'` (`0x62`) | — | `drivers/ipc` | `binderfs` mount point (access restricted from `shell` SELinux domain) |
-| `/dev/binder` | symlink | `0666` | `root:root` | `'b'` (`0x62`) | `/dev/binderfs/binder` | `drivers/ipc` | Android framework IPC |
-| `/dev/hwbinder` | symlink | `0666` | `root:root` | `'b'` (`0x62`) | `/dev/binderfs/hwbinder` | `drivers/ipc` | Treble HAL IPC |
-| `/dev/vndbinder` | symlink | `0666` | `root:root` | `'b'` (`0x62`) | `/dev/binderfs/vndbinder` | `drivers/ipc` | Vendor-to-vendor IPC |
-| `/dev/ashmem` | char | `0666` | `root:root` | `0x77` (`__ASHMEMIOC`) | — | `drivers/ipc` | Anonymous shared memory (pin/unpin) |
-| `/dev/ion` | char | `0664` | `system:system` | `'I'` (`0x49`) | — | `drivers/ipc` | ION/dma-buf allocator for graphics, camera, and secure buffers |
+| `/dev/binderfs` | dir | `0755` | `root:root` | `'b'` (`0x62`) | — | `drivers/android` | `binderfs` mount point (access restricted from `shell` SELinux domain) |
+| `/dev/binder` | symlink | `0666` | `root:root` | `'b'` (`0x62`) | `/dev/binderfs/binder` | `drivers/android` | Android framework IPC |
+| `/dev/hwbinder` | symlink | `0666` | `root:root` | `'b'` (`0x62`) | `/dev/binderfs/hwbinder` | `drivers/android` | Treble HAL IPC |
+| `/dev/vndbinder` | symlink | `0666` | `root:root` | `'b'` (`0x62`) | `/dev/binderfs/vndbinder` | `drivers/android` | Vendor-to-vendor IPC |
+| `/dev/ashmem` | char | `0666` | `root:root` | `0x77` (`__ASHMEMIOC`) | — | `drivers/staging/android` | Anonymous shared memory (pin/unpin) |
+| `/dev/ion` | char | `0664` | `system:system` | `'I'` (`0x49`) | — | `drivers/staging/android/ion` | ION/dma-buf allocator for graphics, camera, and secure buffers |
 | `/dev/kgsl-3d0` | char | `0666` | `system:system` | `0x09` (`KGSL_IOC_TYPE`) | — | `drivers/gpu` | Adreno 610 KGSL 3D GPU command submission |
 | `/dev/qseecom` | char | `0660` | `system:drmrpc` | `0x97` (`QSEECOM_IOC_MAGIC`) | — | `drivers/trustzone` | QSEE / TrustZone shared buffer & TA communication |
 | `/dev/smcinvoke` | char | `0660` | `system:drmrpc` | `0x98` (`SMCINVOKE_IOCTL_*`) | — | `drivers/trustzone` | Qualcomm SMC Invoke object IPC (verified from `stock_boot/Image`) |

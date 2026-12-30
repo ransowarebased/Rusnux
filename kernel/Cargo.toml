@@ -15,14 +15,21 @@ selftests = []
 
 [dependencies]
 rusnux-mm = { path = "../mm" }
+rusnux-lib = { path = "../lib", features = ["global"] }
 rusnux-arch-aarch64 = { path = "../arch/arm64", default-features = false }
-rusnux-linux-compat = { path = "../include/uapi" }
-rusnux-ipc = { path = "../ipc", features = ["alloc"] }
+rusnux-linux-compat = { path = "compat" }
+rusnux-linux = { path = "../include/linux" }
+rusnux-uapi = { path = "../include/uapi" }
+rusnux-drv-android = { path = "../drivers/android", features = ["alloc"] }
 rusnux-security = { path = "../security" }
 rusnux-fs = { path = "../fs" }
+rusnux-char = { path = "../drivers/char" }
+rusnux-drv-base = { path = "../drivers/base" }
 rusnux-net = { path = "../net" }
+rusnux-of = { path = "../drivers/of", features = ["alloc"] }
 rusnux-bpf = { path = "bpf" }
 rusnux-cgroup = { path = "cgroup" }
+rusnux-printk = { path = "printk" }
 
 [lib]
 path = "lib.rs"

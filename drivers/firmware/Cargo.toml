@@ -1,0 +1,20 @@
+[package]
+name = "rusnux-drv-psci"
+version = "0.1.0"
+edition = "2021"
+description = "PSCI firmware interface (Linux drivers/firmware/psci)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "psci.rs"
+
+[features]
+default = []
+qcom = []
+
+[dependencies]
+rusnux-asm = { path = "../../arch/arm64/include/asm" }
+rusnux-arm-smccc = { path = "../../arch/arm64/kernel" }
+
+[lints]
+workspace = true

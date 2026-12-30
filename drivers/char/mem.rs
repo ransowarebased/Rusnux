@@ -4,10 +4,9 @@
 use alloc::sync::Arc;
 use alloc::vec;
 
-use super::CharNode;
-use crate::log_info;
-use crate::vfs::char_dev::{register_chrdev, mkdev};
-use crate::vfs::{read_slice_at, FileOps, VfsError};
+use rusnux_fs::vfs::char_dev::{mkdev, register_chrdev, CharNode};
+use rusnux_fs::vfs::{read_slice_at, FileOps, VfsError};
+use rusnux_printk::log_info;
 
 const fn node(
     name: &'static str,
@@ -98,11 +97,11 @@ struct RandomOps;
 
 impl FileOps for RandomOps {
     fn read(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        crate::rng::fill_random(buf);
+        crate::random::fill_random(buf);
         Ok(buf.len())
     }
     fn write(&self, _offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
-        crate::rng::seed_global_rng(buf);
+        crate::random::seed_global_rng(buf);
         Ok(buf.len())
     }
 }
@@ -113,7 +112,7 @@ impl FileOps for ConsoleOps {
     fn read(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         let mut n = 0;
         while n < buf.len() {
-            match crate::console::read_byte() {
+            match rusnux_linux::console::read_byte() {
                 Some(b) => {
                     buf[n] = b;
                     n += 1;
@@ -126,9 +125,9 @@ impl FileOps for ConsoleOps {
     fn write(&self, _offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
         for &b in buf {
             if b == b'\n' {
-                crate::console::write_byte(b'\r');
+                rusnux_linux::console::write_byte(b'\r');
             }
-            crate::console::write_byte(b);
+            rusnux_linux::console::write_byte(b);
         }
         Ok(buf.len())
     }
@@ -138,12 +137,12 @@ struct KmsgOps;
 
 impl FileOps for KmsgOps {
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        let total = crate::log::ring_len();
+        let total = rusnux_printk::ring_len();
         if total == 0 || (offset as usize) >= total {
             return Ok(0);
         }
         let mut snapshot = vec![0u8; total];
-        let copied = crate::log::read_ring(&mut snapshot);
+        let copied = rusnux_printk::read_ring(&mut snapshot);
         Ok(read_slice_at(&snapshot[..copied], offset, buf))
     }
     fn write(&self, _offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
@@ -175,7 +174,7 @@ impl FileOps for AshmemOps {}
 
 /// Binds the drivers for the nodes above. Binder is served by the runtime's
 /// own file type and registers no character operations.
-pub(super) fn register_drivers() {
+pub fn register_drivers() {
     let drivers: [(u32, u32, Arc<dyn FileOps>); 10] = [
         (1, 3, Arc::new(NullOps)),
         (1, 5, Arc::new(ZeroOps { full: false })),

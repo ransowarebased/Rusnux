@@ -3,8 +3,7 @@ use rusnux_arch_aarch64::timer;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Timeval;
 
-pub(super) fn sys_adjtimex(rt: &mut KernelSyscallRuntime, buf: usize) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
+pub(super) fn sys_adjtimex(_rt: &mut KernelSyscallRuntime, buf: usize) -> Result<usize, Errno> {
     if buf == 0 {
         return Err(Errno::EFAULT);
     }
@@ -13,11 +12,10 @@ pub(super) fn sys_adjtimex(rt: &mut KernelSyscallRuntime, buf: usize) -> Result<
 }
 
 pub(super) fn sys_gettimeofday(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     tv: usize,
     tz: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if tv != 0 {
         let ns = timer::uptime_ns();
         uaccess::write_user_val(

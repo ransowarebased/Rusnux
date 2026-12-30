@@ -6,7 +6,9 @@ license.workspace = true
 description = "Clean-room no_std Qualcomm TrustZone firmware drivers (SCM, QSEECOM, smcinvoke, QCE, tz-log)"
 
 [dependencies]
-rusnux-ipc = { path = "../../../ipc" }
+rusnux-drv-android = { path = "../../android" }
+rusnux-drv-modem = { path = "../../soc/qcom" }
+rusnux-drv-psci = { path = "..", features = ["qcom"] }
 
 [lib]
 path = "lib.rs"

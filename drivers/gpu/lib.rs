@@ -1,35 +1,31 @@
 #![no_std]
 //! Clean-room `no_std` Qualcomm Adreno / KGSL GPU driver and its IOMMU:
-//! - `msm/kgsl`, `msm/kgsl_device`: `/dev/kgsl-3d0` ABI and ioctl handling
-//! - `msm/a6xx`, `msm/pm4`, `msm/ringbuffer`: command processor submission
-//! - `msm/gmu`, `msm/power`: GMU wrapper lifecycle and power sequencing
-//! - `iommu/arm/arm-smmu/smmu`, `iommu/io-pgtable-arm`: ARM SMMU v2 stage 1
+//! - `include/uapi/linux/msm_kgsl`, `msm/kgsl`: `/dev/kgsl-3d0` ABI and ioctl handling
+//! - `msm/adreno_a6xx`, `msm/adreno_pm4types`, `msm/adreno_ringbuffer`: command
+//!   processor submission
+//! - `msm/kgsl_gmu`, `msm/kgsl_pwrctrl`: GMU wrapper lifecycle and power sequencing
+//! - `iommu/arm-smmu`, `iommu/io-pgtable-arm`: ARM SMMU v2 stage 1
 
 #[cfg(test)]
 extern crate std;
 
-#[path = "msm/a6xx.rs"]
+#[path = "msm/adreno_a6xx.rs"]
 pub mod a6xx;
-#[path = "msm/gmu.rs"]
+#[path = "msm/kgsl_gmu.rs"]
 pub mod gmu;
-#[path = "../iommu/io-pgtable-arm.rs"]
-pub mod io_pgtable;
+pub use rusnux_uapi::linux::msm_kgsl as kgsl;
 #[path = "msm/kgsl.rs"]
-pub mod kgsl;
-#[path = "msm/kgsl_device.rs"]
 pub mod kgsl_device;
-#[path = "msm/pm4.rs"]
+#[path = "msm/adreno_pm4types.rs"]
 pub mod pm4;
-#[path = "msm/power.rs"]
+#[path = "msm/kgsl_pwrctrl.rs"]
 pub mod power;
-#[path = "../../lib/regio.rs"]
-pub mod regio;
-#[path = "msm/ringbuffer.rs"]
+pub use rusnux_lib::regio;
+#[path = "msm/adreno_ringbuffer.rs"]
 pub mod ringbuffer;
-#[path = "../iommu/arm/arm-smmu/smmu.rs"]
-pub mod smmu;
 
-pub use rusnux_ipc::ioctl;
+pub use rusnux_drv_android::ioctl;
+pub use rusnux_drv_iommu::{io_pgtable, smmu};
 
 pub use gmu::{GmuError, GmuMode, GmuState, GmuStateMachine};
 pub use kgsl::{

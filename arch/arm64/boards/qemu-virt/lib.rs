@@ -12,9 +12,7 @@ pub mod boot;
 
 use rusnux_arch_aarch64::gic::{GicV2, InterruptController};
 use rusnux_arch_aarch64::psci::{Conduit, PsciClient};
-use rusnux_arch_aarch64::IrqSafeSpinLock;
-use rusnux_drv_console::{ConsoleDriver, Pl011Uart, QEMU_VIRT_PL011_BASE};
-use rusnux_kernel_core::console;
+use rusnux_drivers::amba_pl011::{self, QEMU_VIRT_PL011_BASE};
 
 /// Short identifier for this board support package.
 pub const BOARD_NAME: &str = "qemu-virt";
@@ -45,24 +43,10 @@ pub fn auto_reset_seconds() -> Option<u64> {
     AUTO_RESET_AFTER_SECONDS
 }
 
-static UART0: IrqSafeSpinLock<Pl011Uart> = IrqSafeSpinLock::new(
-    // SAFETY: `UART0_BASE` (`0x0900_0000`) is QEMU `virt`'s fixed PL011 UART0 MMIO
-    // region, mapped as device memory at EL1, and serialized by `IrqSafeSpinLock`.
-    unsafe { Pl011Uart::new(UART0_BASE) },
-);
-
-fn uart_write_str(s: &str) {
-    UART0.lock().write_str(s);
-}
-
-/// Initializes early PL011 serial console and registers it with `rusnux-kernel-core`.
+/// Initializes early PL011 serial console at [`UART0_BASE`] via `amba_pl011`.
 pub fn init_console() {
-    {
-        let mut uart = UART0.lock();
-        let _ = uart.init();
-    }
-    console::register_write_fn(uart_write_str);
-    console::register_read_fn(|| UART0.lock().read_byte());
+    // SAFETY: `UART0_BASE` (`0x0900_0000`) is QEMU `virt`'s fixed PL011 UART0 MMIO window.
+    unsafe { bind_console(UART0_BASE) };
 }
 
 /// Bind the console to the enabled PL011 described by the live tree.
@@ -70,9 +54,8 @@ pub fn init_console() {
 /// # Safety
 /// The supplied base must be the boot CPU's mapped PL011 aperture.
 pub unsafe fn bind_console(base: usize) {
-    // SAFETY: The caller validated this PL011 window before the first UART access.
-    *UART0.lock() = unsafe { Pl011Uart::new(base) };
-    init_console();
+    // SAFETY: Forwarded from `bind_console` caller contract.
+    unsafe { amba_pl011::bind_console(base) };
 }
 
 /// Returns the QEMU `virt` GICv2 interrupt controller handle.
@@ -99,19 +82,7 @@ pub fn psci_client(dtb_method: Option<&str>) -> PsciClient {
 
 /// Write a short panic marker without waiting for the console or FIFO.
 pub fn try_record_panic(message: &str) {
-    if let Some(mut uart) = UART0.try_lock() {
-        for byte in b"[PANIC] "
-            .iter()
-            .copied()
-            .chain(message.bytes().take(128))
-            .chain(core::iter::once(b'\n'))
-        {
-            if uart.is_tx_full() {
-                break;
-            }
-            uart.write_byte(byte);
-        }
-    }
+    amba_pl011::try_record_panic(message);
 }
 
 /// Emergency reset fallback (uses PSCI SYSTEM_RESET over HVC on QEMU virt).

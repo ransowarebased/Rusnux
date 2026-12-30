@@ -9,7 +9,7 @@ Users:       Qualcomm Adreno EGL/GLES/Vulkan userspace drivers, SurfaceFlinger.
 
 What:        /dev/qseecom
 Date:        December 2026
-Contact:     drivers/firmware/qcom/ (subsystem: drivers/trustzone)
+Contact:     drivers/misc/qseecom.rs (subsystem: drivers/trustzone)
 Description: Character special device (S_IFCHR), typical mode 0660.
              Qualcomm Secure Execution Environment Communicator (QSEECOM) for
              shared-buffer transport and Trusted Application (TA) messaging
@@ -19,7 +19,7 @@ Users:       Keymaster, Gatekeeper, Widevine/DRM HALs, QSEE daemon.
 
 What:        /dev/smcinvoke
 Date:        December 2026
-Contact:     drivers/firmware/qcom/ (subsystem: drivers/trustzone)
+Contact:     drivers/soc/qcom/smcinvoke.rs (subsystem: drivers/trustzone)
 Description: Character special device (S_IFCHR), typical mode 0660.
              Qualcomm SMC Invoke object-capability IPC bridge to TrustZone.
              Primary ioctl magic (`_IOC_TYPE`): 0x98 (`SMCINVOKE_IOCTL_*`,
@@ -28,7 +28,7 @@ Users:       Keymaster, Gatekeeper, secure services using smcinvoke.
 
 What:        /dev/qce
 Date:        December 2026
-Contact:     drivers/firmware/qcom/ (subsystem: drivers/trustzone)
+Contact:     drivers/crypto/msm/qcedev.rs (subsystem: drivers/trustzone)
 Description: Character special device (S_IFCHR), typical mode 0660.
              Qualcomm Crypto Engine (`qcedev`) character device used for
              hardware-backed cryptographic operations (FBE / Keymaster /
@@ -48,7 +48,7 @@ Users:       Qualcomm diagnostic daemons, modem/telemetry services.
 
 What:        /dev/adsprpc-smd
 Date:        December 2026
-Contact:     sound/soc/qcom/ (subsystem: drivers/audio)
+Contact:     drivers/char/adsprpc.rs (subsystem: drivers/audio)
 Description: Character special device (S_IFCHR), typical mode 0664.
              Qualcomm FastRPC IPC bridge to ADSP/CDSP subsystems.
              Primary ioctl magic (`_IOC_TYPE`): 'R' (0x52, `FASTRPC_IOCTL_*`).
@@ -56,7 +56,7 @@ Users:       Audio, compute, and sensor DSP HALs/daemons.
 
 What:        /dev/adsprpc-smd-secure
 Date:        December 2026
-Contact:     sound/soc/qcom/ (subsystem: drivers/audio)
+Contact:     drivers/char/adsprpc.rs (subsystem: drivers/audio)
 Description: Character special device (S_IFCHR), typical mode 0644.
              Secure-domain Qualcomm FastRPC IPC bridge to ADSP/CDSP.
              Primary ioctl magic (`_IOC_TYPE`): 'R' (0x52, `FASTRPC_IOCTL_*`).

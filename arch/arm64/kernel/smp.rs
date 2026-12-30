@@ -10,8 +10,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use crate::psci::{PsciClient, PsciError};
 use crate::{barrier, cacheflush, cputype, cputype::MidrInfo, sysreg};
 
-/// Maximum number of logical CPUs tracked across all clusters.
-pub const MAX_CPUS: usize = 8;
+pub use rusnux_asm::smp::MAX_CPUS;
 
 /// Dedicated `.bss` stack size per secondary CPU (16 KiB, 16-byte aligned).
 pub const SECONDARY_STACK_SIZE: usize = 16 * 1024;

@@ -3,16 +3,23 @@ use rusnux_arch_aarch64::smp::selftest_smp_layout;
 use rusnux_board_sm6125_ginkgo::peripherals::sm6125_ion_profile;
 #[cfg(all(feature = "qcom-drivers", feature = "board-sm6125-ginkgo"))]
 use rusnux_board_sm6125_ginkgo::peripherals::{GINKGO_AUDIO_CODECS, GINKGO_TOUCH_VARIANTS};
-use rusnux_drv_bus::{selftest_power_supply, selftest_rtc};
+use rusnux_drivers::{selftest_power_supply, selftest_rtc};
 #[cfg(feature = "qcom-drivers")]
-use rusnux_drv_bus::selftest_spmi;
+use rusnux_drivers::spmi_pmic_arb::selftest_spmi;
+#[cfg(feature = "qcom-drivers")]
+use rusnux_drivers::{
+    dwc3_qcom::selftest_dwc3_qcom, phy_qcom_qusb2::selftest_qusb2_phy,
+    sdhci_msm::selftest_sdhci_msm,
+};
 #[cfg(all(feature = "qcom-drivers", feature = "board-sm6125-ginkgo"))]
-use rusnux_drv_bus::SM6125_CLOCKS;
+use rusnux_drivers::gcc_sm6125::SM6125_CLOCKS;
 use rusnux_drv_display::selftest_backlight;
 #[cfg(feature = "qcom-drivers")]
 use rusnux_drv_gpu::{AdrenoProfile, GmuStateMachine};
 #[cfg(feature = "input-drivers")]
-use rusnux_drv_input::{selftest_gpio_keys, selftest_sensors, selftest_touch, selftest_vibrator};
+use rusnux_drivers::gpio_keys::selftest_gpio_keys;
+#[cfg(feature = "input-drivers")]
+use rusnux_drv_input::{selftest_sensors, selftest_touch, selftest_vibrator};
 #[cfg(all(feature = "qcom-drivers", feature = "board-sm6125-ginkgo"))]
 use rusnux_drv_modem::SM6125_SUBSYSTEMS;
 use rusnux_drv_storage::selftest_sdhci;
@@ -23,7 +30,7 @@ use rusnux_fs::{
     ext4_selftest::selftest_ext4_phase3, selftest_ext4, selftest_fscrypt, selftest_partition_view,
     selftest_verity, GptHeader,
 };
-use rusnux_ipc::{selftest_ashmem, selftest_binder, AshmemRegion, BinderContext, BinderDomain};
+use rusnux_drv_android::{selftest_ashmem, selftest_binder, AshmemRegion, BinderContext, BinderDomain};
 use rusnux_kernel_core::elf::selftest_elf_dynamic;
 use rusnux_kernel_core::runtime::{
     selftest_runtime_android, selftest_runtime_phase2, selftest_runtime_phase3,
@@ -33,7 +40,8 @@ use rusnux_kernel_core::{log_info, log_warn};
 use rusnux_linux_compat::dispatch::dispatch_syscall;
 use rusnux_linux_compat::syscall_nr::SYS_UNAME;
 use rusnux_linux_compat::types::UtsName;
-use rusnux_security::{selftest_seccomp, selftest_selinux, selftest_selinux_phase2};
+use rusnux_kernel_core::seccomp::selftest_seccomp;
+use rusnux_security::{selftest_selinux, selftest_selinux_phase2};
 
 use super::RUNTIME;
 
@@ -126,6 +134,9 @@ pub(super) fn run_driver_smoke_checks() {
     let (touch_ok, sensors_ok) = (selftest_touch(), selftest_sensors());
     #[cfg(not(feature = "input-drivers"))]
     let (touch_ok, sensors_ok) = (true, true);
+    let usb_ok = selftest_usb();
+    #[cfg(feature = "qcom-drivers")]
+    let usb_ok = usb_ok && selftest_dwc3_qcom() && selftest_qusb2_phy();
     log_info!(
         "drv-test-r4",
         "touch={} binder={} power_supply={} seccomp={} verity={} fscrypt={} sensors={} usb={}",
@@ -136,15 +147,18 @@ pub(super) fn run_driver_smoke_checks() {
         selftest_verity(),
         selftest_fscrypt(),
         sensors_ok,
-        selftest_usb()
+        usb_ok
     );
 
     // Run clean-room selftests for Phase-1 bring-up subsystems.
+    let sdhci_ok = selftest_sdhci();
+    #[cfg(feature = "qcom-drivers")]
+    let sdhci_ok = sdhci_ok && selftest_sdhci_msm();
     log_info!(
         "phase1-test",
         "selinux={} sdhci={} gpt_view={} smp_layout={} android_rt={}",
         selftest_selinux(),
-        selftest_sdhci(),
+        sdhci_ok,
         selftest_partition_view(),
         selftest_smp_layout(),
         selftest_runtime_android()

@@ -1,0 +1,18 @@
+[package]
+name = "rusnux-drv-base"
+version = "0.1.0"
+edition = "2021"
+description = "Driver core and devtmpfs (Linux drivers/base)"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rusnux-arch-aarch64 = { path = "../../arch/arm64", default-features = false }
+rusnux-char = { path = "../char" }
+rusnux-fs = { path = "../../fs" }
+rusnux-printk = { path = "../../kernel/printk" }
+
+[lints]
+workspace = true

@@ -4,7 +4,7 @@
 .DESCRIPTION
     Builds the kernel and the test /init, boots them and checks every result and
     avc record, then requires the run to fail when one rule is weakened.
-    See tools/testing/selinux/README.md.
+    See tools/testing/selftests/selinux/README.md.
 #>
 param(
     [switch]$NoBuild,
@@ -21,6 +21,6 @@ $Options = @()
 if ($NoControls) { $Options += "--no-controls" }
 $Versions = if ($GicVersion -eq "both") { @("2", "3") } else { @($GicVersion) }
 foreach ($Version in $Versions) {
-    & python (Join-Path $PSScriptRoot 'selinux/run.py') --gic $Version @Options
+    & python (Join-Path $PSScriptRoot 'selftests/selinux/run.py') --gic $Version @Options
     if ($LASTEXITCODE -ne 0) { throw "SELinux enforcement test failed (GICv$Version)." }
 }

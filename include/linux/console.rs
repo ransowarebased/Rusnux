@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use rusnux_arch_aarch64::IrqSafeSpinLock;
+use rusnux_locking::IrqSafeSpinLock;
 
 /// Low-level character console interface implemented by UART/framebuffer drivers.
 pub trait Console: Send {

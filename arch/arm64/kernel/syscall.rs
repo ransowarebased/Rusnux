@@ -1,7 +1,7 @@
 //! Decode AArch64 syscall arguments and return Linux ABI results.
 
-use crate::syscall_nr::*;
-pub use crate::syscalls::*;
+pub use rusnux_linux::syscalls::*;
+use rusnux_uapi::syscall_nr::*;
 
 /// Dispatch an AArch64 Linux syscall (`x8 = nr`, `x0..x5 = args`).
 ///
@@ -11,14 +11,27 @@ pub fn dispatch_syscall<H: SyscallHandler + ?Sized>(
     nr: usize,
     args: [usize; 6],
 ) -> isize {
-    let name = syscall_name(nr);
-    handler.on_syscall_enter(SyscallTraceEvent {
+    let event = SyscallTraceEvent {
         nr,
-        name,
+        name: syscall_name(nr),
         args,
         ret: None,
-    });
+    };
+    match handler.on_syscall_enter(event) {
+        Some(ret) => ret,
+        None => invoke_syscall(handler, nr, args),
+    }
+}
 
+/// Run the handler for a syscall that already passed `on_syscall_enter`.
+///
+/// Only [`dispatch_syscall`] and entry code that ran the hook itself may call
+/// this: it does not apply `seccomp`.
+pub fn invoke_syscall<H: SyscallHandler + ?Sized>(
+    handler: &mut H,
+    nr: usize,
+    args: [usize; 6],
+) -> isize {
     let res = match nr {
         SYS_SETXATTR => handler.sys_setxattr(args[0], args[1], args[2], args[3], args[4] as i32, true),
         SYS_LSETXATTR => handler.sys_setxattr(args[0], args[1], args[2], args[3], args[4] as i32, false),
@@ -237,7 +250,7 @@ pub fn dispatch_syscall<H: SyscallHandler + ?Sized>(
 
     handler.on_syscall_exit(SyscallTraceEvent {
         nr,
-        name,
+        name: syscall_name(nr),
         args,
         ret: Some(ret),
     });

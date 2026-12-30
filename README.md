@@ -64,7 +64,7 @@ See the [boot sequence](Documentation/layout.md#boot-sequence) for limits.
 ```
 
 The first two QEMU runs exercise the shell with GICv2 and GICv3. The last
-boots without an initramfs to run [init-smoke](tools/testing/selftests/init-smoke/init.S).
+boots without an initramfs to run [init-smoke](init/init_smoke.rs).
 Look for `BusyBox serial regression PASSED` and `[SELFTEST] ALL PASSED (11/11)`.
 
 ### Build outputs and feature flags
@@ -92,7 +92,7 @@ Building the kernel requires no phone or Android firmware. Board packaging
 
 ## Explore the code
 
-- Follow the boot path from [ARM64 entry](arch/arm64/kernel/boot.rs) to
+- Follow the boot path from [ARM64 entry](arch/arm64/kernel/head.rs) to
   [kernel initialization](init/main.rs), then follow [initramfs setup](init/initramfs.rs),
   [ELF execution](fs/exec.rs), the [embedded EL0 test](init/init_smoke.rs)
   or [root partition discovery](init/do_mounts.rs) and [first process](init/exec.rs).

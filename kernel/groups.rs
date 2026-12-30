@@ -8,8 +8,7 @@ pub(super) fn sys_getgroups(
     size: i32,
     list: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    let n = rt.posix.groups.len();
+    let n = rt.cred.groups.len();
     if size == 0 {
         return Ok(n);
     }
@@ -20,7 +19,7 @@ pub(super) fn sys_getgroups(
         if list == 0 {
             return Err(Errno::EFAULT);
         }
-        for (i, &gid) in rt.posix.groups.iter().enumerate() {
+        for (i, &gid) in rt.cred.groups.iter().enumerate() {
             let dst = list
                 .checked_add(i.checked_mul(size_of::<u32>()).ok_or(Errno::EFAULT)?)
                 .ok_or(Errno::EFAULT)?;
@@ -35,8 +34,7 @@ pub(super) fn sys_setgroups(
     size: i32,
     list: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     rt.mac_capable(super::CAP_SETGID)?;
@@ -54,6 +52,6 @@ pub(super) fn sys_setgroups(
             .ok_or(Errno::EFAULT)?;
         next.push(uaccess::read_user_val::<u32>(src)?);
     }
-    rt.posix.groups = next;
+    rt.cred_mut().groups = next;
     Ok(0)
 }

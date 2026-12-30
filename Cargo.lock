@@ -9,8 +9,9 @@ dependencies = [
  "rusnux-arch-aarch64",
  "rusnux-board-qemu-virt",
  "rusnux-board-sm6125-ginkgo",
+ "rusnux-drivers",
+ "rusnux-drv-android",
  "rusnux-drv-audio",
- "rusnux-drv-bus",
  "rusnux-drv-console",
  "rusnux-drv-display",
  "rusnux-drv-gpu",
@@ -20,14 +21,33 @@ dependencies = [
  "rusnux-drv-trustzone",
  "rusnux-drv-usb",
  "rusnux-fs",
- "rusnux-ipc",
  "rusnux-kernel-core",
  "rusnux-linux-compat",
+ "rusnux-of",
  "rusnux-security",
 ]
 
 [[package]]
 name = "rusnux-arch-aarch64"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arm-smccc",
+ "rusnux-asm",
+ "rusnux-drv-clocksource",
+ "rusnux-drv-irqchip",
+ "rusnux-drv-psci",
+ "rusnux-lib",
+ "rusnux-linux",
+ "rusnux-locking",
+ "rusnux-uapi",
+]
+
+[[package]]
+name = "rusnux-arm-smccc"
+version = "0.1.0"
+
+[[package]]
+name = "rusnux-asm"
 version = "0.1.0"
 
 [[package]]
@@ -39,6 +59,7 @@ name = "rusnux-board-qemu-virt"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
+ "rusnux-drivers",
  "rusnux-drv-console",
  "rusnux-kernel-core",
 ]
@@ -48,13 +69,13 @@ name = "rusnux-board-sm6125-ginkgo"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
+ "rusnux-drivers",
  "rusnux-drv-audio",
- "rusnux-drv-bus",
  "rusnux-drv-console",
  "rusnux-drv-display",
  "rusnux-drv-gpu",
  "rusnux-drv-input",
- "rusnux-drv-ipc",
+ "rusnux-drv-ion",
  "rusnux-drv-storage",
  "rusnux-drv-trustzone",
  "rusnux-drv-usb",
@@ -65,21 +86,82 @@ dependencies = [
 [[package]]
 name = "rusnux-bpf"
 version = "0.1.0"
+dependencies = [
+ "rusnux-uapi",
+]
 
 [[package]]
 name = "rusnux-cgroup"
 version = "0.1.0"
 
 [[package]]
-name = "rusnux-drv-audio"
+name = "rusnux-char"
 version = "0.1.0"
 dependencies = [
- "rusnux-ipc",
+ "rusnux-arch-aarch64",
+ "rusnux-fs",
+ "rusnux-linux",
+ "rusnux-of",
+ "rusnux-printk",
+ "rusnux-uapi",
 ]
 
 [[package]]
-name = "rusnux-drv-bus"
+name = "rusnux-dm"
 version = "0.1.0"
+dependencies = [
+ "rusnux-block",
+ "rusnux-lib",
+]
+
+[[package]]
+name = "rusnux-drivers"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-drv-console",
+ "rusnux-drv-display",
+ "rusnux-drv-input",
+ "rusnux-drv-storage",
+ "rusnux-drv-usb",
+ "rusnux-fs",
+ "rusnux-kernel-core",
+ "rusnux-linux",
+]
+
+[[package]]
+name = "rusnux-drv-android"
+version = "0.1.0"
+dependencies = [
+ "rusnux-uapi",
+]
+
+[[package]]
+name = "rusnux-drv-audio"
+version = "0.1.0"
+dependencies = [
+ "rusnux-char",
+ "rusnux-drv-android",
+ "rusnux-drv-modem",
+ "rusnux-uapi",
+]
+
+[[package]]
+name = "rusnux-drv-base"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-char",
+ "rusnux-fs",
+ "rusnux-printk",
+]
+
+[[package]]
+name = "rusnux-drv-clocksource"
+version = "0.1.0"
+dependencies = [
+ "rusnux-asm",
+]
 
 [[package]]
 name = "rusnux-drv-console"
@@ -88,12 +170,18 @@ version = "0.1.0"
 [[package]]
 name = "rusnux-drv-display"
 version = "0.1.0"
+dependencies = [
+ "rusnux-lib",
+]
 
 [[package]]
 name = "rusnux-drv-gpu"
 version = "0.1.0"
 dependencies = [
- "rusnux-ipc",
+ "rusnux-drv-android",
+ "rusnux-drv-iommu",
+ "rusnux-lib",
+ "rusnux-uapi",
 ]
 
 [[package]]
@@ -101,10 +189,24 @@ name = "rusnux-drv-input"
 version = "0.1.0"
 
 [[package]]
-name = "rusnux-drv-ipc"
+name = "rusnux-drv-iommu"
 version = "0.1.0"
 dependencies = [
- "rusnux-ipc",
+ "rusnux-lib",
+]
+
+[[package]]
+name = "rusnux-drv-ion"
+version = "0.1.0"
+dependencies = [
+ "rusnux-drv-android",
+]
+
+[[package]]
+name = "rusnux-drv-irqchip"
+version = "0.1.0"
+dependencies = [
+ "rusnux-asm",
 ]
 
 [[package]]
@@ -114,6 +216,14 @@ version = "0.1.0"
 [[package]]
 name = "rusnux-drv-net"
 version = "0.1.0"
+
+[[package]]
+name = "rusnux-drv-psci"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arm-smccc",
+ "rusnux-asm",
+]
 
 [[package]]
 name = "rusnux-drv-storage"
@@ -126,7 +236,9 @@ dependencies = [
 name = "rusnux-drv-trustzone"
 version = "0.1.0"
 dependencies = [
- "rusnux-ipc",
+ "rusnux-drv-android",
+ "rusnux-drv-modem",
+ "rusnux-drv-psci",
 ]
 
 [[package]]
@@ -137,13 +249,14 @@ version = "0.1.0"
 name = "rusnux-fs"
 version = "0.1.0"
 dependencies = [
+ "rusnux-arch-aarch64",
  "rusnux-block",
+ "rusnux-dm",
  "rusnux-drv-console",
+ "rusnux-lib",
+ "rusnux-of",
+ "rusnux-uapi",
 ]
-
-[[package]]
-name = "rusnux-ipc"
-version = "0.1.0"
 
 [[package]]
 name = "rusnux-kernel-core"
@@ -152,17 +265,50 @@ dependencies = [
  "rusnux-arch-aarch64",
  "rusnux-bpf",
  "rusnux-cgroup",
+ "rusnux-char",
+ "rusnux-drv-android",
+ "rusnux-drv-base",
  "rusnux-fs",
- "rusnux-ipc",
+ "rusnux-lib",
+ "rusnux-linux",
  "rusnux-linux-compat",
  "rusnux-mm",
  "rusnux-net",
+ "rusnux-of",
+ "rusnux-printk",
  "rusnux-security",
+ "rusnux-uapi",
+]
+
+[[package]]
+name = "rusnux-lib"
+version = "0.1.0"
+dependencies = [
+ "rusnux-locking",
+]
+
+[[package]]
+name = "rusnux-linux"
+version = "0.1.0"
+dependencies = [
+ "rusnux-locking",
+ "rusnux-uapi",
 ]
 
 [[package]]
 name = "rusnux-linux-compat"
 version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-uapi",
+]
+
+[[package]]
+name = "rusnux-locking"
+version = "0.1.0"
+dependencies = [
+ "rusnux-asm",
+]
 
 [[package]]
 name = "rusnux-mm"
@@ -176,5 +322,21 @@ name = "rusnux-net"
 version = "0.1.0"
 
 [[package]]
+name = "rusnux-of"
+version = "0.1.0"
+
+[[package]]
+name = "rusnux-printk"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-linux",
+]
+
+[[package]]
 name = "rusnux-security"
+version = "0.1.0"
+
+[[package]]
+name = "rusnux-uapi"
 version = "0.1.0"

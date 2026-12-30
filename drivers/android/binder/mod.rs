@@ -4,9 +4,9 @@
 //! `drivers/android/binder/` module layout in pure `no_std` Rust.
 //! Zero external crates, zero Linux C code, zero SoC-specific constants.
 
-#[path = "../../../include/uapi/linux/android/binder.rs"]
-mod abi;
+use rusnux_uapi::linux::android::binder as abi;
 pub mod allocation;
+#[path = "rust_binderfs.rs"]
 pub mod binderfs;
 pub mod context;
 pub mod debug;

@@ -1,14 +1,11 @@
-use super::file::FdKind;
-use super::{signal, task, uaccess, KernelSyscallRuntime, POLLERR, POLLHUP};
-use crate::vfs::{char_dev::mkdev, NodeKind};
+use super::{signal, task, uaccess, KernelSyscallRuntime, POLLHUP};
+use crate::fs::{POLLIN, POLLOUT};
 use core::mem::size_of;
 use rusnux_arch_aarch64::{timer, usermode};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Timespec;
 
 // `poll` / `ppoll` event flags (Linux AArch64 ABI).
-const POLLIN: i16 = 0x0001;
-const POLLOUT: i16 = 0x0004;
 const POLLNVAL: i16 = 0x0020;
 
 #[repr(C)]
@@ -31,7 +28,6 @@ pub(super) fn sys_ppoll(
     sigmask: usize,
     sigsetsize: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if nfds > 1024 {
         return Err(Errno::EINVAL);
     }
@@ -39,9 +35,9 @@ pub(super) fn sys_ppoll(
         return Err(Errno::EFAULT);
     }
     let saved_mask = if sigmask != 0 && sigsetsize == 8 {
-        let prev = rt.posix.sig_mask;
+        let prev = rt.sig_mask;
         let next: u64 = uaccess::read_user_val(sigmask)?;
-        rt.posix.sig_mask = next;
+        rt.sig_mask = next;
         Some(prev)
     } else {
         None
@@ -50,7 +46,7 @@ pub(super) fn sys_ppoll(
         let ts: Timespec = uaccess::read_user_val(tmo_p)?;
         if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
             if let Some(prev) = saved_mask {
-                rt.posix.sig_mask = prev;
+                rt.sig_mask = prev;
             }
             return Err(Errno::EINVAL);
         }
@@ -61,9 +57,9 @@ pub(super) fn sys_ppoll(
     } else {
         None
     };
-    let wait_enabled = rt.serial_shell && usermode::is_user_mode_active();
+    let wait_enabled = crate::tty_io::TTY.lock().serial_shell && usermode::is_user_mode_active();
     let other_runnable =
-        rt.scheduler.has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid);
+        crate::task::SCHEDULER.lock().has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid);
     let mut interrupted = false;
     let ready = loop {
         let mut ready = 0usize;
@@ -118,7 +114,7 @@ pub(super) fn sys_ppoll(
         core::hint::spin_loop();
     };
     if let Some(prev) = saved_mask {
-        rt.posix.sig_mask = prev;
+        rt.sig_mask = prev;
     }
     if interrupted {
         return Err(Errno::EINTR);
@@ -135,7 +131,6 @@ pub(super) fn sys_pselect6(
     timeout: usize,
     _sigmask: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if !(0..=1024).contains(&nfds) {
         return Err(Errno::EINVAL);
     }
@@ -196,7 +191,7 @@ pub(super) fn sys_pselect6(
                 return Err(Errno::EINTR);
             }
             if rt.unwind_on_exit
-                && (rt.scheduler.has_runnable_other(rt.tid)
+                && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid)
                     || task::has_other_runnable_task(rt.tid))
             {
                 task::request_block(task::WaitRequest {
@@ -215,153 +210,14 @@ pub(super) fn sys_pselect6(
 }
 
 impl KernelSyscallRuntime {
+    /// Events of `fd` among `requested`, `POLLNVAL` if it is not open.
     pub(super) fn fd_poll_events(&mut self, fd: i32, requested: i16) -> i16 {
-        let Some(kind) = self
-            .fds
-            .get(fd as usize)
-            .and_then(Option::as_ref)
-            .map(|e| e.kind.clone())
-        else {
-            return POLLNVAL;
-        };
-        let mut rev: i16 = 0;
-        match &kind {
-            FdKind::Stdin => {
-                if (requested & POLLIN) != 0 && (!self.serial_shell || self.stdin_has_byte()) {
-                    rev |= POLLIN;
-                }
-            }
-            FdKind::VfsFile { path, .. } if self.is_console_node(path) => {
-                if (requested & POLLIN) != 0 && (!self.serial_shell || self.stdin_has_byte()) {
-                    rev |= POLLIN;
-                }
-                if (requested & POLLOUT) != 0 {
-                    rev |= POLLOUT;
-                }
-            }
-            FdKind::Stdout | FdKind::Stderr => {
-                if (requested & POLLOUT) != 0 {
-                    rev |= POLLOUT;
-                }
-            }
-            FdKind::PipeRead { id } => {
-                if (requested & POLLIN) != 0 && self.pipes.readable(*id) {
-                    rev |= POLLIN;
-                }
-                if self.pipes.has_eof(*id) {
-                    rev |= POLLHUP;
-                }
-            }
-            FdKind::PipeWrite { id } => {
-                if (requested & POLLOUT) != 0 && self.pipes.writable(*id) {
-                    rev |= POLLOUT;
-                }
-                if self.pipes.is_broken(*id) {
-                    rev |= POLLERR;
-                }
-            }
-            FdKind::EventFd { id } => {
-                if let Some(Some(ev)) = self.posix.eventfds.get(*id) {
-                    if (requested & POLLIN) != 0 && ev.counter > 0 {
-                        rev |= POLLIN;
-                    }
-                    if (requested & POLLOUT) != 0 && ev.counter < u64::MAX - 1 {
-                        rev |= POLLOUT;
-                    }
-                }
-            }
-            FdKind::UnixSock { id } => {
-                if let Ok((r, w, hup)) = self.unix_socks.poll_ready(*id) {
-                    if r && (requested & POLLIN) != 0 {
-                        rev |= POLLIN;
-                    }
-                    if w && (requested & POLLOUT) != 0 {
-                        rev |= POLLOUT;
-                    }
-                    if hup {
-                        rev |= POLLHUP;
-                    }
-                }
-            }
-            FdKind::NetlinkSock { id } => {
-                if let Ok((r, w, hup)) = self.netlink_socks.poll_ready(*id) {
-                    if r && (requested & POLLIN) != 0 {
-                        rev |= POLLIN;
-                    }
-                    if w && (requested & POLLOUT) != 0 {
-                        rev |= POLLOUT;
-                    }
-                    if hup {
-                        rev |= POLLHUP;
-                    }
-                }
-            }
-            FdKind::InetSock { id } => {
-                if let Ok((r, w, hup)) = self.inet_socks.poll_ready(*id) {
-                    if r && (requested & POLLIN) != 0 {
-                        rev |= POLLIN;
-                    }
-                    if w && (requested & POLLOUT) != 0 {
-                        rev |= POLLOUT;
-                    }
-                    if hup {
-                        rev |= POLLHUP;
-                    }
-                }
-            }
-            FdKind::VfsFile { .. }
-            | FdKind::Memfd { .. }
-            | FdKind::Ext4File { .. }
-            | FdKind::Ashmem { .. }
-            | FdKind::SelinuxNode { .. }
-            | FdKind::ProcAttr { .. } => {
-                rev |= requested & (POLLIN | POLLOUT);
-            }
-            FdKind::Epoll { .. }
-            | FdKind::Binder { .. }
-            | FdKind::Namespace { .. }
-            | FdKind::Bpf { .. } => {}
-        }
-        rev
+        self.with_file(fd, |rt, file| Ok(file.f_op.poll(file, rt, requested)))
+            .unwrap_or(POLLNVAL)
     }
 
-    /// Whether `path` names `/dev/tty` or `/dev/console`, under any name.
-    pub(super) fn is_console_node(&self, path: &str) -> bool {
-        self.vfs
-            .as_ref()
-            .and_then(|vfs| vfs.stat(path).ok())
-            .is_some_and(|st| {
-                st.kind == NodeKind::CharDevice
-                    && (st.rdev == mkdev(5, 0) || st.rdev == mkdev(5, 1))
-            })
-    }
-
-    pub(super) fn fd_bytes_available(&mut self, fd: i32) -> Option<usize> {
-        let entry = self.fds.get(fd as usize).and_then(Option::as_ref)?;
-        match &entry.kind {
-            FdKind::Memfd { id, offset } => {
-                let sz = self.memfds.size(*id).ok()?;
-                Some(sz.saturating_sub(*offset))
-            }
-            FdKind::VfsFile { path, offset } => {
-                let sz = self.vfs.as_ref()?.stat(path).ok()?.size;
-                Some(sz.saturating_sub(*offset) as usize)
-            }
-            FdKind::Ext4File { path, offset } => {
-                let p = path.clone();
-                let off = *offset;
-                let sz = self.ro_fs.as_mut()?.stat_size(&p)?;
-                Some(sz.saturating_sub(off) as usize)
-            }
-            FdKind::PipeRead { id } => Some(self.pipes.bytes_available(*id)),
-            FdKind::UnixSock { id } => self.unix_socks.bytes_available(*id).ok(),
-            FdKind::NetlinkSock { id } => self.netlink_socks.bytes_available(*id).ok(),
-            FdKind::InetSock { id } => self.inet_socks.bytes_available(*id).ok(),
-            FdKind::EventFd { id } => {
-                let _ = self.posix.eventfds.get(*id).and_then(Option::as_ref)?;
-                Some(size_of::<u64>())
-            }
-            _ => None,
-        }
+    fn fd_is_tty_in(&self, fd: i32) -> bool {
+        self.fdget(fd)
+            .is_ok_and(|e| e.file.f_op.is_tty_input(&e.file))
     }
 }

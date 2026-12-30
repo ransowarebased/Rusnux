@@ -3,7 +3,7 @@ name = "rusnux-security"
 version = "0.1.0"
 edition = "2021"
 license = "MPL-2.0"
-description = "Clean-room no_std classic BPF seccomp virtual machine for rusnux"
+description = "Clean-room no_std SELinux security server for rusnux"
 
 [lib]
 path = "lib.rs"

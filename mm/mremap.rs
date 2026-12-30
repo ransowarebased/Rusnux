@@ -15,7 +15,6 @@ pub(super) fn sys_mremap(
     flags: u32,
     _new_addr: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if (old_addr & (PAGE_SIZE - 1)) != 0 || new_size == 0 {
         return Err(Errno::EINVAL);
     }

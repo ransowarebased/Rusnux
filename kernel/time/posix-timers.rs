@@ -11,11 +11,10 @@ const CLOCK_BOOTTIME: i32 = 7;
 const TIMER_ABSTIME: i32 = 1;
 
 pub(super) fn sys_clock_gettime(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     clockid: i32,
     tp: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if tp == 0 {
         return Err(Errno::EFAULT);
     }
@@ -34,11 +33,10 @@ pub(super) fn sys_clock_gettime(
 }
 
 pub(super) fn sys_clock_getres(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     _clockid: i32,
     tp: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if tp == 0 {
         return Ok(0);
     }
@@ -57,8 +55,7 @@ pub(super) fn sys_clock_settime(
     clockid: i32,
     tp: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     rt.mac_capable(super::CAP_SYS_TIME)?;
@@ -79,7 +76,6 @@ pub(super) fn sys_clock_nanosleep(
     req: usize,
     rem: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if !matches!(
         clockid,
         CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME
@@ -107,7 +103,7 @@ pub(super) fn sys_clock_nanosleep(
             return Err(Errno::EINTR);
         }
         if rt.unwind_on_exit
-            && (rt.scheduler.has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
+            && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
         {
             task::request_block(task::WaitRequest {
                 reason: task::WaitReason::Sleep,

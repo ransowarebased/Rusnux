@@ -1,6 +1,8 @@
 //! ARMv8-A Generic Timer driver (`CNTFRQ_EL0`, `CNTVCT_EL0`, `CNTV_*_EL0`).
 
-use crate::{arch_timer, barrier};
+#![no_std]
+
+use rusnux_asm::{arch_timer, barrier};
 
 /// Standard GIC PPI ID for the EL1 Virtual Timer (`arm,armv8-timer`).
 pub const VIRTUAL_TIMER_PPI: u32 = 27;

@@ -5,19 +5,16 @@
 //! profiles — works on Qualcomm `snps,dwc3`, Samsung Exynos `snps,dwc3`, etc.).
 //!
 //! Layout:
-//! - `dwc3/`: Synopsys DesignWare DWC3 core (`regs`, `trb`, `ep0`, `selftest`)
-//! - `glue/`: SoC-specific controller wrappers (`qcom_qscratch`, future `exynos`, etc.)
-//! - `phy/`:  USB PHY drivers (`qusb2`)
-//! - `gadget/`: USB gadget protocols (`cdc` CDC-ACM descriptors)
+//! - `dwc3/`: Synopsys DesignWare DWC3 core (`core`, `regs`, `trb`, `ep0`, `selftest`)
+//! - SoC glue (`dwc3-qcom`) and PHY drivers live in `rusnux-drivers`.
+//! - `gadget/function/`: USB gadget functions (`f_acm` CDC-ACM descriptors)
 
+#[path = "dwc3/core.rs"]
 pub mod dwc3;
 pub mod gadget;
-pub mod glue;
-pub mod phy;
 
 // Compatibility re-exports so existing callers (`rusnux_drv_usb::*`) work unchanged.
 pub use gadget::cdc;
-pub use phy::qusb2;
 
 pub use dwc3::{
     selftest_usb, DmaCacheOps, Dwc3Controller, Dwc3Diag, Dwc3Error, Dwc3Event, Dwc3Glue,
@@ -28,8 +25,6 @@ pub use gadget::{
     UsbDeviceDesc, UsbSetupPacket, DEFAULT_LINE_CODING, RUSNUX_USB_PID, RUSNUX_USB_VID,
     USB_CONFIG_DESC_LEN, USB_CONFIG_DESC_TEMPLATE, USB_DEVICE_DESC_BYTES, USB_DEVICE_DESC_LEN,
 };
-pub use glue::{QscratchOps, QscratchProfile, SM6125_QSCRATCH_OPS};
-pub use phy::{init_qusb2_phy, Qusb2PhyProfile, SM6125_QUSB2_INIT_SEQ};
 
 /// Generic USB device controller interface for kernel console / debug transports.
 pub trait UsbDeviceController {

@@ -1,8 +1,7 @@
-use super::file::FdKind;
 use super::namespace::vfs_to_errno;
 use super::selinuxfs::{selinuxfs_ino, selinuxfs_rel};
 use super::{uaccess, KernelSyscallRuntime, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
-use crate::vfs::{NodeKind, VfsError};
+use crate::vfs::{NodeKind, Stat as VfsStat, VfsError};
 use core::mem::size_of;
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
@@ -51,6 +50,33 @@ const _: () = {
     assert!(size_of::<Statx>() == 256);
 };
 
+/// Copy the attributes of a VFS node into `st`.
+pub(super) fn fill_vfs_stat(st: &mut AbiStat, vst: &VfsStat) {
+    let ftype = match vst.kind {
+        NodeKind::Regular => 0o100_000,
+        NodeKind::Directory => 0o040_000,
+        NodeKind::CharDevice => 0o020_000,
+        NodeKind::BlockDevice => 0o060_000,
+        NodeKind::Symlink => 0o120_000,
+        NodeKind::Fifo => 0o010_000,
+        NodeKind::Socket => 0o140_000,
+    };
+    st.st_ino = vst.ino;
+    st.st_mode = ftype | (vst.mode & 0o7777);
+    st.st_nlink = vst.nlink.max(1);
+    st.st_uid = vst.uid;
+    st.st_gid = vst.gid;
+    st.st_rdev = vst.rdev;
+    st.st_size = vst.size as i64;
+    st.st_blocks = vst.size.div_ceil(512) as i64;
+    st.st_atime = vst.atime_sec as i64;
+    st.st_atime_nsec = vst.atime_nsec as i64;
+    st.st_mtime = vst.mtime_sec as i64;
+    st.st_mtime_nsec = vst.mtime_nsec as i64;
+    st.st_ctime = vst.ctime_sec as i64;
+    st.st_ctime_nsec = vst.ctime_nsec as i64;
+}
+
 pub(super) fn sys_readlinkat(
     rt: &mut KernelSyscallRuntime,
     dirfd: i32,
@@ -58,16 +84,20 @@ pub(super) fn sys_readlinkat(
     buf: usize,
     bufsiz: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
-    let fd_path = path.strip_prefix("/proc/self/fd/")
+    let fd_path = path
+        .strip_prefix("/proc/self/fd/")
         .and_then(|n| n.parse::<usize>().ok())
-        .and_then(|fd| rt.fds.get(fd)?.as_ref())
-        .and_then(|entry| match &entry.kind {
-            FdKind::Ext4File { path, .. } | FdKind::VfsFile { path, .. } => Some(path.as_str()),
-            _ => None,
+        .and_then(|fd| {
+            rt.files
+                .lock()
+                .fds
+                .get(fd)?
+                .as_ref()
+                .and_then(|entry| entry.file.f_path.as_ref())
+                .map(|p| p.name.clone())
         });
-    if let Some(target) = fd_path.or_else(|| (path == "/proc/self/exe").then_some(rt.exec_path.as_str())) {
+    if let Some(target) = fd_path.as_deref().or_else(|| (path == "/proc/self/exe").then_some(rt.exec_path.as_str())) {
         let target = target.as_bytes();
         let n = target.len().min(bufsiz);
         if n > 0 {
@@ -93,7 +123,7 @@ pub(super) fn sys_readlinkat(
         return Ok(n);
     }
     if let Some(node) = selinuxfs_rel(&path) {
-        return if rt.selinux.node_is_dir(node).is_some() {
+        return if crate::selinux_hooks::SELINUX.lock().node_is_dir(node).is_some() {
             Err(Errno::EINVAL)
         } else {
             Err(Errno::ENOENT)
@@ -119,7 +149,7 @@ pub(super) fn sys_readlinkat(
     if crate::binder_file::binder_lookup_instance(&path).is_some() {
         return Err(Errno::EINVAL);
     }
-    if let Some(ref mut backend) = rt.ro_fs {
+    if let Some(ref mut backend) = *crate::ext4_file::RO_FS.lock() {
         if backend.stat_size(&path).is_some() {
             return Err(Errno::EINVAL);
         }
@@ -134,7 +164,6 @@ pub(super) fn sys_newfstatat(
     statbuf: usize,
     flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if statbuf == 0 {
         return Err(Errno::EFAULT);
     }
@@ -180,34 +209,12 @@ pub(super) fn sys_newfstatat(
             vfs.stat(&path)
         };
         if let Ok(vst) = vst_res {
-            let ftype = match vst.kind {
-                NodeKind::Regular => 0o100_000,
-                NodeKind::Directory => 0o040_000,
-                NodeKind::CharDevice => 0o020_000,
-                NodeKind::BlockDevice => 0o060_000,
-                NodeKind::Symlink => 0o120_000,
-                NodeKind::Fifo => 0o010_000,
-                NodeKind::Socket => 0o140_000,
-            };
-            st.st_ino = vst.ino;
-            st.st_mode = ftype | (vst.mode & 0o7777);
-            st.st_nlink = vst.nlink.max(1);
-            st.st_uid = vst.uid;
-            st.st_gid = vst.gid;
-            st.st_rdev = vst.rdev;
-            st.st_size = vst.size as i64;
-            st.st_blocks = vst.size.div_ceil(512) as i64;
-            st.st_atime = vst.atime_sec as i64;
-            st.st_atime_nsec = vst.atime_nsec as i64;
-            st.st_mtime = vst.mtime_sec as i64;
-            st.st_mtime_nsec = vst.mtime_nsec as i64;
-            st.st_ctime = vst.ctime_sec as i64;
-            st.st_ctime_nsec = vst.ctime_nsec as i64;
+            fill_vfs_stat(&mut st, &vst);
             uaccess::write_user_val(statbuf, st)?;
             return Ok(0);
         }
     }
-    if let Some(ref mut backend) = rt.ro_fs {
+    if let Some(ref mut backend) = *crate::ext4_file::RO_FS.lock() {
         if let Some(size) = backend.stat_size(&path) {
             st.st_ino = 8000;
             st.st_mode = 0o100_644;
@@ -225,128 +232,11 @@ pub(super) fn sys_fstat(
     fd: i32,
     statbuf: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if statbuf == 0 || fd < 0 {
         return Err(if fd < 0 { Errno::EBADF } else { Errno::EFAULT });
     }
     rt.mac_fd(fd, &["getattr"])?;
-    let slot = rt.fds.get(fd as usize).and_then(|s| s.as_ref());
-    let Some(entry) = slot else {
-        return Err(Errno::EBADF);
-    };
-    let mut st = AbiStat {
-        st_nlink: 1,
-        st_blksize: 4096,
-        ..AbiStat::default()
-    };
-    match &entry.kind {
-        FdKind::Stdin | FdKind::Stdout | FdKind::Stderr => {
-            if let Some(vst) = rt.vfs.as_ref().and_then(|v| v.stat("/dev/console").ok()) {
-                st.st_ino = vst.ino;
-                st.st_mode = 0o020_000 | (vst.mode & 0o7777);
-                st.st_rdev = vst.rdev;
-            } else {
-                st.st_ino = (fd + 1) as u64;
-                st.st_mode = 0o020_666; // S_IFCHR | 0666
-                st.st_rdev = 0x0501; // /dev/console (5, 1)
-            }
-        }
-        FdKind::Epoll { .. } => {
-            st.st_ino = 1000 + fd as u64;
-            st.st_mode = 0o010_600;
-        }
-        FdKind::PipeRead { id } | FdKind::PipeWrite { id } => {
-            st.st_ino = 2000 + *id as u64;
-            st.st_mode = 0o010_600; // S_IFIFO | 0600
-        }
-        FdKind::Memfd { id, .. } => {
-            st.st_ino = 3000 + *id as u64;
-            st.st_mode = 0o100_600; // S_IFREG | 0600
-            st.st_size = rt.memfds.size(*id)? as i64;
-        }
-        FdKind::UnixSock { id } => {
-            st.st_ino = 4000 + *id as u64;
-            st.st_mode = 0o140_777; // S_IFSOCK | 0777
-        }
-        FdKind::NetlinkSock { id } => {
-            st.st_ino = 4100 + *id as u64;
-            st.st_mode = 0o140_777; // S_IFSOCK | 0777
-        }
-        FdKind::InetSock { id } => {
-            st.st_ino = 4200 + *id as u64;
-            st.st_mode = 0o140_777; // S_IFSOCK | 0777
-        }
-        FdKind::EventFd { id } => {
-            st.st_ino = 4300 + *id as u64;
-            st.st_mode = 0o010_600;
-        }
-        FdKind::Namespace { id, .. } => {
-            st.st_ino = u64::from(*id);
-            st.st_mode = 0o100_444;
-        }
-        FdKind::Bpf { .. } => {
-            st.st_ino = 4400 + fd as u64;
-            st.st_mode = 0o100_600;
-        }
-        FdKind::Binder { instance_id, .. } => {
-            st.st_ino = 5000 + u64::from(*instance_id);
-            st.st_mode = 0o020_666; // S_IFCHR | 0666
-        }
-        FdKind::Ashmem { id, .. } => {
-            st.st_ino = 6000 + *id as u64;
-            st.st_mode = 0o020_666; // S_IFCHR | 0666
-            st.st_rdev = crate::vfs::ASHMEM_CHAR_RDEV;
-            st.st_size = rt.ashmem.get(*id).ok_or(Errno::EBADF)?.region.size() as i64;
-        }
-        FdKind::ProcAttr { pid, attr, .. } => {
-            st.st_ino = 0x10_0000 + *pid * 16 + *attr as u64;
-            st.st_mode = 0o100_666;
-        }
-        FdKind::SelinuxNode { name, .. } => {
-            let (mode, size) = rt.selinuxfs_attr(name).ok_or(Errno::ENOENT)?;
-            st.st_ino = selinuxfs_ino(name);
-            st.st_mode = mode;
-            st.st_size = size as i64;
-        }
-        FdKind::Ext4File { path, .. } => {
-            let file_path = path.clone();
-            let size = rt
-                .ro_fs
-                .as_mut()
-                .and_then(|fs| fs.stat_size(&file_path))
-                .ok_or(Errno::ENOENT)?;
-            st.st_ino = 8000 + fd as u64;
-            st.st_mode = 0o100_644; // S_IFREG | 0644
-            st.st_size = size as i64;
-        }
-        FdKind::VfsFile { path, .. } => {
-            let vfs = rt.vfs.as_ref().ok_or(Errno::ENOENT)?;
-            let vst = vfs.stat(path).map_err(vfs_to_errno)?;
-            let ftype = match vst.kind {
-                NodeKind::Regular => 0o100_000,
-                NodeKind::Directory => 0o040_000,
-                NodeKind::CharDevice => 0o020_000,
-                NodeKind::BlockDevice => 0o060_000,
-                NodeKind::Symlink => 0o120_000,
-                NodeKind::Fifo => 0o010_000,
-                NodeKind::Socket => 0o140_000,
-            };
-            st.st_ino = vst.ino;
-            st.st_mode = ftype | (vst.mode & 0o7777);
-            st.st_nlink = vst.nlink.max(1);
-            st.st_uid = vst.uid;
-            st.st_gid = vst.gid;
-            st.st_rdev = vst.rdev;
-            st.st_size = vst.size as i64;
-            st.st_blocks = vst.size.div_ceil(512) as i64;
-            st.st_atime = vst.atime_sec as i64;
-            st.st_atime_nsec = vst.atime_nsec as i64;
-            st.st_mtime = vst.mtime_sec as i64;
-            st.st_mtime_nsec = vst.mtime_nsec as i64;
-            st.st_ctime = vst.ctime_sec as i64;
-            st.st_ctime_nsec = vst.ctime_nsec as i64;
-        }
-    }
+    let st = rt.stat_fd_kernel(fd)?;
     uaccess::write_user_val(statbuf, st)?;
     Ok(0)
 }
@@ -359,7 +249,6 @@ pub(super) fn sys_statx(
     _mask: u32,
     statxbuf: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if statxbuf == 0 {
         return Err(Errno::EFAULT);
     }
@@ -413,124 +302,15 @@ impl KernelSyscallRuntime {
         if fd < 0 {
             return Err(Errno::EBADF);
         }
-        let slot = self.fds.get(fd as usize).and_then(|s| s.as_ref());
-        let Some(entry) = slot else {
-            return Err(Errno::EBADF);
-        };
-        let mut st = AbiStat {
-            st_nlink: 1,
-            st_blksize: 4096,
-            ..AbiStat::default()
-        };
-        match &entry.kind {
-            FdKind::Stdin | FdKind::Stdout | FdKind::Stderr => {
-                if let Some(vst) = self.vfs.as_ref().and_then(|v| v.stat("/dev/console").ok()) {
-                    st.st_ino = vst.ino;
-                    st.st_mode = 0o020_000 | (vst.mode & 0o7777);
-                    st.st_rdev = vst.rdev;
-                } else {
-                    st.st_ino = (fd + 1) as u64;
-                    st.st_mode = 0o020_666;
-                    st.st_rdev = 0x0501;
-                }
-            }
-            FdKind::Epoll { .. } => {
-                st.st_ino = 1000 + fd as u64;
-                st.st_mode = 0o010_600;
-            }
-            FdKind::PipeRead { id } | FdKind::PipeWrite { id } => {
-                st.st_ino = 2000 + *id as u64;
-                st.st_mode = 0o010_600;
-            }
-            FdKind::Memfd { id, .. } => {
-                st.st_ino = 3000 + *id as u64;
-                st.st_mode = 0o100_600;
-                st.st_size = self.memfds.size(*id)? as i64;
-            }
-            FdKind::UnixSock { id } => {
-                st.st_ino = 4000 + *id as u64;
-                st.st_mode = 0o140_777;
-            }
-            FdKind::NetlinkSock { id } => {
-                st.st_ino = 4100 + *id as u64;
-                st.st_mode = 0o140_777;
-            }
-            FdKind::InetSock { id } => {
-                st.st_ino = 4200 + *id as u64;
-                st.st_mode = 0o140_777;
-            }
-            FdKind::EventFd { id } => {
-                st.st_ino = 4300 + *id as u64;
-                st.st_mode = 0o010_600;
-            }
-            FdKind::Namespace { id, .. } => {
-                st.st_ino = u64::from(*id);
-                st.st_mode = 0o100_444;
-            }
-            FdKind::Bpf { .. } => {
-                st.st_ino = 4400 + fd as u64;
-                st.st_mode = 0o100_600;
-            }
-            FdKind::Binder { instance_id, .. } => {
-                st.st_ino = 5000 + u64::from(*instance_id);
-                st.st_mode = 0o020_666;
-            }
-            FdKind::Ashmem { id, .. } => {
-                st.st_ino = 6000 + *id as u64;
-                st.st_mode = 0o020_666;
-                st.st_rdev = crate::vfs::ASHMEM_CHAR_RDEV;
-                st.st_size = self.ashmem.get(*id).ok_or(Errno::EBADF)?.region.size() as i64;
-            }
-            FdKind::ProcAttr { pid, attr, .. } => {
-                st.st_ino = 0x10_0000 + *pid * 16 + *attr as u64;
-                st.st_mode = 0o100_666;
-            }
-            FdKind::SelinuxNode { name, .. } => {
-                let (mode, size) = self.selinuxfs_attr(name).ok_or(Errno::ENOENT)?;
-                st.st_ino = selinuxfs_ino(name);
-                st.st_mode = mode;
-                st.st_size = size as i64;
-            }
-            FdKind::Ext4File { path, .. } => {
-                let file_path = path.clone();
-                let size = self
-                    .ro_fs
-                    .as_mut()
-                    .and_then(|fs| fs.stat_size(&file_path))
-                    .ok_or(Errno::ENOENT)?;
-                st.st_ino = 8000 + fd as u64;
-                st.st_mode = 0o100_644;
-                st.st_size = size as i64;
-            }
-            FdKind::VfsFile { path, .. } => {
-                let vfs = self.vfs.as_ref().ok_or(Errno::ENOENT)?;
-                let vst = vfs.stat(path).map_err(vfs_to_errno)?;
-                let ftype = match vst.kind {
-                    NodeKind::Regular => 0o100_000,
-                    NodeKind::Directory => 0o040_000,
-                    NodeKind::CharDevice => 0o020_000,
-                    NodeKind::BlockDevice => 0o060_000,
-                    NodeKind::Symlink => 0o120_000,
-                    NodeKind::Fifo => 0o010_000,
-                    NodeKind::Socket => 0o140_000,
-                };
-                st.st_ino = vst.ino;
-                st.st_mode = ftype | (vst.mode & 0o7777);
-                st.st_nlink = vst.nlink.max(1);
-                st.st_uid = vst.uid;
-                st.st_gid = vst.gid;
-                st.st_rdev = vst.rdev;
-                st.st_size = vst.size as i64;
-                st.st_blocks = vst.size.div_ceil(512) as i64;
-                st.st_atime = vst.atime_sec as i64;
-                st.st_atime_nsec = vst.atime_nsec as i64;
-                st.st_mtime = vst.mtime_sec as i64;
-                st.st_mtime_nsec = vst.mtime_nsec as i64;
-                st.st_ctime = vst.ctime_sec as i64;
-                st.st_ctime_nsec = vst.ctime_nsec as i64;
-            }
-        }
-        Ok(st)
+        self.with_file(fd, |rt, file| {
+            let mut st = AbiStat {
+                st_nlink: 1,
+                st_blksize: 4096,
+                ..AbiStat::default()
+            };
+            file.f_op.getattr(file, rt, fd, &mut st)?;
+            Ok(st)
+        })
     }
 
     pub(super) fn stat_path_kernel(
@@ -572,33 +352,11 @@ impl KernelSyscallRuntime {
                 vfs.stat(&path)
             };
             if let Ok(vst) = vst_res {
-                let ftype = match vst.kind {
-                    NodeKind::Regular => 0o100_000,
-                    NodeKind::Directory => 0o040_000,
-                    NodeKind::CharDevice => 0o020_000,
-                    NodeKind::BlockDevice => 0o060_000,
-                    NodeKind::Symlink => 0o120_000,
-                    NodeKind::Fifo => 0o010_000,
-                    NodeKind::Socket => 0o140_000,
-                };
-                st.st_ino = vst.ino;
-                st.st_mode = ftype | (vst.mode & 0o7777);
-                st.st_nlink = vst.nlink.max(1);
-                st.st_uid = vst.uid;
-                st.st_gid = vst.gid;
-                st.st_rdev = vst.rdev;
-                st.st_size = vst.size as i64;
-                st.st_blocks = vst.size.div_ceil(512) as i64;
-                st.st_atime = vst.atime_sec as i64;
-                st.st_atime_nsec = vst.atime_nsec as i64;
-                st.st_mtime = vst.mtime_sec as i64;
-                st.st_mtime_nsec = vst.mtime_nsec as i64;
-                st.st_ctime = vst.ctime_sec as i64;
-                st.st_ctime_nsec = vst.ctime_nsec as i64;
+                fill_vfs_stat(&mut st, &vst);
                 return Ok(st);
             }
         }
-        if let Some(ref mut backend) = self.ro_fs {
+        if let Some(ref mut backend) = *crate::ext4_file::RO_FS.lock() {
             if let Some(size) = backend.stat_size(&path) {
                 st.st_ino = 8000;
                 st.st_mode = 0o100_644;

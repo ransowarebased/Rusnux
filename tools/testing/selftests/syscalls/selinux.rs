@@ -1,5 +1,5 @@
 //! SELinux hooks exercised through the file syscalls, with the policy compiled
-//! from `tools/testing/selinux/test.cil`.
+//! from `tools/testing/selftests/selinux/test.cil`.
 use super::{init_vfs_mounts, KernelSyscallRuntime, AT_FDCWD};
 use crate::mm::vmm::{VmArea, VmKind, VmProt};
 use crate::vfs::TmpFs;
@@ -126,7 +126,7 @@ fn check_file(rt: &mut KernelSyscallRuntime) -> Result<bool, Errno> {
         "/tmp/se/data",
     );
     area.security = rt.fd_security(fd)?;
-    rt.vmm.add_area(area).map_err(|_| Errno::ENOMEM)?;
+    rt.mm.lock().vmm.add_area(area).map_err(|_| Errno::ENOMEM)?;
     if rt.sys_mprotect(va as usize, 4096, PROT_READ | PROT_WRITE) != denied {
         return Ok(false);
     }
@@ -145,6 +145,7 @@ fn check_file(rt: &mut KernelSyscallRuntime) -> Result<bool, Errno> {
 
 /// Load the test policy, label a tmpfs tree and enforce it.
 pub fn selftest_selinux_hooks() -> bool {
+    let _isolated = crate::init_task::isolate_subsystems();
     let mut rt = Box::new(KernelSyscallRuntime::new());
     rt.unwind_on_exit = false;
     let mut vfs = init_vfs_mounts();
@@ -152,19 +153,19 @@ pub fn selftest_selinux_hooks() -> bool {
         return false;
     }
     rt.attach_vfs(vfs);
-    let blob = include_bytes!("../../selinux/policy.30");
-    if rt.selinux.load_policy(blob).is_err() || setup(&mut rt).is_err() {
+    let blob = include_bytes!("../selinux/policy.30");
+    if crate::selinux_hooks::SELINUX.lock().load_policy(blob).is_err() || setup(&mut rt).is_err() {
         return false;
     }
-    if rt.selinux.enforce_write(1).is_err() {
+    if crate::selinux_hooks::SELINUX.lock().enforce_write(1).is_err() {
         return false;
     }
     if check_directory(&mut rt) != Ok(true) || check_file(&mut rt) != Ok(true) {
         return false;
     }
     // Permissive mode records denials without refusing.
-    let denials = rt.selinux.denial_count();
-    rt.selinux.enforce_write(0).is_ok()
+    let denials = crate::selinux_hooks::SELINUX.lock().denial_count();
+    crate::selinux_hooks::SELINUX.lock().enforce_write(0).is_ok()
         && open(&mut rt, b"/tmp/se/made\0", O_RDONLY).is_ok()
-        && rt.selinux.denial_count() > denials
+        && crate::selinux_hooks::SELINUX.lock().denial_count() > denials
 }

@@ -8,7 +8,6 @@ pub(super) fn sys_nanosleep(
     req: usize,
     rem: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let ts: Timespec = uaccess::read_user_val(req)?;
     if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
         return Err(Errno::EINVAL);
@@ -26,7 +25,7 @@ pub(super) fn sys_nanosleep(
             return Err(Errno::EINTR);
         }
         if rt.unwind_on_exit
-            && (rt.scheduler.has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
+            && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
         {
             task::request_block(task::WaitRequest {
                 reason: task::WaitReason::Sleep,

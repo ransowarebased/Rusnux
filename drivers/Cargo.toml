@@ -1,0 +1,23 @@
+[package]
+name = "rusnux-drivers"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Hardware drivers and generic bus/clock/power/RTC/SMEM/SPMI interfaces, laid out like the Linux drivers/ tree"
+
+[dependencies]
+rusnux-arch-aarch64 = { path = "../arch/arm64" }
+rusnux-drv-console = { path = "tty/serial" }
+rusnux-drv-display = { path = "video" }
+rusnux-drv-input = { path = "input" }
+rusnux-drv-storage = { path = "mmc" }
+rusnux-drv-usb = { path = "usb" }
+rusnux-fs = { path = "../fs" }
+rusnux-kernel-core = { path = "../kernel" }
+rusnux-linux = { path = "../include/linux" }
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

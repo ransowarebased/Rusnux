@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-drv-irqchip"
+version = "0.1.0"
+edition = "2021"
+description = "ARM GICv2 and GICv3 drivers (Linux drivers/irqchip)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "irq-gic-common.rs"
+
+[dependencies]
+rusnux-asm = { path = "../../arch/arm64/include/asm" }
+
+[lints]
+workspace = true

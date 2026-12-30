@@ -1,367 +1,542 @@
-//! KGSL (`/dev/kgsl-3d0`) ioctl ABI constants, structs, and SM6125 Adreno 610 MMIO descriptor.
+//! `/dev/kgsl-3d0` ioctl handling: contexts, GPU memory and submission.
+//!
+//! Device-node glue (file operations, `mmap`, sleeping waits) belongs to the
+//! VFS side; this layer takes an `owner` per open file and returns negated
+//! Linux errno values.
+//!
+//! All owners share one GPU address space: a submitted command stream can read
+//! another owner's buffers. Per-process page tables are not implemented.
 
-use rusnux_ipc::ioctl::{iow, iowr};
+use crate::a6xx::IndirectBuffer;
+use crate::kgsl::{self as abi, AdrenoProfile};
 
-/// Magic ioctl type byte for KGSL (`/dev/kgsl-3d0`).
-pub const KGSL_IOC_TYPE: u8 = 0x09;
+/// Operation on an object that does not exist or belongs to another owner.
+pub const EINVAL: isize = -22;
+/// Out of GPU memory, table slots or ringbuffer space.
+pub const ENOMEM: isize = -12;
+/// Bad userspace pointer.
+pub const EFAULT: isize = -14;
+/// Unknown ioctl.
+pub const ENOTTY: isize = -25;
+/// The GPU rejected or never finished the work.
+pub const EIO: isize = -5;
+/// Timestamp did not retire in time.
+pub const ETIMEDOUT: isize = -110;
 
-/// Verified SM6125 `kgsl-3d0` MMIO base address from DTB #8 (`Documentation/ginkgo-dt-map.md`).
-pub const KGSL_3D0_BASE: u64 = 0x0590_0000;
-/// Verified SM6125 `kgsl-3d0` MMIO aperture size in bytes from DTB #8.
-pub const KGSL_3D0_SIZE: u64 = 0x0009_0000;
-/// Verified SM6125 `kgsl-3d0` GIC SPI interrupt number from DTB #8.
-pub const KGSL_3D0_SPI_IRQ: u32 = 177;
-/// Verified SM6125 `59a0000.kgsl-smmu` MMIO base address from DTB #8.
-pub const KGSL_SMMU_BASE: u64 = 0x059a_0000;
-/// Verified SM6125 `59a0000.kgsl-smmu` MMIO aperture size in bytes from DTB #8.
-pub const KGSL_SMMU_SIZE: u64 = 0x0001_0000;
-/// Verified SM6125 KGSL SMMU TCU base address from DTB #8.
-pub const KGSL_SMMU_TCU_BASE: u64 = 0x059c_2000;
-/// Verified SM6125 `gpu_region@57515000` reserved-memory base address from DTB #8.
-pub const GPU_REGION_BASE: u64 = 0x5751_5000;
-/// Verified SM6125 `gpu_region@57515000` reserved-memory size in bytes from DTB #8.
-pub const GPU_REGION_SIZE: u64 = 0x0000_2000;
+const MAX_CONTEXTS: usize = 32;
+const MAX_BUFFERS: usize = 256;
+const MAX_IBS: usize = 16;
+const PAGE: u64 = 4096;
+const CMDLIST_IB: u32 = 0x1;
 
-/// Verified Adreno 610 chip identifier from `work/stock_boot/Image` (`cmp w8, #0x262`).
-pub const ADRENO_610_CHIP_ID: u32 = 0x0601_0000;
-
-/// Typed IP-block hardware profile for Adreno GPU variants (multi-OEM rule).
+/// A userspace range that cannot be accessed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AdrenoProfile {
-    /// Human-readable GPU variant name.
-    pub name: &'static str,
-    /// Packed GPU chip identifier reported by KGSL.
-    pub chip_id: u32,
-    /// Base firmware name for the GPU zap shader.
-    pub zap_fw: &'static str,
-    /// Peripheral Authentication Service (PAS) identifier for the zap shader.
-    pub zap_pas_id: u32,
-    /// Whether this GPU uses the lightweight GMU wrapper instead of a full GMU microcontroller.
-    pub uses_gmu_wrapper: bool,
-    /// DDR highest bank bit configuration used for tiling/addressing.
-    pub highest_bank_bit: u32,
-    /// Universal Bandwidth Compression (UBWC) mode selector.
-    pub ubwc_mode: u32,
-    /// Idle timeout before power collapse, in milliseconds.
-    pub idle_timeout_ms: u32,
-    /// Numeric GPU model reported as `gpu_id`.
-    pub gpu_id: u32,
-    /// On-chip graphics memory size in bytes.
-    pub gmem_bytes: u64,
+pub struct UserFault;
+
+/// The GPU did not accept a submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubmitError;
+
+/// Copies between the caller's address space and the kernel.
+pub trait UserMemory {
+    /// Fills `out` from `address`.
+    fn read(&mut self, address: u64, out: &mut [u8]) -> Result<(), UserFault>;
+    /// Copies `data` to `address`.
+    fn write(&mut self, address: u64, data: &[u8]) -> Result<(), UserFault>;
 }
 
-impl AdrenoProfile {
-    /// Verified profile for Adreno 610 on SM6125 (`trinket`/`ginkgo`).
-    pub const fn a610() -> Self {
+/// GPU memory and the command processor, as one backend.
+pub trait GpuBackend {
+    /// Allocates zeroed memory mapped into the GPU; returns its GPU address.
+    fn alloc(&mut self, len: u64, read_only: bool) -> Option<u64>;
+    /// Unmaps and frees an allocation once the GPU is idle.
+    fn free(&mut self, gpuaddr: u64, len: u64);
+    /// Queues indirect buffers, then writes `timestamp` for context slot `slot`.
+    fn submit(
+        &mut self,
+        ibs: &[IndirectBuffer],
+        slot: usize,
+        timestamp: u32,
+    ) -> Result<(), SubmitError>;
+    /// Last timestamp the GPU wrote for context slot `slot`.
+    fn retired(&mut self, slot: usize) -> u32;
+    /// Clears the retired timestamp of a slot before reuse.
+    fn reset_slot(&mut self, slot: usize);
+    /// Blocks until `slot` retires `timestamp` or `timeout_ms` elapses.
+    fn wait(&mut self, slot: usize, timestamp: u32, timeout_ms: u32) -> bool;
+}
+
+/// Returns `true` when `retired` is at or after `wanted`, across wraparound.
+pub const fn timestamp_reached(retired: u32, wanted: u32) -> bool {
+    retired.wrapping_sub(wanted) < 1 << 31
+}
+
+#[derive(Clone, Copy)]
+struct Context {
+    owner: u32,
+    issued: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Buffer {
+    owner: u32,
+    id: u32,
+    gpuaddr: u64,
+    len: u64,
+}
+
+/// State behind `/dev/kgsl-3d0`.
+pub struct KgslDevice<B> {
+    backend: B,
+    profile: AdrenoProfile,
+    contexts: [Option<Context>; MAX_CONTEXTS],
+    buffers: [Option<Buffer>; MAX_BUFFERS],
+    next_id: u32,
+}
+
+fn get_u32(raw: &[u8], at: usize) -> u32 {
+    let mut word = [0; 4];
+    word.copy_from_slice(&raw[at..at + 4]);
+    u32::from_le_bytes(word)
+}
+
+fn get_u64(raw: &[u8], at: usize) -> u64 {
+    u64::from(get_u32(raw, at)) | (u64::from(get_u32(raw, at + 4)) << 32)
+}
+
+fn put_u32(raw: &mut [u8], at: usize, value: u32) {
+    raw[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(raw: &mut [u8], at: usize, value: u64) {
+    raw[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn load<const N: usize>(user: &mut impl UserMemory, at: u64) -> Result<[u8; N], isize> {
+    let mut raw = [0; N];
+    user.read(at, &mut raw).map_err(|_| EFAULT)?;
+    Ok(raw)
+}
+
+fn store(user: &mut impl UserMemory, at: u64, raw: &[u8]) -> Result<(), isize> {
+    user.write(at, raw).map_err(|_| EFAULT)
+}
+
+impl<B: GpuBackend> KgslDevice<B> {
+    /// Creates the device for a powered, started GPU.
+    pub const fn new(backend: B, profile: AdrenoProfile) -> Self {
         Self {
-            name: "adreno-610",
-            chip_id: ADRENO_610_CHIP_ID,
-            zap_fw: "a610_zap",
-            zap_pas_id: 13,
-            uses_gmu_wrapper: true,
-            highest_bank_bit: 14,
-            ubwc_mode: 1,
-            idle_timeout_ms: 80,
-            gpu_id: 610,
-            // TODO(re): confirm GMEM size on SM6125.
-            gmem_bytes: 0x2_1000,
+            backend,
+            profile,
+            contexts: [None; MAX_CONTEXTS],
+            buffers: [None; MAX_BUFFERS],
+            next_id: 1,
         }
+    }
+
+    /// Handles one ioctl for the open file `owner`.
+    pub fn ioctl(
+        &mut self,
+        owner: u32,
+        command: u32,
+        arg: u64,
+        user: &mut impl UserMemory,
+    ) -> isize {
+        let result = match command {
+            abi::IOCTL_KGSL_DEVICE_GETPROPERTY => self.get_property(arg, user),
+            abi::IOCTL_KGSL_DRAWCTXT_CREATE => self.context_create(owner, arg, user),
+            abi::IOCTL_KGSL_DRAWCTXT_DESTROY => self.context_destroy(owner, arg, user),
+            abi::IOCTL_KGSL_GPUMEM_ALLOC => self.alloc(owner, arg, user),
+            abi::IOCTL_KGSL_GPUMEM_ALLOC_ID => self.alloc_id(owner, arg, user),
+            abi::IOCTL_KGSL_SHAREDMEM_FREE => load::<8>(user, arg).and_then(|raw| {
+                let gpuaddr = get_u64(&raw, 0);
+                self.release(|b| b.owner == owner && b.gpuaddr == gpuaddr)
+            }),
+            abi::IOCTL_KGSL_GPUMEM_FREE_ID => load::<8>(user, arg).and_then(|raw| {
+                let id = get_u32(&raw, 0);
+                self.release(|b| b.owner == owner && b.id == id)
+            }),
+            abi::IOCTL_KGSL_GPU_COMMAND => self.gpu_command(owner, arg, user),
+            abi::IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID => self.wait(owner, arg, user),
+            abi::IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID => {
+                self.read_timestamp(owner, arg, user)
+            }
+            _ => Err(ENOTTY),
+        };
+        match result {
+            Ok(()) => 0,
+            Err(errno) => errno,
+        }
+    }
+
+    /// Releases everything an open file still holds.
+    pub fn close(&mut self, owner: u32) {
+        for slot in &mut self.contexts {
+            if slot.is_some_and(|c| c.owner == owner) {
+                *slot = None;
+            }
+        }
+        while self.release(|b| b.owner == owner).is_ok() {}
+    }
+
+    /// GPU range backing `mmap` of `offset` (`id << 12`, or the GPU address).
+    pub fn mmap_range(&self, owner: u32, offset: u64) -> Option<(u64, u64)> {
+        self.buffers
+            .iter()
+            .flatten()
+            .find(|b| {
+                b.owner == owner && (b.gpuaddr == offset || u64::from(b.id) << 12 == offset)
+            })
+            .map(|b| (b.gpuaddr, b.len))
+    }
+
+    fn get_property(&mut self, arg: u64, user: &mut impl UserMemory) -> Result<(), isize> {
+        let raw = load::<24>(user, arg)?;
+        let (kind, value, size) = (get_u32(&raw, 0), get_u64(&raw, 8), get_u64(&raw, 16));
+        let mut out = [0u8; 40];
+        let len = match kind {
+            abi::KGSL_PROP_DEVICE_INFO => {
+                put_u32(&mut out, 4, self.profile.chip_id);
+                put_u32(&mut out, 8, 1);
+                put_u32(&mut out, 24, self.profile.gpu_id);
+                put_u64(&mut out, 32, self.profile.gmem_bytes);
+                40
+            }
+            abi::KGSL_PROP_VERSION => {
+                for (i, part) in [3, 14, 3, 14].into_iter().enumerate() {
+                    put_u32(&mut out, i * 4, part);
+                }
+                16
+            }
+            abi::KGSL_PROP_MMU_ENABLE => {
+                put_u32(&mut out, 0, 1);
+                4
+            }
+            _ => return Err(EINVAL),
+        };
+        if size < len as u64 {
+            return Err(EINVAL);
+        }
+        store(user, value, &out[..len])
+    }
+
+    fn context(&self, owner: u32, id: u32) -> Result<(usize, Context), isize> {
+        let slot = (id as usize).checked_sub(1).ok_or(EINVAL)?;
+        match self.contexts.get(slot) {
+            Some(Some(context)) if context.owner == owner => Ok((slot, *context)),
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn context_create(
+        &mut self,
+        owner: u32,
+        arg: u64,
+        user: &mut impl UserMemory,
+    ) -> Result<(), isize> {
+        let mut raw = load::<8>(user, arg)?;
+        let slot = self
+            .contexts
+            .iter()
+            .position(Option::is_none)
+            .ok_or(ENOMEM)?;
+        put_u32(&mut raw, 4, slot as u32 + 1);
+        store(user, arg, &raw)?;
+        self.backend.reset_slot(slot);
+        self.contexts[slot] = Some(Context { owner, issued: 0 });
+        Ok(())
+    }
+
+    fn context_destroy(
+        &mut self,
+        owner: u32,
+        arg: u64,
+        user: &mut impl UserMemory,
+    ) -> Result<(), isize> {
+        let raw = load::<4>(user, arg)?;
+        let (slot, _) = self.context(owner, get_u32(&raw, 0))?;
+        self.contexts[slot] = None;
+        Ok(())
+    }
+
+    fn allocate(&mut self, owner: u32, size: u64, flags: u64) -> Result<Buffer, isize> {
+        let len = size.checked_next_multiple_of(PAGE).ok_or(EINVAL)?;
+        if len == 0 || flags & abi::KGSL_MEMFLAGS_SECURE != 0 {
+            return Err(EINVAL);
+        }
+        let slot = self
+            .buffers
+            .iter()
+            .position(Option::is_none)
+            .ok_or(ENOMEM)?;
+        let read_only = flags & abi::KGSL_MEMFLAGS_GPUREADONLY != 0;
+        let gpuaddr = self.backend.alloc(len, read_only).ok_or(ENOMEM)?;
+        let buffer = Buffer {
+            owner,
+            id: self.next_id,
+            gpuaddr,
+            len,
+        };
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.buffers[slot] = Some(buffer);
+        Ok(buffer)
+    }
+
+    /// Frees the first buffer matching `find`.
+    fn release(&mut self, find: impl Fn(&Buffer) -> bool) -> Result<(), isize> {
+        let slot = self
+            .buffers
+            .iter()
+            .position(|b| b.as_ref().is_some_and(&find))
+            .ok_or(EINVAL)?;
+        if let Some(buffer) = self.buffers[slot].take() {
+            self.backend.free(buffer.gpuaddr, buffer.len);
+        }
+        Ok(())
+    }
+
+    fn alloc(&mut self, owner: u32, arg: u64, user: &mut impl UserMemory) -> Result<(), isize> {
+        let mut raw = load::<24>(user, arg)?;
+        let buffer = self.allocate(owner, get_u64(&raw, 8), u64::from(get_u32(&raw, 16)))?;
+        put_u64(&mut raw, 0, buffer.gpuaddr);
+        store(user, arg, &raw).inspect_err(|_| {
+            let _ = self.release(|b| b.id == buffer.id);
+        })
+    }
+
+    fn alloc_id(&mut self, owner: u32, arg: u64, user: &mut impl UserMemory) -> Result<(), isize> {
+        let mut raw = load::<48>(user, arg)?;
+        let buffer = self.allocate(owner, get_u64(&raw, 8), u64::from(get_u32(&raw, 4)))?;
+        put_u32(&mut raw, 0, buffer.id);
+        put_u64(&mut raw, 16, buffer.len);
+        put_u64(&mut raw, 24, buffer.gpuaddr);
+        store(user, arg, &raw).inspect_err(|_| {
+            let _ = self.release(|b| b.id == buffer.id);
+        })
+    }
+
+    /// An IB must lie inside one buffer of the submitting owner.
+    fn owns_range(&self, owner: u32, gpuaddr: u64, size: u64) -> bool {
+        let Some(end) = gpuaddr.checked_add(size) else {
+            return false;
+        };
+        self.buffers
+            .iter()
+            .flatten()
+            .any(|b| b.owner == owner && gpuaddr >= b.gpuaddr && end <= b.gpuaddr + b.len)
+    }
+
+    fn gpu_command(
+        &mut self,
+        owner: u32,
+        arg: u64,
+        user: &mut impl UserMemory,
+    ) -> Result<(), isize> {
+        let mut raw = load::<64>(user, arg)?;
+        let (cmdlist, cmdsize, numcmds) =
+            (get_u64(&raw, 8), get_u32(&raw, 16), get_u32(&raw, 20) as usize);
+        let numsyncs = get_u32(&raw, 52);
+        let (slot, context) = self.context(owner, get_u32(&raw, 56))?;
+        if numsyncs != 0 || numcmds > MAX_IBS || (numcmds != 0 && cmdsize < 32) {
+            return Err(EINVAL);
+        }
+        let mut ibs = [IndirectBuffer::default(); MAX_IBS];
+        for (i, ib) in ibs.iter_mut().enumerate().take(numcmds) {
+            let at = cmdlist
+                .checked_add(i as u64 * u64::from(cmdsize))
+                .ok_or(EFAULT)?;
+            let entry = load::<32>(user, at)?;
+            let (gpuaddr, size) = (get_u64(&entry, 8), get_u64(&entry, 16));
+            if get_u32(&entry, 24) & CMDLIST_IB == 0
+                || !(gpuaddr | size).is_multiple_of(4)
+                || size == 0
+                || size / 4 > 0xF_FFFF
+                || !self.owns_range(owner, gpuaddr, size)
+            {
+                return Err(EINVAL);
+            }
+            *ib = IndirectBuffer {
+                gpuaddr,
+                dwords: (size / 4) as u32,
+            };
+        }
+        let timestamp = context.issued.wrapping_add(1);
+        put_u32(&mut raw, 60, timestamp);
+        store(user, arg, &raw)?;
+        self.backend
+            .submit(&ibs[..numcmds], slot, timestamp)
+            .map_err(|_| EIO)?;
+        self.contexts[slot] = Some(Context {
+            issued: timestamp,
+            ..context
+        });
+        Ok(())
+    }
+
+    fn wait(&mut self, owner: u32, arg: u64, user: &mut impl UserMemory) -> Result<(), isize> {
+        let raw = load::<12>(user, arg)?;
+        let (slot, context) = self.context(owner, get_u32(&raw, 0))?;
+        let (timestamp, timeout) = (get_u32(&raw, 4), get_u32(&raw, 8));
+        if !timestamp_reached(context.issued, timestamp) {
+            return Err(EINVAL);
+        }
+        if timestamp_reached(self.backend.retired(slot), timestamp)
+            || self.backend.wait(slot, timestamp, timeout)
+        {
+            Ok(())
+        } else {
+            Err(ETIMEDOUT)
+        }
+    }
+
+    fn read_timestamp(
+        &mut self,
+        owner: u32,
+        arg: u64,
+        user: &mut impl UserMemory,
+    ) -> Result<(), isize> {
+        let mut raw = load::<12>(user, arg)?;
+        let (slot, context) = self.context(owner, get_u32(&raw, 0))?;
+        // Types: 1 consumed, 2 retired, 3 queued.
+        let value = match get_u32(&raw, 4) {
+            1 | 2 => self.backend.retired(slot),
+            3 => context.issued,
+            _ => return Err(EINVAL),
+        };
+        put_u32(&mut raw, 8, value);
+        store(user, arg, &raw)
     }
 }
 
-/// Property ID for device identification and GMEM geometry ([`KgslDevInfo`]).
-pub const KGSL_PROP_DEVICE_INFO: u32 = 0x1;
-/// Property ID for the GPU shadow memory region descriptor.
-pub const KGSL_PROP_DEVICE_SHADOW: u32 = 0x2;
-/// Property ID for device power state queries.
-pub const KGSL_PROP_DEVICE_POWER: u32 = 0x3;
-/// Property ID for shared memory mapping metadata.
-pub const KGSL_PROP_SHMEM: u32 = 0x4;
-/// Property ID for shared memory aperture layout.
-pub const KGSL_PROP_SHMEM_APERTURES: u32 = 0x5;
-/// Property ID reporting whether the GPU MMU is enabled.
-pub const KGSL_PROP_MMU_ENABLE: u32 = 0x6;
-/// Property ID reporting whether interrupt-based waits are supported.
-pub const KGSL_PROP_INTERRUPT_WAITS: u32 = 0x7;
-/// Property ID for the KGSL driver ABI version.
-pub const KGSL_PROP_VERSION: u32 = 0x8;
-/// Property ID for per-device or per-context GPU reset status.
-pub const KGSL_PROP_GPU_RESET_STAT: u32 = 0x9;
-/// Property ID for power control state.
-pub const KGSL_PROP_PWRCTRL: u32 = 0xe;
-/// Property ID for the UCHE GMEM virtual base address.
-pub const KGSL_PROP_UCHE_GMEM_VADDR: u32 = 0x13;
-/// Property ID for shader processor generic memory configuration.
-pub const KGSL_PROP_SP_GENERIC_MEM: u32 = 0x14;
-/// Property ID for loaded GPU microcode versions.
-pub const KGSL_PROP_UCODE_VERSION: u32 = 0x15;
-/// Property ID for loaded GPMU/GMU firmware version.
-pub const KGSL_PROP_GPMU_VERSION: u32 = 0x16;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Draw context flag requesting GMEM preservation across context switches.
-pub const KGSL_CONTEXT_SAVE_GMEM: u32 = 0x0000_0001;
-/// Draw context flag disabling automatic GMEM allocation for the context.
-pub const KGSL_CONTEXT_NO_GMEM_ALLOC: u32 = 0x0000_0002;
-/// Draw context flag indicating command submissions use indirect buffer lists.
-pub const KGSL_CONTEXT_SUBMIT_IB_LIST: u32 = 0x0000_0004;
-/// Draw context flag enabling hardware context switching.
-pub const KGSL_CONTEXT_CTX_SWITCH: u32 = 0x0000_0008;
-/// Draw context flag indicating preamble command buffer support.
-pub const KGSL_CONTEXT_PREAMBLE: u32 = 0x0000_0010;
-/// Draw context flag enabling per-context timestamp tracking.
-pub const KGSL_CONTEXT_PER_CONTEXT_TS: u32 = 0x0000_0040;
-/// Draw context flag allowing userspace-supplied timestamps.
-pub const KGSL_CONTEXT_USER_GENERATED_TS: u32 = 0x0000_0080;
-/// Bit shift of the context API type field within context flags.
-pub const KGSL_CONTEXT_TYPE_SHIFT: u32 = 20;
-/// Context API type value for OpenGL / OpenGL ES.
-pub const KGSL_CONTEXT_TYPE_GL: u32 = 1;
-/// Context API type value for OpenCL.
-pub const KGSL_CONTEXT_TYPE_CL: u32 = 2;
-/// Context API type value for Vulkan.
-pub const KGSL_CONTEXT_TYPE_VK: u32 = 4;
-
-/// GPU memory flag requesting a CPU-accessible mapping.
-pub const KGSL_MEMFLAGS_USE_CPU_MAP: u64 = 1 << 28;
-/// GPU memory flag requesting a protected/secure allocation.
-pub const KGSL_MEMFLAGS_SECURE: u64 = 1 << 17;
-/// GPU memory flag mapping the allocation read-only to the GPU.
-pub const KGSL_MEMFLAGS_GPUREADONLY: u64 = 1 << 24;
-
-/// Ioctl command to query a KGSL device property ([`KgslDeviceGetProperty`]).
-pub const IOCTL_KGSL_DEVICE_GETPROPERTY: u32 =
-    iowr::<KgslDeviceGetProperty>(KGSL_IOC_TYPE, 0x02);
-/// Ioctl command to wait for a context timestamp to retire ([`KgslDeviceWaitTimestampCtxtid`]).
-pub const IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID: u32 =
-    iow::<KgslDeviceWaitTimestampCtxtid>(KGSL_IOC_TYPE, 0x07);
-/// Ioctl command to read a context timestamp (`context_id`, `type`, `timestamp`).
-pub const IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID: u32 =
-    iowr::<[u32; 3]>(KGSL_IOC_TYPE, 0x16);
-/// Ioctl command to create a GPU draw context ([`KgslDrawctxtCreate`]).
-pub const IOCTL_KGSL_DRAWCTXT_CREATE: u32 = iowr::<KgslDrawctxtCreate>(KGSL_IOC_TYPE, 0x13);
-/// Ioctl command to destroy a GPU draw context ([`KgslDrawctxtDestroy`]).
-pub const IOCTL_KGSL_DRAWCTXT_DESTROY: u32 = iow::<KgslDrawctxtDestroy>(KGSL_IOC_TYPE, 0x14);
-/// Ioctl command to allocate GPU memory by address ([`KgslGpumemAlloc`]).
-pub const IOCTL_KGSL_GPUMEM_ALLOC: u32 = iowr::<KgslGpumemAlloc>(KGSL_IOC_TYPE, 0x2f);
-/// Ioctl command to free GPU memory by GPU virtual address ([`KgslGpumemFree`]).
-pub const IOCTL_KGSL_SHAREDMEM_FREE: u32 = iow::<KgslGpumemFree>(KGSL_IOC_TYPE, 0x21);
-/// Ioctl command to register a timestamp completion event ([`KgslTimestampEvent`]).
-pub const IOCTL_KGSL_TIMESTAMP_EVENT: u32 = iowr::<KgslTimestampEvent>(KGSL_IOC_TYPE, 0x33);
-/// Ioctl command to allocate GPU memory returning an object ID ([`KgslGpumemAllocId`]).
-pub const IOCTL_KGSL_GPUMEM_ALLOC_ID: u32 = iowr::<KgslGpumemAllocId>(KGSL_IOC_TYPE, 0x34);
-/// Ioctl command to free GPU memory by object ID ([`KgslGpumemFreeId`]).
-pub const IOCTL_KGSL_GPUMEM_FREE_ID: u32 = iow::<KgslGpumemFreeId>(KGSL_IOC_TYPE, 0x35);
-/// Ioctl command to submit GPU command buffers ([`KgslGpuCommand`]).
-pub const IOCTL_KGSL_GPU_COMMAND: u32 = iowr::<KgslGpuCommand>(KGSL_IOC_TYPE, 0x4a);
-
-/// ABI payload for [`IOCTL_KGSL_DEVICE_GETPROPERTY`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KgslDeviceGetProperty {
-    /// Property identifier (`KGSL_PROP_*`).
-    pub prop_type: u32,
-    /// Explicit padding to align `value` to 8 bytes.
-    pub _pad: u32,
-    /// Userspace pointer to the output buffer.
-    pub value: u64,
-    /// Size of the output buffer in bytes.
-    pub sizebytes: u64,
-}
-
-/// Device identification payload returned for [`KGSL_PROP_DEVICE_INFO`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KgslDevInfo {
-    /// Logical KGSL device ID.
-    pub device_id: u32,
-    /// Hardware chip identifier (for example [`ADRENO_610_CHIP_ID`]).
-    pub chip_id: u32,
-    /// Non-zero when the GPU MMU is enabled.
-    pub mmu_enabled: u32,
-    /// Explicit padding to align `gmem_gpubaseaddr` to 8 bytes.
-    pub _pad: u32,
-    /// GPU virtual base address of on-chip graphics memory (GMEM).
-    pub gmem_gpubaseaddr: u64,
-    /// Numeric GPU family/model identifier.
-    pub gpu_id: u32,
-    /// Explicit padding to align `gmem_sizebytes` to 8 bytes.
-    pub _pad2: u32,
-    /// Total GMEM size in bytes.
-    pub gmem_sizebytes: u64,
-}
-
-/// ABI payload for [`IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KgslDeviceWaitTimestampCtxtid {
-    /// Target draw context ID.
-    pub context_id: u32,
-    /// Timestamp to wait for.
-    pub timestamp: u32,
-    /// Wait timeout in milliseconds.
-    pub timeout: u32,
-}
-
-/// ABI payload for [`IOCTL_KGSL_DRAWCTXT_CREATE`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KgslDrawctxtCreate {
-    /// Context creation flags (`KGSL_CONTEXT_*`).
-    pub flags: u32,
-    /// Output handle identifying the created draw context.
-    pub drawctxt_id: u32,
-}
-
-/// ABI payload for [`IOCTL_KGSL_DRAWCTXT_DESTROY`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KgslDrawctxtDestroy {
-    /// Handle of the draw context to destroy.
-    pub drawctxt_id: u32,
-}
-
-/// ABI payload for [`IOCTL_KGSL_GPUMEM_ALLOC`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KgslGpumemAlloc {
-    /// Output GPU virtual address of the allocated buffer.
-    pub gpuaddr: u64,
-    /// Requested allocation size in bytes.
-    pub size: u64,
-    /// Allocation flags (`KGSL_MEMFLAGS_*`).
-    pub flags: u32,
-}
-
-/// ABI payload for [`IOCTL_KGSL_SHAREDMEM_FREE`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KgslGpumemFree {
-    /// GPU virtual address of the buffer to release.
-    pub gpuaddr: u64,
-}
-
-/// ABI payload for [`IOCTL_KGSL_GPUMEM_ALLOC_ID`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KgslGpumemAllocId {
-    /// Output buffer object identifier.
-    pub id: u32,
-    /// Allocation flags (`KGSL_MEMFLAGS_*`).
-    pub flags: u32,
-    /// Requested allocation size in bytes.
-    pub size: u64,
-    /// Size exposed for CPU `mmap`, in bytes.
-    pub mmapsize: u64,
-    /// Output GPU virtual address of the allocated buffer.
-    pub gpuaddr: u64,
-    /// Reserved ABI padding fields.
-    pub __pad: [u64; 2],
-}
-
-/// ABI payload for [`IOCTL_KGSL_GPUMEM_FREE_ID`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KgslGpumemFreeId {
-    /// Identifier of the buffer object to release.
-    pub id: u32,
-    /// Reserved ABI padding field.
-    pub __pad: u32,
-}
-
-/// Command or memory object entry referenced by [`KgslGpuCommand`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KgslCommandObject {
-    /// Byte offset within the referenced buffer object.
-    pub offset: u64,
-    /// GPU virtual address of the command or memory range.
-    pub gpuaddr: u64,
-    /// Size of the referenced range in bytes.
-    pub size: u64,
-    /// Per-object submission flags.
-    pub flags: u32,
-    /// Buffer object identifier (when addressed by ID).
-    pub id: u32,
-}
-
-/// ABI payload for [`IOCTL_KGSL_GPU_COMMAND`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KgslGpuCommand {
-    /// Submission flags.
-    pub flags: u64,
-    /// Userspace pointer to the array of command [`KgslCommandObject`] entries.
-    pub cmdlist: u64,
-    /// Stride in bytes of each entry in `cmdlist`.
-    pub cmdsize: u32,
-    /// Number of entries in `cmdlist`.
-    pub numcmds: u32,
-    /// Userspace pointer to the array of memory [`KgslCommandObject`] entries.
-    pub objlist: u64,
-    /// Stride in bytes of each entry in `objlist`.
-    pub objsize: u32,
-    /// Number of entries in `objlist`.
-    pub numobjs: u32,
-    /// Userspace pointer to the array of sync objects.
-    pub synclist: u64,
-    /// Stride in bytes of each entry in `synclist`.
-    pub syncsize: u32,
-    /// Number of entries in `synclist`.
-    pub numsyncs: u32,
-    /// Target draw context ID.
-    pub context_id: u32,
-    /// Submission timestamp (input if user-generated, otherwise output).
-    pub timestamp: u32,
-}
-
-/// ABI payload for [`IOCTL_KGSL_TIMESTAMP_EVENT`].
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KgslTimestampEvent {
-    /// Event type selector.
-    pub event_type: i32,
-    /// Timestamp that triggers the event.
-    pub timestamp: u32,
-    /// Draw context ID associated with `timestamp`.
-    pub context_id: u32,
-    /// Explicit padding to align `priv_data` to 8 bytes.
-    pub _pad: u32,
-    /// Userspace pointer to event-specific payload data.
-    pub priv_data: u64,
-    /// Length of the `priv_data` payload in bytes.
-    pub len: u64,
-}
-
-/// Platform MMIO descriptor for SM6125 Adreno 610 GPU.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KgslMmioDesc {
-    /// Physical base address of the `kgsl-3d0` register block.
-    pub kgsl_base: u64,
-    /// Size of the `kgsl-3d0` register aperture in bytes.
-    pub kgsl_size: u64,
-    /// Physical base address of the `kgsl-smmu` register block.
-    pub smmu_base: u64,
-    /// Size of the `kgsl-smmu` register aperture in bytes.
-    pub smmu_size: u64,
-    /// Physical base address of the reserved GPU memory region.
-    pub reserved_region_base: u64,
-    /// Size of the reserved GPU memory region in bytes.
-    pub reserved_region_size: u64,
-    /// GIC SPI interrupt number for GPU events.
-    pub gpu_irq: u32,
-}
-
-impl KgslMmioDesc {
-    /// Returns the verified SM6125 (`ginkgo`) MMIO and interrupt descriptor from DTB #8.
-    pub const fn sm6125_ginkgo() -> Self {
-        Self {
-            kgsl_base: KGSL_3D0_BASE,              // Verified DTB #8: `kgsl-3d0`
-            kgsl_size: KGSL_3D0_SIZE,              // Verified DTB #8: size 0x90000
-            smmu_base: KGSL_SMMU_BASE,             // Verified DTB #8: `59a0000.kgsl-smmu`
-            smmu_size: KGSL_SMMU_SIZE,             // Verified DTB #8: size 0x10000
-            reserved_region_base: GPU_REGION_BASE, // Verified DTB #8: `gpu_region@57515000`
-            reserved_region_size: GPU_REGION_SIZE, // Verified DTB #8: size 0x2000
-            gpu_irq: KGSL_3D0_SPI_IRQ,             // Verified DTB #8: SPI 177
+    struct User(std::vec::Vec<u8>);
+    impl UserMemory for User {
+        fn read(&mut self, address: u64, out: &mut [u8]) -> Result<(), UserFault> {
+            let at = address as usize;
+            out.copy_from_slice(self.0.get(at..at + out.len()).ok_or(UserFault)?);
+            Ok(())
         }
+        fn write(&mut self, address: u64, data: &[u8]) -> Result<(), UserFault> {
+            let at = address as usize;
+            self.0
+                .get_mut(at..at + data.len())
+                .ok_or(UserFault)?
+                .copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Gpu {
+        next: u64,
+        freed: usize,
+        submitted: std::vec::Vec<IndirectBuffer>,
+        retired: u32,
+    }
+    impl GpuBackend for Gpu {
+        fn alloc(&mut self, len: u64, _read_only: bool) -> Option<u64> {
+            self.next += 0x10_0000;
+            (len <= 0x10_0000).then_some(self.next)
+        }
+        fn free(&mut self, _gpuaddr: u64, _len: u64) {
+            self.freed += 1;
+        }
+        fn submit(
+            &mut self,
+            ibs: &[IndirectBuffer],
+            _: usize,
+            ts: u32,
+        ) -> Result<(), SubmitError> {
+            self.submitted.extend_from_slice(ibs);
+            self.retired = ts;
+            Ok(())
+        }
+        fn retired(&mut self, _: usize) -> u32 {
+            self.retired
+        }
+        fn reset_slot(&mut self, _: usize) {
+            self.retired = 0;
+        }
+        fn wait(&mut self, _: usize, _: u32, _: u32) -> bool {
+            false
+        }
+    }
+
+    /// Creates a context at offset 0 and a one-page buffer at offset 16.
+    fn setup() -> (KgslDevice<Gpu>, User) {
+        let mut device = KgslDevice::new(Gpu::default(), AdrenoProfile::a610());
+        let mut user = User(std::vec![0; 256]);
+        assert_eq!(
+            device.ioctl(1, abi::IOCTL_KGSL_DRAWCTXT_CREATE, 0, &mut user),
+            0
+        );
+        put_u64(&mut user.0, 24, 100);
+        assert_eq!(
+            device.ioctl(1, abi::IOCTL_KGSL_GPUMEM_ALLOC, 16, &mut user),
+            0
+        );
+        (device, user)
+    }
+
+    /// Writes a `KGSL_GPU_COMMAND` at 64 pointing to one IB record at 128.
+    fn command(user: &mut User, gpuaddr: u64, size: u64) {
+        put_u64(&mut user.0, 72, 128);
+        put_u32(&mut user.0, 80, 32);
+        put_u32(&mut user.0, 84, 1);
+        put_u32(&mut user.0, 120, 1);
+        put_u64(&mut user.0, 136, gpuaddr);
+        put_u64(&mut user.0, 144, size);
+        put_u32(&mut user.0, 152, CMDLIST_IB);
+    }
+
+    #[test]
+    fn submit_wait_and_close() {
+        let (mut device, mut user) = setup();
+        let gpuaddr = get_u64(&user.0, 16);
+        command(&mut user, gpuaddr, 64);
+        assert_eq!(
+            device.ioctl(1, abi::IOCTL_KGSL_GPU_COMMAND, 64, &mut user),
+            0
+        );
+        assert_eq!(get_u32(&user.0, 124), 1, "timestamp returned");
+        assert_eq!(device.backend.submitted[0].dwords, 16);
+        put_u32(&mut user.0, 200, 1);
+        put_u32(&mut user.0, 204, 1);
+        let wait = abi::IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID;
+        assert_eq!(device.ioctl(1, wait, 200, &mut user), 0);
+        put_u32(&mut user.0, 204, 2);
+        assert_eq!(device.ioctl(1, wait, 200, &mut user), EINVAL);
+        device.close(1);
+        assert_eq!(device.backend.freed, 1);
+    }
+
+    #[test]
+    fn foreign_owner_and_out_of_bounds_ib_are_refused() {
+        let (mut device, mut user) = setup();
+        let gpuaddr = get_u64(&user.0, 16);
+        command(&mut user, gpuaddr, 64);
+        let submit = abi::IOCTL_KGSL_GPU_COMMAND;
+        assert_eq!(device.ioctl(2, submit, 64, &mut user), EINVAL);
+        command(&mut user, gpuaddr + PAGE - 32, 64);
+        assert_eq!(device.ioctl(1, submit, 64, &mut user), EINVAL);
+        assert!(device.backend.submitted.is_empty());
+        put_u64(&mut user.0, 200, gpuaddr);
+        let free = abi::IOCTL_KGSL_SHAREDMEM_FREE;
+        assert_eq!(device.ioctl(2, free, 200, &mut user), EINVAL);
+    }
+
+    #[test]
+    fn device_info_reports_a610() {
+        let (mut device, mut user) = setup();
+        put_u32(&mut user.0, 64, abi::KGSL_PROP_DEVICE_INFO);
+        put_u64(&mut user.0, 72, 128);
+        put_u64(&mut user.0, 80, 40);
+        let get = abi::IOCTL_KGSL_DEVICE_GETPROPERTY;
+        assert_eq!(device.ioctl(1, get, 64, &mut user), 0);
+        assert_eq!(get_u32(&user.0, 132), 0x0601_0000);
+        assert_eq!(get_u32(&user.0, 152), 610);
     }
 }

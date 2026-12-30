@@ -3,6 +3,7 @@
 
 #[path = "partitions/efi.rs"]
 pub mod gpt;
+#[path = "../drivers/block/brd.rs"]
 pub mod ramdisk;
 
 /// Error conditions returned by [`BlockDevice`], partition, and filesystem operations.
