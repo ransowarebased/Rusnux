@@ -228,40 +228,6 @@ impl PipeTable {
     }
 }
 
-/// Drops a read end on [`PIPES`] and wakes writers after releasing the lock.
-pub(crate) fn pipe_close_reader(id: usize) {
-    let wake = PIPES.lock().close_reader_inner(id);
-    if wake {
-        let _ = crate::task::wake_pipe_waiters(id, true);
-    }
-}
-
-/// Drops a write end on [`PIPES`] and wakes readers after releasing the lock.
-pub(crate) fn pipe_close_writer(id: usize) {
-    let wake = PIPES.lock().close_writer_inner(id);
-    if wake {
-        let _ = crate::task::wake_pipe_waiters(id, false);
-    }
-}
-
-/// Reads from pipe `id` on [`PIPES`] and wakes writers after releasing the lock.
-pub(crate) fn pipe_read(id: usize, out: &mut [u8]) -> Result<usize, Errno> {
-    let n = PIPES.lock().read_inner(id, out)?;
-    if n > 0 {
-        let _ = crate::task::wake_pipe_waiters(id, true);
-    }
-    Ok(n)
-}
-
-/// Writes to pipe `id` on [`PIPES`] and wakes readers after releasing the lock.
-pub(crate) fn pipe_write(id: usize, data: &[u8]) -> Result<usize, Errno> {
-    let n = PIPES.lock().write_inner(id, data)?;
-    if n > 0 {
-        let _ = crate::task::wake_pipe_waiters(id, false);
-    }
-    Ok(n)
-}
-
 pub(super) fn sys_pipe2(
     rt: &mut KernelSyscallRuntime,
     pipefd: usize,
