@@ -4,20 +4,39 @@ version = "0.1.0"
 edition = "2021"
 license.workspace = true
 
+[features]
+default = ["board"]
+board = [
+    "dep:rusnux-drv-storage",
+    "dep:rusnux-drv-trustzone",
+    "dep:rusnux-arch-aarch64",
+    "dep:rusnux-kernel-core",
+    "dep:rusnux-drv-console",
+    "dep:rusnux-drv-display",
+    "dep:rusnux-drv-gpu",
+    "dep:rusnux-drv-audio",
+    "dep:rusnux-drv-input",
+    "dep:rusnux-drv-ion",
+    "dep:rusnux-drv-usb",
+    "dep:rusnux-fs",
+    "dep:rusnux-drivers",
+]
+
 [dependencies]
-rusnux-drv-storage = { path = "../../../../drivers/mmc" }
-rusnux-drv-trustzone = { path = "../../../../drivers/firmware/qcom" }
-rusnux-arch-aarch64 = { path = "../.." }
-rusnux-kernel-core = { path = "../../../../kernel" }
-rusnux-drv-console = { path = "../../../../drivers/tty/serial" }
-rusnux-drv-display = { path = "../../../../drivers/video" }
-rusnux-drv-gpu = { path = "../../../../drivers/gpu" }
-rusnux-drv-audio = { path = "../../../../sound/soc/qcom" }
-rusnux-drv-input = { path = "../../../../drivers/input" }
-rusnux-drv-ion = { path = "../../../../drivers/staging/android/ion" }
-rusnux-drv-usb = { path = "../../../../drivers/usb" }
-rusnux-fs = { path = "../../../../fs" }
-rusnux-drivers = { path = "../../../../drivers" }
+rusnux-of = { path = "../../../../drivers/of" }
+rusnux-drv-storage = { path = "../../../../drivers/mmc", optional = true }
+rusnux-drv-trustzone = { path = "../../../../drivers/firmware/qcom", optional = true }
+rusnux-arch-aarch64 = { path = "../..", optional = true }
+rusnux-kernel-core = { path = "../../../../kernel", optional = true }
+rusnux-drv-console = { path = "../../../../drivers/tty/serial", optional = true }
+rusnux-drv-display = { path = "../../../../drivers/video", optional = true }
+rusnux-drv-gpu = { path = "../../../../drivers/gpu", optional = true }
+rusnux-drv-audio = { path = "../../../../sound/soc/qcom", optional = true }
+rusnux-drv-input = { path = "../../../../drivers/input", optional = true }
+rusnux-drv-ion = { path = "../../../../drivers/staging/android/ion", optional = true }
+rusnux-drv-usb = { path = "../../../../drivers/usb", optional = true }
+rusnux-fs = { path = "../../../../fs", optional = true }
+rusnux-drivers = { path = "../../../../drivers", optional = true }
 
 [lib]
 path = "lib.rs"

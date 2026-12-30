@@ -42,6 +42,7 @@ selftests = [
 
 [dependencies]
 rusnux-arch-aarch64 = { path = "../arch/arm64" }
+rusnux-arm-smccc = { path = "../arch/arm64/kernel", features = ["devtree"] }
 rusnux-kernel-core = { path = "../kernel", default-features = false, features = ["global-alloc"] }
 rusnux-fs = { path = "../fs" }
 rusnux-drv-android = { path = "../drivers/android" }

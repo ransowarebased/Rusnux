@@ -1,85 +1,133 @@
 //! SM6125 resources resolved from the firmware tree. This pass performs no I/O.
 
-use super::fdt::{address::Device, Fdt, FdtNode, MemRange};
 use alloc::vec::Vec;
+use rusnux_of::fdt::{address::Device, Fdt, FdtNode, MemRange};
 
+/// Translated eMMC controller resources.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Emmc {
-    pub(crate) host: MemRange,
-    pub(crate) queue: MemRange,
-    pub(crate) irq: u32,
+pub struct Emmc {
+    /// SDHCI host register window.
+    pub host: MemRange,
+    /// CQHCI command-queue register window.
+    pub queue: MemRange,
+    /// Host controller SPI number.
+    pub irq: u32,
 }
 
+/// Translated SPMI PMIC arbiter register windows.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Spmi {
-    pub(crate) core: MemRange,
-    pub(crate) channels: MemRange,
-    pub(crate) observer: MemRange,
-    pub(crate) config: MemRange,
+pub struct Spmi {
+    /// Core register window.
+    pub core: MemRange,
+    /// Per-channel register window.
+    pub channels: MemRange,
+    /// Observer register window.
+    pub observer: MemRange,
+    /// Configuration register window.
+    pub config: MemRange,
 }
 
+/// Translated USB controller and PHY resources.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Usb {
-    #[allow(dead_code)]
-    pub(crate) core: MemRange,
-    pub(crate) wrapper: MemRange,
-    #[allow(dead_code)]
-    pub(crate) irq: u32,
-    pub(crate) phy: MemRange,
-    pub(crate) clamp: MemRange,
+pub struct Usb {
+    /// DWC3 core register window.
+    pub core: MemRange,
+    /// QSCRATCH wrapper register window.
+    pub wrapper: MemRange,
+    /// USB interrupt SPI number.
+    pub irq: u32,
+    /// QUSB2 PHY register window.
+    pub phy: MemRange,
+    /// PHY clamp/reset register window.
+    pub clamp: MemRange,
 }
 
 /// Block offsets copied from one `qcom,sde-*-off` property.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Offsets {
-    pub(crate) values: [u32; 8],
-    pub(crate) len: usize,
+pub struct Offsets {
+    /// Decoded big-endian offset values.
+    pub values: [u32; 8],
+    /// Number of valid entries in `values`.
+    pub len: usize,
 }
 
+/// Translated display controller metadata.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Display {
-    pub(crate) mdp: MemRange,
-    pub(crate) top: u32,
-    pub(crate) ctl: Offsets,
-    pub(crate) mixer: Offsets,
-    pub(crate) sspp: Offsets,
-    pub(crate) vig_mask: u32,
-    pub(crate) intf: Offsets,
-    pub(crate) dsi_mask: u32,
+pub struct Display {
+    /// MDP/SDE register window.
+    pub mdp: MemRange,
+    /// Top block offset.
+    pub top: u32,
+    /// CTL block offsets.
+    pub ctl: Offsets,
+    /// Layer mixer block offsets.
+    pub mixer: Offsets,
+    /// Source pipe block offsets.
+    pub sspp: Offsets,
+    /// Bitmask of VIG pipes.
+    pub vig_mask: u32,
+    /// Interface block offsets.
+    pub intf: Offsets,
+    /// Bitmask of DSI interfaces.
+    pub dsi_mask: u32,
 }
 
+/// Translated GPU and SMMU resources.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Gpu {
-    pub(crate) regs: MemRange,
-    pub(crate) smmu: MemRange,
-    pub(crate) gpucc: MemRange,
+pub struct Gpu {
+    /// KGSL register window.
+    pub regs: MemRange,
+    /// GPU SMMU register window.
+    pub smmu: MemRange,
+    /// GPU clock controller register window.
+    pub gpucc: MemRange,
 }
 
 /// Owned, immutable snapshot. Only compatible and enabled nodes enter the snapshot.
 #[derive(Debug, Clone)]
 pub struct Resources {
-    pub(crate) dist: MemRange,
-    pub(crate) redist: MemRange,
-    pub(crate) stride: usize,
-    pub(crate) timer_ppis: Option<(u32, u32)>,
-    pub(crate) spmi: Spmi,
-    pub(crate) gcc: Option<MemRange>,
-    pub(crate) emmc: Option<Emmc>,
-    pub(crate) uart: Option<MemRange>,
-    pub(crate) watchdog: Option<MemRange>,
-    pub(crate) pshold: Option<MemRange>,
-    pub(crate) usb: Option<Usb>,
-    pub(crate) splash: Option<MemRange>,
-    pub(crate) display: Option<Display>,
-    pub(crate) gpu: Option<Gpu>,
+    /// GIC distributor window.
+    pub dist: MemRange,
+    /// GIC redistributor window.
+    pub redist: MemRange,
+    /// GIC redistributor frame stride.
+    pub stride: usize,
+    /// Virtual and physical timer PPIs.
+    pub timer_ppis: Option<(u32, u32)>,
+    /// SPMI arbiter windows.
+    pub spmi: Spmi,
+    /// Global clock controller window.
+    pub gcc: Option<MemRange>,
+    /// eMMC host/queue resources.
+    pub emmc: Option<Emmc>,
+    /// Debug UART window.
+    pub uart: Option<MemRange>,
+    /// Watchdog timer window.
+    pub watchdog: Option<MemRange>,
+    /// `PS_HOLD` reset register window.
+    pub pshold: Option<MemRange>,
+    /// USB controller and PHY resources.
+    pub usb: Option<Usb>,
+    /// Continuous-splash framebuffer reservation.
+    pub splash: Option<MemRange>,
+    /// SDE/DPU display metadata.
+    pub display: Option<Display>,
+    /// Adreno GPU and SMMU metadata.
+    pub gpu: Option<Gpu>,
     // Opt-in bring-up checks requested on the command line.
-    pub(crate) display_takeover: bool,
-    pub(crate) gpu_probe: bool,
-    pub(crate) ramoops: Option<MemRange>,
+    /// Enable display takeover bring-up probe.
+    pub display_takeover: bool,
+    /// Enable GPU bring-up probe.
+    pub gpu_probe: bool,
+    /// Persistent `ramoops` reservation.
+    pub ramoops: Option<MemRange>,
     // Metadata only. No direct access to the secure engine during boot.
-    pub(crate) qce: Option<(MemRange, MemRange, u32)>,
-    pub(crate) qsee: Option<(MemRange, bool)>,
-    pub(crate) cpus: Vec<u64>,
+    /// QCE engine, BAM, and SPI metadata.
+    pub qce: Option<(MemRange, MemRange, u32)>,
+    /// QSEECOM reserved-memory window and `no-map` flag.
+    pub qsee: Option<(MemRange, bool)>,
+    /// Enabled CPU MPIDR affinities in firmware order.
+    pub cpus: Vec<u64>,
 }
 
 fn phandle(n: FdtNode<'_>) -> Option<u32> {

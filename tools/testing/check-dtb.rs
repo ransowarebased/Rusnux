@@ -1,11 +1,7 @@
 //! Host-side check of the kernel's matcher, without touching device registers.
-extern crate alloc;
-#[path = "../../drivers/of/fdt.rs"]
-pub mod fdt;
-#[path = "../../arch/arm64/kernel/devtree.rs"]
-mod platform;
-#[path = "../../arch/arm64/boards/sm6125-ginkgo/resources.rs"]
-mod resources;
+use rusnux_arm_smccc::devtree as platform;
+use rusnux_board_sm6125_ginkgo::resources;
+use rusnux_of::fdt;
 
 fn main() {
     let mut args = std::env::args().skip(1);

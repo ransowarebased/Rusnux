@@ -8,5 +8,12 @@ license = "MIT OR Apache-2.0"
 [lib]
 path = "smccc-call.rs"
 
+[features]
+default = []
+devtree = ["dep:rusnux-of"]
+
+[dependencies]
+rusnux-of = { path = "../../../drivers/of", optional = true }
+
 [lints]
 workspace = true

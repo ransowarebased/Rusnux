@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "rusnux-dtb-check"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only WITH Linux-syscall-note"
+description = "Host-side check of the kernel DTB machine matcher and SM6125 resource resolver"
+
+[[bin]]
+name = "check-dtb"
+path = "check-dtb.rs"
+
+[dependencies]
+rusnux-arm-smccc = { path = "../../arch/arm64/kernel", features = ["devtree"] }
+rusnux-board-sm6125-ginkgo = { path = "../../arch/arm64/boards/sm6125-ginkgo", default-features = false }
+rusnux-of = { path = "../../drivers/of" }

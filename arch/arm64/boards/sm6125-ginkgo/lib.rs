@@ -9,16 +9,23 @@
 //! immutable firmware resource snapshot for early MMU mapping, and thin boot glue.
 
 extern crate alloc;
-pub mod boot;
-mod graphics;
-pub mod peripherals;
 pub mod resources;
 
+#[cfg(feature = "board")]
+pub mod boot;
+#[cfg(feature = "board")]
+mod graphics;
+#[cfg(feature = "board")]
+pub mod peripherals;
+
+#[cfg(feature = "board")]
+mod board_impl {
+use super::peripherals;
+use super::resources::Resources;
 use alloc::boxed::Box;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use resources::Resources;
 use rusnux_arch_aarch64::cputype::MidrInfo;
 use rusnux_arch_aarch64::gic::{GicV3, InterruptController};
 use rusnux_arch_aarch64::psci::{Conduit, PsciClient};
@@ -32,7 +39,6 @@ use rusnux_drv_console::ConsoleDriver;
 use rusnux_drv_display::{Color, Framebuffer};
 use rusnux_fs::ramoops::{RamoopsConsole, RamoopsHeader};
 use rusnux_kernel_core::console;
-use rusnux_kernel_core::fdt;
 
 pub use gpio_keys::ButtonSnapshot;
 
@@ -88,7 +94,7 @@ pub unsafe fn bind(resources: Box<Resources>) {
     smp::register_cluster_classifier(classify_kryo260);
 }
 
-fn hardware() -> &'static Resources {
+pub(crate) fn hardware() -> &'static Resources {
     let ptr = HARDWARE.load(Ordering::Acquire);
     assert!(!ptr.is_null());
     // SAFETY: `bind` publishes one immutable allocation which is never reclaimed.
@@ -311,3 +317,6 @@ pub fn psci_client(dtb_method: Option<&str>) -> PsciClient {
 pub fn cpu_mpidrs() -> &'static [u64] {
     &hardware().cpus
 }
+}
+#[cfg(feature = "board")]
+pub use board_impl::*;

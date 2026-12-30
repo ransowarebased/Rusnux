@@ -7,6 +7,7 @@ name = "rusnux"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
+ "rusnux-arm-smccc",
  "rusnux-board-qemu-virt",
  "rusnux-board-sm6125-ginkgo",
  "rusnux-drivers",
@@ -47,6 +48,9 @@ dependencies = [
 [[package]]
 name = "rusnux-arm-smccc"
 version = "0.1.0"
+dependencies = [
+ "rusnux-of",
+]
 
 [[package]]
 name = "rusnux-ashmem"
@@ -90,6 +94,7 @@ dependencies = [
  "rusnux-drv-usb",
  "rusnux-fs",
  "rusnux-kernel-core",
+ "rusnux-of",
 ]
 
 [[package]]

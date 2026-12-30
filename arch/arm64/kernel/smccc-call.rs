@@ -5,7 +5,11 @@
 
 #![no_std]
 
+#[cfg(target_arch = "aarch64")]
 use core::arch::asm;
+
+#[cfg(feature = "devtree")]
+pub mod devtree;
 
 /// SMCCC conduit selected by firmware / DTB `psci/method`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +37,8 @@ pub struct SmcccResult {
 /// Executes a raw ARM SMCCC call via `smc #0` or `hvc #0`.
 #[inline(never)]
 pub fn smccc_call(conduit: Conduit, fid: u64, args: [u64; 6]) -> SmcccResult {
+    #[cfg(target_arch = "aarch64")]
+    {
     let mut x0 = fid;
     let mut x1 = args[0];
     let mut x2 = args[1];
@@ -73,6 +79,12 @@ pub fn smccc_call(conduit: Conduit, fid: u64, args: [u64; 6]) -> SmcccResult {
     }
 
     SmcccResult { x0, x1, x2, x3 }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (conduit, fid, args);
+        unimplemented!("SMCCC calls require aarch64")
+    }
 }
 
 /// Convenience wrapper issuing `smc #0`.
