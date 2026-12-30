@@ -13,10 +13,8 @@ default = []
 alloc = []
 
 [dependencies]
-rusnux-uapi = { path = "../uapi" }
-
-[target.'cfg(target_arch = "aarch64")'.dependencies]
 rusnux-locking = { path = "../../kernel/locking" }
+rusnux-uapi = { path = "../uapi" }
 
 [lints]
 workspace = true

@@ -63,9 +63,38 @@ impl BootInfo {
             midr: 0,
         }
     }
+
+    /// Returns the physical pointer to the Flattened Device Tree.
+    #[inline]
+    pub const fn dtb_ptr(&self) -> usize {
+        self.dtb_ptr
+    }
+
+    /// Returns the raw `MPIDR_EL1` of the boot CPU.
+    #[inline]
+    pub const fn cpu_id(&self) -> u64 {
+        self.mpidr
+    }
+
+    /// Returns the raw `MIDR_EL1` of the boot CPU.
+    #[inline]
+    pub const fn cpu_info(&self) -> u64 {
+        self.midr
+    }
+
+    /// Returns the entry exception level (`1` or `2`).
+    #[inline]
+    pub const fn privilege_level(&self) -> u8 {
+        self.entry_el
+    }
 }
 
 pub use crate::barrier::park_cpu;
+
+/// Performs early architecture initialization (installs EL1/EL2 exception vectors).
+pub fn early_init() {
+    crate::exceptions::install_vectors();
+}
 
 /// Rust trampoline invoked by `_start` after BSS is zeroed and stack is live.
 #[cfg(feature = "boot-stub")]

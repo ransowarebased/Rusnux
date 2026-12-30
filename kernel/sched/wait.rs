@@ -1,7 +1,7 @@
 //! Blocking, timeout and wakeup handling for the boot CPU's EL0 tasks.
 use crate::runtime::{KernelSyscallRuntime, ParentState};
 use crate::task::{RunQueue, TaskState, UserTask, WaitReason, RUN_QUEUE};
-use rusnux_arch_aarch64::exceptions::TrapFrame;
+use rusnux_arch::exceptions::TrapFrame;
 use rusnux_linux_compat::errno::Errno;
 fn wake_reason_matches(waiter: WaitReason, target: WaitReason) -> bool {
     match (waiter, target) {

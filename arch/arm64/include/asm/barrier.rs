@@ -79,3 +79,27 @@ pub fn sev() {
     // SAFETY: `sev` signals the PE event register with no memory or flag side effects.
     unsafe { asm!("sev", options(nomem, nostack, preserves_flags)) };
 }
+
+/// Full memory barrier (`dsb sy`).
+#[inline(always)]
+pub fn mb() {
+    dsb_sy();
+}
+
+/// Read memory barrier (`dsb sy`).
+#[inline(always)]
+pub fn rmb() {
+    dsb_sy();
+}
+
+/// Write memory barrier (`dsb sy`).
+#[inline(always)]
+pub fn wmb() {
+    dsb_sy();
+}
+
+/// Spin-loop relaxation hint (`yield`).
+#[inline(always)]
+pub fn cpu_relax() {
+    core::hint::spin_loop();
+}

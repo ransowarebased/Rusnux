@@ -130,11 +130,9 @@ pub mod vfs {
     pub use procfs::ProcFs;
 }
 
-#[path = "../arch/arm64/kernel/entry-common.rs"]
+#[path = "entry/el0.rs"]
 mod el0_entry;
-#[path = "../arch/arm64/kernel/signal.rs"]
 mod signal_frame;
-#[path = "../arch/arm64/mm/user.rs"]
 mod user_mm;
 #[path = "sched/wait.rs"]
 mod wait;
@@ -150,7 +148,7 @@ pub use exec::prepare_init;
 pub use exit::child_fault;
 pub use user_mm::{UserLayout, ROOT_PT_PA};
 
-pub use rusnux_arch_aarch64 as arch;
+pub use rusnux_arch as arch;
 pub use rusnux_linux_compat as compat;
 
 // The syscall implementations share process state inside this crate.
@@ -172,7 +170,6 @@ mod init_task;
 use rusnux_lib::global;
 use rusnux_lib::kfifo::ByteRing;
 
-#[path = "../arch/arm64/include/asm/uaccess.rs"]
 mod uaccess;
 pub(crate) use rusnux_fs::ext4_file;
 pub(crate) use rusnux_drv_android::ashmem::ashmem_file;
@@ -234,7 +231,6 @@ mod syscall_tests;
 #[cfg(feature = "selftests")]
 #[path = "../tools/testing/selftests/syscalls/selinux.rs"]
 mod selinux_tests;
-#[path = "../arch/arm64/kernel/sys.rs"]
 mod syscalls;
 #[path = "entry/syscall-common.rs"]
 mod entry;
@@ -259,12 +255,8 @@ mod posix_timers;
 mod time;
 #[path = "trace/trace_syscalls.rs"]
 mod trace;
-#[path = "../mm/mmap.rs"]
+#[path = "mm.rs"]
 mod mmap;
-#[path = "../mm/mprotect.rs"]
-mod mprotect;
-#[path = "../mm/memfd.rs"]
-mod memfd;
 #[path = "../net/socket.rs"]
 mod socket;
 #[path = "../net/unix/af_unix.rs"]

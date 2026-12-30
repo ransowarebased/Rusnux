@@ -9,8 +9,7 @@
 extern crate alloc;
 
 pub mod bus;
-/// Boot console registry, available on the kernel target only.
-#[cfg(target_arch = "aarch64")]
+/// Boot console registry.
 pub mod console;
 #[cfg(feature = "alloc")]
 pub mod fs;

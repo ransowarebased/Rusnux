@@ -10,7 +10,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use rusnux_arch_aarch64::IrqSafeSpinLock;
+use rusnux_arch::IrqSafeSpinLock;
 
 use super::{read_slice_at, DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
 use rusnux_of::fdt::FdtNode;

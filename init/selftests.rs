@@ -1,4 +1,4 @@
-use rusnux_arch_aarch64::smp::selftest_smp_layout;
+use rusnux_arch::smp::selftest_smp_layout;
 #[cfg(feature = "board-sm6125-ginkgo")]
 use rusnux_board_sm6125_ginkgo::peripherals::sm6125_ion_profile;
 #[cfg(all(feature = "qcom-drivers", feature = "board-sm6125-ginkgo"))]

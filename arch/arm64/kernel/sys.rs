@@ -420,9 +420,9 @@ impl SyscallHandler for KernelSyscallRuntime {
         mmap::sys_mmap(addr: usize, len: usize, prot: u32, flags: u32, fd: i32, offset: usize);
         mmap::sys_munmap(addr: usize, len: usize);
 
-        mprotect::sys_mprotect(addr: usize, len: usize, prot: u32);
+        mmap::sys_mprotect(addr: usize, len: usize, prot: u32);
 
-        memfd::sys_memfd_create(name: usize, flags: u32);
+        mmap::sys_memfd_create(name: usize, flags: u32);
 
         socket::sys_accept4(sockfd: i32, addr: usize, addrlen: usize, flags: i32);
         socket::sys_bind(sockfd: i32, addr: usize, addrlen: u32);

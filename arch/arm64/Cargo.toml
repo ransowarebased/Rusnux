@@ -10,12 +10,9 @@ default = ["boot-stub"]
 boot-stub = []
 
 [dependencies]
-rusnux-lib = { path = "../../lib" }
-rusnux-linux = { path = "../../include/linux" }
-rusnux-uapi = { path = "../../include/uapi" }
+rusnux-asm-generic = { path = "../../include/asm-generic" }
 rusnux-asm = { path = "include/asm" }
 rusnux-arm-smccc = { path = "kernel" }
-rusnux-locking = { path = "../../kernel/locking" }
 rusnux-drv-clocksource = { path = "../../drivers/clocksource" }
 rusnux-drv-irqchip = { path = "../../drivers/irqchip" }
 rusnux-drv-psci = { path = "../../drivers/firmware" }

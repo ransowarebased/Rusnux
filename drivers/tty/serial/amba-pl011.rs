@@ -6,7 +6,7 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use rusnux_arch_aarch64::IrqSafeSpinLock;
+use rusnux_arch::IrqSafeSpinLock;
 use rusnux_drv_console::{ConsoleDriver, ConsoleError};
 use rusnux_kernel_core::console;
 use rusnux_kernel_core::fdt::address::Device;

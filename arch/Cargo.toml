@@ -1,0 +1,21 @@
+[package]
+name = "rusnux-arch"
+version = "0.1.0"
+edition = "2021"
+description = "Unified architecture abstraction facade for Rusnux (single target_arch dispatch)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rusnux-asm-generic = { path = "../include/asm-generic" }
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
+rusnux-arch-aarch64 = { path = "arm64" }
+
+[target.'cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))'.dependencies]
+rusnux-arch-x86 = { path = "x86" }
+
+[lints]
+workspace = true

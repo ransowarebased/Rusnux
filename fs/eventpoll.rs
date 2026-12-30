@@ -4,7 +4,7 @@ use crate::arch::IrqSafeSpinLock;
 use crate::fs::FileOperations;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use rusnux_arch_aarch64::timer;
+use rusnux_arch::timer;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{EpollEvent, Stat};
 

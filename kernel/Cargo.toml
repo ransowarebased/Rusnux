@@ -17,7 +17,7 @@ selftests = []
 rusnux-block = { path = "../block" }
 rusnux-mm = { path = "../mm" }
 rusnux-lib = { path = "../lib", features = ["global"] }
-rusnux-arch-aarch64 = { path = "../arch/arm64", default-features = false }
+rusnux-arch = { path = "../arch" }
 rusnux-linux-compat = { path = "compat" }
 rusnux-linux = { path = "../include/linux", features = ["alloc"] }
 rusnux-uapi = { path = "../include/uapi" }

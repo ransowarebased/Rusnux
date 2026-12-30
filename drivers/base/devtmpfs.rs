@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use rusnux_arch_aarch64::IrqSafeSpinLock;
+use rusnux_arch::IrqSafeSpinLock;
 
 use rusnux_char::mem;
 use rusnux_fs::vfs::char_dev::CharNode;

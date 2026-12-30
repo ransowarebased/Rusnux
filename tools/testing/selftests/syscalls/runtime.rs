@@ -12,7 +12,7 @@ use super::{
     SEEK_SET, SOCK_CLOEXEC, SOCK_STREAM, SYSCALL_TRACE_HEAD,
 };
 use alloc::boxed::Box;
-use rusnux_arch_aarch64::mmu::PAGE_SIZE;
+use rusnux_arch::mmu::PAGE_SIZE;
 use rusnux_drv_android::ashmem::{
     AshmemPin, ASHMEM_GET_NAME, ASHMEM_GET_PIN_STATUS, ASHMEM_GET_PROT_MASK, ASHMEM_GET_SIZE,
     ASHMEM_NAME_LEN, ASHMEM_PIN, ASHMEM_SET_NAME, ASHMEM_SET_PROT_MASK, ASHMEM_SET_SIZE,
@@ -364,7 +364,7 @@ pub fn selftest_runtime_phase2() -> bool {
     //       and munmap frees arena PMM frames.
     {
         use core::sync::atomic::{AtomicUsize, Ordering};
-        use rusnux_arch_aarch64::mmu::PageFlags;
+        use rusnux_arch::mmu::PageFlags;
 
         static LAST_BINDER_PA: AtomicUsize = AtomicUsize::new(0);
         static LAST_BINDER_WRITABLE: AtomicUsize = AtomicUsize::new(1);
@@ -797,7 +797,7 @@ pub fn selftest_runtime_phase2() -> bool {
     //     munmap decrements map_count).
     {
         use core::sync::atomic::{AtomicUsize, Ordering};
-        use rusnux_arch_aarch64::mmu::PageFlags;
+        use rusnux_arch::mmu::PageFlags;
 
         static LAST_MAP_PA: AtomicUsize = AtomicUsize::new(0);
         fn record_map_pa(_va: usize, pa: usize, _flags: PageFlags) -> Result<(), ()> {

@@ -1,7 +1,7 @@
 //! Periodic EL0 scheduler tick. An interval of zero means scheduling is stopped.
 use crate::watchdog;
 use core::sync::atomic::{AtomicU64, Ordering};
-use rusnux_arch_aarch64::irq;
+use rusnux_arch::irq;
 
 /// Default preemptive EL0 scheduler tick interval (10 ms).
 pub const DEFAULT_PREEMPT_TICK_MS: u64 = 10;

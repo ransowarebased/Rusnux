@@ -3,7 +3,7 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use rusnux_arch_aarch64::io;
+use rusnux_arch::io;
 use crate::{BusError, SpmiBus};
 use rusnux_kernel_core::fdt::address::Device;
 use rusnux_kernel_core::log_info;

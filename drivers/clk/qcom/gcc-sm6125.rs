@@ -3,7 +3,7 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use rusnux_arch_aarch64::{barrier, io, timer};
+use rusnux_arch::{barrier, io, timer};
 use crate::{
     BusError, ClockController, ClockDesc, ClockTableProfile, ResetController, ResetDesc,
 };

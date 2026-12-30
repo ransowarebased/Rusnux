@@ -1,6 +1,6 @@
 //! ARM64 EL0 signal frames and rt_sigreturn.
 use crate::runtime::KernelSyscallRuntime;
-use rusnux_arch_aarch64::{exceptions::TrapFrame, mmu::PAGE_SIZE, mmu, sysreg};
+use rusnux_arch::{exceptions::TrapFrame, mmu::PAGE_SIZE, mmu, sysreg};
 use rusnux_linux_compat::errno::Errno;
 const SIGFRAME_MAGIC: u64 = 0x5255_534E_5853_4947;
 const USER_VA_LIMIT: usize = 1usize << 39;

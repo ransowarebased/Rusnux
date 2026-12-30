@@ -1,0 +1,12 @@
+[package]
+name = "rusnux-asm-generic"
+version = "0.1.0"
+edition = "2021"
+description = "Generic dependency-free architecture fallbacks and shared spinlock core (Linux include/asm-generic)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

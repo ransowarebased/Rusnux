@@ -380,6 +380,18 @@ pub fn online_cpu_mask() -> u64 {
     ONLINE_CPU_MASK.load(Ordering::Acquire)
 }
 
+/// Returns the calling logical CPU index matching `MPIDR_EL1` affinity.
+#[inline]
+pub fn cpu_id() -> usize {
+    let key = mpidr_affinity_key(cputype::read_mpidr_el1());
+    for (idx, cpu) in CPUS.iter().enumerate() {
+        if mpidr_affinity_key(cpu.mpidr.load(Ordering::Acquire)) == key {
+            return idx;
+        }
+    }
+    0
+}
+
 /// Returns the number of CPUs currently marked online.
 #[inline]
 pub fn online_cpu_count() -> usize {

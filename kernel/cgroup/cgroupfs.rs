@@ -4,7 +4,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use rusnux_arch_aarch64::IrqSafeSpinLock;
+use rusnux_arch::IrqSafeSpinLock;
 use rusnux_cgroup::{Cgroups, Error};
 
 use crate::vfs::{DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};

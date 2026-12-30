@@ -14,8 +14,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use rusnux_arch_aarch64::mmu::PAGE_SIZE;
-use rusnux_arch_aarch64::{mmu, usermode};
+use rusnux_arch::mmu::PAGE_SIZE;
+use rusnux_arch::{mmu, usermode};
 use rusnux_linux_compat::errno::Errno;
 
 /// Exclusive upper bound of the AArch64 `VA_BITS = 39` user address space

@@ -11,8 +11,6 @@ alloc = ["rusnux-ashmem/alloc"]
 [dependencies]
 rusnux-ashmem = { path = "../staging/android" }
 rusnux-uapi = { path = "../../include/uapi" }
-
-[target.'cfg(target_arch = "aarch64")'.dependencies]
 rusnux-linux = { path = "../../include/linux", features = ["alloc"] }
 rusnux-locking = { path = "../../kernel/locking" }
 rusnux-mm = { path = "../../mm" }

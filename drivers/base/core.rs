@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use rusnux_arch_aarch64::{smp, IrqSafeSpinLock};
+use rusnux_arch::{smp, IrqSafeSpinLock};
 
 use crate::devtmpfs::DevTmpFs;
 use rusnux_fs::vfs::char_dev::mkdev;

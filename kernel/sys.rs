@@ -6,8 +6,8 @@ use super::{
 };
 use crate::mm::pmm::PMM;
 use core::mem::size_of;
-use rusnux_arch_aarch64::mmu::PAGE_SIZE;
-use rusnux_arch_aarch64::{timer, IrqSafeSpinLock};
+use rusnux_arch::mmu::PAGE_SIZE;
+use rusnux_arch::{timer, IrqSafeSpinLock};
 use rusnux_linux_compat::dispatch::{write_default_utsname, DEFAULT_COMPAT_RELEASE};
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;

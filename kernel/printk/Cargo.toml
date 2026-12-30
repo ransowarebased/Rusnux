@@ -9,7 +9,7 @@ license.workspace = true
 path = "printk.rs"
 
 [dependencies]
-rusnux-arch-aarch64 = { path = "../../arch/arm64", default-features = false }
+rusnux-arch = { path = "../../arch" }
 rusnux-linux = { path = "../../include/linux" }
 
 [lints]

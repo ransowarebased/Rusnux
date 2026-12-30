@@ -6,8 +6,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use rusnux_arch_aarch64::psci::{self, Conduit, PsciClient};
-use rusnux_arch_aarch64::{barrier, io, irqflags, smccc};
+use rusnux_arch::psci::{self, Conduit, PsciClient};
+use rusnux_arch::{barrier, io, irqflags, smccc};
 use rusnux_kernel_core::fdt::address::Device;
 
 use crate::platform::{checked_mmio, InitcallLevel, PlatformDriver, ProbeContext};

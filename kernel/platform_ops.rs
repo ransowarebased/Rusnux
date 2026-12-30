@@ -109,7 +109,7 @@ pub fn wait_ms(ms: u64) {
     if let Some(o) = ops() {
         (o.wait_ms)(ms);
     } else {
-        rusnux_arch_aarch64::timer::delay_ms(ms);
+        rusnux_arch::timer::delay_ms(ms);
     }
 }
 

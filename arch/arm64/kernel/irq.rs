@@ -202,6 +202,9 @@ pub fn stop_timer() {
     }
 }
 
+/// Initializes platform IRQ routing state (routes are bound via [`init_preempt_route`]).
+pub fn init_irqs() {}
+
 /// Registers the interrupt controller and timer PPI pair used for preemptive EL0 ticks.
 pub fn init_preempt_route(gic: Gic, (vt, pt): (u32, u32)) -> bool {
     if timer::frequency_hz() == 0 {

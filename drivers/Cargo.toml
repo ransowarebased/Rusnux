@@ -6,7 +6,7 @@ license.workspace = true
 description = "Hardware drivers and generic bus/clock/power/RTC/SMEM/SPMI interfaces, laid out like the Linux drivers/ tree"
 
 [dependencies]
-rusnux-arch-aarch64 = { path = "../arch/arm64" }
+rusnux-arch = { path = "../arch" }
 rusnux-drv-console = { path = "tty/serial" }
 rusnux-drv-display = { path = "video" }
 rusnux-drv-input = { path = "input" }

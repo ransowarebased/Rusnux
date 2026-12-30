@@ -426,6 +426,26 @@ pub fn irq_controller() -> Option<rusnux_arch_aarch64::Gic> {
     }
 }
 
+/// Constructs a version-neutral [`rusnux_arch_aarch64::Gic`] for a DT-matched `Virt` machine.
+///
+/// Returns `Some((gic, is_v3))` for `Machine::Virt`, or `None` for non-virt machines.
+pub fn virt_irq_controller(machine: &Machine) -> Option<(rusnux_arch_aarch64::Gic, bool)> {
+    match machine {
+        matching::Machine::Virt { dist, cpu, v3, .. } => {
+            // SAFETY: Same DT-validated register windows used by `init_irq`.
+            let gic = unsafe {
+                if *v3 {
+                    rusnux_arch_aarch64::Gic::V3(GicV3::new(*dist, *cpu))
+                } else {
+                    rusnux_arch_aarch64::Gic::V2(GicV2::new(*dist, *cpu))
+                }
+            };
+            Some((gic, *v3))
+        }
+        matching::Machine::Board(_) => None,
+    }
+}
+
 /// Performs early platform hardware initialization before consoles are enabled.
 pub fn early_init() {
     if platform_kind() == KIND_BOARD {

@@ -5,7 +5,7 @@
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use rusnux_arch_aarch64::IrqSafeSpinLock;
+use rusnux_arch::IrqSafeSpinLock;
 
 /// Maximum number of concurrent log sinks (e.g., UART + ramoops + fbcon).
 pub const MAX_LOG_SINKS: usize = 4;
@@ -166,7 +166,7 @@ pub fn log_fmt(lvl: LogLevel, target: &str, args: fmt::Arguments<'_>) {
         return;
     }
 
-    let ts_ms = rusnux_arch_aarch64::timer::uptime_ms();
+    let ts_ms = rusnux_arch::timer::uptime_ms();
     let mut line = StackLineBuf::new();
     let _ = write!(
         line,

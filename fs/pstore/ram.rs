@@ -109,27 +109,22 @@ impl RamoopsConsole {
     /// Cleans the header and the last `len` bytes written starting at `prev_start`
     /// out of the data cache so warm resets can observe them.
     pub fn clean_written(&self, prev_start: usize, len: usize) {
-        #[cfg(target_arch = "aarch64")]
-        {
-            use rusnux_arch_aarch64::cacheflush;
-            if self.base == 0 || self.total_size <= RamoopsHeader::SIZE {
-                return;
-            }
-            cacheflush::clean_dcache_range(self.base, RamoopsHeader::SIZE.max(64));
-            if self.capacity == 0 || len == 0 {
-                return;
-            }
-            let data = self.data_base();
-            let written = len.min(self.capacity);
-            let off = prev_start % self.capacity;
-            let first = written.min(self.capacity - off);
-            cacheflush::clean_dcache_range(data + off, first);
-            if written > first {
-                cacheflush::clean_dcache_range(data, written - first);
-            }
+        use rusnux_arch::cacheflush;
+        if self.base == 0 || self.total_size <= RamoopsHeader::SIZE {
+            return;
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        let _ = (prev_start, len);
+        cacheflush::wb_cache_pmem(self.base, RamoopsHeader::SIZE.max(64));
+        if self.capacity == 0 || len == 0 {
+            return;
+        }
+        let data = self.data_base();
+        let written = len.min(self.capacity);
+        let off = prev_start % self.capacity;
+        let first = written.min(self.capacity - off);
+        cacheflush::wb_cache_pmem(data + off, first);
+        if written > first {
+            cacheflush::wb_cache_pmem(data, written - first);
+        }
     }
 
     /// Appends `s`, flushes ordering barriers, and cleans the touched cache lines.
@@ -143,9 +138,8 @@ impl RamoopsConsole {
     /// Flushes ordering barriers and cleans the ring header cache line.
     pub fn flush_clean(&mut self) {
         self.flush();
-        #[cfg(target_arch = "aarch64")]
         if self.base != 0 {
-            rusnux_arch_aarch64::cacheflush::clean_dcache_range(
+            rusnux_arch::cacheflush::wb_cache_pmem(
                 self.base,
                 RamoopsHeader::SIZE.max(64),
             );

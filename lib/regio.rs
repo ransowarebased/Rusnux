@@ -73,11 +73,7 @@ impl RegisterIo for Mmio {
     }
 
     fn barrier(&mut self) {
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: `dsb sy` only orders memory accesses.
-        unsafe {
-            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        rusnux_arch::barrier::dsb_sy();
     }
 }
 

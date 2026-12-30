@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 path = "spinlock.rs"
 
 [dependencies]
-rusnux-asm = { path = "../../arch/arm64/include/asm" }
+rusnux-arch = { path = "../../arch" }
 
 [lints]
 workspace = true

@@ -7,11 +7,11 @@ use crate::wait::{apply_wakeup_result, wake_hook, wake_tid_hook};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg, timer, usermode};
+use rusnux_arch::{exceptions::TrapFrame, sysreg, timer, usermode};
 use rusnux_linux_compat::errno::Errno;
 
-use rusnux_arch_aarch64::IrqSafeSpinLock;
-use rusnux_arch_aarch64::TaskContext;
+use rusnux_arch::IrqSafeSpinLock;
+use rusnux_arch::TaskContext;
 
 use crate::cgroupfs::CGROUPS;
 use crate::global::Global;
@@ -228,7 +228,7 @@ impl Task {
 pub const DEFAULT_TIMESLICE_TICKS: u32 = 10;
 
 /// Simple round-robin scheduler ready for timer-tick preemption and
-/// `rusnux_arch_aarch64::context::switch_context`.
+/// `rusnux_arch::context::switch_context`.
 pub struct Scheduler {
     tasks: Vec<Task>,
     run_queue: VecDeque<TaskId>,
@@ -504,7 +504,7 @@ impl Scheduler {
     }
 
     /// Selects the next task and returns raw `(old_ctx, new_ctx)` pointers
-    /// suitable for [`rusnux_arch_aarch64::context::switch_context`].
+    /// suitable for [`rusnux_arch::context::switch_context`].
     /// Returns `None` if no switch is needed or possible.
     pub fn prepare_switch(&mut self) -> Option<(*mut TaskContext, *const TaskContext)> {
         let old_id = self.current_id;

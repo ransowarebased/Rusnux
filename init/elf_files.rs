@@ -1,7 +1,7 @@
 //! Read the initial executable and its interpreter through an ext4 partition view.
 //! The normal ELF parser validates both files, including headers outside the first page.
 
-use rusnux_arch_aarch64::mmu::PAGE_SIZE;
+use rusnux_arch::mmu::PAGE_SIZE;
 use rusnux_fs::ext4::{Ext4Inode, EXT4_MAX_PATH_LEN};
 use rusnux_fs::{BlockDevice, Ext4Volume, GptEntry, PartitionView};
 use rusnux_kernel_core::elf::Elf64Image;

@@ -7,7 +7,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use rusnux_arch_aarch64::{timer, IrqSafeSpinLock};
+use rusnux_arch::{timer, IrqSafeSpinLock};
 
 use rusnux_linux::vfs::{
     normalize_path, read_slice_at, DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs,

@@ -8,7 +8,7 @@ use crate::tty_io::{TtyInput, TtyOutput};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use rusnux_arch_aarch64::IrqSafeSpinLock;
+use rusnux_arch::IrqSafeSpinLock;
 use rusnux_linux_compat::types::{Rlimit, SigAltStack};
 
 impl SignalStruct {
@@ -52,7 +52,7 @@ pub(crate) fn isolate_subsystems() -> impl Sized {
         ),
         (
             crate::pipe::PIPES.park(),
-            crate::memfd::MEMFDS.park(),
+            crate::mmap::MEMFDS.park(),
             crate::file::ASHMEM.park(),
             crate::eventfd::EVENTFDS.park(),
             crate::af_unix::UNIX_SOCKS.park(),

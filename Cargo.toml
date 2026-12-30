@@ -1,7 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
+    "arch",
     "arch/arm64",
+    "arch/x86",
     "arch/arm64/include/asm",
     "arch/arm64/kernel",
     "arch/arm64/mm",
@@ -41,6 +43,7 @@ members = [
     "drivers/usb",
     "drivers/video",
     "fs",
+    "include/asm-generic",
     "include/linux",
     "include/uapi",
     "init",

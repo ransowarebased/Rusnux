@@ -5,7 +5,7 @@ use crate::file_table::File;
 use crate::task::{request_block, wake_binder_waiters, WaitReason, WaitRequest};
 use crate::{uaccess, KernelSyscallRuntime};
 use alloc::sync::Arc;
-use rusnux_arch_aarch64::mmu::{MemAttr, PageFlags};
+use rusnux_arch::mmu::{MemAttr, PageFlags};
 use rusnux_drv_android::binder::rust_binder_main::{self as raw, BinderHost};
 use rusnux_linux_compat::errno::Errno;
 

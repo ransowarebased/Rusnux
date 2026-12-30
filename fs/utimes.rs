@@ -1,6 +1,6 @@
 use super::namespace::vfs_to_errno;
 use super::{uaccess, KernelSyscallRuntime};
-use rusnux_arch_aarch64::timer;
+use rusnux_arch::timer;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Timespec;
 

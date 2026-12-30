@@ -5,6 +5,9 @@ edition = "2021"
 license.workspace = true
 description = "Generic no_std USB DWC3 device-mode controller, CDC-ACM gadget, and SoC glue/PHY abstractions"
 
+[dependencies]
+rusnux-arch = { path = "../../arch" }
+
 [lib]
 path = "lib.rs"
 

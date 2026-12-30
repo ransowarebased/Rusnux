@@ -6,8 +6,7 @@ version = 4
 name = "rusnux"
 version = "0.1.0"
 dependencies = [
- "rusnux-arch-aarch64",
- "rusnux-arm-smccc",
+ "rusnux-arch",
  "rusnux-arm64-mm",
  "rusnux-arm64-process",
  "rusnux-arm64-traps",
@@ -35,18 +34,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-arch"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-arch-x86",
+ "rusnux-asm-generic",
+]
+
+[[package]]
 name = "rusnux-arch-aarch64"
 version = "0.1.0"
 dependencies = [
  "rusnux-arm-smccc",
  "rusnux-asm",
+ "rusnux-asm-generic",
  "rusnux-drv-clocksource",
  "rusnux-drv-irqchip",
  "rusnux-drv-psci",
- "rusnux-lib",
- "rusnux-linux",
- "rusnux-locking",
- "rusnux-uapi",
+]
+
+[[package]]
+name = "rusnux-arch-x86"
+version = "0.1.0"
+dependencies = [
+ "rusnux-asm-generic",
 ]
 
 [[package]]
@@ -94,6 +106,10 @@ dependencies = [
 
 [[package]]
 name = "rusnux-asm"
+version = "0.1.0"
+
+[[package]]
+name = "rusnux-asm-generic"
 version = "0.1.0"
 
 [[package]]
@@ -148,7 +164,7 @@ version = "0.1.0"
 name = "rusnux-char"
 version = "0.1.0"
 dependencies = [
- "rusnux-arch-aarch64",
+ "rusnux-arch",
  "rusnux-fs",
  "rusnux-linux",
  "rusnux-of",
@@ -173,7 +189,7 @@ dependencies = [
 name = "rusnux-drivers"
 version = "0.1.0"
 dependencies = [
- "rusnux-arch-aarch64",
+ "rusnux-arch",
  "rusnux-drv-console",
  "rusnux-drv-display",
  "rusnux-drv-input",
@@ -216,7 +232,7 @@ dependencies = [
 name = "rusnux-drv-base"
 version = "0.1.0"
 dependencies = [
- "rusnux-arch-aarch64",
+ "rusnux-arch",
  "rusnux-char",
  "rusnux-fs",
  "rusnux-printk",
@@ -331,12 +347,15 @@ dependencies = [
 [[package]]
 name = "rusnux-drv-usb"
 version = "0.1.0"
+dependencies = [
+ "rusnux-arch",
+]
 
 [[package]]
 name = "rusnux-fs"
 version = "0.1.0"
 dependencies = [
- "rusnux-arch-aarch64",
+ "rusnux-arch",
  "rusnux-block",
  "rusnux-dm",
  "rusnux-drv-brd",
@@ -369,7 +388,7 @@ dependencies = [
 name = "rusnux-kernel-core"
 version = "0.1.0"
 dependencies = [
- "rusnux-arch-aarch64",
+ "rusnux-arch",
  "rusnux-block",
  "rusnux-bpf",
  "rusnux-cgroup",
@@ -393,6 +412,7 @@ dependencies = [
 name = "rusnux-lib"
 version = "0.1.0"
 dependencies = [
+ "rusnux-arch",
  "rusnux-locking",
 ]
 
@@ -408,7 +428,7 @@ dependencies = [
 name = "rusnux-linux-compat"
 version = "0.1.0"
 dependencies = [
- "rusnux-arch-aarch64",
+ "rusnux-linux",
  "rusnux-uapi",
 ]
 
@@ -416,7 +436,7 @@ dependencies = [
 name = "rusnux-locking"
 version = "0.1.0"
 dependencies = [
- "rusnux-asm",
+ "rusnux-arch",
 ]
 
 [[package]]
@@ -431,8 +451,10 @@ dependencies = [
 name = "rusnux-mm"
 version = "0.1.0"
 dependencies = [
- "rusnux-arch-aarch64",
+ "rusnux-arch",
+ "rusnux-lib",
  "rusnux-linux",
+ "rusnux-locking",
  "rusnux-uapi",
 ]
 
@@ -465,7 +487,7 @@ dependencies = [
 name = "rusnux-printk"
 version = "0.1.0"
 dependencies = [
- "rusnux-arch-aarch64",
+ "rusnux-arch",
  "rusnux-linux",
 ]
 
@@ -512,6 +534,6 @@ version = "0.1.0"
 name = "rusnux-watchdog-selftests"
 version = "0.1.0"
 dependencies = [
- "rusnux-arch-aarch64",
+ "rusnux-arch",
  "rusnux-kernel-core",
 ]

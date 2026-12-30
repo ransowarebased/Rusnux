@@ -1,7 +1,7 @@
 use super::{signal, task, uaccess, KernelSyscallRuntime, POLLHUP};
 use crate::fs::{POLLIN, POLLOUT};
 use core::mem::size_of;
-use rusnux_arch_aarch64::{timer, usermode};
+use rusnux_arch::{timer, usermode};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Timespec;
 

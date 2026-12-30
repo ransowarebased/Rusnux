@@ -10,7 +10,7 @@ use crate::vfs::{procfs, NodeKind, Vfs};
 use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
-use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg, usermode};
+use rusnux_arch::{exceptions::TrapFrame, processor, usermode};
 use rusnux_linux_compat::errno::Errno;
 
 /// Owned arguments copied before switching away from the calling address space.
@@ -377,7 +377,7 @@ impl RunQueue {
         // The userspace runtime owns PT_TLS allocation and TP initialization.
         self.tasks[self.active_idx].tls = 0;
         // SAFETY: A successful exec starts without the old image's TLS.
-        unsafe { sysreg::write_tpidr_el0(0) };
+        unsafe { processor::set_user_tls(0) };
         frame.x.fill(0);
         frame.q.fill(0);
         frame.fpcr = 0;

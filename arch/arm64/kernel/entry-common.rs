@@ -5,7 +5,7 @@ use crate::nsproxy;
 use crate::runtime::KernelSyscallRuntime;
 use crate::signal_frame;
 use crate::task::{self, RunQueue, WaitReason, WaitRequest, RUN_QUEUE};
-use rusnux_arch_aarch64::{exceptions::TrapFrame, timer};
+use rusnux_arch::{exceptions::TrapFrame, timer};
 use rusnux_linux_compat::{errno::Errno, syscall_nr::*};
 
 /// Handle a syscall that may replace the active trap frame. Return None when

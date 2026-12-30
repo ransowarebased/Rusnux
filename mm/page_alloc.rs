@@ -6,7 +6,7 @@
 //! dereference managed physical frames so it stays safe even before full RAM
 //! mapping or in self-tests.
 
-use rusnux_arch_aarch64::IrqSafeSpinLock;
+use rusnux_arch::IrqSafeSpinLock;
 
 use super::{align_down, align_up, PAGE_SIZE};
 

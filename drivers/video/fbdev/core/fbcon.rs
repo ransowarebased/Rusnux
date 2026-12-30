@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use rusnux_arch_aarch64::IrqSafeSpinLock;
+use rusnux_arch::IrqSafeSpinLock;
 use rusnux_drv_display::{glyph_8x8, Color, Framebuffer, FONT_HEIGHT, FONT_WIDTH};
 
 use crate::simplefb::{clean_fb_band, paint_status_indicator, SimpleFb};

@@ -80,3 +80,9 @@ pub fn icache_inv_all() {
     dsb_sy();
     isb();
 }
+
+/// Writes back persistent-memory range `[addr, addr + len)` to PoC.
+#[inline(always)]
+pub fn wb_cache_pmem(addr: usize, len: usize) {
+    clean_dcache_range(addr, len);
+}

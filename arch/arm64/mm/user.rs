@@ -3,10 +3,10 @@
 use crate::mm::pmm::PMM;
 use crate::runtime::{self, DynamicLoadPlan, KernelSyscallRuntime, LoadedDynamicUserImage};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rusnux_arch_aarch64::mmu::{
+use rusnux_arch::mmu::{
     self, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
 };
-use rusnux_arch_aarch64::{barrier, cacheflush, tlbflush, usermode};
+use rusnux_arch::{barrier, cacheflush, tlbflush, usermode};
 use rusnux_linux_compat::errno::Errno;
 
 /// Physical address of the active TTBR0 root, shared with the boot mappings.

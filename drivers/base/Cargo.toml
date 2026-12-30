@@ -9,7 +9,7 @@ license.workspace = true
 path = "lib.rs"
 
 [dependencies]
-rusnux-arch-aarch64 = { path = "../../arch/arm64", default-features = false }
+rusnux-arch = { path = "../../arch", default-features = false }
 rusnux-char = { path = "../char" }
 rusnux-fs = { path = "../../fs" }
 rusnux-printk = { path = "../../kernel/printk" }

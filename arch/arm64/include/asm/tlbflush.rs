@@ -30,3 +30,15 @@ pub fn tlbi_vaae1is(va: usize) {
     dsb_ish();
     isb();
 }
+
+/// Generic alias flushing all EL1 TLB entries across the Inner Shareable domain.
+#[inline(always)]
+pub fn tlb_flush_all() {
+    tlbi_vmalle1is();
+}
+
+/// Generic alias flushing EL1 TLB entries for virtual page `va`.
+#[inline(always)]
+pub fn tlb_flush_page(va: usize) {
+    tlbi_vaae1is(va);
+}

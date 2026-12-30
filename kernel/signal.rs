@@ -3,8 +3,8 @@ use crate::runtime::SighandStruct;
 use crate::signal_frame::setup_rt_frame;
 use crate::task::{RunQueue, TaskState};
 use alloc::sync::Arc;
-use rusnux_arch_aarch64::exceptions::TrapFrame;
-use rusnux_arch_aarch64::{usermode, IrqSafeSpinLock};
+use rusnux_arch::exceptions::TrapFrame;
+use rusnux_arch::{usermode, IrqSafeSpinLock};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{KernelSigAction, SigAltStack, Timespec};
 

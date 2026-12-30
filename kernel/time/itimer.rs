@@ -1,8 +1,8 @@
 use super::{uaccess, KernelSyscallRuntime};
 use alloc::vec::Vec;
 use core::mem::size_of;
-use rusnux_arch_aarch64::IrqSafeSpinLock;
-use rusnux_arch_aarch64::timer;
+use rusnux_arch::IrqSafeSpinLock;
+use rusnux_arch::timer;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Timeval;
 

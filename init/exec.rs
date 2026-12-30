@@ -1,8 +1,8 @@
 //! Set up the first dynamic userspace process, run it and release its read-only backend.
 
 use alloc::boxed::Box;
-use rusnux_arch_aarch64::mmu::{PageFlags, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE};
-use rusnux_arch_aarch64::{barrier, cacheflush, timer, tlbflush};
+use rusnux_arch::mmu::{PageFlags, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE};
+use rusnux_arch::{barrier, cacheflush, timer, tlbflush};
 use rusnux_fs::{BlockDevice, GptEntry};
 use rusnux_kernel_core::log_info;
 use rusnux_kernel_core::mm::{heap::GLOBAL_HEAP, pmm::PMM};
@@ -222,7 +222,7 @@ fn finish(rc: i32, abort_reason: u8, cpacr_el1: u64) {
                 sum.first_unhandled_nr,
                 sum.head_len,
                 sum.tail_len,
-                crate::irq::irq_tick_count(),
+                rusnux_arch::irq::irq_tick_count(),
                 cpacr_el1
             );
             let entries = rt.trace_entries();

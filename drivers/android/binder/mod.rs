@@ -19,7 +19,7 @@ pub mod page_range;
 pub mod process;
 pub mod range_alloc;
 pub mod ring;
-#[cfg(all(feature = "alloc", target_arch = "aarch64"))]
+#[cfg(feature = "alloc")]
 pub mod rust_binder_main;
 mod selftest;
 pub mod stats;

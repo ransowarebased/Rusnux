@@ -10,8 +10,8 @@ use crate::elf::{Elf64Image, PF_R, PF_W, PF_X};
 use crate::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 use alloc::vec::Vec;
 
-use rusnux_arch_aarch64::mmu::{PageFlags, PageTableAllocator, PageTableBuilder, PAGE_SIZE};
-use rusnux_arch_aarch64::usermode;
+use rusnux_arch::mmu::{PageFlags, PageTableAllocator, PageTableBuilder, PAGE_SIZE};
+use rusnux_arch::usermode;
 
 const VDSO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vdso.so"));
 
@@ -123,7 +123,7 @@ pub unsafe fn load_elf_user_image<A: PageTableAllocator>(
             executable: (seg.p_flags & PF_X) != 0,
             user: true,
             global: false,
-            attr: rusnux_arch_aarch64::mmu::MemAttr::NormalWb,
+            attr: rusnux_arch::mmu::MemAttr::NormalWb,
         };
         let mut va = page_start as usize;
         while va < page_end as usize {
@@ -136,7 +136,7 @@ pub unsafe fn load_elf_user_image<A: PageTableAllocator>(
                     executable: flags.executable,
                     user: true,
                     global: false,
-                    attr: rusnux_arch_aarch64::mmu::MemAttr::NormalWb,
+                    attr: rusnux_arch::mmu::MemAttr::NormalWb,
                 },
             )
             .map_err(|_| "failed to map ELF segment page")?;
@@ -189,12 +189,12 @@ pub unsafe fn load_elf_user_image<A: PageTableAllocator>(
 
     let clean_start = lowest_start.min(stack_base) as usize;
     let clean_end = highest_end.max(stack_top) as usize;
-    rusnux_arch_aarch64::cacheflush::clean_inv_dcache_range(
+    rusnux_arch::cacheflush::clean_inv_dcache_range(
         clean_start,
         clean_end.saturating_sub(clean_start),
     );
-    rusnux_arch_aarch64::cacheflush::icache_inv_all();
-    rusnux_arch_aarch64::tlbflush::tlbi_vmalle1is();
+    rusnux_arch::cacheflush::icache_inv_all();
+    rusnux_arch::tlbflush::tlbi_vmalle1is();
 
     Ok(LoadedUserImage {
         entry: image.relocated_entry(load_bias),
@@ -242,7 +242,7 @@ pub unsafe fn load_elf_user_image_with_backing<
             executable: (seg.p_flags & PF_X) != 0,
             user: true,
             global: false,
-            attr: rusnux_arch_aarch64::mmu::MemAttr::NormalWb,
+            attr: rusnux_arch::mmu::MemAttr::NormalWb,
         };
 
         let src_start = seg.p_offset as usize;
@@ -282,7 +282,7 @@ pub unsafe fn load_elf_user_image_with_backing<
                 }
             }
 
-            rusnux_arch_aarch64::cacheflush::clean_inv_dcache_range(pa, PAGE_SIZE);
+            rusnux_arch::cacheflush::clean_inv_dcache_range(pa, PAGE_SIZE);
             pt.map_user_page(va, pa, flags)
                 .map_err(|_| "failed to map ELF backing page")?;
             va += PAGE_SIZE;
@@ -301,14 +301,14 @@ pub unsafe fn load_elf_user_image_with_backing<
         let pa = alloc_pa().ok_or("out of physical pages for user stack")?;
         // SAFETY: The loader requires disjoint, writable backing for the mapped pages.
         unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE) };
-        rusnux_arch_aarch64::cacheflush::clean_inv_dcache_range(pa, PAGE_SIZE);
+        rusnux_arch::cacheflush::clean_inv_dcache_range(pa, PAGE_SIZE);
         pt.map_user_page(sva, pa, PageFlags::user_rw())
             .map_err(|_| "failed to map user stack backing page")?;
         sva += PAGE_SIZE;
     }
 
-    rusnux_arch_aarch64::cacheflush::icache_inv_all();
-    rusnux_arch_aarch64::tlbflush::tlbi_vmalle1is();
+    rusnux_arch::cacheflush::icache_inv_all();
+    rusnux_arch::tlbflush::tlbi_vmalle1is();
 
     let brk_base = align_up_u64(highest_end.max(DEFAULT_USER_BRK_BASE), PAGE_SIZE as u64);
     Ok(LoadedUserImage {
@@ -388,7 +388,7 @@ unsafe fn map_elf_segments_with_backing<F: FnMut() -> Option<usize>>(
             executable: (seg.p_flags & PF_X) != 0,
             user: true,
             global: false,
-            attr: rusnux_arch_aarch64::mmu::MemAttr::NormalWb,
+            attr: rusnux_arch::mmu::MemAttr::NormalWb,
         };
 
         let src_start = usize::try_from(seg.p_offset).map_err(|_| "ELF segment out of bounds")?;
@@ -711,22 +711,22 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
     }
 
     // Flush D-cache and install final page-table entries for exe, interp, and stack.
-    rusnux_arch_aarch64::cacheflush::clean_inv_dcache_range(vdso_pa, PAGE_SIZE);
+    rusnux_arch::cacheflush::clean_inv_dcache_range(vdso_pa, PAGE_SIZE);
     pt.map_user_page(vdso as usize, vdso_pa, PageFlags::user_rx())
         .map_err(|_| "failed to map vDSO")?;
     for p in exe_pages.iter().chain(interp_pages.iter()) {
-        rusnux_arch_aarch64::cacheflush::clean_inv_dcache_range(p.pa, PAGE_SIZE);
+        rusnux_arch::cacheflush::clean_inv_dcache_range(p.pa, PAGE_SIZE);
         pt.map_user_page(p.va, p.pa, p.flags)
             .map_err(|_| "failed to map ELF backing page")?;
     }
     for &(va, pa) in &stack_pages_pa {
-        rusnux_arch_aarch64::cacheflush::clean_inv_dcache_range(pa, PAGE_SIZE);
+        rusnux_arch::cacheflush::clean_inv_dcache_range(pa, PAGE_SIZE);
         pt.map_user_page(va, pa, PageFlags::user_rw())
             .map_err(|_| "failed to map user stack backing page")?;
     }
 
-    rusnux_arch_aarch64::cacheflush::icache_inv_all();
-    rusnux_arch_aarch64::tlbflush::tlbi_vmalle1is();
+    rusnux_arch::cacheflush::icache_inv_all();
+    rusnux_arch::tlbflush::tlbi_vmalle1is();
 
     let mapped_pages = exe_pages.len() + interp_pages.len() + stack_pages_pa.len() + 1;
     let brk_base = align_up_u64(highest_exe_end.max(DEFAULT_USER_BRK_BASE), PAGE_SIZE as u64);

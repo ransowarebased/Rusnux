@@ -4,7 +4,7 @@
 //! counter (`timer::ticks()`), `MIDR_EL1`, and a non-zero fallback constant so
 //! output is never all-zeros even before external seeding.
 
-use rusnux_arch_aarch64::{cputype, timer, IrqSafeSpinLock};
+use rusnux_arch::{cputype, timer, IrqSafeSpinLock};
 
 /// RFC 8439 "expand 32-byte k" sigma constants.
 const CHACHA_CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];

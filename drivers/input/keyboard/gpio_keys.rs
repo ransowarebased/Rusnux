@@ -3,7 +3,7 @@
 
 use core::sync::atomic::{AtomicU16, Ordering};
 
-use rusnux_arch_aarch64::cacheflush;
+use rusnux_arch::cacheflush;
 use rusnux_drv_input::{InputEvent, InputEventQueue, InputEventType, KeyCode};
 use rusnux_kernel_core::fdt::address::Device;
 

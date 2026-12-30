@@ -3,7 +3,7 @@
 
 use crate::{platform_ops, reboot, task, tick};
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use rusnux_arch_aarch64::{
+use rusnux_arch::{
     boot::park_cpu,
     exceptions::TrapFrame,
     irq::{self, IrqHooks},
@@ -52,7 +52,7 @@ static IRQ_HOOKS: IrqHooks = IrqHooks {
     abort_timer_storm: ABORT_TIMER_STORM,
 };
 
-/// Installs watchdog and tick callbacks into `rusnux_arch_aarch64::irq`.
+/// Installs watchdog and tick callbacks into `rusnux_arch::irq`.
 pub fn install_irq_hooks() {
     irq::register_hooks(&IRQ_HOOKS);
 }

@@ -6,7 +6,7 @@ license.workspace = true
 description = "Boot-argument-triggered destructive watchdog/reset scenarios"
 
 [dependencies]
-rusnux-arch-aarch64 = { path = "../../../arch/arm64" }
+rusnux-arch = { path = "../../../arch" }
 rusnux-kernel-core = { path = "../../../kernel", default-features = false }
 
 [lib]

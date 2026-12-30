@@ -1,8 +1,8 @@
 //! Emergency reset requests from physical keys or a stalled boot CPU.
 use crate::platform_ops;
-use rusnux_arch_aarch64::psci_ctl;
-use rusnux_arch_aarch64::smp::BootSignal;
-use rusnux_arch_aarch64::timer;
+use rusnux_arch::psci_ctl;
+use rusnux_arch::smp::BootSignal;
+use rusnux_arch::timer;
 
 static KEYS_ENABLED: BootSignal = BootSignal::new();
 static KEYS_READY: BootSignal = BootSignal::new();
@@ -16,7 +16,7 @@ pub fn emergency_restart() -> ! {
 /// Terminal panic handler that attempts lock-free recording before resetting.
 #[cold]
 pub fn panic_reboot(info: &core::panic::PanicInfo<'_>) -> ! {
-    rusnux_arch_aarch64::irqflags::disable_all_exceptions();
+    rusnux_arch::irqflags::disable_all_exceptions();
     // Never invoke a panic payload's Display implementation or block on
     // the console. Only static messages are usable in arbitrary fault context.
     let message = info.message().as_str().unwrap_or("fatal kernel error");

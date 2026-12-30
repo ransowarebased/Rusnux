@@ -7,8 +7,8 @@ use crate::signal::SIGSEGV;
 use crate::task::{RunQueue, TaskState, WaitReason, RUN_QUEUE};
 use crate::vfs::procfs;
 use crate::wait::apply_wakeup_result;
-use rusnux_arch_aarch64::usermode;
-use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg, timer};
+use rusnux_arch::usermode;
+use rusnux_arch::{exceptions::TrapFrame, sysreg, timer};
 use rusnux_linux_compat::errno::Errno;
 
 fn on_process_exit(rt: &mut KernelSyscallRuntime, status: i32) {

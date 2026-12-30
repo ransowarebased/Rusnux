@@ -8,7 +8,7 @@ use crate::vfs::procfs;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg, IrqSafeSpinLock};
+use rusnux_arch::{exceptions::TrapFrame, sysreg, IrqSafeSpinLock};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::SigAltStack;
 

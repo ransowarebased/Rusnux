@@ -3,7 +3,7 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use rusnux_arch_aarch64::timer;
+use rusnux_arch::timer;
 use rusnux_drv_storage::{
     SdhciHost, SdhciProfile, SdhciVendorOps, VENDOR_REG_DLL_STATUS, VENDOR_REG_PWRCTL_STATUS,
     VENDOR_REG_VENDOR_SPEC,

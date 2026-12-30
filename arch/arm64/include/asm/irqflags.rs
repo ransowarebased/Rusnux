@@ -63,6 +63,18 @@ pub fn restore_daif(prev: u64) {
     write_daif(prev);
 }
 
+/// Generic alias saving `DAIF` and masking local IRQs.
+#[inline(always)]
+pub fn save_and_disable() -> u64 {
+    disable_irq()
+}
+
+/// Generic alias restoring previously saved interrupt flags.
+#[inline(always)]
+pub fn restore(prev: u64) {
+    restore_daif(prev);
+}
+
 /// RAII guard that keeps IRQs disabled for the scope duration.
 pub struct IrqGuard {
     prev_daif: u64,

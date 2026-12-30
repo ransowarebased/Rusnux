@@ -20,7 +20,7 @@ use alloc::boxed::Box;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-#[cfg(all(feature = "alloc", target_arch = "aarch64"))]
+#[cfg(feature = "alloc")]
 pub mod ashmem_file;
 
 /// Page size in bytes used for ashmem range validation and page-backed storage (4 KiB).

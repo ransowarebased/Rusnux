@@ -7,7 +7,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rusnux_arch_aarch64::{timer, IrqSafeSpinLock};
+use rusnux_arch::{timer, IrqSafeSpinLock};
 use rusnux_bpf::{Env, Insn, Map, ObjRef, ProgType, Registry, CTX_SIZE};
 use crate::global::Global;
 use rusnux_linux_compat::errno::Errno;

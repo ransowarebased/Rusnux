@@ -4,11 +4,10 @@ use crate::memory::{map_user_page_cb, ROOT_PT_PA};
 use crate::platform;
 use core::sync::atomic::Ordering;
 
-use rusnux_arch_aarch64::mmu::{
-    self, build_tcr_el1, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits,
-    MAIR_DEFAULT, PAGE_SIZE,
+use rusnux_arch::mmu::{
+    self, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
 };
-use rusnux_arch_aarch64::{sysreg, usermode, IrqSafeSpinLock};
+use rusnux_arch::{usermode, IrqSafeSpinLock};
 use rusnux_kernel_core::runtime::{self, DEFAULT_USER_STACK_PAGES, DEFAULT_USER_STACK_TOP};
 use rusnux_kernel_core::{log_info, log_warn};
 
@@ -84,7 +83,7 @@ fn alloc_user_backing_page() -> Option<usize> {
     Some(ptr as usize)
 }
 
-pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch_aarch64::Gic>) -> bool {
+pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch::Gic>) -> bool {
     let mut alloc = StaticPtAlloc;
     let Some(root_ptr) = alloc.alloc_table() else {
         log_warn!("el0", "failed to allocate root page table");
@@ -135,10 +134,9 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch_aarch
         }
     };
 
-    let tcr = build_tcr_el1(VaBits::Bits39, 40);
     // SAFETY: `root_pa` identity-maps all active kernel code, stack, heap, DTB, and MMIO
     // regions required after enabling translation at EL1.
-    let mmu_ok = unsafe { mmu::enable_mmu_el1(root_pa, tcr, MAIR_DEFAULT) };
+    let mmu_ok = unsafe { mmu::enable_kernel_mmu(root_pa) };
     if !mmu_ok {
         log_warn!("el0", "MMU enable failed (CurrentEL != 1)");
         return false;
@@ -146,7 +144,7 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch_aarch
     log_info!(
         "mmu",
         "EL1 MMU ENABLED (SCTLR_EL1=0x{:x} TTBR0=0x{:x} entry=0x{:x} sp=0x{:x})",
-        sysreg::read_sctlr_el1(),
+        mmu::paging_status(),
         root_pa,
         loaded.entry,
         loaded.stack_top

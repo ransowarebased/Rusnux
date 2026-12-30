@@ -4,7 +4,7 @@
 //! A single import point for the errno values, ABI structures, syscall numbers
 //! ([`syscall_nr`]) and the trait-based dispatcher ([`dispatch`]).
 
-pub use rusnux_arch_aarch64::syscall as dispatch;
+pub mod dispatch;
 pub use rusnux_uapi::{errno, syscall_nr, types};
 
 pub use dispatch::{

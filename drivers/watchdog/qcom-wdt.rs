@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use rusnux_arch_aarch64::{barrier, io};
+use rusnux_arch::{barrier, io};
 use rusnux_kernel_core::fdt::address::Device;
 
 use crate::platform::{checked_mmio, InitcallLevel, PlatformDriver, ProbeContext};

@@ -10,7 +10,6 @@ pub mod binfmt_elf;
 pub mod binfmt_script;
 pub use rusnux_lib::crypto::{aes, modes, sha1, sha256};
 pub mod ext4;
-#[cfg(target_arch = "aarch64")]
 #[path = "ext4/file.rs"]
 pub mod ext4_file;
 #[path = "ext4/selftest.rs"]
@@ -24,7 +23,6 @@ pub mod locks;
 #[path = "pstore/ram.rs"]
 pub mod ramoops;
 pub mod sync;
-#[cfg(target_arch = "aarch64")]
 #[path = "vfs.rs"]
 pub mod vfs;
 pub use rusnux_block::{BlockDevice, StorageError};

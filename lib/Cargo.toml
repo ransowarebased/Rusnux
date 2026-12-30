@@ -15,6 +15,7 @@ testing = []
 global = ["dep:rusnux-locking"]
 
 [dependencies]
+rusnux-arch = { path = "../arch" }
 rusnux-locking = { path = "../kernel/locking", optional = true }
 
 [lints]

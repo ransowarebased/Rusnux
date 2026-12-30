@@ -9,7 +9,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use rusnux_arch_aarch64::IrqSafeSpinLock;
+use rusnux_arch::IrqSafeSpinLock;
 use rusnux_cgroup::V2_ROOT;
 use crate::global::Global;
 use rusnux_linux_compat::errno::Errno;

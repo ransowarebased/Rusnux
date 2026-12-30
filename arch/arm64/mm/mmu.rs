@@ -12,6 +12,8 @@ use crate::{barrier, cacheflush, sysreg, tlbflush};
 pub const PAGE_SIZE: usize = 4096;
 /// Bit shift corresponding to [`PAGE_SIZE`] (`log2(4096) = 12`).
 pub const PAGE_SHIFT: usize = 12;
+/// Exclusive upper bound of the canonical user virtual address space (`VA_BITS = 39`).
+pub const USER_VA_LIMIT: usize = 1usize << 39;
 /// 2 MiB L2 block mapping size.
 pub const BLOCK_2M: usize = 2 * 1024 * 1024;
 /// 1 GiB L1 block mapping size.
@@ -821,6 +823,107 @@ pub unsafe fn enable_mmu_el1(ttbr0_pa: usize, tcr: u64, mair: u64) -> bool {
 #[inline]
 pub fn is_mmu_enabled() -> bool {
     (sysreg::read_sctlr_el1() & sysreg::sctlr::M) != 0
+}
+
+/// Returns the architectural paging status register (`SCTLR_EL1`).
+#[inline]
+pub fn paging_status() -> u64 {
+    sysreg::read_sctlr_el1()
+}
+
+/// Enables EL1 stage-1 paging using `root_pa` with default 39-bit VA and `MAIR_DEFAULT`.
+///
+/// # Safety
+/// `root_pa` must reference a valid identity-mapped 4 KiB-aligned page table tree.
+pub unsafe fn enable_kernel_mmu(root_pa: usize) -> bool {
+    let pa_bits = sysreg::pa_range_bits(sysreg::read_id_aa64mmfr0_el1());
+    let tcr = build_tcr_el1(VaBits::Bits39, pa_bits);
+    // SAFETY: Caller guarantees `root_pa` holds valid identity mappings.
+    unsafe { enable_mmu_el1(root_pa, tcr, MAIR_DEFAULT) }
+}
+
+/// Translates an active user-mode virtual address to a physical address via `AT S1E0R`.
+///
+/// Returns `None` if user mode is inactive or the translation faults (`PAR_EL1.F == 1`).
+#[inline]
+pub fn translate_user_pa(va: usize) -> Option<u64> {
+    if !crate::usermode::is_user_mode_active() {
+        return None;
+    }
+    let prev = disable_all_exceptions();
+    let par: u64;
+    // SAFETY: `AT S1E0R` performs a hardware address-translation lookup without
+    // faulting on unmapped `va` (recording fault status in `PAR_EL1.F`). `DAIF`
+    // is masked until `PAR_EL1` is read so no exception can clobber it.
+    unsafe {
+        asm!("at s1e0r, {}", in(reg) va as u64, options(nostack, preserves_flags));
+        barrier::isb();
+        asm!("mrs {}, par_el1", out(reg) par, options(nomem, nostack, preserves_flags));
+    }
+    restore_daif(prev);
+    if (par & 1) == 0 {
+        Some((par & 0x0000_FFFF_FFFF_F000) | ((va as u64) & 0x0FFF))
+    } else {
+        None
+    }
+}
+
+/// Checks whether user-space virtual page `va` is mapped for read (`write = false`)
+/// or write (`write = true`) access under the active EL0 translation tables.
+#[inline]
+pub fn user_page_ok(va: usize, write: bool) -> bool {
+    if write {
+        at_s1e0w_ok(va)
+    } else {
+        at_s1e0r_ok(va)
+    }
+}
+
+/// Rebases internal table-pointer descriptors in a copied user page-table arena
+/// from `[old_base, old_end)` to `new_base`, leaving external/shared leaf frames untouched.
+///
+/// # Safety
+/// `new_base` must point to a writable, 4 KiB-aligned array of `table_count`
+/// valid [`TranslationTable`] structures owned exclusively by the caller.
+pub unsafe fn rebase_user_tables(
+    new_base: usize,
+    table_count: usize,
+    old_base: usize,
+    old_end: usize,
+) {
+    // SAFETY: Caller guarantees exclusive ownership of `table_count` aligned tables at `new_base`.
+    let tables = unsafe {
+        core::slice::from_raw_parts_mut(new_base as *mut TranslationTable, table_count)
+    };
+    for table in tables {
+        for d in &mut table.entries {
+            let old = d.addr();
+            if d.is_table() && (old_base..old_end).contains(&old) {
+                d.0 = d.0 - old as u64 + (new_base + (old - old_base)) as u64;
+            }
+        }
+    }
+}
+
+/// Activates a user page-table root at `root_pa` (switches `TTBR0_EL1` if paging is
+/// already enabled, otherwise enables EL1 stage-1 paging with 39-bit VA).
+///
+/// # Safety
+/// `root_pa` must reference a valid identity-mapped 4 KiB-aligned translation table tree.
+pub unsafe fn activate_user_root(root_pa: usize) -> bool {
+    // SAFETY: Caller guarantees valid kernel RAM/MMIO identity mappings at `root_pa`.
+    let ok = unsafe {
+        if is_mmu_enabled() {
+            crate::usermode::set_user_ttbr0(root_pa as u64, 0);
+            true
+        } else {
+            enable_mmu_el1(root_pa, build_tcr_el1(VaBits::Bits39, 40), MAIR_DEFAULT)
+        }
+    };
+    if ok {
+        cacheflush::icache_inv_all();
+    }
+    ok
 }
 
 /// Checks via Stage-1 EL0 read translation (`AT S1E0R`) whether `va` is mapped

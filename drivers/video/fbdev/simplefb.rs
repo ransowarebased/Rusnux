@@ -3,7 +3,7 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use rusnux_arch_aarch64::{barrier, cacheflush};
+use rusnux_arch::{barrier, cacheflush};
 use rusnux_drv_display::{glyph_8x8, Color, FbInfo, Framebuffer, PixelFormat, FONT_WIDTH};
 use rusnux_kernel_core::fdt::address::Device;
 

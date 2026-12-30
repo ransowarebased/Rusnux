@@ -7,8 +7,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use rusnux_arch_aarch64::smp::{self, CpuCluster};
-use rusnux_arch_aarch64::{timer, IrqSafeSpinLock};
+use rusnux_arch::smp::{self, CpuCluster};
+use rusnux_arch::{timer, IrqSafeSpinLock};
 use rusnux_net::loopback::{PROC_NET_ARP, PROC_NET_DEV, PROC_NET_IF_INET6, PROC_NET_ROUTE};
 use rusnux_security::selinux::{TaskSecurity, SECINITSID_KERNEL};
 

@@ -8,9 +8,9 @@
 extern crate alloc;
 use core::panic::PanicInfo;
 
-use rusnux_arch_aarch64::exceptions;
-use rusnux_arch_aarch64::{barrier, sysreg, cputype::MidrInfo};
-use rusnux_arch_aarch64::{boot::park_cpu, timer, BootInfo};
+use rusnux_arch::exceptions;
+use rusnux_arch::{cputype::MidrInfo, mmu, power};
+use rusnux_arch::{boot::park_cpu, timer, BootInfo};
 use rusnux_kernel_core::fdt::Fdt;
 use rusnux_kernel_core::log::{self, LogLevel};
 use rusnux_kernel_core::mm::heap::GLOBAL_HEAP;
@@ -20,7 +20,7 @@ use rusnux_linux_compat::errno::Errno;
 use rusnux_kernel_core::selftest;
 use rusnux_kernel_core::{kprintln, log_info, log_warn};
 
-use rusnux_arch_aarch64::{irq, psci_ctl as psci};
+use rusnux_arch::{irq, psci_ctl as psci};
 use rusnux_arm64_mm::{init as memory, paging};
 use rusnux_arm64_process as process;
 use rusnux_arm64_traps as traps;
@@ -45,7 +45,7 @@ fn run_init_process(
     fs: initramfs::RamFs,
     args: &str,
     trace: bool,
-    preempt_gic: Option<rusnux_arch_aarch64::Gic>,
+    preempt_gic: Option<rusnux_arch::Gic>,
     timer_ppis: Option<(u32, u32)>,
 ) -> Result<i32, Errno> {
     let rdinit = boot_arg(args, "rdinit");
@@ -177,18 +177,15 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     exceptions::register_svc_handler(traps::on_svc);
 
     init_early_heap();
-    if boot.dtb_ptr == 0 {
+    if boot.dtb_ptr() == 0 {
         park_cpu();
     }
     // SAFETY: ARM64 firmware passes a readable FDT in x0, reserved before PMM allocation.
-    let Ok(tree) = (unsafe { Fdt::from_raw(boot.dtb_ptr as *const u8) }) else {
+    let Ok(tree) = (unsafe { Fdt::from_raw(boot.dtb_ptr() as *const u8) }) else {
         park_cpu()
     };
-    if let Some(client) = tree
-        .psci_method()
-        .and_then(rusnux_arch_aarch64::PsciClient::from_method_str)
-    {
-        psci::set_reset_client(client);
+    if let Some(method) = tree.psci_method() {
+        let _ = power::set_reset_method(method);
     }
     let Some(machine) = platform::discover(&tree) else {
         panic!("unsupported firmware device tree");
@@ -197,7 +194,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     psci::set_reset_client(psci);
     let Some(mut memory) = memory::BootMemory::discover(
         &tree,
-        boot.dtb_ptr,
+        boot.dtb_ptr(),
         platform::has_strict_mmio(&machine),
         |f| platform::for_each_machine_mmio(&machine, |b, s| f(b, s)),
         |f| platform::for_each_machine_buffer(&machine, |b, s| f(b, s)),
@@ -221,7 +218,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         if timer::frequency_hz() == 0 {
             panic!("unavailable architectural counter");
         }
-        let smp = watchdog::start(&psci, boot.mpidr);
+        let smp = watchdog::start(&psci, boot.cpu_id());
         let ready = watchdog::ready();
         if plat.supervised_boot {
             if !ready {
@@ -243,14 +240,14 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         );
         if !ready {
             log_warn!("recovery", "no reset CPU, stopping boot");
-            psci.system_off();
+            power::system_off();
         }
         if reset_test {
             watchdog_tests::test_reset();
         }
     }
 
-    let midr = MidrInfo::decode(boot.midr);
+    let midr = MidrInfo::decode(boot.cpu_info());
     kprintln!("================================================================");
     kprintln!("  Rusnux v0.1.0 (ARM64 no_std, zero-Linux Rust kernel)");
     kprintln!(
@@ -263,12 +260,12 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     log_info!(
         "boot",
         "entry_el=EL{} mpidr=0x{:x} midr=0x{:08x} (impl=0x{:02x} part=0x{:03x}) dtb=0x{:x}",
-        boot.entry_el,
-        boot.mpidr,
-        boot.midr,
+        boot.privilege_level(),
+        boot.cpu_id(),
+        boot.cpu_info(),
         midr.implementer,
         midr.part_num,
-        boot.dtb_ptr
+        boot.dtb_ptr()
     );
     log_info!(
         "timer",
@@ -292,7 +289,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
             Ok(found) => found,
             Err(e) => {
                 log_warn!("initramfs", "{}", e);
-                psci.system_off();
+                power::system_off();
             }
         }
     } else {
@@ -342,7 +339,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     log_info!(
         "irq",
         "GIC initialized (SCTLR_EL1=0x{:x})",
-        sysreg::read_sctlr_el1()
+        mmu::paging_status()
     );
 
     // The DTB stays reserved and identity-mapped, so `sysfs` can borrow it.
@@ -357,8 +354,8 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
 
     #[cfg(feature = "selftests")]
     let summary = {
-        let dtb_opt = if boot.dtb_ptr != 0 {
-            Some(boot.dtb_ptr)
+        let dtb_opt = if boot.dtb_ptr() != 0 {
+            Some(boot.dtb_ptr())
         } else {
             None
         };
@@ -383,15 +380,8 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
             // disjoint from the running Image and DTB. The archive is never mutated.
             let data = unsafe { core::slice::from_raw_parts(r.base as *const u8, r.size as usize) };
             if option("rusnux.el0-probe=1") || heartbeat_test.is_some() {
-                let gic = match machine {
-                    platform::Machine::Virt { dist, cpu, v3, .. } if v3 => {
-                        // SAFETY: Same DT-validated windows used by platform::init_irq().
-                        Some(rusnux_arch_aarch64::Gic::V3(unsafe {
-                            rusnux_arch_aarch64::GicV3::new(dist, cpu)
-                        }))
-                    }
-                    _ => None,
-                };
+                let gic = platform::virt_irq_controller(&machine)
+                    .and_then(|(gic, v3)| v3.then_some(gic));
                 let probe_res = initramfs::RamFs::parse(data).and_then(|fs| {
                     let path = boot_arg(args, "rdinit").unwrap_or("/init");
                     fs.executable(path)
@@ -399,23 +389,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
                 });
                 Some(probe_res.unwrap_or(false))
             } else {
-                let preempt_gic = match machine {
-                    platform::Machine::Virt { dist, cpu, v3, .. } => {
-                        // SAFETY: Same DT-validated windows used by platform::init_irq().
-                        unsafe {
-                            if v3 {
-                                Some(rusnux_arch_aarch64::Gic::V3(rusnux_arch_aarch64::GicV3::new(
-                                    dist, cpu,
-                                )))
-                            } else {
-                                Some(rusnux_arch_aarch64::Gic::V2(rusnux_arch_aarch64::GicV2::new(
-                                    dist, cpu,
-                                )))
-                            }
-                        }
-                    }
-                    _ => None,
-                };
+                let preempt_gic = platform::virt_irq_controller(&machine).map(|(gic, _)| gic);
                 let rc = initramfs::RamFs::parse(data)
                     .ok_or(rusnux_linux_compat::errno::Errno::EINVAL)
                     .and_then(|fs| {
@@ -482,12 +456,11 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
             panic!("injected kernel panic");
         }
         if option("rusnux.fault-test=1") {
-            // SAFETY: Non-supervised test of the installed EL1 synchronous fault vector.
-            unsafe { core::arch::asm!("brk #0", options(nostack)) };
+            power::debug_break();
             log_warn!("recovery", "FAILED fatal trap returned");
         }
         log_info!("power", "requesting PSCI SYSTEM_OFF");
-        psci.system_off();
+        power::system_off();
     }
 
     if let Some(secs) = plat.auto_reset_seconds {
@@ -504,7 +477,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
 
     log_info!("idle", "entering low-power WFI loop");
     loop {
-        barrier::wfi();
+        power::idle_cpu();
     }
 }
 

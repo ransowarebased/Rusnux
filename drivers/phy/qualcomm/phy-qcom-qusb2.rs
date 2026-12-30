@@ -147,11 +147,7 @@ impl Qusb2PhyProfile {
 #[inline]
 fn io_barrier() {
     compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: `dsb sy` is a pure system data synchronization barrier with no memory side effects.
-    unsafe {
-        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-    }
+    rusnux_arch::barrier::dsb_sy();
 }
 
 /// Runs the verified `qusb_phy_init` power-up sequence for `profile`.

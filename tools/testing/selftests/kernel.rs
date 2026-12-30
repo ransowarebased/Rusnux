@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 use core::alloc::Layout;
 
-use rusnux_arch_aarch64::timer;
+use rusnux_arch::timer;
 
 use crate::elf::{Elf64Image, AT_ENTRY, AT_NULL, AT_PHNUM, EM_AARCH64, ET_DYN};
 use crate::fdt::Fdt;

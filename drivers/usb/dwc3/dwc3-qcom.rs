@@ -7,7 +7,7 @@ use core::fmt::Write;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use rusnux_arch_aarch64::{cacheflush, timer, IrqSafeSpinLock};
+use rusnux_arch::{cacheflush, timer, IrqSafeSpinLock};
 use rusnux_drv_usb::{
     DmaCacheOps, Dwc3Controller, Dwc3Diag, Dwc3Glue, Dwc3GlueOps, Dwc3Profile, UsbDeviceController,
 };
@@ -238,11 +238,7 @@ impl QscratchProfile {
     #[inline]
     fn io_barrier() {
         compiler_fence(Ordering::SeqCst);
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: `dsb sy` is a pure system data synchronization barrier with no memory side effects.
-        unsafe {
-            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        rusnux_arch::barrier::dsb_sy();
     }
 
     /// Reads `(GENERAL_CFG, HS_PHY_CTRL)` for diagnostics.
