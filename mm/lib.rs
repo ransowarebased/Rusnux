@@ -8,7 +8,13 @@ pub mod fadvise;
 #[path = "slob.rs"]
 pub mod heap;
 pub mod madvise;
+#[cfg(target_arch = "aarch64")]
+pub mod memfd;
 pub mod mlock;
+#[cfg(target_arch = "aarch64")]
+pub mod mmap;
+#[cfg(target_arch = "aarch64")]
+pub mod mprotect;
 pub mod mremap;
 pub mod msync;
 #[path = "page_alloc.rs"]

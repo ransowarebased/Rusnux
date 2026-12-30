@@ -432,7 +432,9 @@ name = "rusnux-mm"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
+ "rusnux-lib",
  "rusnux-linux",
+ "rusnux-locking",
  "rusnux-uapi",
 ]
 

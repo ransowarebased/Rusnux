@@ -259,12 +259,8 @@ mod posix_timers;
 mod time;
 #[path = "trace/trace_syscalls.rs"]
 mod trace;
-#[path = "../mm/mmap.rs"]
+#[path = "mm.rs"]
 mod mmap;
-#[path = "../mm/mprotect.rs"]
-mod mprotect;
-#[path = "../mm/memfd.rs"]
-mod memfd;
 #[path = "../net/socket.rs"]
 mod socket;
 #[path = "../net/unix/af_unix.rs"]

@@ -52,7 +52,7 @@ pub(crate) fn isolate_subsystems() -> impl Sized {
         ),
         (
             crate::pipe::PIPES.park(),
-            crate::memfd::MEMFDS.park(),
+            crate::mmap::MEMFDS.park(),
             crate::file::ASHMEM.park(),
             crate::eventfd::EVENTFDS.park(),
             crate::af_unix::UNIX_SOCKS.park(),

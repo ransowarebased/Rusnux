@@ -15,5 +15,9 @@ rusnux-arch-aarch64 = { path = "../arch/arm64", default-features = false }
 rusnux-linux = { path = "../include/linux", features = ["alloc"] }
 rusnux-uapi = { path = "../include/uapi" }
 
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+rusnux-lib = { path = "../lib", features = ["global"] }
+rusnux-locking = { path = "../kernel/locking" }
+
 [lints]
 workspace = true
