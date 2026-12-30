@@ -1,24 +1,40 @@
-//! Kernel runtime adapter for `rusnux-drv-android`'s Binder file driver.
-
+//! Character device registry and syscall runtime services.
 use crate::device::{device_add, Device};
 use crate::file_table::File;
-use crate::task::{request_block, wake_binder_waiters, WaitReason, WaitRequest};
+use crate::task::{request_block, WaitReason, WaitRequest};
 use crate::{uaccess, KernelSyscallRuntime};
 use alloc::sync::Arc;
 use rusnux_arch::mmu::{MemAttr, PageFlags};
-use rusnux_drv_android::binder::rust_binder_main::{self as raw, BinderHost};
+use rusnux_linux::char_dev::{CharDriver, DeviceContext};
+use rusnux_linux::sched::DeviceKey;
 use rusnux_linux_compat::errno::Errno;
 
-pub(crate) use raw::{binder_free_arena_pages, binder_lookup_instance, open_binder};
+type Driver = CharDriver<KernelSyscallRuntime>;
 
-/// Idempotently unregisters `pid` from every global Binder instance.
-pub fn binder_unregister_pid_all(pid: i32) {
-    raw::binder_unregister_pid_all_with(pid, |instance_id, tid| {
-        let _ = wake_binder_waiters(instance_id, tid);
-    });
+const DRIVERS: &[Driver] = &[rusnux_drv_android::binder::rust_binder_main::driver::<
+    KernelSyscallRuntime,
+>()];
+
+pub(crate) fn lookup(path: &str) -> Option<(&'static Driver, u32)> {
+    DRIVERS
+        .iter()
+        .find_map(|driver| (driver.lookup)(path).map(|id| (driver, id)))
 }
 
-impl BinderHost for KernelSyscallRuntime {
+pub(crate) fn unmap(key: DeviceKey, pid: i32) {
+    if let Some(driver) = DRIVERS.iter().find(|driver| driver.major == key.major) {
+        (driver.unmap)(key.instance, pid);
+    }
+}
+
+/// Releases per-process device state, including outstanding notifications.
+pub fn exit_devices(pid: i32) {
+    for driver in DRIVERS {
+        (driver.exit)(pid);
+    }
+}
+
+impl DeviceContext for KernelSyscallRuntime {
     fn pid(&self) -> i32 {
         self.pid as i32
     }
@@ -44,7 +60,7 @@ impl BinderHost for KernelSyscallRuntime {
     }
 
     fn close_fd(&mut self, fd: i32) -> Result<(), Errno> {
-        KernelSyscallRuntime::close_fd(self, fd).map(|_| ())
+        KernelSyscallRuntime::close_fd(self, fd)
     }
 
     fn copy_from_user(&self, src: usize, dst: &mut [u8]) -> Result<(), Errno> {
@@ -71,7 +87,7 @@ impl BinderHost for KernelSyscallRuntime {
         crate::mmap::copy_to_phys_page(pa, off, src);
     }
 
-    fn binder_page_flags(&self) -> PageFlags {
+    fn readonly_user_flags(&self) -> PageFlags {
         PageFlags {
             writable: false,
             executable: false,
@@ -89,30 +105,34 @@ impl BinderHost for KernelSyscallRuntime {
         crate::mmap::finish_shared_map_hw(crate::mmap::map_page_cb(), executable);
     }
 
-    fn publish_binder_device(&self, name: &str, major: u32, minor: u32) {
-        let device = Device::virtual_device("binder", name).with_node(
-            &alloc::format!("binderfs/{name}"),
-            major.into(),
-            minor.into(),
-            0o666,
-        );
-        // The instance stays usable through its path even if publishing fails.
+    fn publish_device(
+        &self,
+        class: &'static str,
+        name: &str,
+        node: &str,
+        major: u32,
+        minor: u32,
+        mode: u32,
+    ) {
+        let device = Device::virtual_device(class, name).with_node(node, major, minor, mode);
         if let Err(e) = device_add(device) {
-            crate::log_warn!("binder", "{}: {:?}", name, e);
+            crate::log_warn!("char_dev", "{}: {:?}", name, e);
         }
     }
 
-    fn wake_binder_waiters(&self, instance_id: u32, tid: u64) {
-        let _ = wake_binder_waiters(instance_id, tid);
+    fn wake_device(key: DeviceKey, tid: u64) {
+        if !crate::task::wake_tid(tid) {
+            crate::task::wake_by_hook(WaitReason::Device(key), 1);
+        }
     }
 
     fn has_unmasked_pending(&self) -> bool {
         crate::signal::has_unmasked_pending(self)
     }
 
-    fn block_on_binder(&self, instance_id: u32) {
+    fn block_on_device(&self, key: DeviceKey) {
         request_block(WaitRequest {
-            reason: WaitReason::Binder { instance_id },
+            reason: WaitReason::Device(key),
             deadline_ns: None,
         });
     }
@@ -126,21 +146,11 @@ impl BinderHost for KernelSyscallRuntime {
             .unwrap_or_else(|| self.or_kernel(0))
     }
 
-    fn mac_binder_context_mgr(&mut self) -> Result<(), Errno> {
-        KernelSyscallRuntime::mac_binder_context_mgr(self)
-    }
-
-    fn mac_binder_transaction(
+    fn path_security(
         &mut self,
-        target: u32,
-        call: bool,
-        transfer: bool,
-        fds: &[i32],
-    ) -> Result<(), Errno> {
-        KernelSyscallRuntime::mac_binder_transaction(self, target, call, transfer, fds)
-    }
-
-    fn path_security(&mut self, path: &str, follow: bool) -> Result<Option<(u32, &'static str)>, Errno> {
+        path: &str,
+        follow: bool,
+    ) -> Result<Option<(u32, &'static str)>, Errno> {
         KernelSyscallRuntime::path_security(self, path, follow)
     }
 }

@@ -15,9 +15,7 @@ fn wake_reason_matches(waiter: WaitReason, target: WaitReason) -> bool {
                 bitset: tb,
             },
         ) => wk == tk && (wb & tb) != 0,
-        (WaitReason::Binder { instance_id: wi }, WaitReason::Binder { instance_id: ti }) => {
-            wi == ti
-        }
+        (WaitReason::Device(a), WaitReason::Device(b)) => a == b,
         (
             WaitReason::Pipe {
                 id: wid,
@@ -137,7 +135,7 @@ pub(crate) fn apply_wakeup_result(task: &mut UserTask, frame: &mut TrapFrame) {
                 frame.x[0] = task.blocked_orig_x0;
             }
         }
-        WaitReason::Binder { .. } => {
+        WaitReason::Device(_) => {
             if signaled {
                 frame.set_return_val(Errno::EINTR.as_isize());
             } else {

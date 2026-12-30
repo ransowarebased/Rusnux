@@ -19,7 +19,7 @@ use rusnux_arch::{IrqSafeSpinLock, TaskContext};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{KernelSigAction, Rlimit, SigAltStack};
 
-pub use crate::binder_file::binder_unregister_pid_all;
+pub use crate::char_dev::exit_devices;
 pub use crate::elf_load::{
     load_dynamic_elf_user_image_with_backing, load_elf_user_image,
     load_elf_user_image_with_backing, run_elf_in_el0, DynamicLoadPlan, LoadedDynamicUserImage,

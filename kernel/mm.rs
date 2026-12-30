@@ -88,7 +88,7 @@ impl MmapHost for KernelSyscallRuntime {
     fn has_protected_overlap(&self, start: u64, end: u64) -> bool {
         self.mm.lock().vmm.areas().iter().any(|a| {
             a.overlaps(start, end)
-                && matches!(a.kind, VmKind::Kernel | VmKind::Binder | VmKind::SharedMem)
+                && matches!(a.kind, VmKind::Kernel | VmKind::SharedMem)
         })
     }
 
@@ -113,7 +113,7 @@ impl MmapHost for KernelSyscallRuntime {
             .areas()
             .iter()
             .filter(|a| {
-                a.start >= start && a.end <= end && (a.ashmem_id.is_some() || a.binder_id.is_some())
+                a.start >= start && a.end <= end && (a.ashmem_id.is_some() || a.device.is_some())
             })
             .cloned()
             .collect();
@@ -190,8 +190,8 @@ impl MmapHost for KernelSyscallRuntime {
         }
     }
 
-    fn free_binder_arena(&self, id: u32) {
-        crate::binder_file::binder_free_arena_pages(id, self.pid as i32);
+    fn unmap_device(&self, key: rusnux_linux::sched::DeviceKey) {
+        crate::char_dev::unmap(key, self.pid as i32);
     }
 }
 

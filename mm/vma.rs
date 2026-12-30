@@ -92,8 +92,6 @@ pub enum VmKind {
     Stack,
     /// Process heap (`brk`) region.
     Heap,
-    /// Android Binder IPC shared transaction buffer.
-    Binder,
     /// Explicit shared memory segment (e.g. `ashmem` / `memfd`).
     SharedMem,
 }
@@ -128,9 +126,9 @@ pub struct VmArea {
     pub offset: u64,
     /// Backing `ashmem` runtime slot ID when `kind == VmKind::SharedMem`.
     pub ashmem_id: Option<usize>,
-    /// Backing Binder instance ID when `kind == VmKind::Binder`.
-    pub binder_id: Option<u32>,
-    /// Allowed protection bitmask captured at `mmap` time for `ashmem` enforcement.
+    /// Driver responsible for releasing this mapping on unmap.
+    pub device: Option<rusnux_linux::sched::DeviceKey>,
+    /// Allowed protection bitmask captured at `mmap` time for shared mappings.
     pub prot_mask: u32,
     /// UTF-8 label buffer displayed in `/proc/<pid>/maps`.
     pub name: [u8; 32],
@@ -154,7 +152,7 @@ impl VmArea {
             kind,
             offset: 0,
             ashmem_id: None,
-            binder_id: None,
+            device: None,
             prot_mask: 0,
             name,
             name_len: n,

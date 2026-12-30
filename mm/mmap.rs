@@ -213,7 +213,7 @@ pub trait MmapHost: FileContext<VmArea = VmArea, PageFlags = PageFlags> {
     fn va_limit(&self) -> u64;
     /// Returns `true` if a non-heap VMA overlaps `[start, end)`.
     fn has_non_heap_overlap(&self, start: u64, end: u64) -> bool;
-    /// Returns `true` if a kernel, Binder, or shared-memory VMA overlaps `[start, end)`.
+    /// Returns `true` if a kernel or shared-memory VMA overlaps `[start, end)`.
     fn has_protected_overlap(&self, start: u64, end: u64) -> bool;
     /// Finds a free gap of `aligned_len` bytes starting from `mmap_cursor`.
     fn find_free_gap(&self, aligned_len: u64) -> Option<u64>;
@@ -221,7 +221,7 @@ pub trait MmapHost: FileContext<VmArea = VmArea, PageFlags = PageFlags> {
     fn set_mmap_cursor(&mut self, end: u64);
     /// Inserts a new [`VmArea`] into the calling process address space.
     fn add_vma(&mut self, area: VmArea) -> Result<(), Errno>;
-    /// Removes VMAs in `[start, end)` and returns any that carried `ashmem_id`/`binder_id`.
+    /// Removes VMAs in `[start, end)` and returns any that carried driver mapping state.
     fn remove_vma_range_collecting(&mut self, start: u64, end: u64) -> Vec<VmArea>;
     /// Returns non-reserved VMA sub-ranges overlapping `[start, end)`.
     fn backed_overlap_ranges(&self, start: u64, end: u64) -> Vec<(u64, u64)>;
@@ -254,8 +254,8 @@ pub trait MmapHost: FileContext<VmArea = VmArea, PageFlags = PageFlags> {
     ) -> Result<(), Errno>;
     /// Decrements the mapping count on an `ashmem` region after `munmap`.
     fn dec_ashmem_map(&self, id: usize);
-    /// Frees Binder arena backing frames after `munmap`.
-    fn free_binder_arena(&self, id: u32);
+    /// Releases driver mapping resources after `munmap`.
+    fn unmap_device(&self, key: rusnux_linux::sched::DeviceKey);
 }
 
 /// Implements `brk(2)`.
@@ -440,8 +440,8 @@ pub fn sys_munmap<C: MmapHost>(cx: &mut C, addr: usize, len: usize) -> Result<us
         if let Some(id) = area.ashmem_id {
             cx.dec_ashmem_map(id);
         }
-        if let Some(id) = area.binder_id {
-            cx.free_binder_arena(id);
+        if let Some(key) = area.device {
+            cx.unmap_device(key);
         }
     }
     Ok(0)

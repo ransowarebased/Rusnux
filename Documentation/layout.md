@@ -230,6 +230,15 @@ Qualcomm hardware watchdog driver.
   - `freeze.rs`, `node.rs`, `node/ref_table.rs`, `thread.rs`, `process.rs`
   - `context.rs`, `transaction.rs`, `stats.rs`, `debug.rs`,
     `rust_binderfs.rs`, `rust_binder_main.rs`
+
+  `rust_binder_main.rs` supplies the Binderfs lookup, open, inode metadata,
+  unmap and process-exit operations. The static registry in
+  [kernel/fs/char_dev.rs](../kernel/fs/char_dev.rs) dispatches these through
+  [CharDriver](../include/linux/char_dev.rs). Waits and mapped regions use
+  a driver major and an instance ID. The driver sets the mapping permission
+  ceiling and the memory manager enforces it. Binder-specific access checks
+  go through the security hooks in [kernel/security.rs](../kernel/security.rs).
+
   The shared Binder wire format lives under
   [include/uapi/linux/android](../include/uapi/linux/android). For Android
   userspace, the kernel exposes `binderfs` nodes while userspace (`init.rc` /

@@ -160,8 +160,8 @@ use rusnux_lib::global;
 mod uaccess;
 pub(crate) use rusnux_fs::ext4_file;
 pub(crate) use rusnux_drv_android::ashmem::ashmem_file;
-#[path = "binder.rs"]
-mod binder_file;
+#[path = "fs/char_dev.rs"]
+mod char_dev;
 pub(crate) use rusnux_tty as tty_io;
 #[path = "fs.rs"]
 mod elf_load;

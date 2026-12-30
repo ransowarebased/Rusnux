@@ -57,9 +57,9 @@ pub(super) fn sys_openat(
         return rt.fd_install(file?, fd_flags).map(|fd| fd as usize);
     }
 
-    if let Some(instance_id) = crate::binder_file::binder_lookup_instance(&path) {
+    if let Some((driver, instance_id)) = crate::char_dev::lookup(&path) {
         rt.mac_open(&path, true, read, write, append)?;
-        return crate::binder_file::open_binder(rt, instance_id, fd_flags, status_flags);
+        return (driver.open)(rt, instance_id, fd_flags, status_flags);
     }
 
     if let Some((dir, attr)) = proc_attr_path(&path) {
@@ -190,7 +190,7 @@ pub(super) fn sys_faccessat(
     _flags: i32,
 ) -> Result<usize, Errno> {
     let path = rt.resolve_at(dirfd, pathname)?;
-    if crate::binder_file::binder_lookup_instance(&path).is_some() {
+    if crate::char_dev::lookup(&path).is_some() {
         return Ok(0);
     }
     if let Some(node) = selinuxfs_rel(&path) {

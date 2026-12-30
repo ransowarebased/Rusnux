@@ -503,7 +503,7 @@ pub fn selftest_runtime_phase2() -> bool {
         if srv_pa == 0 || LAST_BINDER_WRITABLE.load(Ordering::Acquire) != 0 {
             return false;
         }
-        // mprotect(PROT_WRITE) and mprotect(PROT_EXEC) must be rejected on VmKind::Binder.
+        // mprotect(PROT_WRITE) and mprotect(PROT_EXEC) must be rejected on the Binder mapping.
         if rt_srv.sys_mprotect(srv_va, PAGE_SIZE, MmapProt::READ | MmapProt::WRITE)
             != Err(Errno::EACCES)
             || rt_srv.sys_mprotect(srv_va, PAGE_SIZE, MmapProt::READ | MmapProt::EXEC)
@@ -717,7 +717,7 @@ pub fn selftest_runtime_phase2() -> bool {
         }
 
         // Server exit (unregister_pid_all) delivers BR_DEAD_BINDER to client.
-        rusnux_kernel_core::runtime::binder_unregister_pid_all(10);
+        rusnux_kernel_core::runtime::exit_devices(10);
         let mut death_rbuf = [0u8; 32];
         let mut death_bwr = BinderWriteRead {
             write_size: 0,

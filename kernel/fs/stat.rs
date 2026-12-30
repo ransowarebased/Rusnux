@@ -127,7 +127,7 @@ pub(super) fn sys_readlinkat(
             Err(e) => return Err(vfs_to_errno(e)),
         }
     }
-    if crate::binder_file::binder_lookup_instance(&path).is_some() {
+    if crate::char_dev::lookup(&path).is_some() {
         return Err(Errno::EINVAL);
     }
     if let Some(ref mut backend) = *crate::ext4_file::RO_FS.lock() {
@@ -160,9 +160,8 @@ pub(super) fn sys_newfstatat(
         st_blksize: 4096,
         ..AbiStat::default()
     };
-    if let Some(instance_id) = crate::binder_file::binder_lookup_instance(&path) {
-        st.st_ino = 5000 + u64::from(instance_id);
-        st.st_mode = 0o020_666;
+    if let Some((driver, instance_id)) = crate::char_dev::lookup(&path) {
+        (driver.getattr)(instance_id, &mut st);
         uaccess::write_user_val(statbuf, st)?;
         return Ok(0);
     }
@@ -306,9 +305,8 @@ impl KernelSyscallRuntime {
             st_blksize: 4096,
             ..AbiStat::default()
         };
-        if let Some(instance_id) = crate::binder_file::binder_lookup_instance(&path) {
-            st.st_ino = 5000 + u64::from(instance_id);
-            st.st_mode = 0o020_666;
+        if let Some((driver, instance_id)) = crate::char_dev::lookup(&path) {
+            (driver.getattr)(instance_id, &mut st);
             return Ok(st);
         }
         if let Some(node) = selinuxfs_rel(&path) {

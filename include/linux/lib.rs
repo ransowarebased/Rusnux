@@ -6,6 +6,8 @@
 extern crate alloc;
 
 pub mod bus;
+#[cfg(feature = "alloc")]
+pub mod char_dev;
 /// Boot console registry.
 pub mod console;
 #[cfg(feature = "alloc")]

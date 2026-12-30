@@ -2,7 +2,7 @@ use super::{itimer, task, uaccess, KernelSyscallRuntime};
 use crate::cgroupfs::CGROUPS;
 use crate::nsproxy;
 use crate::log_warn;
-use crate::runtime::{binder_unregister_pid_all, RUNTIME};
+use crate::runtime::{exit_devices, RUNTIME};
 use crate::signal::SIGSEGV;
 use crate::task::{RunQueue, TaskState, WaitReason, RUN_QUEUE};
 use crate::vfs::procfs;
@@ -13,7 +13,7 @@ use rusnux_linux_compat::errno::Errno;
 
 fn on_process_exit(rt: &mut KernelSyscallRuntime, status: i32) {
     rt.exit_status = Some(status);
-    binder_unregister_pid_all(rt.pid as i32);
+    exit_devices(rt.pid as i32);
     let _ = rt.pid;
     itimer::clear_itimers_on_exit(rt.pid);
     let _ = task::wake_child_exit(rt.ppid, rt.pid);
@@ -151,7 +151,7 @@ impl RunQueue {
         if self.tasks.len() <= 1 || exiting_pid == 1 {
             let code = root_exit_code.unwrap_or((wait_status >> 8) & 0xff);
             rt.close_process_fds();
-            binder_unregister_pid_all(exiting_pid as i32);
+            exit_devices(exiting_pid as i32);
             rt.clear_itimers_on_exit(exiting_pid);
             procfs::remove_process(exiting_pid);
             rt.exit_status = Some(code);
@@ -159,7 +159,7 @@ impl RunQueue {
         }
 
         rt.close_process_fds();
-        binder_unregister_pid_all(exiting_pid as i32);
+        exit_devices(exiting_pid as i32);
         rt.clear_itimers_on_exit(exiting_pid);
         procfs::remove_process(exiting_pid);
         crate::task::SCHEDULER.lock().exit_current(wait_status);

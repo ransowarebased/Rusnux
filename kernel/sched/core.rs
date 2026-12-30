@@ -104,14 +104,6 @@ pub fn wake_futex_waiters(key: u64, bitset: u32, limit: usize) -> usize {
     wake_by_hook(WaitReason::Futex { key, bitset }, limit)
 }
 
-/// Wakes a Binder waiter by exact `tid` when known, falling back to `instance_id`.
-pub fn wake_binder_waiters(instance_id: u32, tid: TaskId) -> usize {
-    if tid != 0 && wake_tid(tid) {
-        return 1;
-    }
-    wake_by_hook(WaitReason::Binder { instance_id }, 1)
-}
-
 /// Wakes any parent task blocked in `wait4` waiting on `child_pid` (or any child).
 pub fn wake_child_exit(ppid: u64, child_pid: u64) -> usize {
     let mut woken = 0usize;

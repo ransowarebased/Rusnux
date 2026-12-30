@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use rusnux_linux::fs::{File, FileContext, FileOperations, MmapRequest};
+use rusnux_linux::fs::{File, FileOperations, MmapRequest};
 use rusnux_locking::IrqSafeSpinLock;
 use rusnux_mm::pmm::{pmm_alloc_frame_reclaim, pmm_free_frame};
 use rusnux_mm::vmm::{VmArea, VmKind, VmProt};
@@ -30,57 +30,20 @@ const MAX_BINDER_RW_BUF: usize = 4096;
 const MAX_BINDER_OFFSETS_BYTES: usize = 64 * 8;
 const MAX_BINDER_ARENA_COPY: usize = MAX_TRACKED_PAGES * PAGE_SIZE;
 
-/// Kernel operations required by [`BinderFile`] and Binder runtime entry points.
-pub trait BinderHost: FileContext<VmArea = VmArea> {
-    /// Calling process TGID (`pid`).
-    fn pid(&self) -> i32;
-    /// Calling thread ID (`tid`).
-    fn tid(&self) -> u64;
-    /// Calling process effective UID.
-    fn euid(&self) -> u32;
-    /// Whether blocking calls should unwind back to the scheduler.
-    fn unwind_on_exit(&self) -> bool;
-    /// Increments open count/registers a new descriptor in the calling task.
-    fn fd_install(&mut self, file: Arc<File<Self>>, fd_flags: i32) -> Result<i32, Errno>;
-    /// Looks up an open file by descriptor number.
-    fn fget(&self, fd: i32) -> Result<Arc<File<Self>>, Errno>;
-    /// Closes a pre-duplicated descriptor that was not consumed.
-    fn close_fd(&mut self, fd: i32) -> Result<(), Errno>;
-    /// Copies raw bytes from user memory into `dst`.
-    fn copy_from_user(&self, src: usize, dst: &mut [u8]) -> Result<(), Errno>;
-    /// Copies raw bytes from `src` into user memory.
-    fn copy_to_user(&self, dst: usize, src: &[u8]) -> Result<(), Errno>;
-    /// Zeroes a freshly allocated 4 KiB physical RAM frame.
-    fn zero_phys_page(&self, pa: u64);
-    /// Zeroes `[off, off + len)` inside a 4 KiB physical RAM frame.
-    fn zero_phys_range(&self, pa: u64, off: usize, len: usize);
-    /// Copies from a 4 KiB physical RAM frame at `off` into `dst`.
-    fn copy_from_phys_page(&self, pa: u64, off: usize, dst: &mut [u8]);
-    /// Copies `src` into a 4 KiB physical RAM frame at `off`.
-    fn copy_to_phys_page(&self, pa: u64, off: usize, src: &[u8]);
-    /// Returns read-only EL0 page flags for mapping the Binder arena.
-    fn binder_page_flags(&self) -> Self::PageFlags;
-    /// Maps one shared physical frame into user virtual memory.
-    fn map_shared_page(
-        &self,
-        page_va: usize,
-        pa: usize,
-        flags: &Self::PageFlags,
-    ) -> Result<(), Errno>;
-    /// Completes a batch of shared page mappings (cache/TLB maintenance).
-    fn finish_shared_map(&self, executable: bool);
-    /// Publishes a dynamically added `/dev/binderfs/<name>` device node.
-    fn publish_binder_device(&self, name: &str, major: u32, minor: u32);
-    /// Wakes a thread waiting on `instance_id`.
-    fn wake_binder_waiters(&self, instance_id: u32, tid: u64);
-    /// Returns `true` if the calling thread has an unmasked pending signal.
-    fn has_unmasked_pending(&self) -> bool;
-    /// Requests blocking on `instance_id` until woken or signalled.
-    fn block_on_binder(&self, instance_id: u32);
-    /// Returns `true` when MAC policy enforcement is active.
-    fn mac_active(&self) -> bool;
-    /// Resolves the SELinux SID for `target_pid` (or the kernel SID if unknown).
-    fn target_task_sid(&self, target_pid: i32) -> u32;
+use rusnux_linux::char_dev::{CharDriver, DeviceContext};
+use rusnux_linux::sched::DeviceKey;
+
+const MAJOR: u32 = super::BINDERFS_DEFAULT_MAJOR as u32;
+
+fn queue(instance: u32) -> DeviceKey {
+    DeviceKey {
+        major: MAJOR,
+        instance,
+    }
+}
+
+/// Binder-specific security hooks supplied by the security subsystem.
+pub trait BinderSecurity {
     /// Authorizes `BINDER_SET_CONTEXT_MGR`.
     fn mac_binder_context_mgr(&mut self) -> Result<(), Errno>;
     /// Authorizes a single Binder transaction or reply.
@@ -91,12 +54,26 @@ pub trait BinderHost: FileContext<VmArea = VmArea> {
         transfer: bool,
         fds: &[i32],
     ) -> Result<(), Errno>;
-    /// Returns the SELinux `(sid, class)` for `path`, if MAC is active.
-    fn path_security(
-        &mut self,
-        path: &str,
-        follow: bool,
-    ) -> Result<Option<(u32, &'static str)>, Errno>;
+}
+
+trait BinderHost: DeviceContext<VmArea = VmArea> + BinderSecurity {}
+impl<C: DeviceContext<VmArea = VmArea> + BinderSecurity> BinderHost for C {}
+
+fn getattr(instance: u32, stat: &mut Stat) {
+    stat.st_ino = 5000 + u64::from(instance);
+    stat.st_mode = 0o020_666;
+}
+
+/// Binderfs device operations, including process and mapping cleanup.
+pub const fn driver<C: DeviceContext<VmArea = VmArea> + BinderSecurity>() -> CharDriver<C> {
+    CharDriver {
+        major: MAJOR,
+        lookup: binder_lookup_instance,
+        open: open_binder::<C>,
+        getattr,
+        unmap: binder_free_arena_pages,
+        exit: |pid| binder_unregister_pid_all_with(pid, |id, tid| C::wake_device(queue(id), tid)),
+    }
 }
 
 fn read_user_val<C: BinderHost, T: Copy + Default>(cx: &C, addr: usize) -> Result<T, Errno> {
@@ -957,7 +934,7 @@ fn binder_write_read<C: BinderHost>(
     // Drop any unused pre-duplicated FDs and wake target waiters OUTSIDE `BINDER_GLOBAL`.
     drop_unused_duped_fds(cx, &mut pres);
     for wtid in wakes {
-        cx.wake_binder_waiters(instance_id, wtid);
+        C::wake_device(queue(instance_id), wtid);
     }
 
     let rconsumed = exec_res??;
@@ -968,7 +945,7 @@ fn binder_write_read<C: BinderHost>(
             });
             return Err(Errno::EINTR);
         }
-        cx.block_on_binder(instance_id);
+        cx.block_on_device(queue(instance_id));
     } else if should_block && !cx.unwind_on_exit() {
         let _ = with_binder_ctx(instance_id, |ctx| {
             ctx.set_waiter(pid, None);
@@ -1078,7 +1055,10 @@ impl<C: BinderHost> FileOperations<C> for BinderFile {
                 }
                 let mut dev: BinderfsDevice = read_user_val(cx, arg)?;
                 let _id = binder_ctl_add_global(&mut dev, |name, major, minor| {
-                    cx.publish_binder_device(name, major, minor);
+                    cx.publish_device(
+                        "binder", name, &alloc::format!("binderfs/{name}"),
+                        major, minor, 0o666,
+                    );
                 })?;
                 write_user_val(cx, arg, dev)?;
                 Ok(0)
@@ -1103,7 +1083,7 @@ impl<C: BinderHost> FileOperations<C> for BinderFile {
         if request.offset != 0 || num_pages > MAX_TRACKED_PAGES {
             return Err(Errno::EINVAL);
         }
-        let binder_flags = cx.binder_page_flags();
+        let binder_flags = cx.readonly_user_flags();
         let mut new_pas: Vec<u64> = Vec::with_capacity(num_pages);
         for p in 0..num_pages {
             let Some(pa) = pmm_alloc_frame_reclaim() else {
@@ -1155,8 +1135,8 @@ impl<C: BinderHost> FileOperations<C> for BinderFile {
         cx.finish_shared_map(false);
 
         vma.prot = vma.prot.union(VmProt::MAY_READ);
-        vma.kind = VmKind::Binder;
-        vma.binder_id = Some(self.instance_id);
+        vma.kind = VmKind::SharedMem;
+        vma.device = Some(queue(self.instance_id));
         vma.prot_mask = MmapProt::READ;
         let label = b"/dev/binder";
         vma.name.fill(0);
@@ -1172,8 +1152,7 @@ impl<C: BinderHost> FileOperations<C> for BinderFile {
         _fd: i32,
         stat: &mut Stat,
     ) -> Result<(), Errno> {
-        stat.st_ino = 5000 + u64::from(self.instance_id);
-        stat.st_mode = 0o020_666; // S_IFCHR | 0666
+        getattr(self.instance_id, stat);
         Ok(())
     }
 
@@ -1185,15 +1164,15 @@ impl<C: BinderHost> FileOperations<C> for BinderFile {
         cx.path_security("/dev/binderfs/binder", false)
     }
 
-    fn release(&self, _file: &File<C>, cx: &mut C, _put: &mut Vec<Arc<File<C>>>) {
+    fn release(&self, _file: &File<C>, _cx: &mut C, _put: &mut Vec<Arc<File<C>>>) {
         binder_dec_open_and_maybe_unregister(self.instance_id, self.owner_pid, |inst, tid| {
-            cx.wake_binder_waiters(inst, tid);
+            C::wake_device(queue(inst), tid);
         });
     }
 }
 
 /// Opens a Binder device instance and installs its descriptor.
-pub fn open_binder<C: BinderHost>(
+fn open_binder<C: BinderHost>(
     cx: &mut C,
     instance_id: u32,
     fd_flags: i32,

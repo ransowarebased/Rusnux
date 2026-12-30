@@ -406,18 +406,6 @@ impl KernelSyscallRuntime {
     pub(crate) fn label_memfd(&mut self, id: usize) {
         hooks::label_memfd(self, id);
     }
-    pub(crate) fn mac_binder_context_mgr(&mut self) -> Result<(), Errno> {
-        hooks::mac_binder_context_mgr(self)
-    }
-    pub(crate) fn mac_binder_transaction(
-        &mut self,
-        target: u32,
-        call: bool,
-        transfer: bool,
-        fds: &[i32],
-    ) -> Result<(), Errno> {
-        hooks::mac_binder_transaction(self, target, call, transfer, fds)
-    }
     pub(crate) fn mac_ptrace(&mut self, tracer: u32, tracee: u32) -> Result<(), Errno> {
         hooks::mac_ptrace(self, tracer, tracee)
     }
@@ -439,5 +427,20 @@ impl KernelSyscallRuntime {
     }
     pub(super) fn stat_selinuxfs(&mut self, rel: &str) -> Result<(u32, usize), Errno> {
         selinuxfs::stat_selinuxfs(self, rel)
+    }
+}
+
+impl rusnux_drv_android::binder::rust_binder_main::BinderSecurity for KernelSyscallRuntime {
+    fn mac_binder_context_mgr(&mut self) -> Result<(), Errno> {
+        hooks::mac_binder_context_mgr(self)
+    }
+    fn mac_binder_transaction(
+        &mut self,
+        target: u32,
+        call: bool,
+        transfer: bool,
+        fds: &[i32],
+    ) -> Result<(), Errno> {
+        hooks::mac_binder_transaction(self, target, call, transfer, fds)
     }
 }

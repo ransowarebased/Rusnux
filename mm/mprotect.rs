@@ -57,14 +57,8 @@ pub fn sys_mprotect<C: MprotectHost>(
         if area.kind == VmKind::Kernel && mprot.contains(MmapProt::WRITE) {
             return Err(Errno::EACCES);
         }
-        if area.kind == VmKind::Binder
-            && (mprot.contains(MmapProt::WRITE) || mprot.contains(MmapProt::EXEC))
-        {
-            return Err(Errno::EACCES);
-        }
-        if area.ashmem_id.is_some() {
-            // ACK rule: mprotect must never widen permissions past the ashmem
-            // region's `prot_mask` or the `MAY_*` ceiling captured at `mmap`.
+        if area.device.is_some() || area.ashmem_id.is_some() {
+            // Respect the driver's protection mask and the original permission ceiling.
             if (req_rwx & !area.prot_mask) != 0 {
                 return Err(Errno::EACCES);
             }

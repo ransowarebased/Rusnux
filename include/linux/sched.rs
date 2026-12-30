@@ -18,6 +18,15 @@ pub enum TaskState {
     Zombie,
 }
 
+/// Driver-local queue or mapping identity, scoped by character major.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceKey {
+    /// Driver major number.
+    pub major: u32,
+    /// Driver-defined instance index.
+    pub instance: u32,
+}
+
 /// Reason a task is blocked or sleeping on a kernel wait condition.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WaitReason {
@@ -45,11 +54,8 @@ pub enum WaitReason {
     },
     /// Sleeping until a monotonic timer deadline (`nanosleep`).
     Sleep,
-    /// Waiting for an incoming Binder transaction/reply/death notification.
-    Binder {
-        /// Binder instance ID (`0=binder`, `1=hwbinder`, `2=vndbinder`, `3..=15` dynamic).
-        instance_id: u32,
-    },
+    /// Interruptible device wait that preserves the syscall result on wake.
+    Device(DeviceKey),
     /// Waiting for pipe readability or writability.
     Pipe {
         /// Pipe table slot ID.
