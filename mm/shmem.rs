@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use rusnux_arch_aarch64::{timer, IrqSafeSpinLock};
 
-use super::{
+use rusnux_linux::vfs::{
     normalize_path, read_slice_at, DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs,
     MAX_SYMLINK_DEPTH,
 };

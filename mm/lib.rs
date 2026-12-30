@@ -8,6 +8,8 @@ extern crate alloc;
 pub mod heap;
 #[path = "page_alloc.rs"]
 pub mod pmm;
+#[cfg(target_arch = "aarch64")]
+pub mod shmem;
 #[path = "vma.rs"]
 pub mod vmm;
 
