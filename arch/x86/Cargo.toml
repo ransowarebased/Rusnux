@@ -5,11 +5,24 @@ edition = "2021"
 description = "x86_64 architecture HAL for Rusnux (no_std, zero Linux dependency)"
 license = "MIT OR Apache-2.0"
 
+[features]
+default = []
+uefi-boot = ["dep:rusnux-fonts"]
+userspace = ["uefi-boot"]
+
 [dependencies]
 rusnux-asm-generic = { path = "../../include/asm-generic" }
+rusnux-fonts = { path = "../../lib/fonts", optional = true }
 
 [lib]
 path = "lib.rs"
+
+[[bin]]
+name = "BOOTX64"
+path = "boot_entry.rs"
+required-features = ["uefi-boot"]
+test = false
+bench = false
 
 [lints]
 workspace = true

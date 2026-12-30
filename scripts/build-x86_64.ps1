@@ -2,17 +2,19 @@ param([switch]$Test, [string]$QemuDir = 'D:\Programacao\qemu', [string]$Fixtures
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'out\x86_64'
-$flags = @()
+$features = @('uefi-boot')
 $marker = 'Rusnux x86_64 conventional RAM found, ExitBootServices OK'
 if ($Fixtures) {
     $out = Join-Path $out 'userspace'
-    $flags = @('--cfg','userspace')
+    $features = @('userspace')
     $env:RUSNUX_X86_FIXTURES = (Resolve-Path $Fixtures).Path
     $marker = 'rusnux# '
 }
 $boot = New-Item -Force -ItemType Directory "$out\esp\EFI\BOOT"
-& rustc --edition 2024 -Dwarnings --target x86_64-unknown-uefi -O @flags "$root\arch\x86\boot\efi.rs" -o "$boot\BOOTX64.EFI"
+$featureArg = ($features -join ',')
+& cargo build --locked --release -p rusnux-arch-x86 --bin BOOTX64 --target x86_64-unknown-uefi --features $featureArg
 if ($LASTEXITCODE) { throw 'UEFI build failed' }
+Copy-Item "$root\target\x86_64-unknown-uefi\release\BOOTX64.efi" "$boot\BOOTX64.EFI" -Force
 if (!$Test) { return }
 $log = "$out\serial.log"
 Set-Content -LiteralPath $log -Value '' -NoNewline

@@ -1,3 +1,4 @@
+#![no_std]
 //! Clean-room 8x8 monochrome bitmap font covering printable ASCII `0x20..=0x7E`.
 //!
 //! Each glyph is 8 rows of 8 pixels (MSB = leftmost pixel).

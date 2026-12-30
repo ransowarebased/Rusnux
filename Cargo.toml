@@ -54,6 +54,7 @@ members = [
     "kernel/locking",
     "kernel/printk",
     "lib",
+    "lib/fonts",
     "mm",
     "net",
     "security",

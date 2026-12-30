@@ -1,21 +1,12 @@
 //! Standalone x86-64 bring-up image. No ARM64 workspace crates are linked yet.
-#![no_std]
-#![no_main]
 
 use core::{arch::asm, panic::PanicInfo, ptr};
 
-#[cfg(userspace)]
-#[path = "../entry/mod.rs"]
-mod entry;
-#[cfg(userspace)]
-#[path = "../kernel/mod.rs"]
-mod kernel;
-#[cfg(userspace)]
-#[path = "../mm/mod.rs"]
-mod mm;
+#[cfg(feature = "userspace")]
+use crate::{entry, kernel, mm};
 
-#[cfg(userspace)]
-fn hex(v: usize) {
+#[cfg(feature = "userspace")]
+pub(crate) fn hex(v: usize) {
     for n in (0..16).rev() {
         serial(&[b"0123456789abcdef"[(v >> (n * 4)) & 15]])
     }
@@ -56,11 +47,11 @@ struct BootServices {
 struct Map([u8; 128 * 1024]);
 static mut MAP: Map = Map([0; 128 * 1024]);
 
-fn out(port: u16, value: u8) {
+pub(crate) fn out(port: u16, value: u8) {
     unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nostack)) }
 }
 
-fn serial(bytes: &[u8]) {
+pub(crate) fn serial(bytes: &[u8]) {
     for &byte in bytes {
         for _ in 0..100_000 {
             let status: u8;
@@ -73,19 +64,19 @@ fn serial(bytes: &[u8]) {
     }
 }
 
-fn halt() -> ! {
+pub(crate) fn halt() -> ! {
     loop {
         unsafe { asm!("cli", "hlt", options(nostack)) }
     }
 }
 
 #[panic_handler]
-fn panic(_: &PanicInfo) -> ! {
+fn panic(_: &PanicInfo<'_>) -> ! {
     serial(b"PANIC\r\n");
     halt()
 }
 
-#[unsafe(no_mangle)]
+#[no_mangle]
 unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> usize {
     out(COM1 + 1, 0);
     out(COM1 + 3, 0x80);
@@ -96,7 +87,7 @@ unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> u
     out(COM1 + 4, 3);
     serial(b"Rusnux x86_64 X1.0 UEFI\r\n");
     let boot = unsafe { &*(*table).boot };
-    #[cfg(userspace)]
+    #[cfg(feature = "userspace")]
     let (screen, clock) = unsafe {
         (
             kernel::console::locate(boot.locate),
@@ -122,7 +113,7 @@ unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> u
                     .any(|d| d[..4] == 7u32.to_le_bytes())
                 {
                     serial(b"Rusnux x86_64 conventional RAM found, ExitBootServices OK\r\n");
-                    #[cfg(userspace)]
+                    #[cfg(feature = "userspace")]
                     unsafe {
                         kernel::run(screen, clock)
                     }

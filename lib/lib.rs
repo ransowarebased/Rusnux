@@ -17,7 +17,7 @@ pub mod crypto {
 }
 /// Bitmap fonts (Linux `lib/fonts`).
 pub mod fonts {
-    pub mod font_8x8;
+    pub use rusnux_fonts as font_8x8;
 }
 #[cfg(feature = "global")]
 pub mod global;

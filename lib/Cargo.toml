@@ -16,6 +16,7 @@ global = ["dep:rusnux-locking"]
 
 [dependencies]
 rusnux-arch = { path = "../arch" }
+rusnux-fonts = { path = "fonts" }
 rusnux-locking = { path = "../kernel/locking", optional = true }
 
 [lints]

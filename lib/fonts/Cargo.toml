@@ -1,0 +1,12 @@
+[package]
+name = "rusnux-fonts"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency bitmap fonts (Linux lib/fonts)"
+license.workspace = true
+
+[lib]
+path = "font_8x8.rs"
+
+[lints]
+workspace = true

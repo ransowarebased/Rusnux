@@ -1,6 +1,5 @@
 //! EFI framebuffer and polled AT keyboard for the virtual console.
-#[path = "../../../lib/fonts/font_8x8.rs"]
-mod font;
+use rusnux_fonts as font;
 use crate::serial;
 use core::{arch::asm, ptr};
 #[repr(C)]
