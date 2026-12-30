@@ -88,7 +88,6 @@ pub(super) fn sys_getitimer(
     which: i32,
     curr_value: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if !(0..3).contains(&which) {
         return Err(Errno::EINVAL);
     }
@@ -110,7 +109,6 @@ pub(super) fn sys_setitimer(
     new_value: usize,
     old_value: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if !(0..3).contains(&which) {
         return Err(Errno::EINVAL);
     }

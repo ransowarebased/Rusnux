@@ -316,7 +316,6 @@ pub(crate) fn global_pid(ns: u32, id: u64) -> Option<u64> {
 }
 
 pub(super) fn sys_unshare(rt: &mut KernelSyscallRuntime, flags: usize) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     // fs, files and sysvsem are already private to a single-threaded process.
     if flags & !(CLONE_NS_MASK | CLONE_FS | CLONE_FILES | CLONE_SYSVSEM) != 0 {
         return Err(Errno::EINVAL);
@@ -330,7 +329,6 @@ pub(super) fn sys_setns(
     fd: i32,
     nstype: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let entry = rt
         .fds
         .get(fd as usize)

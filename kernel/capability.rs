@@ -20,11 +20,10 @@ pub(super) struct CapUserData {
 pub(super) const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
 pub(super) fn sys_capget(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     hdrp: usize,
     datap: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if hdrp == 0 {
         return Err(Errno::EFAULT);
     }
@@ -50,11 +49,10 @@ pub(super) fn sys_capget(
 }
 
 pub(super) fn sys_capset(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     hdrp: usize,
     datap: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if hdrp == 0 {
         return Err(Errno::EFAULT);
     }

@@ -52,7 +52,6 @@ pub(super) fn sys_execve(
     _argv: usize,
     _envp: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = rt.read_cstr(filename, 256)?;
     if let Some(hook) = rt.execve_hook {
         let next_sid = rt.mac_exec(&rt.absolute(&path))?;

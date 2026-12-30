@@ -11,7 +11,6 @@ pub(super) fn sys_statfs(
     path: usize,
     buf: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if buf == 0 {
         return Err(Errno::EFAULT);
     }
@@ -44,7 +43,6 @@ pub(super) fn sys_fstatfs(
     fd: i32,
     buf: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if buf == 0 {
         return Err(Errno::EFAULT);
     }

@@ -12,7 +12,6 @@ pub(super) fn sys_flock(
     fd: i32,
     operation: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if fd < 0 || rt.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
         return Err(Errno::EBADF);
     }

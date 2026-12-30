@@ -264,12 +264,11 @@ pub fn fill_random(out: &mut [u8]) {
 
 
 pub(super) fn sys_getrandom(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     buf: usize,
     buflen: usize,
     _flags: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if buf == 0 && buflen > 0 {
         return Err(Errno::EFAULT);
     }

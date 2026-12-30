@@ -318,7 +318,6 @@ pub(super) fn sys_bpf(
     uattr: usize,
     size: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     // Loading programs is privileged; there is no unprivileged mode.
     if rt.euid != 0 {
         return Err(Errno::EPERM);

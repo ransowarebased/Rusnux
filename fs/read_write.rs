@@ -50,7 +50,6 @@ pub(super) fn sys_write(
     buf: usize,
     count: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if buf == 0 && count > 0 {
         return Err(Errno::EFAULT);
     }
@@ -255,7 +254,6 @@ pub(super) fn sys_read(
     buf: usize,
     count: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if buf == 0 && count > 0 {
         return Err(Errno::EFAULT);
     }
@@ -539,7 +537,6 @@ pub(super) fn sys_lseek(
     offset: isize,
     whence: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if fd < 0 {
         return Err(Errno::EBADF);
     }
@@ -676,7 +673,6 @@ pub(super) fn sys_writev(
     iov: usize,
     iovcnt: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if !(0..=1024).contains(&iovcnt) {
         return Err(Errno::EINVAL);
     }
@@ -711,7 +707,6 @@ pub(super) fn sys_pread64(
     count: usize,
     offset: isize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if offset < 0 {
         return Err(Errno::EINVAL);
     }
@@ -779,7 +774,6 @@ pub(super) fn sys_readv(
     iov: usize,
     iovcnt: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if !(0..=1024).contains(&iovcnt) {
         return Err(Errno::EINVAL);
     }
@@ -814,7 +808,6 @@ pub(super) fn sys_pwrite64(
     count: usize,
     offset: isize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if offset < 0 {
         return Err(Errno::EINVAL);
     }
@@ -869,7 +862,6 @@ pub(super) fn sys_preadv(
     offset: isize,
     _flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if offset < -1 || !(0..=1024).contains(&iovcnt) {
         return Err(Errno::EINVAL);
     }
@@ -910,7 +902,6 @@ pub(super) fn sys_pwritev(
     offset: isize,
     _flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if offset < -1 || !(0..=1024).contains(&iovcnt) {
         return Err(Errno::EINVAL);
     }
@@ -950,7 +941,6 @@ pub(super) fn sys_sendfile(
     offset: usize,
     count: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     rt.copy_between_fds(in_fd, offset, out_fd, 0, count)
 }
 
@@ -963,7 +953,6 @@ pub(super) fn sys_copy_file_range(
     len: usize,
     flags: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if flags != 0 {
         return Err(Errno::EINVAL);
     }

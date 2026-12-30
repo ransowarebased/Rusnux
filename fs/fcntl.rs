@@ -39,7 +39,6 @@ pub(super) fn sys_fcntl(
     cmd: i32,
     arg: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if fd < 0 {
         return Err(Errno::EBADF);
     }

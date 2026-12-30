@@ -24,7 +24,6 @@ const O_NOFOLLOW: i32 = 0o100_000;
 const O_PATH: i32 = 0o10_000_000;
 
 pub(super) fn sys_chdir(rt: &mut KernelSyscallRuntime, ptr: usize) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = rt.absolute(&rt.read_cstr(ptr, 256)?);
     let st = rt
         .vfs
@@ -47,7 +46,6 @@ pub(super) fn sys_openat(
     flags: i32,
     mode: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
     if path.starts_with("/proc/") && (path.ends_with("/maps") || path.ends_with("/smaps")) {
         crate::vfs::procfs::update_maps(rt.pid, rt.vmm.format_proc_maps());
@@ -222,7 +220,6 @@ fn open_ashmem(
 }
 
 pub(super) fn sys_close(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if fd < 0 || (fd as usize) >= rt.fds.len() {
         return Err(Errno::EBADF);
     }
@@ -240,7 +237,6 @@ pub(super) fn sys_faccessat(
     mode: i32,
     _flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
     if crate::binder_file::binder_lookup_instance(&path).is_some() {
         return Ok(0);
@@ -283,7 +279,6 @@ pub(super) fn sys_ftruncate(
     fd: i32,
     length: isize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if length < 0 {
         return Err(Errno::EINVAL);
     }
@@ -300,7 +295,6 @@ pub(super) fn sys_fallocate(
     offset: isize,
     len: isize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if offset < 0 || len <= 0 {
         return Err(Errno::EINVAL);
     }
@@ -341,7 +335,6 @@ pub(super) fn sys_fallocate(
 }
 
 pub(super) fn sys_fchdir(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if fd < 0 {
         return Err(Errno::EBADF);
     }
@@ -368,7 +361,6 @@ pub(super) fn sys_fchdir(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize
 }
 
 pub(super) fn sys_chroot(rt: &mut KernelSyscallRuntime, ptr: usize) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if rt.euid != 0 {
         return Err(Errno::EPERM);
     }
@@ -393,7 +385,6 @@ pub(super) fn sys_truncate(
     path: usize,
     length: isize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if length < 0 {
         return Err(Errno::EINVAL);
     }
@@ -409,7 +400,6 @@ pub(super) fn sys_fchmod(
     fd: i32,
     mode: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = match rt.fds.get(fd as usize).and_then(Option::as_ref) {
         Some(FdEntry {
             kind: FdKind::VfsFile { path, .. },
@@ -435,7 +425,6 @@ pub(super) fn sys_fchmodat(
     mode: u32,
     _flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
     rt.mac_path(&path, true, &["setattr"])?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
@@ -449,7 +438,6 @@ pub(super) fn sys_fchown(
     owner: u32,
     group: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = match rt.fds.get(fd as usize).and_then(Option::as_ref) {
         Some(FdEntry {
             kind: FdKind::VfsFile { path, .. },
@@ -481,7 +469,6 @@ pub(super) fn sys_fchownat(
     group: u32,
     flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if (flags & AT_EMPTY_PATH) != 0 && pathname != 0 {
         let p = rt.read_cstr(pathname, 256)?;
         if p.is_empty() {

@@ -8,7 +8,6 @@ pub(super) fn sys_fadvise64(
     _len: isize,
     _advice: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if fd < 0 || rt.fds.get(fd as usize).and_then(Option::as_ref).is_none() {
         return Err(Errno::EBADF);
     }

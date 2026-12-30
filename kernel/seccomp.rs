@@ -14,9 +14,7 @@ use super::{
 use alloc::boxed::Box;
 use core::mem::{offset_of, size_of};
 use rusnux_linux_compat::errno::Errno;
-use rusnux_linux_compat::syscall_nr::{
-    SYS_EXIT, SYS_EXIT_GROUP, SYS_READ, SYS_RT_SIGRETURN, SYS_WRITE,
-};
+use rusnux_linux_compat::syscall_nr::{SYS_EXIT, SYS_READ, SYS_RT_SIGRETURN, SYS_WRITE};
 
 const SECCOMP_KNOWN_FILTER_FLAGS: u32 =
     SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_LOG | SECCOMP_FILTER_FLAG_SPEC_ALLOW;
@@ -37,7 +35,6 @@ pub(super) fn sys_seccomp(
     flags: u32,
     args: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     match op {
         SECCOMP_SET_MODE_STRICT => {
             if flags != 0 || args != 0 || rt.seccomp_mode == SECCOMP_MODE_FILTER {
@@ -88,9 +85,8 @@ impl KernelSyscallRuntime {
     pub fn evaluate_seccomp(&self, nr: usize, args: [usize; 6]) -> u32 {
         match self.seccomp_mode {
             SECCOMP_MODE_STRICT => match nr {
-                SYS_READ | SYS_WRITE | SYS_EXIT | SYS_EXIT_GROUP | SYS_RT_SIGRETURN => {
-                    SECCOMP_RET_ALLOW
-                }
+                // `exit_group` is not in Linux's strict-mode list.
+                SYS_READ | SYS_WRITE | SYS_EXIT | SYS_RT_SIGRETURN => SECCOMP_RET_ALLOW,
                 _ => SECCOMP_RET_KILL_THREAD,
             },
             SECCOMP_MODE_FILTER => {
@@ -114,13 +110,6 @@ impl KernelSyscallRuntime {
             }
             _ => SECCOMP_RET_ALLOW,
         }
-    }
-
-    pub(super) fn seccomp_guard(&self) -> Result<(), Errno> {
-        if let Some(err) = self.seccomp_blocked {
-            return Err(err);
-        }
-        Ok(())
     }
 
     pub(super) fn install_seccomp_filter(

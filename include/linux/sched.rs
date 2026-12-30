@@ -225,7 +225,6 @@ pub struct KernelSyscallRuntime {
     pub(crate) seccomp_mode: u32,
     pub(crate) seccomp_stack:
         Option<Box<SeccompFilterStack<MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS>>>,
-    pub(crate) seccomp_blocked: Option<Errno>,
     pub(crate) fds: Vec<Option<FdEntry>>,
     pub(crate) pipes: PipeTable,
     pub(crate) memfds: MemfdTable,

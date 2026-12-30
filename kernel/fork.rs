@@ -99,7 +99,6 @@ pub(super) fn sys_set_tid_address(
     rt: &mut KernelSyscallRuntime,
     tidptr: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     rt.clear_child_tid = tidptr;
     Ok(rt.tid as usize)
 }
@@ -112,7 +111,6 @@ pub(super) fn sys_clone(
     _tls: usize,
     ctid: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     rt.mac_self("fork")?;
     let child_pid = rt.next_child_pid;
     rt.next_child_pid += 1;

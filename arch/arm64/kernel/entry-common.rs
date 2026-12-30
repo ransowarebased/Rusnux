@@ -1,9 +1,10 @@
 //! SVC dispatch and work pending on return to an EL0 process.
+use crate::entry::SyscallEntry;
 use crate::log_info;
 use crate::nsproxy;
 use crate::runtime::KernelSyscallRuntime;
 use crate::signal_frame;
-use crate::task::{self, WaitReason, WaitRequest, RUN_QUEUE};
+use crate::task::{self, RunQueue, WaitReason, WaitRequest, RUN_QUEUE};
 use rusnux_arch_aarch64::{exceptions::TrapFrame, timer};
 use rusnux_linux_compat::{errno::Errno, syscall_nr::*};
 
@@ -20,6 +21,11 @@ pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opti
     let pidns = rt.ns.pid;
     crate::vfs::procfs::set_caller(pid);
     crate::cgroupfs::set_caller(pid, rt.euid);
+    // The one `seccomp` check, on the raw registers, ahead of every handler.
+    let entry = rt.enter_syscall(nr, args);
+    if entry != SyscallEntry::Run {
+        return Some(refuse_syscall(runner, rt, frame, nr, entry));
+    }
     if pidns != nsproxy::INIT_PID_NS {
         if let Err(e) = translate_pid_args(pidns, nr, &mut args) {
             frame.set_return_val(e.as_isize());
@@ -44,18 +50,15 @@ pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opti
 
     let mut wait_child_block: Option<i32> = None;
     let result = match nr {
-        SYS_CLONE => rt
-            .check_process_call(nr, args)
-            .and_then(|()| runner.clone_task(rt, frame))
+        SYS_CLONE => runner
+            .clone_task(rt, frame)
             .unwrap_or_else(Errno::as_isize),
-        SYS_EXECVE => rt
-            .check_process_call(nr, args)
-            .and_then(|()| runner.execve(rt, frame))
+        SYS_EXECVE => runner
+            .execve(rt, frame)
             .unwrap_or_else(Errno::as_isize),
         SYS_WAIT4 => runner.wait4(rt, args, &mut wait_child_block),
-        SYS_KILL | SYS_TKILL => rt
-            .check_process_call(nr, args)
-            .and_then(|()| runner.kill_call(rt, frame, args[0] as i32, args[1] as i32))
+        SYS_KILL | SYS_TKILL => runner
+            .kill_call(rt, frame, args[0] as i32, args[1] as i32)
             .unwrap_or_else(Errno::as_isize),
         SYS_TGKILL => {
             let target = if args[1] as i32 > 0 {
@@ -63,11 +66,11 @@ pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opti
             } else {
                 args[0] as i32
             };
-            rt.check_process_call(nr, args)
-                .and_then(|()| runner.kill_call(rt, frame, target, args[2] as i32))
+            runner
+                .kill_call(rt, frame, target, args[2] as i32)
                 .unwrap_or_else(Errno::as_isize)
         }
-        _ => rusnux_linux_compat::dispatch::dispatch_syscall(rt, nr, args),
+        _ => rusnux_linux_compat::dispatch::invoke_syscall(rt, nr, args),
     };
     // A reaped child keeps its namespace ids only until here.
     let reaped = (nr == SYS_WAIT4 && result > 0).then_some(result as u64);
@@ -149,6 +152,41 @@ pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opti
     let _ = runner.maybe_deliver_signal(rt, frame);
     runner.enforce_cgroup(rt, frame);
     Some(frame.x[0] as isize)
+}
+
+// Finishes a call that `seccomp` kept from its handler.
+fn refuse_syscall(
+    runner: &mut RunQueue,
+    rt: &mut KernelSyscallRuntime,
+    frame: &mut TrapFrame,
+    nr: usize,
+    entry: SyscallEntry,
+) -> isize {
+    if runner.trace {
+        log_info!("svc", "pid={} {} refused: {:?}", rt.pid, syscall_name(nr), entry);
+    }
+    runner.sync_states_from_scheduler(rt);
+    match entry {
+        SyscallEntry::Kill(sig) => {
+            let sig = sig as i32;
+            // `Some` means PID 1 died; the caller unwinds on `exit_status`.
+            if runner
+                .finish_current_task(rt, frame, sig, Some(128 + sig))
+                .is_some()
+            {
+                return frame.x[0] as isize;
+            }
+        }
+        SyscallEntry::Skip(ret) => {
+            frame.set_return_val(ret);
+            runner.pump_wakeups(rt, timer::uptime_ns());
+        }
+        SyscallEntry::Run => {}
+    }
+    // Delivers the SIGSYS of `SECCOMP_RET_TRAP`.
+    let _ = runner.maybe_deliver_signal(rt, frame);
+    runner.enforce_cgroup(rt, frame);
+    frame.x[0] as isize
 }
 
 // Rewrites pid arguments given in a child pid namespace into global ids.

@@ -5,6 +5,7 @@
 //! the named arguments in order.
 
 use super::{uaccess, KernelSyscallRuntime};
+use crate::entry::SyscallEntry;
 use rusnux_linux_compat::dispatch::{SyscallHandler, SyscallTraceEvent};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::syscall_nr::{
@@ -24,12 +25,17 @@ macro_rules! forward {
 }
 
 impl SyscallHandler for KernelSyscallRuntime {
-    fn on_syscall_enter(&mut self, event: SyscallTraceEvent) {
-        self.enter_syscall(event);
+    fn on_syscall_enter(&mut self, event: SyscallTraceEvent) -> Option<isize> {
+        match self.enter_syscall(event.nr, event.args) {
+            SyscallEntry::Run => None,
+            SyscallEntry::Skip(ret) => Some(ret),
+            // `exit_status` is set; the SVC entry unwinds before EL0 sees this.
+            SyscallEntry::Kill(_) => Some(Errno::EPERM.as_isize()),
+        }
     }
 
-    fn on_syscall_exit(&mut self, event: SyscallTraceEvent) {
-        self.leave_syscall(event);
+    fn on_syscall_exit(&mut self, _event: SyscallTraceEvent) {
+        self.leave_syscall();
     }
 
     fn write_user_utsname(&mut self, user_ptr: usize, uts: &UtsName) -> Result<(), Errno> {
@@ -37,7 +43,6 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_unhandled(&mut self, nr: usize, args: [usize; 6]) -> Result<usize, Errno> {
-        self.seccomp_guard()?;
         match nr {
             SYS_FTRUNCATE => self.sys_ftruncate(args[0] as i32, args[1] as isize),
             SYS_UMASK => self.sys_umask(args[0] as u32),

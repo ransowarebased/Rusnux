@@ -10,7 +10,6 @@ use crate::wait::apply_wakeup_result;
 use rusnux_arch_aarch64::usermode;
 use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg, timer};
 use rusnux_linux_compat::errno::Errno;
-use rusnux_linux_compat::syscall_nr::SYS_WAIT4;
 
 fn on_process_exit(rt: &mut KernelSyscallRuntime, status: i32) {
     rt.exit_status = Some(status);
@@ -27,7 +26,6 @@ pub(super) fn sys_wait4(
     _options: i32,
     _rusage: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let i = rt
         .zombies
         .iter()
@@ -124,10 +122,7 @@ impl RunQueue {
         const WNOHANG: i32 = 1;
         let target_pid = args[0] as i32;
         let options = args[2] as i32;
-        match rt
-            .check_process_call(SYS_WAIT4, args)
-            .and_then(|()| rt.copy_out_wait_status(target_pid, args[1], options, args[3]))
-        {
+        match rt.copy_out_wait_status(target_pid, args[1], options, args[3]) {
             Ok(v) => v as isize,
             Err(Errno::ECHILD) if self.has_live_child(rt.pid, target_pid) => {
                 if (options & WNOHANG) != 0 {

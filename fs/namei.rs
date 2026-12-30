@@ -19,7 +19,6 @@ pub(super) fn sys_mkdirat(
     pathname: usize,
     mode: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     if vfs.lstat(&path).is_ok() {
@@ -39,7 +38,6 @@ pub(super) fn sys_unlinkat(
     pathname: usize,
     flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if (flags & !AT_REMOVEDIR) != 0 {
         return Err(Errno::EINVAL);
     }
@@ -62,7 +60,6 @@ pub(super) fn sys_renameat2(
     newpath: usize,
     flags: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if (flags & !RENAME_NOREPLACE) != 0 {
         return Err(Errno::EINVAL);
     }
@@ -84,7 +81,6 @@ pub(super) fn sys_symlinkat(
     newdirfd: i32,
     linkpath: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let tgt = rt.read_cstr(target, 256)?;
     if tgt.is_empty() {
         return Err(Errno::ENOENT);
@@ -109,7 +105,6 @@ pub(super) fn sys_linkat(
     newpath: usize,
     _flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let old = rt.resolve_at(olddirfd, oldpath)?;
     let new = rt.resolve_at(newdirfd, newpath)?;
     rt.mac_link(&old, &new)?;
@@ -125,7 +120,6 @@ pub(super) fn sys_mknodat(
     mode: u32,
     dev: u64,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
     let kind = match mode & S_IFMT {
         0 | S_IFREG => NodeKind::Regular,

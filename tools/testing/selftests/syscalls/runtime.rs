@@ -251,8 +251,13 @@ pub fn selftest_runtime_phase2() -> bool {
     use rusnux_drv_android::ashmem::{ASHMEM_IS_PINNED, ASHMEM_IS_UNPINNED, ASHMEM_NOT_PURGED};
     use rusnux_drv_android::binder::{BC_ENTER_LOOPER, BINDER_CURRENT_PROTOCOL_VERSION};
     use rusnux_linux_compat::dispatch::dispatch_syscall;
-    use rusnux_linux_compat::syscall_nr::{SYS_GETPID, SYS_OPENAT};
-    use super::seccomp::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W};
+    use crate::entry::SyscallEntry;
+    use rusnux_linux_compat::syscall_nr::{
+        SYS_CLOSE, SYS_EXIT, SYS_EXIT_GROUP, SYS_GETPID, SYS_OPENAT, SYS_RT_SIGRETURN,
+    };
+    use super::seccomp::{
+        BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, SECCOMP_RET_TRAP,
+    };
     use rusnux_security::selinux::SELINUX_STATUS_LEN;
 
     const BUILD_PROP_FIXTURE: &[u8] = b"ro.product.device=rusnux-test\n";
@@ -1213,6 +1218,69 @@ pub fn selftest_runtime_phase2() -> bool {
         SYS_OPENAT,
         [AT_FDCWD as usize, bpath.as_ptr() as usize, 0, 0, 0, 0],
     ) != Errno::EPERM.as_isize()
+        || rt_strict.exit_status != Some(128 + 9)
+    {
+        return false;
+    }
+    // Strict mode permits `_exit` and `rt_sigreturn`, but not `exit_group`.
+    if rt_strict.enter_syscall(SYS_EXIT, [0; 6]) != SyscallEntry::Run
+        || rt_strict.enter_syscall(SYS_RT_SIGRETURN, [0; 6]) != SyscallEntry::Run
+        || rt_strict.enter_syscall(SYS_EXIT_GROUP, [0; 6]) != SyscallEntry::Kill(9)
+    {
+        return false;
+    }
+
+    // 7. A refused call never reaches its handler, `rt_sigreturn` included.
+    let mut rt_deny = Box::new(KernelSyscallRuntime::new());
+    rt_deny.unwind_on_exit = false;
+    let efd = match rt_deny.sys_eventfd2(0, 0) {
+        Ok(fd) => fd as i32,
+        Err(_) => return false,
+    };
+    let deny = [
+        SockFilter::stmt(BPF_LD | BPF_W | BPF_ABS, 0),
+        SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_CLOSE as u32, 0, 1),
+        SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO),
+        SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_RT_SIGRETURN as u32, 0, 1),
+        SockFilter::stmt(
+            BPF_RET | BPF_K,
+            SECCOMP_RET_ERRNO | Errno::EPERM.code() as u32,
+        ),
+        SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_GETPID as u32, 0, 1),
+        SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    ];
+    let deny_prog = SockFprog {
+        len: deny.len() as u16,
+        _pad: [0; 6],
+        filter: deny.as_ptr() as u64,
+    };
+    if rt_deny.sys_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != Ok(0)
+        || rt_deny.sys_seccomp(
+            SECCOMP_SET_MODE_FILTER,
+            0,
+            core::ptr::from_ref(&deny_prog) as usize,
+        ) != Ok(0)
+    {
+        return false;
+    }
+    // `ERRNO` with no data reports success; the descriptor must stay open.
+    if dispatch_syscall(&mut *rt_deny, SYS_CLOSE, [efd as usize, 0, 0, 0, 0, 0]) != 0
+        || rt_deny.sys_close(efd) != Ok(0)
+    {
+        return false;
+    }
+    if dispatch_syscall(&mut *rt_deny, SYS_RT_SIGRETURN, [0; 6]) != Errno::EPERM.as_isize()
+        || rt_deny.enter_syscall(SYS_RT_SIGRETURN, [0; 6])
+            != SyscallEntry::Skip(Errno::EPERM.as_isize())
+    {
+        return false;
+    }
+    // `TRAP` leaves `x0` alone and raises `SIGSYS`, even when it is blocked.
+    rt_deny.set_sig_mask(u64::MAX);
+    if dispatch_syscall(&mut *rt_deny, SYS_GETPID, [7, 0, 0, 0, 0, 0]) != 7
+        || rt_deny.take_next_pending_signal() != Some(31)
+        || rt_deny.seccomp_denials != 4
     {
         return false;
     }

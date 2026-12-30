@@ -8,7 +8,6 @@ pub(super) fn sys_nanosleep(
     req: usize,
     rem: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let ts: Timespec = uaccess::read_user_val(req)?;
     if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
         return Err(Errno::EINVAL);

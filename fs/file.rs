@@ -51,7 +51,6 @@ pub(super) fn sys_close_range(
     last: u32,
     flags: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if first > last {
         return Err(Errno::EINVAL);
     }
@@ -73,7 +72,6 @@ pub(super) fn sys_close_range(
 }
 
 pub(super) fn sys_dup(rt: &mut KernelSyscallRuntime, oldfd: i32) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if oldfd < 0 {
         return Err(Errno::EBADF);
     }
@@ -98,7 +96,6 @@ pub(super) fn sys_dup3(
     newfd: i32,
     flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if oldfd < 0 || newfd < 0 || (newfd as usize) >= rt.fds.len() {
         return Err(Errno::EBADF);
     }

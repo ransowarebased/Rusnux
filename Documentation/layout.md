@@ -388,9 +388,6 @@ difference. Arrows give the Linux destination.
   `arch/arm64/mm/` and `kernel/{reboot,watchdog,time}`.
 - `include/uapi/lib.rs` compiles `arch/arm64/kernel/syscall.rs` and
   `include/linux/syscalls.rs` -> dispatch is not UAPI.
-- `kernel/seccomp.rs` `seccomp_guard()`: every handler calls it (167 calls in 50
-  files) -> one check at syscall entry (`kernel/entry/syscall-common.c`);
-  `rt_sigreturn` does not pass through the filter.
 - `arch/arm64/boards/sm6125-ginkgo/lib.rs`: console, framebuffer drawing, USB
   and SDCC clocks, GDSC, buttons, watchdog, reset -> `drivers/{tty,video,clk/qcom,
   soc/qcom,input,watchdog,power/reset}` driven by device tree.

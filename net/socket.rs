@@ -33,7 +33,6 @@ pub(super) fn sys_socket(
     ty: i32,
     protocol: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let sock_type = ty & SOCK_TYPE_MASK;
     let fd_flags = if (ty & SOCK_CLOEXEC) != 0 {
         FD_CLOEXEC
@@ -109,7 +108,6 @@ pub(super) fn sys_socketpair(
     _protocol: i32,
     sv: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if sv == 0 {
         return Err(Errno::EFAULT);
     }
@@ -167,7 +165,6 @@ pub(super) fn sys_bind(
     addr: usize,
     addrlen: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
@@ -214,7 +211,6 @@ pub(super) fn sys_listen(
     sockfd: i32,
     backlog: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
@@ -240,7 +236,6 @@ pub(super) fn sys_connect(
     addr: usize,
     addrlen: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
@@ -300,7 +295,6 @@ pub(super) fn sys_accept4(
     addrlen: usize,
     flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
@@ -365,7 +359,6 @@ pub(super) fn sys_sendto(
     dest_addr: usize,
     addrlen: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if buf == 0 && len > 0 {
         return Err(Errno::EFAULT);
     }
@@ -444,7 +437,6 @@ pub(super) fn sys_recvfrom(
     src_addr: usize,
     addrlen: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if buf == 0 && len > 0 {
         return Err(Errno::EFAULT);
     }
@@ -523,7 +515,6 @@ pub(super) fn sys_shutdown(
     sockfd: i32,
     how: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
@@ -549,7 +540,6 @@ pub(super) fn sys_getsockname(
     addr: usize,
     addrlen: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if addr == 0 || addrlen == 0 {
         return Err(Errno::EFAULT);
     }
@@ -591,7 +581,6 @@ pub(super) fn sys_getpeername(
     addr: usize,
     addrlen: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if addr == 0 || addrlen == 0 {
         return Err(Errno::EFAULT);
     }
@@ -624,7 +613,6 @@ pub(super) fn sys_setsockopt(
     optval: usize,
     optlen: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let kind = match rt.fds.get(sockfd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
@@ -672,7 +660,6 @@ pub(super) fn sys_getsockopt(
     optval: usize,
     optlen: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if optlen == 0 || optval == 0 {
         return Err(Errno::EFAULT);
     }
@@ -718,7 +705,6 @@ pub(super) fn sys_sendmsg(
     msg: usize,
     flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if msg == 0 {
         return Err(Errno::EFAULT);
     }
@@ -967,7 +953,6 @@ pub(super) fn sys_recvmsg(
     msg: usize,
     flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if msg == 0 {
         return Err(Errno::EFAULT);
     }

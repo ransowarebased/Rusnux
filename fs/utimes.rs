@@ -15,7 +15,6 @@ pub(super) fn sys_utimensat(
     times: usize,
     flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = if pathname == 0 {
         match rt.fds.get(dirfd as usize).and_then(Option::as_ref) {
             Some(FdEntry {
