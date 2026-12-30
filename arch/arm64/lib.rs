@@ -15,8 +15,7 @@ pub mod exceptions;
 pub mod gic;
 #[path = "mm/mmu.rs"]
 pub mod mmu;
-#[path = "../../lib/once.rs"]
-pub mod once;
+pub use rusnux_lib::once;
 #[path = "../../drivers/firmware/psci/psci.rs"]
 pub mod psci;
 #[path = "kernel/smccc-call.rs"]

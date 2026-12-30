@@ -71,9 +71,7 @@ use mm::align_up as align_up_u64;
 
 #[path = "../init/init_task.rs"]
 mod init_task;
-#[path = "../lib/kfifo.rs"]
-mod kfifo;
-use kfifo::ByteRing;
+use rusnux_lib::kfifo::ByteRing;
 
 #[path = "../arch/arm64/include/asm/uaccess.rs"]
 mod uaccess;

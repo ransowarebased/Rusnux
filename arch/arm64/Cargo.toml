@@ -9,6 +9,9 @@ license = "MIT OR Apache-2.0"
 default = ["boot-stub"]
 boot-stub = []
 
+[dependencies]
+rusnux-lib = { path = "../../lib" }
+
 [lib]
 path = "lib.rs"
 

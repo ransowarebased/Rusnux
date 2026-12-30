@@ -82,14 +82,16 @@ impl RegisterIo for Mmio {
 }
 
 /// Sparse register file for host tests; unwritten registers read as zero.
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct FakeIo {
-    pub(crate) regs: std::collections::BTreeMap<usize, u32>,
-    pub(crate) log: std::vec::Vec<(usize, u32)>,
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug, Default)]
+pub struct FakeIo {
+    /// Register values by byte offset.
+    pub regs: std::collections::BTreeMap<usize, u32>,
+    /// Every write, in order.
+    pub log: std::vec::Vec<(usize, u32)>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl RegisterIo for FakeIo {
     fn read(&self, offset: usize) -> u32 {
         self.regs.get(&offset).copied().unwrap_or(0)

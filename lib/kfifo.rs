@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 
 /// Fixed-capacity byte ring buffer heap-allocated to keep kernel stack tiny.
-pub(crate) struct ByteRing {
+pub struct ByteRing {
     buf: Box<[u8]>,
     head: usize,
     tail: usize,
@@ -9,7 +9,7 @@ pub(crate) struct ByteRing {
 }
 
 impl ByteRing {
-    pub(crate) fn new(cap: usize) -> Self {
+    pub fn new(cap: usize) -> Self {
         let v = alloc::vec![0; cap];
         Self {
             buf: v.into_boxed_slice(),
@@ -19,19 +19,19 @@ impl ByteRing {
         }
     }
 
-    pub(crate) fn cap(&self) -> usize {
+    pub fn cap(&self) -> usize {
         self.buf.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    pub(crate) fn is_full(&self) -> bool {
+    pub fn is_full(&self) -> bool {
         self.len >= self.buf.len()
     }
 
-    pub(crate) fn write(&mut self, data: &[u8]) -> usize {
+    pub fn write(&mut self, data: &[u8]) -> usize {
         let cap = self.buf.len();
         let avail = cap.saturating_sub(self.len);
         let n = data.len().min(avail);
@@ -43,7 +43,7 @@ impl ByteRing {
         n
     }
 
-    pub(crate) fn read(&mut self, out: &mut [u8]) -> usize {
+    pub fn read(&mut self, out: &mut [u8]) -> usize {
         let cap = self.buf.len();
         let n = out.len().min(self.len);
         for dst in &mut out[..n] {

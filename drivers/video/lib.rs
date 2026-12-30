@@ -11,8 +11,7 @@ pub mod fb_console;
 pub mod font8x8;
 #[path = "msm/mdss_sde.rs"]
 pub mod mdss_sde;
-#[path = "../../lib/regio.rs"]
-pub mod regio;
+pub use rusnux_lib::regio;
 pub mod simplefb;
 
 pub use backlight::{

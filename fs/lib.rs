@@ -4,8 +4,7 @@
 //! Zero hardware register code — hardware block drivers (e.g. `drivers/mmc/host` SDHCI,
 //! future NVMe/UFS/virtio-blk) implement [`BlockDevice`].
 
-#[path = "../lib/crypto/aes.rs"]
-pub mod aes;
+pub use rusnux_lib::crypto::{aes, modes, sha1, sha256};
 pub mod ext4;
 #[path = "ext4/selftest.rs"]
 pub mod ext4_selftest;
@@ -14,15 +13,9 @@ pub mod f2fs;
 #[path = "crypto/fscrypt.rs"]
 pub mod fscrypt;
 pub mod gpt;
-#[path = "../lib/crypto/modes.rs"]
-pub mod modes;
 #[path = "pstore/ramoops.rs"]
 pub mod ramoops;
 pub use rusnux_block::{ramdisk, BlockDevice, StorageError};
-#[path = "../lib/crypto/sha1.rs"]
-pub mod sha1;
-#[path = "../lib/crypto/sha256.rs"]
-pub mod sha256;
 #[path = "../drivers/md/dm-verity.rs"]
 pub mod verity;
 

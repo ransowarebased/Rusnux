@@ -7,6 +7,10 @@ description = "Clean-room no_std Qualcomm Adreno GPU (KGSL, CP ringbuffer, GMU) 
 
 [dependencies]
 rusnux-ipc = { path = "../../ipc" }
+rusnux-lib = { path = "../../lib" }
+
+[dev-dependencies]
+rusnux-lib = { path = "../../lib", features = ["testing"] }
 
 [lib]
 path = "lib.rs"

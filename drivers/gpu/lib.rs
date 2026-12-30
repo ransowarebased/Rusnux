@@ -22,8 +22,7 @@ pub mod kgsl_device;
 pub mod pm4;
 #[path = "msm/power.rs"]
 pub mod power;
-#[path = "../../lib/regio.rs"]
-pub mod regio;
+pub use rusnux_lib::regio;
 #[path = "msm/ringbuffer.rs"]
 pub mod ringbuffer;
 #[path = "../iommu/arm/arm-smmu/smmu.rs"]

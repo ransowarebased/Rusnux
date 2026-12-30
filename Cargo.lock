@@ -29,6 +29,9 @@ dependencies = [
 [[package]]
 name = "rusnux-arch-aarch64"
 version = "0.1.0"
+dependencies = [
+ "rusnux-lib",
+]
 
 [[package]]
 name = "rusnux-block"
@@ -88,12 +91,16 @@ version = "0.1.0"
 [[package]]
 name = "rusnux-drv-display"
 version = "0.1.0"
+dependencies = [
+ "rusnux-lib",
+]
 
 [[package]]
 name = "rusnux-drv-gpu"
 version = "0.1.0"
 dependencies = [
  "rusnux-ipc",
+ "rusnux-lib",
 ]
 
 [[package]]
@@ -139,6 +146,7 @@ version = "0.1.0"
 dependencies = [
  "rusnux-block",
  "rusnux-drv-console",
+ "rusnux-lib",
 ]
 
 [[package]]
@@ -154,11 +162,16 @@ dependencies = [
  "rusnux-cgroup",
  "rusnux-fs",
  "rusnux-ipc",
+ "rusnux-lib",
  "rusnux-linux-compat",
  "rusnux-mm",
  "rusnux-net",
  "rusnux-security",
 ]
+
+[[package]]
+name = "rusnux-lib"
+version = "0.1.0"
 
 [[package]]
 name = "rusnux-linux-compat"

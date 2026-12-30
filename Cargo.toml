@@ -23,6 +23,7 @@ members = [
     "kernel/bpf",
     "kernel/cgroup",
     "include/uapi",
+    "lib",
     "mm",
     "net",
     "security",

@@ -15,6 +15,7 @@ selftests = []
 
 [dependencies]
 rusnux-mm = { path = "../mm" }
+rusnux-lib = { path = "../lib" }
 rusnux-arch-aarch64 = { path = "../arch/arm64", default-features = false }
 rusnux-linux-compat = { path = "../include/uapi" }
 rusnux-ipc = { path = "../ipc", features = ["alloc"] }
