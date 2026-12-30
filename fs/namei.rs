@@ -1,4 +1,3 @@
-use super::file::FdKind;
 use super::namespace::vfs_to_errno;
 use super::{KernelSyscallRuntime, AT_FDCWD, S_IFCHR, S_IFIFO, S_IFREG, S_IFSOCK};
 use crate::vfs::NodeKind;
@@ -183,14 +182,7 @@ impl KernelSyscallRuntime {
         if dirfd == AT_FDCWD || name.starts_with('/') {
             return Ok(self.absolute(&name));
         }
-        let entry = self
-            .fds
-            .get(dirfd as usize)
-            .and_then(Option::as_ref)
-            .ok_or(Errno::EBADF)?;
-        let FdKind::VfsFile { path, .. } = &entry.kind else {
-            return Err(Errno::ENOTDIR);
-        };
+        let path = self.fdget(dirfd)?.file.vfs_path().ok_or(Errno::ENOTDIR)?;
         let stat = self
             .vfs
             .as_ref()

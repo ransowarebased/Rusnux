@@ -1,6 +1,6 @@
 //! security.selinux through path, l* and f* syscall variants.
 use super::{
-    file::FdKind, namespace::vfs_to_errno, selinux_hooks::class, selinuxfs::selinux_to_errno,
+    namespace::vfs_to_errno, selinux_hooks::class, selinuxfs::selinux_to_errno,
     uaccess, KernelSyscallRuntime, AT_FDCWD,
 };
 use alloc::vec;
@@ -40,16 +40,9 @@ fn xattr(
 ) -> Result<usize, Errno> {
     let (path, follow, ext4) = match target {
         Target::Path(ptr, follow) => (rt.resolve_at(AT_FDCWD, ptr)?, follow, false),
-        Target::Fd(fd) => match &rt
-            .fds
-            .get(fd as usize)
-            .and_then(Option::as_ref)
-            .ok_or(Errno::EBADF)?
-            .kind
-        {
-            FdKind::VfsFile { path, .. } => (path.clone(), true, false),
-            FdKind::Ext4File { path, .. } => (path.clone(), true, true),
-            _ => return Err(Errno::EOPNOTSUPP),
+        Target::Fd(fd) => match &rt.fdget(fd)?.file.f_path {
+            Some(path) => (path.name.clone(), true, path.ext4),
+            None => return Err(Errno::EOPNOTSUPP),
         },
     };
     rt.mac_walk(&path)?;

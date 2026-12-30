@@ -358,6 +358,9 @@ file that only exists because Rust needs a module or crate root.
 | `fs/vfs.rs` | several `fs/*.c` and `include/linux/fs.h` | See below. |
 | `fs/elf_load.rs` | `fs/binfmt_elf.c` | Mapping half of the ELF loader; `binfmt_elf.rs` parses and is in another module. |
 | `fs/proc/attr.rs` | `fs/proc/base.c` | `/proc/<pid>/attr` part. |
+| `drivers/staging/android/ashmem_file.rs` | `drivers/staging/android/ashmem.c` | `file_operations` half of `ashmem.rs`, compiled in `rusnux-kernel-core`. |
+| `net/ipv4/af_inet_file.rs` | `net/ipv4/af_inet.c` | `file_operations` half of `af_inet.rs`, compiled in `rusnux-kernel-core`. |
+| `net/netlink/af_netlink_file.rs` | `net/netlink/af_netlink.c` | `file_operations` half of `af_netlink.rs`, compiled in `rusnux-kernel-core`. |
 | `security/selinux/selinuxfs_vfs.rs` | `security/selinux/selinuxfs.c` | VFS half of the same file; `selinuxfs.rs` is compiled by the security crate, which has no VFS. |
 | `security/selinux/ss/header.rs` | `security/selinux/ss/policydb.c` | Binary policy header. |
 | `mm/slob.rs` | `mm/slob.c` | Coalescing first-fit heap; closest Linux allocator. |
@@ -378,9 +381,6 @@ difference. Arrows give the Linux destination.
 - `include/linux/sched.rs`: `KernelSyscallRuntime` holds PID, credentials,
   descriptors, VFS, SELinux policy, socket tables and scheduler state ->
   `task_struct`, `cred`, `files_struct`, `mm_struct` and per-subsystem globals.
-- `fs/file.rs` `FdKind`: `read_write.rs`, `socket.rs`, `stat.rs`, `select.rs`,
-  `open.rs`, `ioctl.rs` and others switch on the descriptor type ->
-  `file_operations` implemented by each file type.
 - `kernel/lib.rs` (`rusnux-kernel-core`) compiles files of `fs/`, `mm/`, `net/`,
   `ipc`-like code, `drivers/` and `security/` through `#[path]`, so they reach
   into each other's private state -> subsystems with interfaces in
@@ -394,8 +394,6 @@ difference. Arrows give the Linux destination.
 
 ### syscalls, fs, mm, kernel
 
-- `fs/ioctl.rs`: Binder command parsing and transaction copies ->
-  `drivers/android/binder/`; `sys_ioctl` should only forward to the file.
 - `fs/vfs.rs`: types and traits -> `include/linux/fs.h`; mount table ->
   `fs/namespace.c`; path walk -> `fs/namei.c`; `fs/super.c`.
 - `fs/proc/base.rs`: -> `fs/proc/{root,generic,meminfo,cpuinfo,uptime,loadavg,stat,task_mmu,proc_sysctl}.c`.

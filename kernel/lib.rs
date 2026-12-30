@@ -11,6 +11,10 @@ extern crate alloc;
 
 #[path = "../include/linux/console.rs"]
 pub mod console;
+#[path = "../include/linux/fs.rs"]
+pub mod fs;
+#[path = "../include/linux/net.rs"]
+pub mod net;
 mod cred;
 #[path = "../fs/binfmt_elf.rs"]
 pub mod elf;
@@ -79,6 +83,8 @@ use kfifo::ByteRing;
 mod uaccess;
 #[path = "../block/ioprio.rs"]
 mod ioprio;
+#[path = "../drivers/staging/android/ashmem_file.rs"]
+mod ashmem_file;
 #[path = "../drivers/android/binder/rust_binder_main.rs"]
 mod binder_file;
 #[path = "../drivers/tty/tty_io.rs"]
@@ -99,6 +105,10 @@ mod ext4_file;
 mod fcntl;
 #[path = "../fs/file.rs"]
 mod file;
+#[path = "../fs/file_table.rs"]
+mod file_table;
+#[path = "../fs/vfs_file.rs"]
+mod vfs_file;
 #[path = "../fs/ioctl.rs"]
 mod ioctl;
 #[path = "../fs/locks.rs"]
@@ -187,6 +197,12 @@ mod memfd;
 mod socket;
 #[path = "../net/unix/af_unix.rs"]
 mod af_unix;
+#[path = "../net/netlink/af_netlink_file.rs"]
+mod af_netlink;
+#[path = "../net/ipv4/af_inet_file.rs"]
+mod af_inet;
+#[path = "../net/core/scm.rs"]
+mod scm;
 #[path = "../security/selinux/hooks.rs"]
 mod selinux_hooks;
 #[path = "../security/selinux/selinuxfs_vfs.rs"]

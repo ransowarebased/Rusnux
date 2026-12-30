@@ -1,4 +1,3 @@
-use super::file::{FdEntry, FdKind};
 use super::namespace::vfs_to_errno;
 use super::{uaccess, KernelSyscallRuntime};
 use rusnux_arch_aarch64::timer;
@@ -16,13 +15,9 @@ pub(super) fn sys_utimensat(
     flags: i32,
 ) -> Result<usize, Errno> {
     let path = if pathname == 0 {
-        match rt.fds.get(dirfd as usize).and_then(Option::as_ref) {
-            Some(FdEntry {
-                kind: FdKind::VfsFile { path, .. },
-                ..
-            }) => path.clone(),
-            Some(_) => return Ok(0),
-            None => return Err(Errno::EBADF),
+        match rt.fdget(dirfd)?.file.vfs_path() {
+            Some(path) => path.into(),
+            None => return Ok(0),
         }
     } else {
         let _ = flags;

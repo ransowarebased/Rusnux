@@ -1,13 +1,11 @@
-use super::ashmem_to_errno;
-use super::file::FdKind;
-use super::namespace::vfs_to_errno;
+use super::file_table::File;
 use super::{align_up_u64, uaccess, KernelSyscallRuntime, MapPageFn};
-use crate::mm::pmm::{pmm_alloc_frame_reclaim, pmm_free_frame, PMM};
+use crate::fs::MmapRequest;
+use crate::mm::pmm::PMM;
 use crate::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::mmu::{PageFlags, PAGE_SIZE};
 use rusnux_arch_aarch64::IrqSafeSpinLock;
-use rusnux_drv_android::binder::MAX_TRACKED_PAGES;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{MmapFlags, MmapProt};
 
@@ -52,7 +50,7 @@ pub(super) fn zero_phys_range(pa: u64, off: usize, len: usize) {
     unsafe { core::ptr::write_bytes((pa as usize + off) as *mut u8, 0, n) };
 }
 
-fn map_shared_page_hw(
+pub(super) fn map_shared_page_hw(
     map_page_cb: Option<MapPageFn>,
     page_va: usize,
     pa: usize,
@@ -65,7 +63,7 @@ fn map_shared_page_hw(
     Ok(())
 }
 
-fn finish_shared_map_hw(map_page_cb: Option<MapPageFn>, executable: bool) {
+pub(super) fn finish_shared_map_hw(map_page_cb: Option<MapPageFn>, executable: bool) {
     if map_page_cb.is_some() {
         if executable {
             rusnux_arch_aarch64::cacheflush::icache_inv_all();
@@ -271,174 +269,6 @@ pub(super) fn sys_mmap(
         global: false,
         attr: rusnux_arch_aarch64::mmu::MemAttr::NormalWb,
     };
-    let mut ashmem_meta: Option<(usize, u32)> = None;
-    let mut binder_meta: Option<u32> = None;
-    let reserve = mflags.is_anonymous() && prot == 0 && rt.map_page_cb.is_some();
-    if reserve {
-        // Anonymous guard regions and linker address reservations consume no frames.
-        if mflags.is_fixed() {
-            unmap_backed_pages(rt, va, end)?;
-        }
-    } else if !is_file_backed {
-        rt.map_new_user_pages(va, end, map_flags)?;
-    } else {
-        let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
-            Some(entry) => entry.kind.clone(),
-            None => return Err(Errno::EBADF),
-        };
-        if (offset & (PAGE_SIZE - 1)) != 0 {
-            return Err(Errno::EINVAL);
-        }
-        let num_pages = (aligned_len as usize) / PAGE_SIZE;
-        if let FdKind::Ashmem { id, .. } = &kind {
-            let entry = rt.ashmem.get_mut(*id).ok_or(Errno::EBADF)?;
-            let region_size = entry.region.size();
-            if region_size == 0 {
-                return Err(Errno::EINVAL);
-            }
-            let page_aligned_size = align_up_u64(region_size as u64, PAGE_SIZE as u64);
-            let file_end = (offset as u64)
-                .checked_add(aligned_len)
-                .ok_or(Errno::EINVAL)?;
-            if file_end > page_aligned_size {
-                return Err(Errno::EINVAL);
-            }
-            let prot_mask = entry.region.prot_mask() as u32;
-            let req_rwx = prot & (MmapProt::READ | MmapProt::WRITE | MmapProt::EXEC);
-            if (req_rwx & !prot_mask) != 0 {
-                return Err(Errno::EACCES);
-            }
-            let start_page = offset / PAGE_SIZE;
-            for p in 0..num_pages {
-                let page_va = (va as usize) + p * PAGE_SIZE;
-                let page_idx = start_page + p;
-                let shared_pa = entry
-                    .ensure_page(page_idx, pmm_alloc_frame_reclaim, zero_phys_page)
-                    .map_err(ashmem_to_errno)? as usize;
-                map_shared_page_hw(rt.map_page_cb, page_va, shared_pa, map_flags)?;
-            }
-            entry.inc_map();
-            finish_shared_map_hw(rt.map_page_cb, map_flags.executable);
-            ashmem_meta = Some((*id, prot_mask));
-        } else if let FdKind::Binder { instance_id, .. } = &kind {
-            if mprot.contains(MmapProt::WRITE) || mprot.contains(MmapProt::EXEC) {
-                return Err(Errno::EPERM);
-            }
-            if offset != 0 || num_pages > MAX_TRACKED_PAGES {
-                return Err(Errno::EINVAL);
-            }
-            let binder_flags = PageFlags {
-                writable: false,
-                executable: false,
-                user: true,
-                global: false,
-                attr: rusnux_arch_aarch64::mmu::MemAttr::NormalWb,
-            };
-            let mut new_pas: Vec<u64> = Vec::with_capacity(num_pages);
-            for p in 0..num_pages {
-                let Some(pa) = pmm_alloc_frame_reclaim() else {
-                    for allocated in new_pas {
-                        let _ = pmm_free_frame(allocated);
-                    }
-                    return Err(Errno::ENOMEM);
-                };
-                zero_phys_page(pa);
-                let page_va = (va as usize) + p * PAGE_SIZE;
-                if let Err(e) =
-                    map_shared_page_hw(rt.map_page_cb, page_va, pa as usize, binder_flags)
-                {
-                    let _ = pmm_free_frame(pa);
-                    for allocated in new_pas {
-                        let _ = pmm_free_frame(allocated);
-                    }
-                    return Err(e);
-                }
-                new_pas.push(pa);
-            }
-            let pid = rt.pid as i32;
-            let mut old_pas: Vec<u64> = Vec::new();
-            let attach_res = crate::binder_file::with_binder_ctx(*instance_id, |ctx| {
-                if let Some(proc_state) = ctx.proc_state_mut(pid) {
-                    let _ = proc_state.page_range.drain_all_pages(|pa| old_pas.push(pa));
-                }
-                ctx.set_mmap_arena(pid, va, aligned_len as usize)
-                    .map_err(super::binder_file::binder_to_errno)?;
-                if let Some(proc_state) = ctx.proc_state_mut(pid) {
-                    for (p, &pa) in new_pas.iter().enumerate() {
-                        if let Some(prev) = proc_state.page_range.attach_page(p, pa) {
-                            old_pas.push(prev);
-                        }
-                    }
-                }
-                Ok(())
-            });
-            for pa in old_pas {
-                let _ = pmm_free_frame(pa);
-            }
-            match attach_res {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) | Err(e) => {
-                    for pa in new_pas {
-                        let _ = pmm_free_frame(pa);
-                    }
-                    return Err(e);
-                }
-            }
-            finish_shared_map_hw(rt.map_page_cb, false);
-            binder_meta = Some(*instance_id);
-        } else {
-            if !matches!(
-                kind,
-                FdKind::Ext4File { .. } | FdKind::Memfd { .. } | FdKind::VfsFile { .. }
-            ) {
-                return Err(Errno::ENODEV);
-            }
-            for p in 0..num_pages {
-                let page_va = (va as usize) + p * PAGE_SIZE;
-                let file_off = (offset as u64)
-                    .checked_add((p * PAGE_SIZE) as u64)
-                    .ok_or(Errno::EINVAL)?;
-                let target_pa = if rt.map_page_cb.is_some() {
-                    rt.alloc_backing_page().ok_or(Errno::ENOMEM)?
-                } else {
-                    uaccess::validate_user_range(page_va, PAGE_SIZE, true)?;
-                    // SAFETY: `validate_user_range` verified writability of this page.
-                    unsafe { core::ptr::write_bytes(page_va as *mut u8, 0, PAGE_SIZE) };
-                    page_va
-                };
-                // SAFETY: `target_pa` is a freshly zeroed, unaliased 4 KiB page directly
-                // addressable in kernel identity mapping (or validated writable in EL1 tests).
-                let dst =
-                    unsafe { core::slice::from_raw_parts_mut(target_pa as *mut u8, PAGE_SIZE) };
-                let copied = match &kind {
-                    FdKind::Ext4File { path, .. } => {
-                        let backend = rt.ro_fs.as_mut().ok_or(Errno::ENOENT)?;
-                        backend.read_at(path, file_off, dst)?
-                    }
-                    FdKind::Memfd { id, .. } => rt.memfds.read(*id, file_off as usize, dst)?,
-                    FdKind::VfsFile { path, .. } => {
-                        let vfs = rt.vfs.as_ref().ok_or(Errno::ENOSYS)?;
-                        vfs.read(path, file_off, dst).map_err(vfs_to_errno)?
-                    }
-                    _ => 0,
-                };
-                if copied < PAGE_SIZE {
-                    dst[copied..].fill(0);
-                }
-                if let Some(cb) = rt.map_page_cb {
-                    rusnux_arch_aarch64::cacheflush::clean_inv_dcache_range(target_pa, PAGE_SIZE);
-                    cb(page_va, target_pa, map_flags).map_err(|()| Errno::ENOMEM)?;
-                }
-            }
-            if rt.map_page_cb.is_some() {
-                if map_flags.executable {
-                    rusnux_arch_aarch64::cacheflush::icache_inv_all();
-                }
-                rusnux_arch_aarch64::tlbflush::tlbi_vmalle1is();
-            }
-        }
-    }
-
     let mut vm_prot = VmProt::USER;
     if mprot.contains(MmapProt::READ) {
         vm_prot = vm_prot.union(VmProt::READ);
@@ -452,50 +282,41 @@ pub(super) fn sys_mmap(
     if mflags.is_shared() {
         vm_prot = vm_prot.union(VmProt::SHARED);
     }
-    let area = if let Some((id, prot_mask)) = ashmem_meta {
-        if (prot_mask & MmapProt::READ) != 0 {
-            vm_prot = vm_prot.union(VmProt::MAY_READ);
+    let reserve = mflags.is_anonymous() && prot == 0 && rt.map_page_cb.is_some();
+    let area = if reserve {
+        // Anonymous guard regions and linker address reservations consume no frames.
+        if mflags.is_fixed() {
+            unmap_backed_pages(rt, va, end)?;
         }
-        if (prot_mask & MmapProt::WRITE) != 0 {
-            vm_prot = vm_prot.union(VmProt::MAY_WRITE);
+        VmArea::new(va, end, vm_prot, VmKind::Reserved, "[anon]")
+    } else if !is_file_backed {
+        rt.map_new_user_pages(va, end, map_flags)?;
+        VmArea::new(va, end, vm_prot, VmKind::Anonymous, "[anon]")
+    } else {
+        if (offset & (PAGE_SIZE - 1)) != 0 {
+            return Err(Errno::EINVAL);
         }
-        if (prot_mask & MmapProt::EXEC) != 0 {
-            vm_prot = vm_prot.union(VmProt::MAY_EXEC);
-        }
-        let mut a = VmArea::new(
+        let request = MmapRequest {
             va,
-            va + aligned_len,
-            vm_prot,
-            VmKind::SharedMem,
-            "/dev/ashmem",
-        );
-        a.offset = offset as u64;
-        a.ashmem_id = Some(id);
-        a.prot_mask = prot_mask;
-        a
-    } else if let Some(instance_id) = binder_meta {
-        vm_prot = vm_prot.union(VmProt::MAY_READ);
-        let mut a = VmArea::new(va, va + aligned_len, vm_prot, VmKind::Binder, "/dev/binder");
-        a.offset = offset as u64;
-        a.binder_id = Some(instance_id);
-        a.prot_mask = MmapProt::READ;
-        a
-    } else if is_file_backed {
-        let label = match &rt.fds[fd as usize].as_ref().ok_or(Errno::EBADF)?.kind {
-            FdKind::VfsFile { path, .. } | FdKind::Ext4File { path, .. } => path.as_str(),
-            _ => "[memfd]",
+            len: aligned_len,
+            offset,
+            prot,
+            flags: map_flags,
         };
-        let mut area = VmArea::new(va, end, vm_prot, VmKind::FileBacked, label);
+        let mut area = VmArea::new(va, end, vm_prot, VmKind::FileBacked, "[memfd]");
         area.offset = offset as u64;
         area.security = mapped;
+        rt.with_file(fd, |rt, file| {
+            if let Some(path) = file.f_path.as_ref() {
+                let bytes = path.name.as_bytes();
+                let n = bytes.len().min(area.name.len());
+                area.name.fill(0);
+                area.name[..n].copy_from_slice(&bytes[..n]);
+                area.name_len = n;
+            }
+            file.f_op.mmap(file, rt, &request, &mut area)
+        })?;
         area
-    } else {
-        let kind = if reserve {
-            VmKind::Reserved
-        } else {
-            VmKind::Anonymous
-        };
-        VmArea::new(va, end, vm_prot, kind, "[anon]")
     };
     if mflags.is_fixed() {
         rt.vmm.remove_range(va, end);
@@ -614,6 +435,39 @@ impl KernelSyscallRuntime {
         // 4 KiB-aligned physical frame assumed writable via identity mapping.
         unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE) };
         Some(pa)
+    }
+
+    pub(super) fn generic_file_mmap(
+        &mut self,
+        file: &File,
+        request: &MmapRequest,
+        _vma: &mut VmArea,
+    ) -> Result<(), Errno> {
+        let num_pages = (request.len as usize) / PAGE_SIZE;
+        for p in 0..num_pages {
+            let page_va = (request.va as usize) + p * PAGE_SIZE;
+            let file_off = (request.offset as u64)
+                .checked_add((p * PAGE_SIZE) as u64)
+                .ok_or(Errno::EINVAL)?;
+            let target_pa = if self.map_page_cb.is_some() {
+                self.alloc_backing_page().ok_or(Errno::ENOMEM)?
+            } else {
+                uaccess::validate_user_range(page_va, PAGE_SIZE, true)?;
+                // SAFETY: `validate_user_range` verified writability of this page.
+                unsafe { core::ptr::write_bytes(page_va as *mut u8, 0, PAGE_SIZE) };
+                page_va
+            };
+            // SAFETY: `target_pa` is a freshly zeroed, unaliased 4 KiB page directly
+            // addressable in kernel identity mapping (or validated writable in EL1 tests).
+            let dst = unsafe { core::slice::from_raw_parts_mut(target_pa as *mut u8, PAGE_SIZE) };
+            let copied = file.f_op.pread(file, self, file_off, dst)?;
+            if copied < PAGE_SIZE {
+                dst[copied..].fill(0);
+            }
+            map_shared_page_hw(self.map_page_cb, page_va, target_pa, request.flags)?;
+        }
+        finish_shared_map_hw(self.map_page_cb, request.flags.executable);
+        Ok(())
     }
 
     pub(super) fn map_new_user_pages(

@@ -12,7 +12,9 @@ use rusnux_bpf::{Env, Insn, Map, ObjRef, ProgType, Registry, CTX_SIZE};
 use rusnux_linux_compat::errno::Errno;
 
 use crate::cgroupfs::{CGROUP2_SUPER_MAGIC, CGROUPS};
-use crate::file::FdKind;
+use crate::file_table::{alloc_file, File, FileRef};
+use crate::fs::FileOperations;
+use rusnux_linux_compat::types::Stat as AbiStat;
 use crate::namespace::vfs_to_errno;
 use crate::runtime::KernelSyscallRuntime;
 use crate::vfs::{DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
@@ -211,13 +213,10 @@ impl KernelSyscallRuntime {
     }
 
     fn bpf_obj_fd(&self, fd: i32) -> Result<ObjRef, Errno> {
-        match self.fds.get(fd as usize).and_then(Option::as_ref) {
-            Some(entry) => match entry.kind {
-                FdKind::Bpf { obj } => Ok(obj),
-                _ => Err(Errno::EINVAL),
-            },
-            None => Err(Errno::EBADF),
-        }
+        let file = &self.fdget(fd)?.file;
+        file.private::<BpfFile>()
+            .map(|bpf| bpf.0)
+            .ok_or(Errno::EINVAL)
     }
 
     fn bpf_map_fd(&self, fd: i32) -> Result<u32, Errno> {
@@ -236,25 +235,13 @@ impl KernelSyscallRuntime {
 
     // Takes ownership of one reference to `obj`.
     fn install_bpf_fd(&mut self, obj: ObjRef) -> Result<usize, Errno> {
-        match self.alloc_fd_from(0, FdKind::Bpf { obj }, FD_CLOEXEC, 0) {
-            Ok(fd) => Ok(fd as usize),
-            Err(e) => {
-                BPF.lock().put(obj);
-                Err(e)
-            }
-        }
+        let file = alloc_file(BpfFile(obj), None, 0);
+        self.fd_install(file, FD_CLOEXEC).map(|fd| fd as usize)
     }
 
     // The cgroup behind a directory fd of a cgroup2 mount.
     fn cgroup_fd(&self, fd: i32) -> Result<u64, Errno> {
-        let entry = self
-            .fds
-            .get(fd as usize)
-            .and_then(Option::as_ref)
-            .ok_or(Errno::EBADF)?;
-        let FdKind::VfsFile { path, .. } = &entry.kind else {
-            return Err(Errno::EBADF);
-        };
+        let path = self.fdget(fd)?.file.vfs_path().ok_or(Errno::EBADF)?;
         let vfs = self.vfs.as_ref().ok_or(Errno::EBADF)?;
         let magic = vfs.statfs(path).map_err(vfs_to_errno)?.fs_type;
         let stat = vfs.stat(path).map_err(vfs_to_errno)?;
@@ -262,6 +249,25 @@ impl KernelSyscallRuntime {
             return Err(Errno::EBADF);
         }
         Ok(stat.ino >> 8)
+    }
+}
+
+/// The open file of a map or program, holding one reference to it.
+struct BpfFile(ObjRef);
+
+impl FileOperations<KernelSyscallRuntime> for BpfFile {
+    fn poll(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _requested: i16) -> i16 {
+        0
+    }
+
+    fn getattr(&self, _file: &File, _rt: &mut KernelSyscallRuntime, fd: i32, stat: &mut AbiStat) -> Result<(), Errno> {
+        stat.st_ino = 4400 + fd as u64;
+        stat.st_mode = 0o100_600;
+        Ok(())
+    }
+
+    fn release(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _put: &mut Vec<FileRef>) {
+        BPF.lock().put(self.0);
     }
 }
 
@@ -418,11 +424,9 @@ fn prog_load(rt: &mut KernelSyscallRuntime, attr: &Attr) -> Result<usize, Errno>
         .fds
         .iter()
         .enumerate()
-        .filter_map(|(fd, e)| match e.as_ref()?.kind {
-            FdKind::Bpf {
-                obj: ObjRef::Map(id),
-            } => Some((fd as i32, id)),
-            _ => None,
+        .filter_map(|(fd, e)| match e.as_ref()?.file.private::<BpfFile>()?.0 {
+            ObjRef::Map(id) => Some((fd as i32, id)),
+            ObjRef::Prog(_) => None,
         })
         .collect();
     let loaded = BPF

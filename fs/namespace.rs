@@ -12,7 +12,6 @@ use alloc::vec::Vec;
 use rusnux_linux_compat::errno::Errno;
 
 use crate::cgroupfs::{CgroupFs, CGROUPS};
-use crate::file::FdKind;
 use crate::runtime::{KernelSyscallRuntime, ReadOnlyFsBackend};
 use crate::vfs::{
     devtmpfs, sysfs, DirEntry, Filesystem, NodeKind, ProcFs, Stat, SysFs, TmpFs, Vfs,
@@ -272,9 +271,11 @@ pub(super) fn sys_umount2(
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
     let busy = inside(&rt.cwd)
-        || rt.fds.iter().flatten().any(
-            |entry| matches!(&entry.kind, FdKind::VfsFile { path, .. } if inside(path)),
-        );
+        || rt
+            .fds
+            .iter()
+            .flatten()
+            .any(|entry| entry.file.vfs_path().is_some_and(inside));
     if busy && flags & MNT_DETACH == 0 {
         return Err(Errno::EBUSY);
     }

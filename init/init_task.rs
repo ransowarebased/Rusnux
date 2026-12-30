@@ -1,14 +1,15 @@
 //! Build the initial task, including its credentials and standard descriptors.
 
 use rusnux_drv_android::ashmem::AshmemRuntimeTable;
-use crate::file::{FdEntry, FdKind};
+use crate::file::FdEntry;
+use crate::file_table::alloc_file;
 use crate::futex::FutexQueue;
 use crate::itimer::ItimerVal;
 use crate::memfd::MemfdTable;
 use crate::mm::vmm::AddressSpace;
 use crate::runtime::*;
 use crate::task::Scheduler;
-use crate::tty_io::{KernelTermios, WinSize};
+use crate::tty_io::{KernelTermios, TtyInput, TtyOutput, WinSize};
 use crate::SECCOMP_MODE_DISABLED;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -72,9 +73,18 @@ impl KernelSyscallRuntime {
     /// Creates a new runtime for PID 1 (`init`) with stdin/stdout/stderr open.
     pub fn new() -> Self {
         let mut fds = Vec::with_capacity(MAX_FDS);
-        fds.push(Some(FdEntry::new(FdKind::Stdin, 0, 0)));
-        fds.push(Some(FdEntry::new(FdKind::Stdout, 0, 0)));
-        fds.push(Some(FdEntry::new(FdKind::Stderr, 0, 0)));
+        fds.push(Some(FdEntry {
+            file: alloc_file(TtyInput, None, 0),
+            fd_flags: 0,
+        }));
+        fds.push(Some(FdEntry {
+            file: alloc_file(TtyOutput, None, 0),
+            fd_flags: 0,
+        }));
+        fds.push(Some(FdEntry {
+            file: alloc_file(TtyOutput, None, 0),
+            fd_flags: 0,
+        }));
         for _ in 3..MAX_FDS {
             fds.push(None);
         }

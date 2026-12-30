@@ -1,48 +1,10 @@
-use super::ashmem_to_errno;
-use super::file::{FdEntry, FdKind};
-use super::mmap::{copy_from_phys_page, copy_to_phys_page, zero_phys_page};
-use super::namespace::vfs_to_errno;
-use super::{
-    signal, task, uaccess, KernelSyscallRuntime, ECHO, ICANON, ICRNL, MAX_ASHMEM_BACKING_SIZE,
-    O_APPEND, O_NONBLOCK, SEEK_CUR, SEEK_END, SEEK_SET,
-};
-use crate::console;
-use crate::mm::pmm::pmm_alloc_frame_reclaim;
+use super::file_table::File;
+use super::{uaccess, KernelSyscallRuntime, O_APPEND, SEEK_CUR, SEEK_END, SEEK_SET};
 use alloc::vec::Vec;
 use core::mem::size_of;
-use rusnux_arch_aarch64::usermode;
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::IoVec;
-
-fn wake_pipe_sched(rt: &mut KernelSyscallRuntime, id: usize, write: bool) {
-    let _ = rt.scheduler.wake_matching(
-        |t| matches!(t.wait_reason, task::WaitReason::Pipe { id: wid, write: ww } if wid == id && ww == write),
-    );
-}
-
-fn maybe_block_pipe(rt: &mut KernelSyscallRuntime, fd: i32, id: usize, write: bool) -> Errno {
-    let nonblock = rt
-        .fds
-        .get(fd as usize)
-        .and_then(Option::as_ref)
-        .is_some_and(|e| (e.status_flags & O_NONBLOCK) != 0);
-    // SVC defers the EL0 unwind while holding the runtime lock. A runnable
-    // peer can still fill or drain this pipe while the caller sleeps.
-    if nonblock || (!rt.unwind_on_exit && !task::has_other_runnable_task(rt.tid)) {
-        return Errno::EAGAIN;
-    }
-    if signal::has_unmasked_pending(rt) {
-        return Errno::EINTR;
-    }
-    let reason = task::WaitReason::Pipe { id, write };
-    let _ = rt.scheduler.block_task_with(rt.tid, reason, None);
-    task::request_block(task::WaitRequest {
-        reason,
-        deadline_ns: None,
-    });
-    Errno::EAGAIN
-}
 
 pub(super) fn sys_write(
     rt: &mut KernelSyscallRuntime,
@@ -56,196 +18,11 @@ pub(super) fn sys_write(
     if fd < 0 {
         return Err(Errno::EBADF);
     }
-    let append = rt.fds.get(fd as usize).and_then(Option::as_ref)
-        .is_some_and(|e| e.status_flags & O_APPEND != 0);
+    let append = rt
+        .fdget(fd)
+        .is_ok_and(|e| e.file.flags() & O_APPEND != 0);
     rt.mac_fd(fd, &[if append { "append" } else { "write" }])?;
-    let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
-        Some(entry) => entry.kind.clone(),
-        None => return Err(Errno::EBADF),
-    };
-    if matches!(kind, FdKind::Ext4File { .. }) {
-        return Err(Errno::EROFS);
-    }
-    if let FdKind::EventFd { id } = &kind {
-        if count < size_of::<u64>() {
-            return Err(Errno::EINVAL);
-        }
-        let val: u64 = uaccess::read_user_val(buf)?;
-        if val == u64::MAX {
-            return Err(Errno::EINVAL);
-        }
-        let slot = rt
-            .posix
-            .eventfds
-            .get_mut(*id)
-            .and_then(Option::as_mut)
-            .ok_or(Errno::EBADF)?;
-        slot.counter = slot.counter.checked_add(val).ok_or(Errno::EAGAIN)?;
-        return Ok(size_of::<u64>());
-    }
-    if matches!(kind, FdKind::NetlinkSock { .. } | FdKind::InetSock { .. }) {
-        return rt.sys_sendto(fd, buf, count, 0, 0, 0);
-    }
-    if let FdKind::SelinuxNode { name, .. } = &kind {
-        return rt.write_selinux_node(fd, name, buf, count);
-    }
-    if let FdKind::ProcAttr { pid, attr, .. } = kind {
-        return rt.write_proc_attr(pid, attr, buf, count);
-    }
-    if !matches!(
-        kind,
-        FdKind::Stdout
-            | FdKind::Stderr
-            | FdKind::VfsFile { .. }
-            | FdKind::PipeWrite { .. }
-            | FdKind::Memfd { .. }
-            | FdKind::UnixSock { .. }
-            | FdKind::Ashmem { .. }
-    ) {
-        return Err(Errno::EINVAL);
-    }
-    if count == 0 {
-        return Ok(0);
-    }
-    uaccess::validate_user_range(buf, count, false)?;
-    let mut stack_buf = [0u8; 256];
-    let mut heap_buf = if count > stack_buf.len() {
-        alloc::vec![0u8; count.min(4096)]
-    } else {
-        Vec::new()
-    };
-    let mut total = 0usize;
-    while total < count {
-        let chunk: &mut [u8] = if heap_buf.is_empty() {
-            let take = (count - total).min(stack_buf.len());
-            &mut stack_buf[..take]
-        } else {
-            let take = (count - total).min(heap_buf.len());
-            &mut heap_buf[..take]
-        };
-        uaccess::copy_from_user(buf + total, chunk)?;
-        let res = match &kind {
-            FdKind::Stdout | FdKind::Stderr => {
-                if let Ok(s) = core::str::from_utf8(chunk) {
-                    console::write_str(s);
-                } else {
-                    for &b in chunk.iter() {
-                        console::write_byte(b);
-                    }
-                }
-                Ok(chunk.len())
-            }
-            FdKind::VfsFile { path, .. } => {
-                let (mut off, status_flags) = match rt.fds.get(fd as usize).and_then(|s| s.as_ref())
-                {
-                    Some(FdEntry {
-                        kind: FdKind::VfsFile { offset, .. },
-                        status_flags,
-                        ..
-                    }) => (*offset, *status_flags),
-                    _ => return Err(Errno::EBADF),
-                };
-                let vfs = rt.vfs.as_ref().ok_or(Errno::ENOSYS)?;
-                if (status_flags & O_APPEND) != 0 {
-                    if let Ok(st) = vfs.stat(path) {
-                        off = st.size;
-                    }
-                }
-                let n = vfs.write(path, off, chunk).map_err(vfs_to_errno)?;
-                if let Some(Some(FdEntry {
-                    kind: FdKind::VfsFile { offset: o, .. },
-                    ..
-                })) = rt.fds.get_mut(fd as usize)
-                {
-                    *o = off.saturating_add(n as u64);
-                }
-                Ok(n)
-            }
-            FdKind::PipeWrite { id } => {
-                let n = rt.pipes.write(*id, chunk)?;
-                if n > 0 {
-                    wake_pipe_sched(rt, *id, false);
-                }
-                Ok(n)
-            }
-            FdKind::Memfd { id, .. } => {
-                let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
-                    Some(FdEntry {
-                        kind: FdKind::Memfd { offset, .. },
-                        ..
-                    }) => *offset,
-                    _ => return Err(Errno::EBADF),
-                };
-                let n = rt.memfds.write(*id, off, chunk)?;
-                if let Some(Some(FdEntry {
-                    kind: FdKind::Memfd { offset: o, .. },
-                    ..
-                })) = rt.fds.get_mut(fd as usize)
-                {
-                    *o = o.saturating_add(n);
-                }
-                Ok(n)
-            }
-            FdKind::Ashmem { id, .. } => {
-                let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
-                    Some(FdEntry {
-                        kind: FdKind::Ashmem { offset, .. },
-                        ..
-                    }) => *offset,
-                    _ => return Err(Errno::EBADF),
-                };
-                let entry = rt.ashmem.get_mut(*id).ok_or(Errno::EBADF)?;
-                let region_size = entry.region.size();
-                if region_size == 0 || off >= region_size {
-                    return Err(Errno::EINVAL);
-                }
-                let cap = region_size.min(MAX_ASHMEM_BACKING_SIZE);
-                if off >= cap {
-                    return Err(Errno::ENOSPC);
-                }
-                let max_n = chunk.len().min(cap - off);
-                let n = entry
-                    .write_at(
-                        off,
-                        &chunk[..max_n],
-                        pmm_alloc_frame_reclaim,
-                        zero_phys_page,
-                        copy_to_phys_page,
-                    )
-                    .map_err(ashmem_to_errno)?;
-                if let Some(Some(FdEntry {
-                    kind: FdKind::Ashmem { offset: o, .. },
-                    ..
-                })) = rt.fds.get_mut(fd as usize)
-                {
-                    *o = o.saturating_add(n);
-                }
-                Ok(n)
-            }
-            FdKind::UnixSock { id } => rt.unix_socks.send(*id, chunk),
-            _ => Err(Errno::EINVAL),
-        };
-        match res {
-            Ok(n) => {
-                total += n;
-                if n < chunk.len() || (rt.serial_shell && matches!(kind, FdKind::Stdin)) {
-                    break;
-                }
-            }
-            Err(e) => {
-                if total > 0 {
-                    return Ok(total);
-                }
-                if e == Errno::EAGAIN {
-                    if let FdKind::PipeWrite { id } = kind {
-                        return Err(maybe_block_pipe(rt, fd, id, true));
-                    }
-                }
-                return Err(e);
-            }
-        }
-    }
-    Ok(total)
+    rt.with_file(fd, |rt, file| file.f_op.write(file, rt, buf, count))
 }
 
 pub(super) fn sys_read(
@@ -261,274 +38,7 @@ pub(super) fn sys_read(
         return Err(Errno::EBADF);
     }
     rt.mac_fd(fd, &["read"])?;
-    let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
-        Some(entry) => entry.kind.clone(),
-        None => return Err(Errno::EBADF),
-    };
-    if let FdKind::EventFd { id } = &kind {
-        if count < size_of::<u64>() {
-            return Err(Errno::EINVAL);
-        }
-        let slot = rt
-            .posix
-            .eventfds
-            .get_mut(*id)
-            .and_then(Option::as_mut)
-            .ok_or(Errno::EBADF)?;
-        if slot.counter == 0 {
-            return Err(Errno::EAGAIN);
-        }
-        let out = if slot.semaphore {
-            slot.counter -= 1;
-            1u64
-        } else {
-            let v = slot.counter;
-            slot.counter = 0;
-            v
-        };
-        uaccess::write_user_val(buf, out)?;
-        return Ok(size_of::<u64>());
-    }
-    if matches!(kind, FdKind::NetlinkSock { .. } | FdKind::InetSock { .. }) {
-        return rt.sys_recvfrom(fd, buf, count, 0, 0, 0);
-    }
-    if let FdKind::ProcAttr { pid, attr, offset } = kind {
-        return rt.read_proc_attr(fd, pid, attr, offset, buf, count);
-    }
-    if let FdKind::SelinuxNode { name, offset, reply } = &kind {
-        if count == 0 {
-            return Ok(0);
-        }
-        uaccess::validate_user_range(buf, count, true)?;
-        let data = rt.selinuxfs_contents(name, reply)?;
-        let node_len = data.len();
-        if *offset >= node_len {
-            return Ok(0);
-        }
-        let n = count.min(node_len - *offset);
-        uaccess::copy_to_user(buf, &data[*offset..*offset + n])?;
-        if let Some(Some(FdEntry {
-            kind: FdKind::SelinuxNode { offset: o, .. },
-            ..
-        })) = rt.fds.get_mut(fd as usize)
-        {
-            *o = o.saturating_add(n);
-        }
-        return Ok(n);
-    }
-    if !matches!(
-        kind,
-        FdKind::Stdin
-            | FdKind::VfsFile { .. }
-            | FdKind::PipeRead { .. }
-            | FdKind::Memfd { .. }
-            | FdKind::UnixSock { .. }
-            | FdKind::Ashmem { .. }
-            | FdKind::Ext4File { .. }
-    ) {
-        return Err(Errno::EINVAL);
-    }
-    if count == 0 {
-        return Ok(0);
-    }
-    uaccess::validate_user_range(buf, count, true)?;
-    let mut stack_buf = [0u8; 256];
-    let mut heap_buf = if count > stack_buf.len() {
-        alloc::vec![0u8; count.min(4096)]
-    } else {
-        Vec::new()
-    };
-    let mut total = 0usize;
-    while total < count {
-        let chunk: &mut [u8] = if heap_buf.is_empty() {
-            let take = (count - total).min(stack_buf.len());
-            &mut stack_buf[..take]
-        } else {
-            let take = (count - total).min(heap_buf.len());
-            &mut heap_buf[..take]
-        };
-        let res = match &kind {
-            FdKind::Stdin => {
-                let icanon = (rt.posix.termios.c_lflag & ICANON) != 0;
-                let echo = (rt.posix.termios.c_lflag & ECHO) != 0;
-                let icrnl = (rt.posix.termios.c_iflag & ICRNL) != 0;
-                let mut n = 0usize;
-                while n < chunk.len() {
-                    if let Some(b) = rt.stdin_next_byte() {
-                        if rt.serial_shell {
-                            if !icanon {
-                                let out = if icrnl && b == 13 { 10 } else { b };
-                                if echo {
-                                    console::write_byte(out);
-                                }
-                                chunk[n] = out;
-                                n += 1;
-                                // Return immediately in raw/non-canonical mode once >=1 byte is read
-                                // unless more bytes are already queued in UART FIFO.
-                                if rt.posix.stdin_peek.is_none() {
-                                    if let Some(next) = console::read_byte() {
-                                        rt.posix.stdin_peek = Some(next);
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                continue;
-                            }
-                            match b {
-                                4 => break,
-                                8 | 127 => {
-                                    if n > 0 {
-                                        n -= 1;
-                                        if echo {
-                                            console::write_str("\x08 \x08");
-                                        }
-                                    }
-                                    continue;
-                                }
-                                13 | 10 => {
-                                    if echo {
-                                        console::write_str("\n");
-                                    }
-                                }
-                                32..=126 => {
-                                    if echo {
-                                        console::write_byte(b);
-                                    }
-                                }
-                                _ => (),
-                            }
-                        }
-                        chunk[n] = if rt.serial_shell && icrnl && b == 13 {
-                            10
-                        } else {
-                            b
-                        };
-                        n += 1;
-                        if rt.serial_shell && (b == 10 || b == 13) {
-                            break;
-                        }
-                    } else if usermode::is_user_mode_active() && rt.serial_shell {
-                        if n > 0 && !icanon {
-                            break;
-                        }
-                        core::hint::spin_loop();
-                    } else {
-                        break;
-                    }
-                }
-                Ok(n)
-            }
-            FdKind::VfsFile { path, .. } => {
-                let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
-                    Some(FdEntry {
-                        kind: FdKind::VfsFile { offset, .. },
-                        ..
-                    }) => *offset,
-                    _ => return Err(Errno::EBADF),
-                };
-                let vfs = rt.vfs.as_ref().ok_or(Errno::ENOSYS)?;
-                let n = vfs.read(path, off, chunk).map_err(vfs_to_errno)?;
-                if let Some(Some(FdEntry {
-                    kind: FdKind::VfsFile { offset: o, .. },
-                    ..
-                })) = rt.fds.get_mut(fd as usize)
-                {
-                    *o = o.saturating_add(n as u64);
-                }
-                Ok(n)
-            }
-            FdKind::PipeRead { id } => {
-                let n = rt.pipes.read(*id, chunk)?;
-                if n > 0 {
-                    wake_pipe_sched(rt, *id, true);
-                }
-                Ok(n)
-            }
-            FdKind::Memfd { id, .. } => {
-                let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
-                    Some(FdEntry {
-                        kind: FdKind::Memfd { offset, .. },
-                        ..
-                    }) => *offset,
-                    _ => return Err(Errno::EBADF),
-                };
-                let n = rt.memfds.read(*id, off, chunk)?;
-                if let Some(Some(FdEntry {
-                    kind: FdKind::Memfd { offset: o, .. },
-                    ..
-                })) = rt.fds.get_mut(fd as usize)
-                {
-                    *o = o.saturating_add(n);
-                }
-                Ok(n)
-            }
-            FdKind::Ashmem { id, .. } => {
-                let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
-                    Some(FdEntry {
-                        kind: FdKind::Ashmem { offset, .. },
-                        ..
-                    }) => *offset,
-                    _ => return Err(Errno::EBADF),
-                };
-                let entry = rt.ashmem.get(*id).ok_or(Errno::EBADF)?;
-                let n = entry
-                    .read_at(off, chunk, copy_from_phys_page)
-                    .map_err(ashmem_to_errno)?;
-                if let Some(Some(FdEntry {
-                    kind: FdKind::Ashmem { offset: o, .. },
-                    ..
-                })) = rt.fds.get_mut(fd as usize)
-                {
-                    *o = o.saturating_add(n);
-                }
-                Ok(n)
-            }
-            FdKind::Ext4File { path, .. } => {
-                let off = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
-                    Some(FdEntry {
-                        kind: FdKind::Ext4File { offset, .. },
-                        ..
-                    }) => *offset,
-                    _ => return Err(Errno::EBADF),
-                };
-                let backend = rt.ro_fs.as_mut().ok_or(Errno::ENOENT)?;
-                let n = backend.read_at(path, off, chunk)?;
-                if let Some(Some(FdEntry {
-                    kind: FdKind::Ext4File { offset: o, .. },
-                    ..
-                })) = rt.fds.get_mut(fd as usize)
-                {
-                    *o = o.saturating_add(n as u64);
-                }
-                Ok(n)
-            }
-            FdKind::UnixSock { id } => rt.unix_socks.recv(*id, chunk),
-            _ => Err(Errno::EINVAL),
-        };
-        match res {
-            Ok(n) => {
-                if n > 0 {
-                    uaccess::copy_to_user(buf + total, &chunk[..n])?;
-                }
-                total += n;
-                if n < chunk.len() || (rt.serial_shell && matches!(kind, FdKind::Stdin)) {
-                    break;
-                }
-            }
-            Err(e) => {
-                if total > 0 {
-                    return Ok(total);
-                }
-                if e == Errno::EAGAIN {
-                    if let FdKind::PipeRead { id } = kind {
-                        return Err(maybe_block_pipe(rt, fd, id, false));
-                    }
-                }
-                return Err(e);
-            }
-        }
-    }
-    Ok(total)
+    rt.with_file(fd, |rt, file| file.f_op.read(file, rt, buf, count))
 }
 
 pub(super) fn sys_lseek(
@@ -540,131 +50,128 @@ pub(super) fn sys_lseek(
     if fd < 0 {
         return Err(Errno::EBADF);
     }
-    let Some(Some(entry)) = rt.fds.get(fd as usize) else {
-        return Err(Errno::EBADF);
+    rt.with_file(fd, |rt, file| file.f_op.llseek(file, rt, offset, whence))
+}
+
+/// `lseek(2)` of a seekable file; `end` is only asked for with `SEEK_END`.
+pub(super) fn generic_file_llseek(
+    file: &File,
+    offset: isize,
+    whence: i32,
+    end: impl FnOnce() -> Result<isize, Errno>,
+) -> Result<usize, Errno> {
+    let base = match whence {
+        SEEK_SET => 0,
+        SEEK_CUR => file.pos() as isize,
+        SEEK_END => end()?,
+        _ => return Err(Errno::EINVAL),
     };
-    match &entry.kind {
-        FdKind::Memfd { id, offset: cur } => {
-            let size = rt.memfds.size(*id)? as isize;
-            let base = match whence {
-                SEEK_SET => 0,
-                SEEK_CUR => *cur as isize,
-                SEEK_END => size,
-                _ => return Err(Errno::EINVAL),
-            };
-            let next = base.checked_add(offset).ok_or(Errno::EINVAL)?;
-            if next < 0 {
-                return Err(Errno::EINVAL);
-            }
-            if let Some(Some(FdEntry {
-                kind: FdKind::Memfd { offset: o, .. },
-                ..
-            })) = rt.fds.get_mut(fd as usize)
-            {
-                *o = next as usize;
-            }
-            Ok(next as usize)
-        }
-        FdKind::VfsFile { path, offset: cur } => {
-            let base = match whence {
-                SEEK_SET => 0isize,
-                SEEK_CUR => *cur as isize,
-                SEEK_END => {
-                    let vfs = rt.vfs.as_ref().ok_or(Errno::ENOENT)?;
-                    vfs.stat(path).map_err(vfs_to_errno)?.size as isize
-                }
-                _ => return Err(Errno::EINVAL),
-            };
-            let next = base.checked_add(offset).ok_or(Errno::EINVAL)?;
-            if next < 0 {
-                return Err(Errno::EINVAL);
-            }
-            if let Some(Some(FdEntry {
-                kind: FdKind::VfsFile { offset: o, .. },
-                ..
-            })) = rt.fds.get_mut(fd as usize)
-            {
-                *o = next as u64;
-            }
-            Ok(next as usize)
-        }
-        FdKind::PipeRead { .. }
-        | FdKind::PipeWrite { .. }
-        | FdKind::UnixSock { .. }
-        | FdKind::Binder { .. } => Err(Errno::ESPIPE),
-        FdKind::Ashmem { id, offset: cur } => {
-            let size = rt.ashmem.get(*id).ok_or(Errno::EBADF)?.region.size() as isize;
-            let base = match whence {
-                SEEK_SET => 0,
-                SEEK_CUR => *cur as isize,
-                SEEK_END => size,
-                _ => return Err(Errno::EINVAL),
-            };
-            let next = base.checked_add(offset).ok_or(Errno::EINVAL)?;
-            if next < 0 {
-                return Err(Errno::EINVAL);
-            }
-            if let Some(Some(FdEntry {
-                kind: FdKind::Ashmem { offset: o, .. },
-                ..
-            })) = rt.fds.get_mut(fd as usize)
-            {
-                *o = next as usize;
-            }
-            Ok(next as usize)
-        }
-        FdKind::SelinuxNode { name, offset: cur, reply } => {
-            let size = rt.selinuxfs_contents(name, reply).map_or(0, |data| data.len()) as isize;
-            let base = match whence {
-                SEEK_SET => 0,
-                SEEK_CUR => *cur as isize,
-                SEEK_END => size,
-                _ => return Err(Errno::EINVAL),
-            };
-            let next = base.checked_add(offset).ok_or(Errno::EINVAL)?;
-            if next < 0 {
-                return Err(Errno::EINVAL);
-            }
-            if let Some(Some(FdEntry {
-                kind: FdKind::SelinuxNode { offset: o, .. },
-                ..
-            })) = rt.fds.get_mut(fd as usize)
-            {
-                *o = next as usize;
-            }
-            Ok(next as usize)
-        }
-        FdKind::Ext4File { path, offset: cur } => {
-            let cur_off = *cur;
-            let file_path = path.clone();
-            let base = match whence {
-                SEEK_SET => 0isize,
-                SEEK_CUR => cur_off as isize,
-                SEEK_END => {
-                    let size = rt
-                        .ro_fs
-                        .as_mut()
-                        .and_then(|fs| fs.stat_size(&file_path))
-                        .ok_or(Errno::ENOENT)?;
-                    size as isize
-                }
-                _ => return Err(Errno::EINVAL),
-            };
-            let next = base.checked_add(offset).ok_or(Errno::EINVAL)?;
-            if next < 0 {
-                return Err(Errno::EINVAL);
-            }
-            if let Some(Some(FdEntry {
-                kind: FdKind::Ext4File { offset: o, .. },
-                ..
-            })) = rt.fds.get_mut(fd as usize)
-            {
-                *o = next as u64;
-            }
-            Ok(next as usize)
-        }
-        _ => Err(Errno::EINVAL),
+    let next = base.checked_add(offset).ok_or(Errno::EINVAL)?;
+    if next < 0 {
+        return Err(Errno::EINVAL);
     }
+    file.set_pos(next as u64);
+    Ok(next as usize)
+}
+
+/// Kernel buffer for transfers to or from user memory.
+struct Bounce {
+    stack: [u8; 256],
+    heap: Vec<u8>,
+}
+
+impl Bounce {
+    fn new(count: usize) -> Self {
+        let stack = [0u8; 256];
+        let heap = if count > stack.len() {
+            alloc::vec![0u8; count.min(4096)]
+        } else {
+            Vec::new()
+        };
+        Self { stack, heap }
+    }
+
+    fn chunk(&mut self, left: usize) -> &mut [u8] {
+        if self.heap.is_empty() {
+            let take = left.min(self.stack.len());
+            &mut self.stack[..take]
+        } else {
+            let take = left.min(self.heap.len());
+            &mut self.heap[..take]
+        }
+    }
+}
+
+/// The copy loop of `write(2)`: `op` consumes one chunk at a time. A short
+/// chunk ends the call, and so does an error, which is only reported when
+/// nothing was written.
+pub(super) fn write_from_user(
+    buf: usize,
+    count: usize,
+    mut op: impl FnMut(&[u8]) -> Result<usize, Errno>,
+) -> Result<usize, Errno> {
+    if count == 0 {
+        return Ok(0);
+    }
+    uaccess::validate_user_range(buf, count, false)?;
+    let mut bounce = Bounce::new(count);
+    let mut total = 0usize;
+    while total < count {
+        let chunk = bounce.chunk(count - total);
+        uaccess::copy_from_user(buf + total, chunk)?;
+        match op(chunk) {
+            Ok(n) => {
+                total += n;
+                if n < chunk.len() {
+                    break;
+                }
+            }
+            Err(e) => {
+                if total > 0 {
+                    return Ok(total);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// The copy loop of `read(2)`, like [`write_from_user`]. `one_shot` returns
+/// after the first chunk, for sources that would block on the next.
+pub(super) fn read_to_user(
+    buf: usize,
+    count: usize,
+    one_shot: bool,
+    mut op: impl FnMut(&mut [u8]) -> Result<usize, Errno>,
+) -> Result<usize, Errno> {
+    if count == 0 {
+        return Ok(0);
+    }
+    uaccess::validate_user_range(buf, count, true)?;
+    let mut bounce = Bounce::new(count);
+    let mut total = 0usize;
+    while total < count {
+        let chunk = bounce.chunk(count - total);
+        match op(chunk) {
+            Ok(n) => {
+                if n > 0 {
+                    uaccess::copy_to_user(buf + total, &chunk[..n])?;
+                }
+                total += n;
+                if n < chunk.len() || one_shot {
+                    break;
+                }
+            }
+            Err(e) => {
+                if total > 0 {
+                    return Ok(total);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(total)
 }
 
 pub(super) fn sys_writev(
@@ -717,55 +224,28 @@ pub(super) fn sys_pread64(
         return Err(Errno::EBADF);
     }
     rt.mac_fd(fd, &["read"])?;
-    let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
-        Some(entry) => entry.kind.clone(),
-        None => return Err(Errno::EBADF),
-    };
-    if count == 0 {
-        return Ok(0);
-    }
-    uaccess::validate_user_range(buf, count, true)?;
-    let off_u64 = offset as u64;
-    let mut stack_buf = [0u8; 256];
-    let mut heap_buf = if count > stack_buf.len() {
-        alloc::vec![0u8; count.min(4096)]
-    } else {
-        Vec::new()
-    };
-    let mut total = 0usize;
-    while total < count {
-        let chunk: &mut [u8] = if heap_buf.is_empty() {
-            let take = (count - total).min(stack_buf.len());
-            &mut stack_buf[..take]
-        } else {
-            let take = (count - total).min(heap_buf.len());
-            &mut heap_buf[..take]
-        };
-        let cur_off = off_u64.checked_add(total as u64).ok_or(Errno::EINVAL)?;
-        let n = match &kind {
-            FdKind::Ext4File { path, .. } => {
-                let backend = rt.ro_fs.as_mut().ok_or(Errno::ENOENT)?;
-                backend.read_at(path, cur_off, chunk)?
-            }
-            FdKind::Memfd { id, .. } => rt.memfds.read(*id, cur_off as usize, chunk)?,
-            FdKind::VfsFile { path, .. } => {
-                let vfs = rt.vfs.as_ref().ok_or(Errno::ENOSYS)?;
-                vfs.read(path, cur_off, chunk).map_err(vfs_to_errno)?
-            }
-            FdKind::PipeRead { .. } | FdKind::PipeWrite { .. } | FdKind::UnixSock { .. } => {
-                return Err(Errno::ESPIPE);
-            }
-            _ => return Err(Errno::EINVAL),
-        };
-        if n > 0 {
-            uaccess::copy_to_user(buf + total, &chunk[..n])?;
+    rt.with_file(fd, |rt, file| {
+        if count == 0 {
+            return Ok(0);
         }
-        total += n;
-        if n < chunk.len() {
-            break;
+        uaccess::validate_user_range(buf, count, true)?;
+        let off_u64 = offset as u64;
+        let mut bounce = Bounce::new(count);
+        let mut total = 0usize;
+        while total < count {
+            let chunk = bounce.chunk(count - total);
+            let cur_off = off_u64.checked_add(total as u64).ok_or(Errno::EINVAL)?;
+            let n = file.f_op.pread(file, rt, cur_off, chunk)?;
+            if n > 0 {
+                uaccess::copy_to_user(buf + total, &chunk[..n])?;
+            }
+            total += n;
+            if n < chunk.len() {
+                break;
+            }
         }
-    }
-    Ok(total)
+        Ok(total)
+    })
 }
 
 pub(super) fn sys_readv(
@@ -818,40 +298,27 @@ pub(super) fn sys_pwrite64(
         return Err(Errno::EBADF);
     }
     rt.mac_fd(fd, &["write"])?;
-    let kind = match rt.fds.get(fd as usize).and_then(Option::as_ref) {
-        Some(entry) => entry.kind.clone(),
-        None => return Err(Errno::EBADF),
-    };
-    if count == 0 {
-        return Ok(0);
-    }
-    uaccess::validate_user_range(buf, count, false)?;
-    let off_u64 = offset as u64;
-    let mut stack_buf = [0u8; 256];
-    let mut total = 0usize;
-    while total < count {
-        let take = (count - total).min(stack_buf.len());
-        let chunk = &mut stack_buf[..take];
-        uaccess::copy_from_user(buf + total, chunk)?;
-        let cur_off = off_u64.checked_add(total as u64).ok_or(Errno::EINVAL)?;
-        let n = match &kind {
-            FdKind::Ext4File { .. } => return Err(Errno::EROFS),
-            FdKind::Memfd { id, .. } => rt.memfds.write(*id, cur_off as usize, chunk)?,
-            FdKind::VfsFile { path, .. } => {
-                let vfs = rt.vfs.as_ref().ok_or(Errno::ENOSYS)?;
-                vfs.write(path, cur_off, chunk).map_err(vfs_to_errno)?
-            }
-            FdKind::PipeRead { .. } | FdKind::PipeWrite { .. } | FdKind::UnixSock { .. } => {
-                return Err(Errno::ESPIPE);
-            }
-            _ => return Err(Errno::EINVAL),
-        };
-        total += n;
-        if n < take {
-            break;
+    rt.with_file(fd, |rt, file| {
+        if count == 0 {
+            return Ok(0);
         }
-    }
-    Ok(total)
+        uaccess::validate_user_range(buf, count, false)?;
+        let off_u64 = offset as u64;
+        let mut stack_buf = [0u8; 256];
+        let mut total = 0usize;
+        while total < count {
+            let take = (count - total).min(stack_buf.len());
+            let chunk = &mut stack_buf[..take];
+            uaccess::copy_from_user(buf + total, chunk)?;
+            let cur_off = off_u64.checked_add(total as u64).ok_or(Errno::EINVAL)?;
+            let n = file.f_op.pwrite(file, rt, cur_off, chunk)?;
+            total += n;
+            if n < take {
+                break;
+            }
+        }
+        Ok(total)
+    })
 }
 
 pub(super) fn sys_preadv(
@@ -1012,16 +479,9 @@ impl KernelSyscallRuntime {
                         return Ok(total);
                     }
                     if e == Errno::EAGAIN {
-                        let pipe_id = match self.fds.get(in_fd as usize).and_then(Option::as_ref) {
-                            Some(FdEntry {
-                                kind: FdKind::PipeRead { id },
-                                ..
-                            }) => Some(*id),
-                            _ => None,
-                        };
-                        if let Some(pipe_id) = pipe_id {
-                            return Err(maybe_block_pipe(self, in_fd, pipe_id, false));
-                        }
+                        return Err(self.with_file(in_fd, |rt, file| {
+                            Ok(file.f_op.wait_readable(file, rt))
+                        })?);
                     }
                     return Err(e);
                 }
@@ -1062,89 +522,12 @@ impl KernelSyscallRuntime {
         out: &mut [u8],
     ) -> Result<usize, Errno> {
         self.mac_fd(fd, &["read"])?;
-        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
-            Some(entry) => entry.kind.clone(),
-            None => return Err(Errno::EBADF),
-        };
-        match kind {
-            FdKind::VfsFile { path, .. } => self
-                .vfs
-                .as_ref()
-                .ok_or(Errno::ENOSYS)?
-                .read(&path, off, out)
-                .map_err(vfs_to_errno),
-            FdKind::Memfd { id, .. } => self.memfds.read(id, off as usize, out),
-            FdKind::Ext4File { path, .. } => self
-                .ro_fs
-                .as_mut()
-                .ok_or(Errno::ENOENT)?
-                .read_at(&path, off, out),
-            FdKind::PipeRead { .. } | FdKind::PipeWrite { .. } | FdKind::UnixSock { .. } => {
-                Err(Errno::ESPIPE)
-            }
-            _ => Err(Errno::EINVAL),
-        }
+        self.with_file(fd, |rt, file| file.f_op.pread(file, rt, off, out))
     }
 
     pub(super) fn read_kernel_seq(&mut self, fd: i32, out: &mut [u8]) -> Result<usize, Errno> {
         self.mac_fd(fd, &["read"])?;
-        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
-            Some(entry) => entry.kind.clone(),
-            None => return Err(Errno::EBADF),
-        };
-        match kind {
-            FdKind::PipeRead { id } => {
-                let n = self.pipes.read(id, out)?;
-                if n > 0 {
-                    wake_pipe_sched(self, id, true);
-                }
-                Ok(n)
-            }
-            FdKind::UnixSock { id } => self.unix_socks.recv(id, out),
-            FdKind::VfsFile { path, offset } => {
-                let n = self
-                    .vfs
-                    .as_ref()
-                    .ok_or(Errno::ENOSYS)?
-                    .read(&path, offset, out)
-                    .map_err(vfs_to_errno)?;
-                if let Some(Some(FdEntry {
-                    kind: FdKind::VfsFile { offset: o, .. },
-                    ..
-                })) = self.fds.get_mut(fd as usize)
-                {
-                    *o = o.saturating_add(n as u64);
-                }
-                Ok(n)
-            }
-            FdKind::Memfd { id, offset } => {
-                let n = self.memfds.read(id, offset, out)?;
-                if let Some(Some(FdEntry {
-                    kind: FdKind::Memfd { offset: o, .. },
-                    ..
-                })) = self.fds.get_mut(fd as usize)
-                {
-                    *o = o.saturating_add(n);
-                }
-                Ok(n)
-            }
-            FdKind::Ext4File { path, offset } => {
-                let n = self
-                    .ro_fs
-                    .as_mut()
-                    .ok_or(Errno::ENOENT)?
-                    .read_at(&path, offset, out)?;
-                if let Some(Some(FdEntry {
-                    kind: FdKind::Ext4File { offset: o, .. },
-                    ..
-                })) = self.fds.get_mut(fd as usize)
-                {
-                    *o = o.saturating_add(n as u64);
-                }
-                Ok(n)
-            }
-            _ => Err(Errno::EINVAL),
-        }
+        self.with_file(fd, |rt, file| file.f_op.read_iter(file, rt, out))
     }
 
     pub(super) fn write_kernel_at(
@@ -1154,80 +537,11 @@ impl KernelSyscallRuntime {
         data: &[u8],
     ) -> Result<usize, Errno> {
         self.mac_fd(fd, &["write"])?;
-        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
-            Some(entry) => entry.kind.clone(),
-            None => return Err(Errno::EBADF),
-        };
-        match kind {
-            FdKind::VfsFile { path, .. } => self
-                .vfs
-                .as_ref()
-                .ok_or(Errno::ENOSYS)?
-                .write(&path, off, data)
-                .map_err(vfs_to_errno),
-            FdKind::Memfd { id, .. } => self.memfds.write(id, off as usize, data),
-            FdKind::Ext4File { .. } => Err(Errno::EROFS),
-            FdKind::PipeRead { .. } | FdKind::PipeWrite { .. } | FdKind::UnixSock { .. } => {
-                Err(Errno::ESPIPE)
-            }
-            _ => Err(Errno::EINVAL),
-        }
+        self.with_file(fd, |rt, file| file.f_op.pwrite(file, rt, off, data))
     }
 
     pub(super) fn write_kernel_seq(&mut self, fd: i32, data: &[u8]) -> Result<usize, Errno> {
         self.mac_fd(fd, &["write"])?;
-        let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
-            Some(entry) => entry.kind.clone(),
-            None => return Err(Errno::EBADF),
-        };
-        match kind {
-            FdKind::Stdout | FdKind::Stderr => {
-                if let Ok(s) = core::str::from_utf8(data) {
-                    console::write_str(s);
-                } else {
-                    for &b in data {
-                        console::write_byte(b);
-                    }
-                }
-                Ok(data.len())
-            }
-            FdKind::PipeWrite { id } => {
-                let n = self.pipes.write(id, data)?;
-                if n > 0 {
-                    wake_pipe_sched(self, id, false);
-                }
-                Ok(n)
-            }
-            FdKind::UnixSock { id } => self.unix_socks.send(id, data),
-            FdKind::VfsFile { path, offset } => {
-                let n = self
-                    .vfs
-                    .as_ref()
-                    .ok_or(Errno::ENOSYS)?
-                    .write(&path, offset, data)
-                    .map_err(vfs_to_errno)?;
-                if let Some(Some(FdEntry {
-                    kind: FdKind::VfsFile { offset: o, .. },
-                    ..
-                })) = self.fds.get_mut(fd as usize)
-                {
-                    *o = o.saturating_add(n as u64);
-                }
-                Ok(n)
-            }
-            FdKind::Memfd { id, offset } => {
-                let n = self.memfds.write(id, offset, data)?;
-                if let Some(Some(FdEntry {
-                    kind: FdKind::Memfd { offset: o, .. },
-                    ..
-                })) = self.fds.get_mut(fd as usize)
-                {
-                    *o = o.saturating_add(n);
-                }
-                Ok(n)
-            }
-            FdKind::Ext4File { .. } => Err(Errno::EROFS),
-            _ => Err(Errno::EINVAL),
-        }
+        self.with_file(fd, |rt, file| file.f_op.write_iter(file, rt, data))
     }
 }

@@ -14,9 +14,11 @@ use rusnux_cgroup::V2_ROOT;
 use rusnux_linux_compat::errno::Errno;
 
 use crate::cgroupfs::CGROUPS;
-use crate::file::FdKind;
+use crate::file_table::{alloc_file, File, FileRef};
+use crate::fs::FileOperations;
 use crate::runtime::KernelSyscallRuntime;
 use crate::vfs::Vfs;
+use rusnux_linux_compat::types::Stat;
 
 pub(crate) const CLONE_FS: usize = 0x0000_0200;
 pub(crate) const CLONE_FILES: usize = 0x0000_0400;
@@ -329,12 +331,8 @@ pub(super) fn sys_setns(
     fd: i32,
     nstype: i32,
 ) -> Result<usize, Errno> {
-    let entry = rt
-        .fds
-        .get(fd as usize)
-        .and_then(Option::as_ref)
-        .ok_or(Errno::EBADF)?;
-    let FdKind::Namespace { kind, id } = entry.kind else {
+    let file = &rt.fdget(fd)?.file;
+    let Some(&NsFile { kind, id }) = file.private::<NsFile>() else {
         return Err(Errno::EINVAL);
     };
     if nstype != 0 && nstype as u32 as usize != kind.flag() {
@@ -382,17 +380,38 @@ fn lookup_ns_file(
     Some((kind, ns.ok_or(Errno::ENOENT)))
 }
 
-/// Opens `/proc/<pid>/ns/<kind>` if `path` names one, taking a reference on
-/// the namespace.
+/// An open `/proc/<pid>/ns/<kind>`, holding a reference on the namespace.
+struct NsFile {
+    kind: NsKind,
+    id: u32,
+}
+
+impl FileOperations<KernelSyscallRuntime> for NsFile {
+    fn poll(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _requested: i16) -> i16 {
+        0
+    }
+
+    fn getattr(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
+        stat.st_ino = u64::from(self.id);
+        stat.st_mode = 0o100_444;
+        Ok(())
+    }
+
+    fn release(&self, _file: &File, rt: &mut KernelSyscallRuntime, _put: &mut Vec<FileRef>) {
+        rt.namespaces.put(self.kind, self.id);
+    }
+}
+
+/// Opens `/proc/<pid>/ns/<kind>` if `path` names one.
 pub(crate) fn open_ns_file(
     rt: &mut KernelSyscallRuntime,
     path: &str,
-) -> Option<Result<(NsKind, u32), Errno>> {
+) -> Option<Result<FileRef, Errno>> {
     let (kind, ns) = lookup_ns_file(rt, path)?;
     Some(ns.map(|ns| {
         let id = ns.id(kind);
         rt.namespaces.get(kind, id);
-        (kind, id)
+        alloc_file(NsFile { kind, id }, None, 0)
     }))
 }
 
