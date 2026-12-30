@@ -1,4 +1,6 @@
-use super::{task, uaccess, KernelSyscallRuntime};
+use rusnux_security::selinux::hooks::MacHooks;
+use rusnux_linux::uaccess;
+use super::{task, KernelSyscallRuntime};
 use crate::runtime::SighandStruct;
 use crate::task::{RunQueue, TaskState};
 use alloc::sync::Arc;
@@ -446,7 +448,7 @@ impl KernelSyscallRuntime {
     }
 
     /// Installs the temporary mask of `ppoll`, `pselect6` or `epoll_pwait`.
-    pub(crate) fn set_user_sigmask(&mut self, mask: usize, size: usize) -> Result<(), Errno> {
+    pub(crate) fn set_temporary_sigmask(&mut self, mask: usize, size: usize) -> Result<(), Errno> {
         if mask == 0 {
             return Ok(());
         }
@@ -460,9 +462,9 @@ impl KernelSyscallRuntime {
         Ok(())
     }
 
-    /// Ends [`Self::set_user_sigmask`]. An `interrupted` call keeps the
+    /// Ends [`Self::set_temporary_sigmask`]. An `interrupted` call keeps the
     /// temporary mask until its signal is delivered on the way out.
-    pub(crate) fn restore_saved_sigmask_unless(&mut self, interrupted: bool) {
+    pub(crate) fn restore_temporary_sigmask_unless(&mut self, interrupted: bool) {
         if !(interrupted && usermode::is_user_mode_active()) {
             self.restore_suspend_mask();
         }
@@ -583,7 +585,7 @@ impl RunQueue {
             } else {
                 crate::vfs::procfs::task_security(&alloc::format!("{target_pid}"))
             };
-            let sid = security.map_or_else(|| rt.or_kernel(0), |s| s.sid);
+            let sid = security.map_or_else(|| crate::selinux_hooks::or_kernel(0), |s| s.sid);
             rt.mac_signal(sid, sig as u32)?;
         }
         if sig == 0 || is_broadcast {

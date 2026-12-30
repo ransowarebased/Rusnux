@@ -1,9 +1,10 @@
 //! Wait and wake operations supporting both EL1 selftests and EL0 blocking.
 
+use rusnux_linux::uaccess;
 use super::FUTEX_QUEUE;
 use crate::runtime::MAX_FUTEX_WAITERS;
 use crate::task::{self, WaitReason, WaitRequest};
-use crate::{signal, uaccess, KernelSyscallRuntime};
+use crate::{signal, KernelSyscallRuntime};
 use rusnux_linux_compat::errno::Errno;
 
 pub(super) fn wait(

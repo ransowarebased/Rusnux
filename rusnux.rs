@@ -8,12 +8,7 @@ mod kernel;
 pub use kernel::lib::*;
 
 pub(crate) use kernel::adapters::{
-    bpf_syscall, cgroupfs, memory, mm as mmap, net as socket, reset_keys, uaccess,
-};
-pub(crate) use kernel::fs_runtime;
-use fs_runtime::{
-    char_dev, d_path, elf_load, eventfd, eventpoll, exec, file, file_table, namei, namespace, open,
-    pipe, proc_namespaces as procns, read_write, readdir, select, stat, statfs, utimes, xattr,
+    bpf_syscall, cgroupfs, memory, mm as mmap, net as socket, reset_keys,
 };
 pub mod log {
     use crate::KernelSyscallRuntime;
@@ -76,34 +71,18 @@ pub mod of_kobj {
     }
 }
 pub mod rng {
-    use crate::{uaccess, KernelSyscallRuntime};
-    pub use rusnux_char::getrandom::{getrandom, GetRandomUsercopy};
+    use crate::KernelSyscallRuntime;
+    pub use rusnux_char::getrandom::getrandom;
     pub use rusnux_char::random::*;
     use rusnux_linux_compat::errno::Errno;
 
-    impl GetRandomUsercopy for KernelSyscallRuntime {
-        type Error = Errno;
-
-        fn fault_error() -> Errno {
-            Errno::EFAULT
-        }
-
-        fn validate_user_write(&self, addr: usize, len: usize) -> Result<(), Errno> {
-            uaccess::validate_user_range(addr, len, true)
-        }
-
-        fn copy_to_user(&self, addr: usize, src: &[u8]) -> Result<(), Errno> {
-            uaccess::copy_to_user(addr, src)
-        }
-    }
-
     pub(crate) fn sys_getrandom(
-        rt: &mut KernelSyscallRuntime,
+        _rt: &mut KernelSyscallRuntime,
         buf: usize,
         buflen: usize,
         flags: u32,
     ) -> Result<usize, Errno> {
-        getrandom(rt, buf, buflen, flags)
+        getrandom(buf, buflen, flags)
     }
 }
 pub use kernel::{platform_ops, reboot, runtime, seccomp, task, tick, watchdog};
@@ -115,7 +94,7 @@ pub(crate) use kernel::{
     cred, entry, exit, fork, itimer, nsproxy, ptrace, signal, sys, trace, user_entry, wait,
 };
 
-pub use exec::prepare_init;
+pub use fork::prepare_init;
 pub use exit::child_fault;
 pub use user_entry::{user_syscall, user_syscall as el0_syscall};
 pub use memory::{UserLayout, ROOT_PT_PA};
@@ -123,45 +102,19 @@ pub use memory::{UserLayout, ROOT_PT_PA};
 // The syscall implementations share process state inside this crate.
 // Keep the public runtime API stable for the boot and board crates.
 use fcntl_flags::*;
-use poll_flags::*;
 use runtime::*;
-use stat_flags::*;
 
 use rusnux_lib::global;
 
 pub(crate) use rusnux_drv_android::ashmem::ashmem_file;
-pub(crate) use rusnux_fs::ext4_file;
 pub(crate) use rusnux_tty as tty_io;
-use rusnux_fs::fcntl;
-use rusnux_fs::ioctl;
 pub(crate) use rusnux_security::selinux::hooks as selinux_hooks;
 pub(crate) use rusnux_security::selinux::selinuxfs_vfs as selinuxfs;
 pub(crate) use socket as af_unix;
-mod binder_security {
-    use crate::{selinux_hooks as hooks, KernelSyscallRuntime};
-    use rusnux_drv_android::binder::rust_binder_main::BinderSecurity;
-    use rusnux_linux_compat::errno::Errno;
-
-    impl BinderSecurity for KernelSyscallRuntime {
-        fn mac_binder_context_mgr(&mut self) -> Result<(), Errno> {
-            hooks::mac_binder_context_mgr(self)
-        }
-        fn mac_binder_transaction(
-            &mut self,
-            target: u32,
-            call: bool,
-            transfer: bool,
-            fds: &[i32],
-        ) -> Result<(), Errno> {
-            hooks::mac_binder_transaction(self, target, call, transfer, fds)
-        }
-    }
-}
 mod tty_runtime {
     use crate::vfs::NodeKind;
-    use crate::{uaccess, KernelSyscallRuntime};
+    use crate::KernelSyscallRuntime;
     use rusnux_arch::usermode;
-    use rusnux_linux_compat::errno::Errno;
     use rusnux_linux_compat::types::Stat;
     use rusnux_tty::TtyHost;
 
@@ -192,36 +145,7 @@ mod tty_runtime {
                 stat.st_rdev = 0x0501; // /dev/console (5, 1)
             }
         }
-
-        fn read_user_bytes(&self, addr: usize, dst: &mut [u8]) -> Result<(), Errno> {
-            uaccess::copy_from_user(addr, dst)
-        }
-
-        fn write_user_bytes(&self, addr: usize, src: &[u8]) -> Result<(), Errno> {
-            uaccess::copy_to_user(addr, src)
-        }
-
-        fn read_to_user(
-            &mut self,
-            buf: usize,
-            count: usize,
-            one_shot: bool,
-            mut fill: impl FnMut(&mut Self, &mut [u8]) -> Result<usize, Errno>,
-        ) -> Result<usize, Errno> {
-            crate::read_write::read_to_user(buf, count, one_shot, |chunk| fill(self, chunk))
-        }
-
-        fn write_from_user(
-            &mut self,
-            buf: usize,
-            count: usize,
-            mut sink: impl FnMut(&mut Self, &[u8]) -> Result<usize, Errno>,
-        ) -> Result<usize, Errno> {
-            crate::read_write::write_from_user(buf, count, |chunk| sink(self, chunk))
-        }
     }
 }
 
 use rusnux_arch::abi::fcntl as fcntl_flags;
-use rusnux_uapi::asm_generic::poll as poll_flags;
-use rusnux_uapi::linux::stat as stat_flags;

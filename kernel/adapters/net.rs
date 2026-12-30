@@ -1,11 +1,11 @@
 //! Kernel runtime adapter for `rusnux-net`'s socket layer (`socket`, `af_unix`,
 //! `af_netlink`, `af_inet`, `scm`).
 
+use crate::selinux_hooks as hooks;
 use crate::bpf_syscall::deliver_len;
-use crate::file_table::{File, FileRef};
+use crate::runtime::FileRef;
 use crate::selinux_hooks::ObjectSecurity;
-use crate::{uaccess, KernelSyscallRuntime};
-use alloc::sync::Arc;
+use crate::KernelSyscallRuntime;
 use alloc::vec::Vec;
 use rusnux_lib::global::Global;
 use rusnux_linux_compat::errno::Errno;
@@ -31,74 +31,20 @@ impl NetHost for KernelSyscallRuntime {
         &UNIX_SOCKS
     }
 
-    fn fd_install(&mut self, file: Arc<File>, fd_flags: i32) -> Result<i32, Errno> {
-        KernelSyscallRuntime::fd_install(self, file, fd_flags)
-    }
-
-    fn fget(&self, fd: i32) -> Result<Arc<File>, Errno> {
-        KernelSyscallRuntime::fget(self, fd)
-    }
-
-    fn fput(&mut self, file: Arc<File>) {
-        KernelSyscallRuntime::fput(self, file);
-    }
-
-    fn close_fd(&mut self, fd: i32) -> Result<(), Errno> {
-        KernelSyscallRuntime::close_fd(self, fd)
-    }
-
-    fn with_file<R>(
-        &mut self,
-        fd: i32,
-        f: impl FnOnce(&mut Self, &Arc<File>) -> Result<R, Errno>,
-    ) -> Result<R, Errno> {
-        KernelSyscallRuntime::with_file(self, fd, f)
-    }
-
-    fn validate_user_range(&self, addr: usize, len: usize, write: bool) -> Result<(), Errno> {
-        uaccess::validate_user_range(addr, len, write)
-    }
-
-    fn copy_from_user(&self, src: usize, dst: &mut [u8]) -> Result<(), Errno> {
-        uaccess::copy_from_user(src, dst)
-    }
-
-    fn copy_to_user(&self, dst: usize, src: &[u8]) -> Result<(), Errno> {
-        uaccess::copy_to_user(dst, src)
-    }
-
-    fn read_to_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        mut fill: impl FnMut(&mut Self, &mut [u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno> {
-        crate::read_write::read_to_user(buf, count, false, |chunk| fill(self, chunk))
-    }
-
-    fn write_from_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        mut sink: impl FnMut(&mut Self, &[u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno> {
-        crate::read_write::write_from_user(buf, count, |chunk| sink(self, chunk))
-    }
-
     fn mac_active(&self) -> bool {
-        KernelSyscallRuntime::mac_active(self)
+        hooks::mac_active()
     }
 
     fn mac_allow(&mut self, target: u32, class: &str, perms: &[&str]) -> Result<(), Errno> {
-        KernelSyscallRuntime::mac_allow(self, target, class, perms)
+        hooks::mac_allow(self, target, class, perms)
     }
 
     fn mac_fd(&mut self, fd: i32, perms: &[&str]) -> Result<(), Errno> {
-        KernelSyscallRuntime::mac_fd(self, fd, perms)
+        hooks::mac_fd(self, fd, perms)
     }
 
     fn get_object_label(&self, key: (u8, usize)) -> SocketLabel {
-        let obj = self.object_security(key);
+        let obj = hooks::object_security(key);
         SocketLabel {
             sid: obj.sid,
             class: obj.class,
@@ -123,7 +69,7 @@ impl NetHost for KernelSyscallRuntime {
         kind: i32,
         protocol: i32,
     ) -> Result<SocketLabel, Errno> {
-        let obj = KernelSyscallRuntime::mac_socket_create(self, domain, kind, protocol)?;
+        let obj = hooks::mac_socket_create(self, domain, kind, protocol)?;
         Ok(SocketLabel {
             sid: obj.sid,
             class: obj.class,
@@ -132,11 +78,11 @@ impl NetHost for KernelSyscallRuntime {
     }
 
     fn mac_socket(&mut self, key: (u8, usize), perm: &str) -> Result<(), Errno> {
-        KernelSyscallRuntime::mac_socket(self, key, perm)
+        hooks::mac_socket(self, key, perm)
     }
 
     fn mac_netlink_send(&mut self, id: usize, data: &[u8]) -> Result<(), Errno> {
-        KernelSyscallRuntime::mac_netlink_send(self, id, data)
+        hooks::mac_netlink_send(self, id, data)
     }
 
     fn sid_to_context(&self, sid: u32) -> Result<Vec<u8>, Errno> {

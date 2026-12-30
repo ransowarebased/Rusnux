@@ -1,5 +1,6 @@
 //! `ptrace(2)` is not implemented. Attach requests are still authorized, so
 //! the policy answers before `ENOSYS` does.
+use rusnux_security::selinux::hooks::MacHooks;
 use super::KernelSyscallRuntime;
 use rusnux_linux_compat::errno::Errno;
 
@@ -19,7 +20,7 @@ pub(crate) fn sys_ptrace(
         let other = crate::vfs::procfs::task_sid(&alloc::format!("{other}"));
         let other = match other {
             Some(sid) => sid,
-            None if traceme => rt.or_kernel(0),
+            None if traceme => crate::selinux_hooks::or_kernel(0),
             None => return Err(Errno::ESRCH),
         };
         let (tracer, tracee) = if traceme {

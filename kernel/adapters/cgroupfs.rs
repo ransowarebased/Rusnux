@@ -1,11 +1,13 @@
 //! `cgroup` and `cgroup2` filesystems over the [`rusnux_cgroup`] core.
 
+use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use rusnux_arch::IrqSafeSpinLock;
 use rusnux_cgroup::{Cgroups, Error};
+use rusnux_linux_compat::errno::Errno;
 
 use crate::vfs::{DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
 
@@ -39,6 +41,35 @@ fn require_root() -> Result<(), VfsError> {
     } else {
         Err(VfsError::PermissionDenied)
     }
+}
+
+/// `mount -t cgroup2`: the tree rooted at the cgroup namespace `cgroup_ns`.
+pub(crate) fn cgroup2_get_tree(cgroup_ns: u32) -> Box<dyn Filesystem> {
+    let root = crate::nsproxy::NS_TABLES.lock().cgroup_root(cgroup_ns);
+    CGROUPS.lock().init();
+    Box::new(CgroupFs { root, v2: true })
+}
+
+/// `mount -t cgroup`: a v1 hierarchy of the controllers named in `options`.
+pub(crate) fn cgroup1_get_tree(options: &str) -> Result<Box<dyn Filesystem>, Errno> {
+    let mask = controllers(options)?;
+    let root = CGROUPS.lock().mount_v1(mask).map_err(|_| Errno::EBUSY)?;
+    Ok(Box::new(CgroupFs { root, v2: false }))
+}
+
+fn controllers(data: &str) -> Result<u8, Errno> {
+    let mut mask = 0;
+    for option in data.split(',').filter(|o| !o.is_empty()) {
+        match rusnux_cgroup::controller_bit(option) {
+            Some(bit) => mask |= bit,
+            // Named hierarchies and unimplemented controllers.
+            None => return Err(Errno::EINVAL),
+        }
+    }
+    if mask == 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(mask)
 }
 
 /// One mounted view of a hierarchy, rooted at `root`.

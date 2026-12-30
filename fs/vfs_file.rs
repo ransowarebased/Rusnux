@@ -1,25 +1,14 @@
 //! `file_operations` of a file opened by path on the mounted VFS.
-//!
-//! Runtime interface for open files backed by the VFS.
-
-use crate::read_write::UserIo;
-use rusnux_linux::fs::{File, FileContext, FileOperations, MmapRequest};
-use rusnux_arch::abi::fcntl::O_APPEND;
-pub trait VfsHost: FileContext + UserIo {
-    fn mounted_vfs(&self) -> Option<&Vfs>;
-    fn generic_file_mmap(
-        &mut self,
-        file: &File<Self>,
-        request: &MmapRequest<Self::PageFlags>,
-        vma: &mut Self::VmArea,
-    ) -> Result<(), Errno>;
-    fn check_write(&mut self, fd: i32) -> Result<(), Errno>;
-    fn path_security(&mut self, path: &str) -> Result<Option<(u32, &'static str)>, Errno>;
-}
 
 use super::namespace::vfs_to_errno;
-use super::read_write::{generic_file_llseek, read_to_user, write_from_user};
 use super::stat::fill_vfs_stat;
+use crate::internal::Current;
+use rusnux_arch::abi::fcntl::O_APPEND;
+use rusnux_linux::fs::generic_file_llseek;
+use rusnux_linux::fs::{File, FileOperations, MmapRequest};
+use rusnux_linux::uio::{read_to_user, write_from_user};
+use rusnux_mm::mmap::generic_file_mmap;
+use rusnux_security::selinux::hooks::MacHooks;
 
 use crate::vfs::{DirEntry, Vfs};
 use alloc::vec::Vec;
@@ -30,33 +19,33 @@ use rusnux_uapi::types::Stat;
 #[derive(Clone, Copy)]
 pub struct VfsFile;
 
-pub fn path<C: VfsHost>(file: &File<C>) -> &str {
+pub fn path<C: Current>(file: &File<C>) -> &str {
     file.f_path.as_ref().map_or("", |p| p.name.as_str())
 }
 
-fn vfs<C: VfsHost>(rt: &C, missing: Errno) -> Result<&Vfs, Errno> {
-    rt.mounted_vfs().ok_or(missing)
+fn vfs<C: Current>(rt: &C, missing: Errno) -> Result<&Vfs, Errno> {
+    rt.vfs().ok_or(missing)
 }
 
-fn read_at<C: VfsHost>(rt: &C, file: &File<C>, pos: u64, out: &mut [u8]) -> Result<usize, Errno> {
+fn read_at<C: Current>(rt: &C, file: &File<C>, pos: u64, out: &mut [u8]) -> Result<usize, Errno> {
     vfs(rt, Errno::ENOSYS)?
         .read(path(file), pos, out)
         .map_err(vfs_to_errno)
 }
 
-fn write_at<C: VfsHost>(rt: &C, file: &File<C>, pos: u64, data: &[u8]) -> Result<usize, Errno> {
+fn write_at<C: Current>(rt: &C, file: &File<C>, pos: u64, data: &[u8]) -> Result<usize, Errno> {
     vfs(rt, Errno::ENOSYS)?
         .write(path(file), pos, data)
         .map_err(vfs_to_errno)
 }
 
-impl<C: VfsHost> FileOperations<C> for VfsFile {
+impl<C: Current> FileOperations<C> for VfsFile {
     fn read(&self, file: &File<C>, rt: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
-        read_to_user::<C>(buf, count, false, |chunk| self.read_iter(file, rt, chunk))
+        read_to_user(buf, count, false, |chunk| self.read_iter(file, rt, chunk))
     }
 
     fn write(&self, file: &File<C>, rt: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
-        write_from_user::<C>(buf, count, |chunk| {
+        write_from_user(buf, count, |chunk| {
             let mut pos = file.pos();
             let vfs = vfs(rt, Errno::ENOSYS)?;
             if (file.flags() & O_APPEND) != 0 {
@@ -125,7 +114,7 @@ impl<C: VfsHost> FileOperations<C> for VfsFile {
     }
 
     fn bytes_available(&self, file: &File<C>, rt: &mut C) -> Result<usize, Errno> {
-        let size = rt.mounted_vfs().and_then(|v| v.stat(path(file)).ok());
+        let size = rt.vfs().and_then(|v| v.stat(path(file)).ok());
         Ok(size.map_or(0, |st| st.size.saturating_sub(file.pos()) as usize))
     }
 
@@ -136,7 +125,7 @@ impl<C: VfsHost> FileOperations<C> for VfsFile {
         request: &MmapRequest<C::PageFlags>,
         vma: &mut C::VmArea,
     ) -> Result<(), Errno> {
-        rt.generic_file_mmap(file, request, vma)
+        generic_file_mmap(rt, file, request, vma)
     }
 
     fn getattr(&self, file: &File<C>, rt: &mut C, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
@@ -148,7 +137,7 @@ impl<C: VfsHost> FileOperations<C> for VfsFile {
     }
 
     fn setsize(&self, file: &File<C>, rt: &mut C, fd: i32, length: usize) -> Result<(), Errno> {
-        rt.check_write(fd)?;
+        rt.mac_fd(fd, &["write"])?;
         vfs(rt, Errno::ENOSYS)?
             .truncate(path(file), length as u64)
             .map_err(vfs_to_errno)
@@ -163,7 +152,7 @@ impl<C: VfsHost> FileOperations<C> for VfsFile {
         offset: u64,
         len: u64,
     ) -> Result<(), Errno> {
-        rt.check_write(fd)?;
+        rt.mac_fd(fd, &["write"])?;
         if mode != 0 && mode != 1 {
             return Err(Errno::EOPNOTSUPP);
         }
@@ -178,7 +167,7 @@ impl<C: VfsHost> FileOperations<C> for VfsFile {
     }
 
     fn security(&self, file: &File<C>, rt: &mut C) -> Result<Option<(u32, &'static str)>, Errno> {
-        rt.path_security(path(file))
+        rt.path_security(path(file), false)
     }
 
     fn is_tty_input(&self, file: &File<C>) -> bool {

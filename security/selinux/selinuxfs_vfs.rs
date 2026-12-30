@@ -1,13 +1,15 @@
 //! `/sys/fs/selinux` as seen by syscalls. The node tree and its contents live
 //! in the security server; this file adds DAC, MAC and user memory.
 
+use rusnux_linux::uaccess;
 use super::hooks::{avc_check, default_sid, mac_active, mac_audit, MacHost, SELINUX};
 use super::{
     selinuxfs_is_transaction, selinuxfs_write_permission, SelinuxError, MAX_POLICY_BYTES,
     SECINITSID_SECURITY, SELINUX_MAX_CONTEXT_LEN,
 };
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
-use rusnux_linux::fs::{File, FileOperations};
+use rusnux_linux::fdtable::FdTable;
+use rusnux_linux::fs::{self, File, FileOperations};
 use rusnux_linux::vfs::{DirEntry, NodeKind};
 use rusnux_locking::IrqSafeSpinLock;
 use rusnux_uapi::errno::Errno;
@@ -20,25 +22,9 @@ pub const SELINUX_FS_PATH: &str = "/sys/fs/selinux";
 pub const SELINUXFS_MAGIC: i64 = 0xf97c_ff8c;
 
 /// Kernel operations required by `selinuxfs`.
-pub trait SelinuxFsHost: MacHost {
+pub trait SelinuxFsHost: MacHost + FdTable {
     /// Calling process effective user ID.
     fn euid(&self) -> u32;
-    /// Installs `file` into the calling process descriptor table.
-    fn fd_install(&mut self, file: Arc<File<Self>>, fd_flags: i32) -> Result<i32, Errno>;
-    /// Validates a user address range for reading or writing.
-    fn validate_user_range(&self, addr: usize, len: usize, write: bool) -> Result<(), Errno>;
-    /// Copies bytes from user memory into `dst`.
-    fn copy_from_user(&self, src: usize, dst: &mut [u8]) -> Result<(), Errno>;
-    /// Copies bytes from `src` into user memory.
-    fn copy_to_user(&self, dst: usize, src: &[u8]) -> Result<(), Errno>;
-    /// Generic `llseek(2)` helper using `size` for `SEEK_END`.
-    fn generic_file_llseek(
-        &mut self,
-        file: &File<Self>,
-        offset: isize,
-        whence: i32,
-        size: impl FnOnce(&mut Self) -> Result<isize, Errno>,
-    ) -> Result<usize, Errno>;
 }
 
 /// Maps a [`SelinuxError`] to its Linux `errno`.
@@ -185,7 +171,7 @@ fn write_selinux_node<C: SelinuxFsHost>(
 ) -> Result<usize, Errno> {
     let name = node.name.as_str();
     if name == "null" {
-        cx.validate_user_range(buf, count, false)?;
+        uaccess::validate_user_range(buf, count, false)?;
         return Ok(count);
     }
     let perm = selinuxfs_write_permission(name).ok_or(Errno::EACCES)?;
@@ -208,11 +194,11 @@ fn write_selinux_node<C: SelinuxFsHost>(
     if count == 0 {
         return Err(Errno::EINVAL);
     }
-    cx.validate_user_range(buf, count, false)?;
+    uaccess::validate_user_range(buf, count, false)?;
     let mut input = Vec::new();
     input.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
     input.resize(count, 0);
-    cx.copy_from_user(buf, &mut input)?;
+    uaccess::copy_from_user(buf, &mut input)?;
     if !transaction {
         let written = SELINUX
             .lock()
@@ -258,18 +244,18 @@ impl SelinuxNode {
 }
 
 impl<C: SelinuxFsHost> FileOperations<C> for SelinuxNode {
-    fn read(&self, file: &File<C>, cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
+    fn read(&self, file: &File<C>, _cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
         if count == 0 {
             return Ok(0);
         }
-        cx.validate_user_range(buf, count, true)?;
+        uaccess::validate_user_range(buf, count, true)?;
         let data = self.contents()?;
         let pos = file.pos() as usize;
         if pos >= data.len() {
             return Ok(0);
         }
         let n = count.min(data.len() - pos);
-        cx.copy_to_user(buf, &data[pos..pos + n])?;
+        uaccess::copy_to_user(buf, &data[pos..pos + n])?;
         file.advance(n);
         Ok(n)
     }
@@ -281,12 +267,12 @@ impl<C: SelinuxFsHost> FileOperations<C> for SelinuxNode {
     fn llseek(
         &self,
         file: &File<C>,
-        cx: &mut C,
+        _cx: &mut C,
         offset: isize,
         whence: i32,
     ) -> Result<usize, Errno> {
         let size = self.contents().map_or(0, |data| data.len()) as isize;
-        cx.generic_file_llseek(file, offset, whence, |_cx| Ok(size))
+        fs::generic_file_llseek(file, offset, whence, || Ok(size))
     }
 
     /// Directory positions of a node share its byte offset.

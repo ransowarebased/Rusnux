@@ -1,4 +1,5 @@
-use super::{uaccess, KernelSyscallRuntime};
+use rusnux_linux::uaccess;
+use super::KernelSyscallRuntime;
 use rusnux_linux_compat::errno::Errno;
 
 use rusnux_uapi::linux::capability::*;

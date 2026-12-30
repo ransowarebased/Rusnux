@@ -1,15 +1,13 @@
 //! Kernel runtime adapters for `rusnux-mm`'s `mmap`, `mprotect`, and `memfd` modules.
 
-use crate::file_table::File;
-use crate::fs::MmapRequest;
+use crate::selinux_hooks as hooks;
 use crate::mm::memfd::{self as raw_memfd, MemfdHost};
 use crate::mm::mmap::{self as raw_mmap, MapPageFn, MmapHost, ProtectPageFn, UnmapPageFn};
 use crate::mm::mprotect::{self as raw_mprotect, MprotectHost};
 use crate::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 use crate::runtime::MmStruct;
 use crate::selinux_hooks::MEMFD_OBJECT;
-use crate::{uaccess, KernelSyscallRuntime};
-use alloc::string::String;
+use crate::KernelSyscallRuntime;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rusnux_arch::IrqSafeSpinLock;
@@ -109,16 +107,12 @@ impl MmapHost for KernelSyscallRuntime {
         crate::tty_io::TTY.lock().serial_shell
     }
 
-    fn validate_user_range(&self, addr: usize, len: usize, write: bool) -> Result<(), Errno> {
-        uaccess::validate_user_range(addr, len, write)
-    }
-
     fn fd_security(&mut self, fd: i32) -> Result<Option<(u32, &'static str)>, Errno> {
-        KernelSyscallRuntime::fd_security(self, fd)
+        hooks::fd_security(self, fd)
     }
 
     fn mac_allow(&mut self, sid: u32, class: &str, perms: &[&str]) -> Result<(), Errno> {
-        KernelSyscallRuntime::mac_allow(self, sid, class, perms)
+        hooks::mac_allow(self, sid, class, perms)
     }
 
     fn mac_map(
@@ -128,25 +122,7 @@ impl MmapHost for KernelSyscallRuntime {
         write: bool,
         execute: bool,
     ) -> Result<(), Errno> {
-        KernelSyscallRuntime::mac_map(self, file, shared, write, execute)
-    }
-
-    fn call_file_mmap(
-        &mut self,
-        fd: i32,
-        request: &MmapRequest,
-        area: &mut VmArea,
-    ) -> Result<(), Errno> {
-        self.with_file(fd, |rt, file| {
-            if let Some(path) = file.f_path.as_ref() {
-                let bytes = path.name.as_bytes();
-                let n = bytes.len().min(area.name.len());
-                area.name.fill(0);
-                area.name[..n].copy_from_slice(&bytes[..n]);
-                area.name_len = n;
-            }
-            file.f_op.mmap(file, rt, request, area)
-        })
+        hooks::mac_map(self, file, shared, write, execute)
     }
 
     fn dec_ashmem_map(&self, id: usize) {
@@ -156,7 +132,7 @@ impl MmapHost for KernelSyscallRuntime {
     }
 
     fn unmap_device(&self, key: rusnux_linux::sched::DeviceKey) {
-        crate::char_dev::unmap(key, self.pid as i32);
+        crate::runtime::unmap_device(key, self.pid as i32);
     }
 }
 
@@ -166,11 +142,11 @@ impl MprotectHost for KernelSyscallRuntime {
     }
 
     fn mac_active(&self) -> bool {
-        KernelSyscallRuntime::mac_active(self)
+        hooks::mac_active()
     }
 
     fn mac_self(&mut self, perm: &str) -> Result<(), Errno> {
-        KernelSyscallRuntime::mac_self(self, perm)
+        hooks::mac_self(self, perm)
     }
 
     fn set_vma_protection(&mut self, start: u64, end: u64, prot: VmProt) {
@@ -179,58 +155,13 @@ impl MprotectHost for KernelSyscallRuntime {
 }
 
 impl MemfdHost for KernelSyscallRuntime {
-    fn read_cstr(&self, ptr: usize, max_len: usize) -> Result<String, Errno> {
-        KernelSyscallRuntime::read_cstr(self, ptr, max_len)
-    }
-
     fn label_memfd(&mut self, id: usize) {
-        KernelSyscallRuntime::label_memfd(self, id);
+        hooks::label_memfd(self, id);
     }
 
     fn memfd_security(&self, id: usize) -> (u32, &'static str) {
-        let object = self.object_security((MEMFD_OBJECT, id));
+        let object = hooks::object_security((MEMFD_OBJECT, id));
         (object.sid, object.class)
-    }
-
-    fn fd_install(&mut self, file: Arc<File>, fd_flags: i32) -> Result<i32, Errno> {
-        KernelSyscallRuntime::fd_install(self, file, fd_flags)
-    }
-
-    fn read_to_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        mut fill: impl FnMut(&mut Self, &mut [u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno> {
-        crate::read_write::read_to_user(buf, count, false, |chunk| fill(self, chunk))
-    }
-
-    fn write_from_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        mut sink: impl FnMut(&mut Self, &[u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno> {
-        crate::read_write::write_from_user(buf, count, |chunk| sink(self, chunk))
-    }
-
-    fn generic_file_llseek(
-        &mut self,
-        file: &File,
-        offset: isize,
-        whence: i32,
-        size: impl FnOnce(&mut Self) -> Result<isize, Errno>,
-    ) -> Result<usize, Errno> {
-        crate::read_write::generic_file_llseek(file, offset, whence, || size(self))
-    }
-
-    fn generic_file_mmap(
-        &mut self,
-        file: &File,
-        request: &MmapRequest,
-        vma: &mut VmArea,
-    ) -> Result<(), Errno> {
-        KernelSyscallRuntime::generic_file_mmap(self, file, request, vma)
     }
 }
 
@@ -285,32 +216,5 @@ impl KernelSyscallRuntime {
             mm.vmm = AddressSpace::new(rusnux_arch::mmu::USER_VA_LIMIT as u64);
         }
         self.exit_status = None;
-    }
-
-    pub(crate) fn generic_file_mmap(
-        &mut self,
-        file: &File,
-        request: &MmapRequest,
-        vma: &mut VmArea,
-    ) -> Result<(), Errno> {
-        raw_mmap::generic_file_mmap(self, file, request, vma)
-    }
-}
-
-impl rusnux_mm::mremap::MremapHost for KernelSyscallRuntime {
-    fn mmap_anon(&mut self, len: usize, prot: u32, flags: u32) -> Result<usize, Errno> {
-        sys_mmap(self, 0, len, prot, flags, -1, 0)
-    }
-
-    fn munmap(&mut self, addr: usize, len: usize) -> Result<usize, Errno> {
-        sys_munmap(self, addr, len)
-    }
-
-    fn copy_from_user(&self, src: usize, dst: &mut [u8]) -> Result<(), Errno> {
-        uaccess::copy_from_user(src, dst)
-    }
-
-    fn copy_to_user(&self, dst: usize, src: &[u8]) -> Result<(), Errno> {
-        uaccess::copy_to_user(dst, src)
     }
 }

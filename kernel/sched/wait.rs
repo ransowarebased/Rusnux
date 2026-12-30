@@ -218,7 +218,7 @@ impl RunQueue {
                     WaitReason::Epoll { epfd } => {
                         if let Some(mut saved) = task.runtime.take() {
                             rt.swap_process_state(&mut saved);
-                            let ready = rt.epoll_has_ready(epfd);
+                            let ready = rusnux_fs::eventpoll::epoll_has_ready(rt, epfd);
                             rt.swap_process_state(&mut saved);
                             task.runtime = Some(saved);
                             if ready {

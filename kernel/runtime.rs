@@ -2,60 +2,75 @@
 //!
 //! These types are exported through the kernel runtime API.
 
-use crate::file::FdEntry;
-use crate::file_table::alloc_file;
+use crate::device::{device_add, Device};
 use crate::itimer::ItimerVal;
 use crate::mm::vmm::AddressSpace;
 use crate::seccomp::SeccompFilterStack;
+use crate::task;
 pub use crate::task::{WaitReason, WaitRequest};
 use crate::tty_io::{TtyInput, TtyOutput};
+use crate::vfs::devtmpfs;
+use crate::vfs::procfs::{self, ProcFs};
 use crate::vfs::Vfs;
+use crate::vfs::{Filesystem, ASHMEM_CHAR_RDEV};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use rusnux_arch::mmu::MemAttr;
 use rusnux_arch::mmu::PageFlags;
 use rusnux_arch::{IrqSafeSpinLock, TaskContext};
+use rusnux_fs::exec::{ExecveHookFn, EXECVE_HOOK};
+use rusnux_fs::ext4_file::RO_FS;
+pub(crate) use rusnux_fs::fs_struct::FsStruct;
+use rusnux_fs::internal::Current;
+use rusnux_fs::proc_attr::ProcAttrHost;
+use rusnux_fs::vfs_file::VfsFile;
+use rusnux_linux::char_dev::{CharDriver, DeviceContext};
+use rusnux_linux::fdtable::{FdEntry, FdTable, FilesStruct};
+use rusnux_linux::file::alloc_file;
+use rusnux_linux::fs::FileOperations;
+use rusnux_linux::sched::DeviceKey;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{KernelSigAction, Rlimit, SigAltStack};
+use rusnux_security::selinux::TaskSecurity;
+use rusnux_tty::ConsoleFile;
 
-pub use crate::char_dev::exit_devices;
-pub use crate::elf_load::{
-    load_dynamic_elf_user_image_with_backing, load_elf_user_image,
-    load_elf_user_image_with_backing, run_elf_in_el0, DynamicLoadPlan, LoadedDynamicUserImage,
-    LoadedUserImage, DEFAULT_EXE_LOAD_BIAS, DEFAULT_INTERP_LOAD_BIAS,
-};
 pub use crate::entry::SyscallEntry;
-pub use crate::exec::ExecArgs;
-pub use crate::ext4_file::{Ext4RoBackend, ReadOnlyFsBackend};
 pub use crate::fcntl_flags::AT_FDCWD;
+pub use crate::fork::run_elf_in_el0;
 pub use crate::fork::ParentState;
 pub use crate::mmap::UserPagePool;
-#[cfg(not(feature = "android-ipc"))]
-pub use crate::namespace::init_vfs_mounts as init_boot_vfs;
-#[cfg(feature = "android-ipc")]
-pub use crate::namespace::init_vfs_mounts_with_android_ipc as init_boot_vfs;
-pub use crate::namespace::{init_vfs_mounts, init_vfs_mounts_with_android_ipc};
-pub use crate::pipe::PipeTable;
-pub use rusnux_fs::elf_load::{DEFAULT_USER_BRK_BASE, DEFAULT_USER_STACK_PAGES, DEFAULT_USER_STACK_TOP};
 pub use crate::sys::{compat_release, set_compat_release};
 pub use crate::trace::{
     SyscallTraceEntry, SyscallTraceSummary, MAX_SYSCALL_TRACE, SYSCALL_TRACE_HEAD,
     SYSCALL_TRACE_TAIL,
 };
+#[cfg(not(feature = "android-ipc"))]
+pub use init_vfs_mounts as init_boot_vfs;
+#[cfg(feature = "android-ipc")]
+pub use init_vfs_mounts_with_android_ipc as init_boot_vfs;
+pub use rusnux_fs::elf_load::{
+    load_dynamic_elf_user_image_with_backing, load_elf_user_image,
+    load_elf_user_image_with_backing, DynamicLoadPlan, LoadedDynamicUserImage, LoadedUserImage,
+    DEFAULT_EXE_LOAD_BIAS, DEFAULT_INTERP_LOAD_BIAS,
+};
+pub use rusnux_fs::elf_load::{
+    DEFAULT_USER_BRK_BASE, DEFAULT_USER_STACK_PAGES, DEFAULT_USER_STACK_TOP,
+};
+pub use rusnux_fs::eventpoll::MAX_EPOLL_EVENTS;
+pub use rusnux_fs::exec::ExecArgs;
+pub use rusnux_fs::ext4_file::{Ext4RoBackend, ReadOnlyFsBackend};
+pub use rusnux_fs::pipe::{MAX_PIPES, PIPE_BUF_CAP};
 pub use rusnux_net::af_unix::UnixSocketTable;
 
 /// Maximum number of open file descriptors per process runtime.
 pub const MAX_FDS: usize = 128;
-/// Maximum number of descriptors registered in a single epoll instance.
-pub const MAX_EPOLL_EVENTS: usize = 16;
 /// Maximum number of concurrent pending futex waiters tracked by the runtime.
 pub const MAX_FUTEX_WAITERS: usize = 16;
 
 /// Default starting virtual address for anonymous `mmap` allocations.
 pub const DEFAULT_USER_MMAP_BASE: u64 = 0x0070_0000;
-
-pub(crate) const MAX_EVENTFDS: usize = 16;
 
 // `rlimit` slots.
 pub(crate) const RLIM_NLIMITS: usize = 16;
@@ -68,16 +83,9 @@ pub const MAX_SECCOMP_FILTERS: usize = 8;
 pub const MAX_SECCOMP_INSNS: usize = 64;
 pub use rusnux_drv_android::ashmem::{MAX_ASHMEM, MAX_ASHMEM_BACKING_SIZE};
 
-// Capability numbers, as in `include/uapi/linux/capability.h`.
-pub(crate) const CAP_CHOWN: u32 = 0;
-pub(crate) const CAP_SETGID: u32 = 6;
-pub(crate) const CAP_SETUID: u32 = 7;
-pub(crate) const CAP_SYS_CHROOT: u32 = 18;
-pub(crate) const CAP_SYS_ADMIN: u32 = 21;
-pub(crate) const CAP_SYS_NICE: u32 = 23;
-pub(crate) const CAP_SYS_RESOURCE: u32 = 24;
-pub(crate) const CAP_SYS_TIME: u32 = 25;
-pub(crate) const CAP_MKNOD: u32 = 27;
+pub(crate) use rusnux_uapi::linux::capability::{
+    CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN, CAP_SYS_NICE, CAP_SYS_RESOURCE, CAP_SYS_TIME,
+};
 
 /// Stack size resource selector for getrlimit and setrlimit.
 pub const RLIMIT_STACK: u32 = 3;
@@ -90,10 +98,6 @@ pub const DEFAULT_NOFILE_RLIMIT: u64 = 1024;
 pub(crate) use rusnux_linux_compat::types::RLIM_INFINITY;
 pub(crate) const DEFAULT_CPU_COUNT: usize = 8;
 
-/// Maximum number of concurrent pipes in [`PipeTable`].
-pub const MAX_PIPES: usize = 32;
-/// Ring buffer capacity in bytes for each pipe.
-pub const PIPE_BUF_CAP: usize = 65536;
 /// Maximum number of concurrent anonymous `memfd` objects.
 pub const MAX_MEMFDS: usize = 8;
 /// Maximum size in bytes permitted for a single `memfd` object.
@@ -107,7 +111,12 @@ pub const UNIX_BUF_CAP: usize = 256;
 /// into the active user page table.
 pub type MapPageFn = fn(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()>;
 
-pub(crate) type ExecveHookFn = fn(path: &str) -> Result<i32, Errno>;
+/// Table of the anonymous pipes of the kernel.
+pub type PipeTable = rusnux_fs::pipe::PipeTable<MAX_PIPES, PIPE_BUF_CAP>;
+
+pub(crate) type File = rusnux_linux::fs::File<KernelSyscallRuntime>;
+/// A counted reference to an open file. Drop it with `fput`.
+pub(crate) type FileRef = Arc<File>;
 
 /// Per-task seccomp state (Linux `struct seccomp`).
 pub struct Seccomp {
@@ -171,24 +180,11 @@ impl MmStruct {
     }
 }
 
-/// Process filesystem context (Linux `struct fs_struct`), shared on `CLONE_FS`.
-#[derive(Clone, Debug)]
-pub(crate) struct FsStruct {
-    pub(crate) root_dir: String,
-    pub(crate) cwd: String,
-    pub(crate) umask: u32,
-}
-
 /// Process UTS namespace strings cached for the active process.
 #[derive(Clone, Debug)]
 pub(crate) struct UtsState {
     pub(crate) hostname: String,
     pub(crate) domainname: String,
-}
-
-/// Open file descriptor table wrapper (Linux `struct files_struct`), shared on `CLONE_FILES`.
-pub(crate) struct FilesStruct {
-    pub(crate) fds: Vec<Option<FdEntry>>,
 }
 
 /// Signal handler table (Linux `struct sighand_struct`), shared on `CLONE_SIGHAND`.
@@ -262,7 +258,7 @@ pub struct KernelSyscallRuntime {
     pub(crate) no_new_privs: bool,
     pub(crate) nice: i32,
     /// Open file descriptor table (Linux `struct files_struct`), shared on `CLONE_FILES`.
-    pub(crate) files: Arc<IrqSafeSpinLock<FilesStruct>>,
+    pub(crate) files: Arc<IrqSafeSpinLock<FilesStruct<Self>>>,
     /// Filesystem context (Linux `struct fs_struct`), shared on `CLONE_FS`.
     pub(crate) fs: Arc<IrqSafeSpinLock<FsStruct>>,
     pub(crate) zombies: Vec<(u64, i32)>,
@@ -431,4 +427,312 @@ impl Default for KernelSyscallRuntime {
 impl rusnux_linux::fs::FileContext for KernelSyscallRuntime {
     type VmArea = crate::mm::vmm::VmArea;
     type PageFlags = crate::arch::mmu::PageFlags;
+}
+
+impl FdTable for KernelSyscallRuntime {
+    fn files(&self) -> &Arc<IrqSafeSpinLock<FilesStruct<Self>>> {
+        &self.files
+    }
+}
+
+impl Current for KernelSyscallRuntime {
+    fn tid(&self) -> u64 {
+        self.tid
+    }
+
+    fn fs(&self) -> &Arc<IrqSafeSpinLock<FsStruct>> {
+        &self.fs
+    }
+
+    fn vfs(&self) -> Option<&Vfs> {
+        self.vfs.as_ref()
+    }
+
+    fn vfs_mut(&mut self) -> Option<&mut Vfs> {
+        self.vfs.as_mut()
+    }
+
+    fn exec_path(&self) -> &str {
+        &self.exec_path
+    }
+
+    fn proc_maps(&self) -> String {
+        self.mm.lock().vmm.format_proc_maps()
+    }
+
+    fn security_mut(&mut self) -> &mut TaskSecurity {
+        &mut self.cred_mut().security
+    }
+
+    fn unshare_files(&mut self) {
+        if Arc::strong_count(&self.files) > 1 {
+            self.copy_files();
+        }
+    }
+
+    fn signal_pending(&self) -> bool {
+        crate::signal::has_unmasked_pending(self)
+    }
+
+    fn set_user_sigmask(&mut self, mask: usize, size: usize) -> Result<(), Errno> {
+        self.set_temporary_sigmask(mask, size)
+    }
+
+    fn restore_saved_sigmask_unless(&mut self, interrupted: bool) {
+        self.restore_temporary_sigmask_unless(interrupted);
+    }
+
+    fn poll_end_ns(&mut self) -> &mut Option<u64> {
+        &mut self.poll_end_ns
+    }
+
+    fn may_block(&self) -> bool {
+        self.unwind_on_exit
+    }
+
+    fn other_task_runnable(&self) -> bool {
+        task::has_other_runnable_task(self.tid)
+    }
+
+    fn other_task_queued(&self) -> bool {
+        task::SCHEDULER.lock().has_runnable_other(self.tid)
+    }
+
+    fn request_block(&self, request: WaitRequest) {
+        task::request_block(request);
+    }
+
+    fn block_now(&self, reason: WaitReason) {
+        let _ = task::SCHEDULER
+            .lock()
+            .block_task_with(self.tid, reason, None);
+    }
+
+    fn wake_pipe(&self, id: usize, write: bool, userspace: bool) {
+        if userspace {
+            let _ = task::wake_pipe_waiters(id, write);
+        }
+        let _ = task::SCHEDULER.lock().wake_matching(
+            |t| matches!(t.wait_reason, WaitReason::Pipe { id: wid, write: ww } if wid == id && ww == write),
+        );
+    }
+
+    fn poll_console(&self) {
+        let _ = crate::tty_io::stdin_has_byte();
+    }
+
+    fn cdev_lookup(path: &str) -> Option<(&'static CharDriver<Self>, u32)> {
+        CHAR_DRIVERS
+            .iter()
+            .find_map(|driver| (driver.lookup)(path).map(|id| (driver, id)))
+    }
+
+    fn open_misc(
+        &mut self,
+        rdev: u64,
+        fd_flags: i32,
+        status_flags: i32,
+    ) -> Option<Result<usize, Errno>> {
+        (rdev == ASHMEM_CHAR_RDEV)
+            .then(|| crate::ashmem_file::open_ashmem(self, fd_flags, status_flags))
+    }
+
+    fn console_file_ops(&self, path: &str) -> Option<Box<dyn FileOperations<Self>>> {
+        crate::tty_io::is_console_node(self, path)
+            .then(|| Box::new(ConsoleFile(VfsFile)) as Box<dyn FileOperations<Self>>)
+    }
+
+    fn open_ns_file(&mut self, path: &str) -> Option<Result<FileRef, Errno>> {
+        crate::nsproxy::open_ns_file(self, path)
+    }
+
+    fn ns_file_id(&self, path: &str) -> Option<Result<u32, Errno>> {
+        crate::nsproxy::ns_file_id(self, path)
+    }
+
+    fn get_tree(&mut self, fstype: &str, options: &str) -> Result<Box<dyn Filesystem>, Errno> {
+        Ok(match fstype {
+            "proc" => Box::new(crate::nsproxy::new_proc_view(
+                ProcFs::new(),
+                self.ns.pid_children,
+            )),
+            "bpf" => crate::bpf_syscall::BpfFs::boxed(),
+            "cgroup2" => crate::cgroupfs::cgroup2_get_tree(self.ns.cgroup),
+            "cgroup" => crate::cgroupfs::cgroup1_get_tree(options)?,
+            "devtmpfs" => devtmpfs::system_fs(),
+            _ => return Err(Errno::ENODEV),
+        })
+    }
+}
+
+impl ProcAttrHost for KernelSyscallRuntime {
+    fn set_task_security(&mut self, security: TaskSecurity) {
+        self.cred_mut().security = security;
+        if let Some(task) = task::SCHEDULER.lock().current_mut() {
+            task.creds.security.sid = security.sid;
+        }
+        procfs::set_task_security(self.pid, security);
+    }
+}
+
+/// Character drivers above the VFS.
+const CHAR_DRIVERS: &[CharDriver<KernelSyscallRuntime>] =
+    &[rusnux_drv_android::binder::rust_binder_main::driver::<
+        KernelSyscallRuntime,
+    >()];
+
+/// Releases the mappings a character driver made for process `pid`.
+pub(crate) fn unmap_device(key: DeviceKey, pid: i32) {
+    if let Some(driver) = CHAR_DRIVERS.iter().find(|driver| driver.major == key.major) {
+        (driver.unmap)(key.instance, pid);
+    }
+}
+
+/// Releases per-process device state, including outstanding notifications.
+pub fn exit_devices(pid: i32) {
+    for driver in CHAR_DRIVERS {
+        (driver.exit)(pid);
+    }
+}
+
+impl DeviceContext for KernelSyscallRuntime {
+    fn pid(&self) -> i32 {
+        self.pid as i32
+    }
+
+    fn tid(&self) -> u64 {
+        self.tid
+    }
+
+    fn euid(&self) -> u32 {
+        self.cred.euid
+    }
+
+    fn unwind_on_exit(&self) -> bool {
+        self.unwind_on_exit
+    }
+
+    fn zero_phys_page(&self, pa: u64) {
+        crate::mmap::zero_phys_page(pa);
+    }
+
+    fn zero_phys_range(&self, pa: u64, off: usize, len: usize) {
+        crate::mmap::zero_phys_range(pa, off, len);
+    }
+
+    fn copy_from_phys_page(&self, pa: u64, off: usize, dst: &mut [u8]) {
+        crate::mmap::copy_from_phys_page(pa, off, dst);
+    }
+
+    fn copy_to_phys_page(&self, pa: u64, off: usize, src: &[u8]) {
+        crate::mmap::copy_to_phys_page(pa, off, src);
+    }
+
+    fn readonly_user_flags(&self) -> PageFlags {
+        PageFlags {
+            writable: false,
+            executable: false,
+            user: true,
+            global: false,
+            attr: MemAttr::NormalWb,
+        }
+    }
+
+    fn map_shared_page(&self, page_va: usize, pa: usize, flags: &PageFlags) -> Result<(), Errno> {
+        crate::mmap::map_shared_page_hw(crate::mmap::map_page_cb(), page_va, pa, *flags)
+    }
+
+    fn finish_shared_map(&self, executable: bool) {
+        crate::mmap::finish_shared_map_hw(crate::mmap::map_page_cb(), executable);
+    }
+
+    fn publish_device(
+        &self,
+        class: &'static str,
+        name: &str,
+        node: &str,
+        major: u32,
+        minor: u32,
+        mode: u32,
+    ) {
+        let device = Device::virtual_device(class, name).with_node(node, major, minor, mode);
+        if let Err(e) = device_add(device) {
+            crate::log_warn!("char_dev", "{}: {:?}", name, e);
+        }
+    }
+
+    fn wake_device(key: DeviceKey, tid: u64) {
+        if !task::wake_tid(tid) {
+            task::wake_by_hook(WaitReason::Device(key), 1);
+        }
+    }
+
+    fn has_unmasked_pending(&self) -> bool {
+        crate::signal::has_unmasked_pending(self)
+    }
+
+    fn block_on_device(&self, key: DeviceKey) {
+        task::request_block(WaitRequest {
+            reason: WaitReason::Device(key),
+            deadline_ns: None,
+        });
+    }
+
+    fn target_task_sid(&self, target_pid: i32) -> u32 {
+        procfs::task_sid(&alloc::format!("{target_pid}"))
+            .unwrap_or_else(|| rusnux_security::selinux::hooks::or_kernel(0))
+    }
+}
+
+/// Constructs a default generic [`Vfs`] pre-mounted with core Unix/Linux
+/// `/dev` nodes (`devtmpfs`), `/proc`, and `/sys`.
+///
+/// Optional subsystems (such as Android IPC `/dev/binderfs/*` and `/dev/ashmem`)
+/// and vendor device nodes are registered separately by the active driver or
+/// boot profile (see [`init_vfs_mounts_with_android_ipc`]).
+pub fn init_vfs_mounts() -> Vfs {
+    crate::device::driver_init();
+    mount_default_vfs()
+}
+
+/// Constructs a [`Vfs`] pre-mounted with core generic `/dev` nodes plus
+/// optional Android IPC nodes (`/dev/binderfs/{binder,hwbinder,vndbinder}` and
+/// `/dev/ashmem`), `/proc`, and `/sys`.
+pub fn init_vfs_mounts_with_android_ipc() -> Vfs {
+    crate::device::android_ipc_init();
+    mount_default_vfs()
+}
+
+fn mount_default_vfs() -> Vfs {
+    let proc_fs = crate::nsproxy::new_proc_view(ProcFs::new(), crate::nsproxy::INIT_PID_NS);
+    rusnux_fs::namespace::mnt_init(devtmpfs::system_fs(), Box::new(proc_fs))
+}
+
+impl KernelSyscallRuntime {
+    /// Attaches a mounted [`Vfs`] (see [`init_vfs_mounts`]).
+    pub fn attach_vfs(&mut self, vfs: Vfs) {
+        self.vfs = Some(vfs);
+    }
+
+    /// Attaches a pluggable read-only filesystem backend used for `O_RDONLY` paths
+    /// not served by `/dev`, `/proc`, `/sys`, or `/sys/fs/selinux`.
+    pub fn attach_ro_fs(&mut self, backend: Box<dyn ReadOnlyFsBackend + Send>) {
+        *RO_FS.lock() = Some(backend);
+    }
+
+    /// Detaches and returns the currently attached read-only filesystem backend, if any.
+    pub fn take_ro_fs(&mut self) -> Option<Box<dyn ReadOnlyFsBackend + Send>> {
+        RO_FS.lock().take()
+    }
+
+    /// Configures the executable path reported by `readlinkat("/proc/self/exe", ...)`.
+    pub fn set_exec_path(&mut self, path: &str) {
+        self.exec_path.clear();
+        self.exec_path.push_str(path);
+    }
+
+    /// Registers an optional `execve` handler for launching follow-up binaries.
+    pub fn set_execve_hook(&mut self, hook: ExecveHookFn) {
+        *EXECVE_HOOK.lock() = Some(hook);
+    }
 }

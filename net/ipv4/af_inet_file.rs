@@ -1,10 +1,10 @@
 //! `AF_INET` and `AF_INET6` sockets: the file and protocol operations over the
 //! loopback table in `rusnux-net`, as in Linux `net/ipv4/af_inet.c`.
 
+use rusnux_linux::uaccess;
 use crate::inet::InetAddr;
 use crate::socket::{
-    accept_flags, install_socket, net_to_errno, read_user_val, socket_ioctl, write_user_val,
-    NetHost, SocketLabel, INET_OBJECT, INET_SOCKS,
+    accept_flags, install_socket, net_to_errno, socket_ioctl, NetHost, SocketLabel, INET_OBJECT, INET_SOCKS,
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -20,25 +20,23 @@ const SO_DETACH_FILTER: i32 = 27;
 const SO_COOKIE: i32 = 57;
 
 /// A user `sockaddr_in` or `sockaddr_in6`.
-fn read_sockaddr_inet<C: NetHost>(cx: &C, addr: usize, addrlen: u32) -> Result<InetAddr, Errno> {
+fn read_sockaddr_inet(addr: usize, addrlen: u32) -> Result<InetAddr, Errno> {
     let sa_len = (addrlen as usize).min(28);
     let mut raw = [0u8; 28];
-    cx.copy_from_user(addr, &mut raw[..sa_len])?;
+    uaccess::copy_from_user(addr, &mut raw[..sa_len])?;
     InetAddr::parse_sockaddr(&raw[..sa_len]).map_err(net_to_errno)
 }
 
-fn write_sockaddr_inet<C: NetHost>(
-    cx: &C,
-    addr: usize,
+fn write_sockaddr_inet(addr: usize,
     addrlen: usize,
     ia: InetAddr,
 ) -> Result<(), Errno> {
-    let cur_len: u32 = read_user_val(cx, addrlen)?;
+    let cur_len: u32 = uaccess::read_user_val(addrlen)?;
     let mut raw = [0u8; 28];
     let total = ia.write_sockaddr(&mut raw);
     let copy_n = (cur_len as usize).min(total);
-    cx.copy_to_user(addr, &raw[..copy_n])?;
-    write_user_val(cx, addrlen, total as u32)?;
+    uaccess::copy_to_user(addr, &raw[..copy_n])?;
+    uaccess::write_user_val(addrlen, total as u32)?;
     Ok(())
 }
 
@@ -79,12 +77,12 @@ impl InetSocket {
     ) -> Result<usize, Errno> {
         cx.mac_socket((INET_OBJECT, self.0), "write")?;
         let dest = if dest_addr != 0 && addrlen > 0 {
-            Some(read_sockaddr_inet(cx, dest_addr, addrlen)?)
+            Some(read_sockaddr_inet(dest_addr, addrlen)?)
         } else {
             None
         };
         let mut data = alloc::vec![0u8; len.min(4096)];
-        cx.copy_from_user(buf, &mut data)?;
+        uaccess::copy_from_user(buf, &mut data)?;
         cx.inet_send(self.0, &data, dest, flags)
     }
 }
@@ -117,11 +115,11 @@ impl<C: NetHost> FileOperations<C> for InetSocket {
     fn unlocked_ioctl(
         &self,
         _file: &File<C>,
-        cx: &mut C,
+        _cx: &mut C,
         cmd: u32,
         arg: usize,
     ) -> Result<usize, Errno> {
-        socket_ioctl(cx, cmd, arg)
+        socket_ioctl(cmd, arg)
     }
 
     fn bytes_available(&self, _file: &File<C>, _cx: &mut C) -> Result<usize, Errno> {
@@ -164,8 +162,8 @@ impl<C: NetHost> ProtoOps<C> for InetSocket {
         (INET_OBJECT, self.0)
     }
 
-    fn bind(&self, cx: &mut C, addr: usize, addrlen: u32) -> Result<usize, Errno> {
-        let address = read_sockaddr_inet(cx, addr, addrlen)?;
+    fn bind(&self, _cx: &mut C, addr: usize, addrlen: u32) -> Result<usize, Errno> {
+        let address = read_sockaddr_inet(addr, addrlen)?;
         INET_SOCKS
             .lock()
             .bind(self.0, address)
@@ -181,8 +179,8 @@ impl<C: NetHost> ProtoOps<C> for InetSocket {
         Ok(0)
     }
 
-    fn connect(&self, cx: &mut C, addr: usize, addrlen: u32) -> Result<usize, Errno> {
-        let address = read_sockaddr_inet(cx, addr, addrlen)?;
+    fn connect(&self, _cx: &mut C, addr: usize, addrlen: u32) -> Result<usize, Errno> {
+        let address = read_sockaddr_inet(addr, addrlen)?;
         INET_SOCKS
             .lock()
             .connect(self.0, address)
@@ -203,7 +201,7 @@ impl<C: NetHost> ProtoOps<C> for InetSocket {
         }
         if addr != 0 && addrlen != 0 {
             if let Some(ia) = peer {
-                let _ = write_sockaddr_inet(cx, addr, addrlen, ia);
+                let _ = write_sockaddr_inet(addr, addrlen, ia);
             }
         }
         cx.init_inet_meta(conn_id);
@@ -224,14 +222,14 @@ impl<C: NetHost> ProtoOps<C> for InetSocket {
 
     fn recvfrom(
         &self,
-        cx: &mut C,
+        _cx: &mut C,
         buf: usize,
         len: usize,
         flags: i32,
         src_addr: usize,
         addrlen: usize,
     ) -> Result<usize, Errno> {
-        cx.validate_user_range(buf, len, true)?;
+        uaccess::validate_user_range(buf, len, true)?;
         let mut tmp = alloc::vec![0u8; len.min(4096)];
         let (n, peer) = INET_SOCKS
             .lock()
@@ -239,11 +237,11 @@ impl<C: NetHost> ProtoOps<C> for InetSocket {
             .map_err(net_to_errno)?;
         let copy_n = n.min(tmp.len());
         if copy_n > 0 {
-            cx.copy_to_user(buf, &tmp[..copy_n])?;
+            uaccess::copy_to_user(buf, &tmp[..copy_n])?;
         }
         if src_addr != 0 && addrlen != 0 {
             if let Some(ia) = peer {
-                let _ = write_sockaddr_inet(cx, src_addr, addrlen, ia);
+                let _ = write_sockaddr_inet(src_addr, addrlen, ia);
             }
         }
         Ok(n)
@@ -257,21 +255,21 @@ impl<C: NetHost> ProtoOps<C> for InetSocket {
         Ok(0)
     }
 
-    fn getsockname(&self, cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
+    fn getsockname(&self, _cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
         let ia = INET_SOCKS
             .lock()
             .getsockname(self.0)
             .map_err(net_to_errno)?;
-        write_sockaddr_inet(cx, addr, addrlen, ia)?;
+        write_sockaddr_inet(addr, addrlen, ia)?;
         Ok(0)
     }
 
-    fn getpeername(&self, cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
+    fn getpeername(&self, _cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
         let ia = INET_SOCKS
             .lock()
             .getpeername(self.0)
             .map_err(net_to_errno)?;
-        write_sockaddr_inet(cx, addr, addrlen, ia)?;
+        write_sockaddr_inet(addr, addrlen, ia)?;
         Ok(0)
     }
 
@@ -305,7 +303,7 @@ impl<C: NetHost> ProtoOps<C> for InetSocket {
     fn sendmsg(&self, cx: &mut C, msg: &MsgHdr, data: &[u8], flags: i32) -> Result<usize, Errno> {
         cx.mac_socket((INET_OBJECT, self.0), "write")?;
         let dest = if msg.name != 0 && msg.namelen > 0 {
-            Some(read_sockaddr_inet(cx, msg.name, msg.namelen)?)
+            Some(read_sockaddr_inet(msg.name, msg.namelen)?)
         } else {
             None
         };
@@ -314,7 +312,7 @@ impl<C: NetHost> ProtoOps<C> for InetSocket {
 
     fn recvmsg(
         &self,
-        cx: &mut C,
+        _cx: &mut C,
         msg: &MsgHdr,
         iov_base: usize,
         iov_len: usize,
@@ -334,14 +332,14 @@ impl<C: NetHost> ProtoOps<C> for InetSocket {
         received.len = n;
         let copy_n = n.min(tmp.len());
         if copy_n > 0 {
-            cx.copy_to_user(iov_base, &tmp[..copy_n])?;
+            uaccess::copy_to_user(iov_base, &tmp[..copy_n])?;
         }
         if msg.name != 0 {
             if let Some(ia) = peer {
                 let mut raw = [0u8; 28];
                 let total = ia.write_sockaddr(&mut raw);
                 let w = (msg.namelen as usize).min(total);
-                cx.copy_to_user(msg.name, &raw[..w])?;
+                uaccess::copy_to_user(msg.name, &raw[..w])?;
                 received.namelen = total as u32;
             }
         }

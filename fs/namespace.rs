@@ -4,9 +4,24 @@
 //! propagation flags are accepted without effect (also `MS_SHARED`, which
 //! Android's init sets on `/mnt`).
 
-use crate::vfs::{DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
+use crate::internal::Current;
+use crate::namei::absolute_path;
+use crate::vfs::{
+    sysfs, DirEntry, Filesystem, NodeKind, Stat, SysFs, TmpFs, Vfs, VfsError, VfsStatFs,
+};
+use alloc::boxed::Box;
 use alloc::{string::String, sync::Arc, vec::Vec};
+use rusnux_linux::uaccess;
+use rusnux_security::selinux::hooks::MacHooks;
 use rusnux_uapi::errno::Errno;
+use rusnux_uapi::linux::capability::CAP_SYS_ADMIN;
+
+const MS_RDONLY: usize = 1;
+const MS_REMOUNT: usize = 32;
+const MS_BIND: usize = 4096;
+const MS_MOVE: usize = 8192;
+const MS_PROPAGATION: usize = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+const MNT_DETACH: i32 = 2;
 
 /// A directory of another filesystem, optionally read only. Implements both
 /// bind mounts and `MS_RDONLY`.
@@ -129,6 +144,7 @@ impl Filesystem for SubtreeFs {
     }
 }
 
+/// The `errno` for a VFS error.
 pub fn vfs_to_errno(err: VfsError) -> Errno {
     match err {
         VfsError::NotFound => Errno::ENOENT,
@@ -147,4 +163,124 @@ pub fn vfs_to_errno(err: VfsError) -> Errno {
         VfsError::NoDevice => Errno::ENXIO,
         VfsError::Busy => Errno::EBUSY,
     }
+}
+
+/// `mount(2)`.
+pub fn sys_mount<C: Current>(
+    rt: &mut C,
+    source: usize,
+    target: usize,
+    fstype: usize,
+    flags: usize,
+    data: usize,
+) -> Result<usize, Errno> {
+    if rt.euid() != 0 {
+        return Err(Errno::EPERM);
+    }
+    rt.mac_capable(CAP_SYS_ADMIN)?;
+    let target = absolute_path(rt, &uaccess::copy_cstr_from_user(target, 256)?);
+    let st = rt
+        .vfs()
+        .ok_or(Errno::ENOENT)?
+        .stat(&target)
+        .map_err(vfs_to_errno)?;
+    rt.mac_mount(&target)?;
+    if flags & (MS_REMOUNT | MS_MOVE) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if flags & MS_PROPAGATION != 0 {
+        return Ok(0);
+    }
+    if st.kind != NodeKind::Directory {
+        return Err(Errno::ENOTDIR);
+    }
+    let read_only = flags & MS_RDONLY != 0;
+
+    let fs: Box<dyn Filesystem> = if flags & MS_BIND != 0 {
+        let source = absolute_path(rt, &uaccess::copy_cstr_from_user(source, 256)?);
+        rt.mac_path(&source, true, &["search"])?;
+        let vfs = rt.vfs().ok_or(Errno::ENOENT)?;
+        if vfs.stat(&source).map_err(vfs_to_errno)?.kind != NodeKind::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        let (inner, prefix) = vfs.backing(&source).map_err(vfs_to_errno)?;
+        Box::new(SubtreeFs {
+            inner,
+            prefix,
+            read_only,
+        })
+    } else {
+        let kind = uaccess::copy_cstr_from_user(fstype, 32)?;
+        let options = if data == 0 {
+            String::new()
+        } else {
+            uaccess::copy_cstr_from_user(data, 256)?
+        };
+        let fs: Box<dyn Filesystem> = match kind.as_str() {
+            "tmpfs" => Box::new(TmpFs::new()),
+            // Every handle shows the same system-wide tree.
+            "sysfs" => Box::new(SysFs::new()),
+            kind => rt.get_tree(kind, &options)?,
+        };
+        if read_only {
+            Box::new(SubtreeFs {
+                inner: Arc::from(fs),
+                prefix: String::new(),
+                read_only,
+            })
+        } else {
+            fs
+        }
+    };
+    let vfs = rt.vfs_mut().ok_or(Errno::ENOENT)?;
+    if flags & MS_BIND != 0 {
+        vfs.mount_bind(&target, fs);
+    } else {
+        vfs.mount_over(&target, fs).map_err(|e| match e {
+            VfsError::AlreadyExists => Errno::EBUSY,
+            e => vfs_to_errno(e),
+        })?;
+    }
+    Ok(0)
+}
+
+/// `umount2(2)`.
+pub fn sys_umount2<C: Current>(rt: &mut C, target: usize, flags: i32) -> Result<usize, Errno> {
+    if rt.euid() != 0 {
+        return Err(Errno::EPERM);
+    }
+    rt.mac_capable(CAP_SYS_ADMIN)?;
+    let target = absolute_path(rt, &uaccess::copy_cstr_from_user(target, 256)?);
+    let inside = |path: &str| {
+        path.strip_prefix(target.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let busy = inside(&rt.fs().lock().cwd)
+        || rt
+            .files()
+            .lock()
+            .fds
+            .iter()
+            .flatten()
+            .any(|entry| entry.file.vfs_path().is_some_and(inside));
+    if busy && flags & MNT_DETACH == 0 {
+        return Err(Errno::EBUSY);
+    }
+    let vfs = rt.vfs_mut().ok_or(Errno::ENOENT)?;
+    vfs.unmount(&target, flags & MNT_DETACH != 0)
+        .map_err(vfs_to_errno)?;
+    Ok(0)
+}
+
+/// The first mount namespace: `devtmpfs` on `/dev`, `procfs` on `/proc` and
+/// `sysfs` on `/sys`.
+pub fn mnt_init(devtmpfs: Box<dyn Filesystem>, procfs: Box<dyn Filesystem>) -> Vfs {
+    let mut vfs = Vfs::new();
+    let _ = vfs.mount("/dev", devtmpfs);
+    let _ = vfs.mount("/proc", procfs);
+    let _ = vfs.mount("/sys", Box::new(SysFs::new()));
+    // Mount points for userspace to put cgroupfs and bpffs on.
+    let _ = sysfs::create_dir_all("fs/cgroup");
+    let _ = sysfs::create_dir_all("fs/bpf");
+    vfs
 }

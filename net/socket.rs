@@ -1,6 +1,7 @@
 //! The socket system calls, as in Linux `net/socket.c`. Everything specific to
 //! a protocol family is behind [`ProtoOps`].
 
+use rusnux_linux::uaccess;
 use crate::af_inet::InetSocket;
 use crate::af_netlink::NetlinkSocket;
 use crate::af_unix::{UnixSocket, UnixSocketTable, SOL_SOCKET};
@@ -13,7 +14,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use rusnux_lib::global::Global;
-use rusnux_linux::fs::{File, FileContext, FileOperations};
+use rusnux_linux::fdtable::FdTable;
+use rusnux_linux::fs::{File, FileOperations};
 use rusnux_linux::net::{MsgHdr, ProtoOps};
 use rusnux_linux::socket::{AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, SOCK_CLOEXEC};
 use rusnux_uapi::asm_generic::fcntl::FD_CLOEXEC;
@@ -44,45 +46,11 @@ pub struct SocketLabel {
 }
 
 /// Kernel operations required by the socket layer and protocol families.
-pub trait NetHost: FileContext {
+pub trait NetHost: FdTable {
     /// Calling process TGID (`pid`).
     fn pid(&self) -> u64;
     /// Global `AF_UNIX` socket table owned by the kernel.
     fn unix_socks(&self) -> &'static Global<UnixSocketTable<Arc<File<Self>>>>;
-    /// Installs `file` into the calling process descriptor table.
-    fn fd_install(&mut self, file: Arc<File<Self>>, fd_flags: i32) -> Result<i32, Errno>;
-    /// Looks up an open file by descriptor number.
-    fn fget(&self, fd: i32) -> Result<Arc<File<Self>>, Errno>;
-    /// Drops a file reference outside subsystem locks.
-    fn fput(&mut self, file: Arc<File<Self>>);
-    /// Closes descriptor `fd`.
-    fn close_fd(&mut self, fd: i32) -> Result<(), Errno>;
-    /// Runs `f` with the open file behind descriptor `fd`.
-    fn with_file<R>(
-        &mut self,
-        fd: i32,
-        f: impl FnOnce(&mut Self, &Arc<File<Self>>) -> Result<R, Errno>,
-    ) -> Result<R, Errno>;
-    /// Validates a user memory range for reading or writing.
-    fn validate_user_range(&self, addr: usize, len: usize, write: bool) -> Result<(), Errno>;
-    /// Copies raw bytes from user memory into `dst`.
-    fn copy_from_user(&self, src: usize, dst: &mut [u8]) -> Result<(), Errno>;
-    /// Copies raw bytes from `src` into user memory.
-    fn copy_to_user(&self, dst: usize, src: &[u8]) -> Result<(), Errno>;
-    /// Copies bytes produced by `fill` to userspace memory at `buf`.
-    fn read_to_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        fill: impl FnMut(&mut Self, &mut [u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno>;
-    /// Copies bytes from userspace memory at `buf` into `sink`.
-    fn write_from_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        sink: impl FnMut(&mut Self, &[u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno>;
     /// Returns `true` when MAC policy enforcement is active.
     fn mac_active(&self) -> bool;
     /// Checks `perms` from the calling domain to `(target, class)`.
@@ -124,27 +92,6 @@ pub trait NetHost: FileContext {
     fn set_socket_filter(&mut self, id: usize, attach: bool, value: &[u8]) -> Result<(), Errno>;
     /// Reads the `SO_COOKIE` value for socket `id`.
     fn socket_cookie(&self, id: usize) -> u64;
-}
-
-/// Reads a `Copy` value from user memory via [`NetHost::copy_from_user`].
-pub(crate) fn read_user_val<C: NetHost, T: Copy + Default>(cx: &C, addr: usize) -> Result<T, Errno> {
-    let mut val = T::default();
-    // SAFETY: `val` is a `#[repr(C)]` POD value whose bytes are overwritten by
-    // `copy_from_user` before returning `Ok(val)`.
-    let bytes = unsafe {
-        core::slice::from_raw_parts_mut(core::ptr::from_mut(&mut val).cast::<u8>(), size_of::<T>())
-    };
-    cx.copy_from_user(addr, bytes)?;
-    Ok(val)
-}
-
-/// Writes a `Copy` value to user memory via [`NetHost::copy_to_user`].
-pub(crate) fn write_user_val<C: NetHost, T: Copy>(cx: &C, addr: usize, val: T) -> Result<(), Errno> {
-    // SAFETY: `val` is a live `#[repr(C)]` POD value on the stack.
-    let bytes = unsafe {
-        core::slice::from_raw_parts(core::ptr::from_ref(&val).cast::<u8>(), size_of::<T>())
-    };
-    cx.copy_to_user(addr, bytes)
 }
 
 /// Maps a [`NetError`] to its Linux `errno`.
@@ -231,7 +178,7 @@ pub fn sys_socketpair<C: NetHost>(
         return Err(Errno::EAFNOSUPPORT);
     }
     let sock_type = ty & SOCK_TYPE_MASK;
-    cx.validate_user_range(sv, size_of::<[i32; 2]>(), true)?;
+    uaccess::validate_user_range(sv, size_of::<[i32; 2]>(), true)?;
     let fd_flags = if (ty & SOCK_CLOEXEC) != 0 {
         FD_CLOEXEC
     } else {
@@ -256,7 +203,7 @@ pub fn sys_socketpair<C: NetHost>(
             return Err(e);
         }
     };
-    write_user_val(cx, sv, [fd0, fd1])?;
+    uaccess::write_user_val(sv, [fd0, fd1])?;
     Ok(0)
 }
 
@@ -401,7 +348,7 @@ pub fn sys_setsockopt<C: NetHost>(
         let mut val = [0u8; 32];
         let vlen = (optlen as usize).min(val.len());
         if vlen > 0 && optval != 0 {
-            cx.copy_from_user(optval, &mut val[..vlen])?;
+            uaccess::copy_from_user(optval, &mut val[..vlen])?;
         }
         checked_socket(cx, file, "setopt")?.setsockopt(cx, level, optname, &val[..vlen])
     })
@@ -424,7 +371,7 @@ pub fn sys_getsockopt<C: NetHost>(
         if let Some(socket) = socket {
             cx.mac_socket(socket.object_key(), "getopt")?;
         }
-        let req_len: u32 = read_user_val(cx, optlen)?;
+        let req_len: u32 = uaccess::read_user_val(optlen)?;
         if level == SOL_SOCKET && optname == SO_PEERSEC {
             return socket
                 .ok_or(Errno::EOPNOTSUPP)?
@@ -435,8 +382,8 @@ pub fn sys_getsockopt<C: NetHost>(
         let written = socket
             .ok_or(Errno::ENOTSOCK)?
             .getsockopt(cx, level, optname, &mut out[..cap])?;
-        cx.copy_to_user(optval, &out[..written])?;
-        write_user_val(cx, optlen, written as u32)?;
+        uaccess::copy_to_user(optval, &out[..written])?;
+        uaccess::write_user_val(optlen, written as u32)?;
         Ok(0)
     })
 }
@@ -447,9 +394,9 @@ struct UserMsgHdr {
 }
 
 impl UserMsgHdr {
-    fn copy_from_user<C: NetHost>(cx: &C, msg: usize) -> Result<Self, Errno> {
+    fn copy_from_user(msg: usize) -> Result<Self, Errno> {
         let mut raw = [0u8; 56];
-        cx.copy_from_user(msg, &mut raw)?;
+        uaccess::copy_from_user(msg, &mut raw)?;
         Ok(Self { raw })
     }
 
@@ -488,19 +435,19 @@ pub fn sys_sendmsg<C: NetHost>(
         return Err(Errno::EFAULT);
     }
     cx.with_file(sockfd, |cx, file| {
-        let hdr = UserMsgHdr::copy_from_user(cx, msg)?;
+        let hdr = UserMsgHdr::copy_from_user(msg)?;
         let mut combined = Vec::new();
         for i in 0..hdr.iovlen().min(64) {
             let addr = hdr
                 .iov()
                 .checked_add(i.checked_mul(size_of::<IoVec>()).ok_or(Errno::EFAULT)?)
                 .ok_or(Errno::EFAULT)?;
-            let vec: IoVec = read_user_val(cx, addr)?;
+            let vec: IoVec = uaccess::read_user_val(addr)?;
             if vec.iov_len > 0 {
                 let start = combined.len();
                 let take = vec.iov_len.min(8192usize.saturating_sub(start));
                 combined.resize(start + take, 0);
-                cx.copy_from_user(vec.iov_base, &mut combined[start..])?;
+                uaccess::copy_from_user(vec.iov_base, &mut combined[start..])?;
             }
         }
         let socket = file.f_op.socket().ok_or(Errno::ENOTSOCK)?;
@@ -519,16 +466,16 @@ pub fn sys_recvmsg<C: NetHost>(
         return Err(Errno::EFAULT);
     }
     cx.with_file(sockfd, |cx, file| {
-        let mut hdr = UserMsgHdr::copy_from_user(cx, msg)?;
+        let mut hdr = UserMsgHdr::copy_from_user(msg)?;
         let (iov_base, iov_len) = if hdr.iovlen() == 0 {
             if !file.f_op.socket().is_some_and(|s| s.accepts_empty_iov()) {
                 hdr.raw[40..52].fill(0);
-                cx.copy_to_user(msg, &hdr.raw)?;
+                uaccess::copy_to_user(msg, &hdr.raw)?;
                 return Ok(0);
             }
             (0usize, 0usize)
         } else {
-            let vec: IoVec = read_user_val(cx, hdr.iov())?;
+            let vec: IoVec = uaccess::read_user_val(hdr.iov())?;
             if vec.iov_base == 0 && vec.iov_len > 0 {
                 return Err(Errno::EFAULT);
             }
@@ -540,41 +487,41 @@ pub fn sys_recvmsg<C: NetHost>(
         hdr.raw[8..12].copy_from_slice(&received.namelen.to_ne_bytes());
         hdr.raw[40..48].copy_from_slice(&(received.controllen as u64).to_ne_bytes());
         hdr.raw[48..52].copy_from_slice(&received.flags.to_ne_bytes());
-        cx.copy_to_user(msg, &hdr.raw)?;
+        uaccess::copy_to_user(msg, &hdr.raw)?;
         Ok(received.len)
     })
 }
 
 /// Handles `SIOCGIF*` interface ioctls on sockets.
-pub fn socket_ioctl<C: NetHost>(cx: &C, cmd: u32, arg: usize) -> Result<usize, Errno> {
+pub fn socket_ioctl(cmd: u32, arg: usize) -> Result<usize, Errno> {
     if cmd == SIOCGIFCONF {
         if arg == 0 {
             return Err(Errno::EFAULT);
         }
         let mut ifc = [0u8; 16];
-        cx.copy_from_user(arg, &mut ifc)?;
+        uaccess::copy_from_user(arg, &mut ifc)?;
         let buf_len = i32::from_ne_bytes([ifc[0], ifc[1], ifc[2], ifc[3]]);
         let buf_ptr = u64::from_ne_bytes([
             ifc[8], ifc[9], ifc[10], ifc[11], ifc[12], ifc[13], ifc[14], ifc[15],
         ]) as usize;
         if buf_ptr == 0 || buf_len < 40 {
             ifc[0..4].copy_from_slice(&40i32.to_ne_bytes());
-            cx.copy_to_user(arg, &ifc)?;
+            uaccess::copy_to_user(arg, &ifc)?;
             return Ok(0);
         }
         let mut ifreq = [0u8; 40];
         loopback::fill_ifreq_lo_addr(&mut ifreq).map_err(net_to_errno)?;
-        cx.copy_to_user(buf_ptr, &ifreq)?;
+        uaccess::copy_to_user(buf_ptr, &ifreq)?;
         ifc[0..4].copy_from_slice(&40i32.to_ne_bytes());
-        cx.copy_to_user(arg, &ifc)?;
+        uaccess::copy_to_user(arg, &ifc)?;
         return Ok(0);
     }
     if arg == 0 {
         return Err(Errno::EFAULT);
     }
     let mut ifreq = [0u8; 40];
-    cx.copy_from_user(arg, &mut ifreq)?;
+    uaccess::copy_from_user(arg, &mut ifreq)?;
     loopback::handle_ifreq_ioctl(cmd, &mut ifreq).map_err(net_to_errno)?;
-    cx.copy_to_user(arg, &ifreq)?;
+    uaccess::copy_to_user(arg, &ifreq)?;
     Ok(0)
 }

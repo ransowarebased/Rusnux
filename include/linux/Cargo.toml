@@ -14,6 +14,7 @@ alloc = []
 
 [dependencies]
 rusnux-arch = { path = "../../arch" }
+rusnux-lib = { path = "../../lib" }
 rusnux-locking = { path = "../../kernel/locking" }
 rusnux-uapi = { path = "../uapi" }
 

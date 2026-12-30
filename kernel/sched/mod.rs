@@ -1,6 +1,6 @@
 //! Scheduler core, wait/wake hooks, and scheduling syscalls.
 
-use crate::{uaccess, KernelSyscallRuntime};
+use crate::KernelSyscallRuntime;
 
 pub mod core;
 pub(crate) mod syscalls;

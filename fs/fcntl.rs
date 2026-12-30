@@ -1,4 +1,6 @@
-use crate::file::DescriptorHost;
+use rusnux_linux::fdtable::FdTable;
+use rusnux_security::selinux::hooks::MacHost;
+use rusnux_linux::uaccess;
 use core::mem::size_of;
 use rusnux_uapi::errno::Errno;
 use rusnux_arch::abi::fcntl::*;
@@ -31,7 +33,7 @@ const _: () = {
     assert!(size_of::<Flock>() == 32);
 };
 
-pub fn sys_fcntl<C: DescriptorHost>(
+pub fn sys_fcntl<C: FdTable + MacHost>(
     rt: &mut C,
     fd: i32,
     cmd: i32,
@@ -70,9 +72,9 @@ pub fn sys_fcntl<C: DescriptorHost>(
             if arg == 0 {
                 return Err(Errno::EFAULT);
             }
-            let mut fl: Flock = C::read_flock(arg)?;
+            let mut fl: Flock = uaccess::read_user_val(arg)?;
             fl.l_type = F_UNLCK;
-            C::write_flock(arg, fl)?;
+            uaccess::write_user_val(arg, fl)?;
             Ok(0)
         }
         F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => {
@@ -82,7 +84,7 @@ pub fn sys_fcntl<C: DescriptorHost>(
             if arg == 0 {
                 return Err(Errno::EFAULT);
             }
-            let _fl: Flock = C::read_flock(arg)?;
+            let _fl: Flock = uaccess::read_user_val(arg)?;
             Ok(0)
         }
         F_GETOWN => {

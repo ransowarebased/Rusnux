@@ -1,47 +1,16 @@
 //! Read-only filesystem backend trait, `ext4` adapter, and `FileOperations`.
 
 use crate::ext4::{Ext4Volume, EXT4_MAX_PATH_LEN};
+use crate::internal::Current;
 use crate::{BlockDevice, StorageError};
 use alloc::boxed::Box;
 use rusnux_lib::global::Global;
-use rusnux_linux::fs::{File, FileContext, FileOperations, MmapRequest};
+use rusnux_linux::fs::{generic_file_llseek, File, FileContext, FileOperations, MmapRequest};
+use rusnux_linux::uio::read_to_user;
+use rusnux_mm::mmap::generic_file_mmap;
+use rusnux_security::selinux::hooks::MacHooks;
 use rusnux_uapi::errno::Errno;
 use rusnux_uapi::types::Stat;
-
-/// Kernel operations required by [`Ext4File`]'s [`FileOperations`] implementation.
-pub trait Ext4FileHost: FileContext {
-    /// Copies bytes produced by `fill` to userspace memory at `buf`.
-    fn read_to_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        fill: impl FnMut(&mut Self, &mut [u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno>;
-
-    /// Generic `llseek(2)` implementation using `size` for `SEEK_END`.
-    fn generic_file_llseek(
-        &mut self,
-        file: &File<Self>,
-        offset: isize,
-        whence: i32,
-        size: impl FnOnce(&mut Self) -> Result<isize, Errno>,
-    ) -> Result<usize, Errno>;
-
-    /// Maps a file-backed range into the calling process address space.
-    fn generic_file_mmap(
-        &mut self,
-        file: &File<Self>,
-        request: &MmapRequest<Self::PageFlags>,
-        vma: &mut Self::VmArea,
-    ) -> Result<(), Errno>;
-
-    /// Returns the SELinux `(sid, class)` for `path`, if MAC is active.
-    fn path_security(
-        &mut self,
-        path: &str,
-        follow: bool,
-    ) -> Result<Option<(u32, &'static str)>, Errno>;
-}
 
 /// Optional read-only filesystem backend shared by all tasks.
 pub static RO_FS: Global<Option<Box<dyn ReadOnlyFsBackend + Send>>> = Global::new(|| None);
@@ -54,7 +23,11 @@ pub trait ReadOnlyFsBackend {
     fn stat_size(&mut self, path: &str) -> Option<u64>;
 
     /// Read security.selinux without assuming all backends support xattrs.
-    fn security_label(&mut self, path: &str, _follow: bool) -> Result<Option<alloc::vec::Vec<u8>>, Errno> {
+    fn security_label(
+        &mut self,
+        path: &str,
+        _follow: bool,
+    ) -> Result<Option<alloc::vec::Vec<u8>>, Errno> {
         self.stat_size(path).map(|_| None).ok_or(Errno::ENOENT)
     }
 
@@ -85,11 +58,21 @@ impl<D: BlockDevice> Ext4RoBackend<D> {
 }
 
 impl<D: BlockDevice> ReadOnlyFsBackend for Ext4RoBackend<D> {
-    fn security_label(&mut self, path: &str, follow: bool) -> Result<Option<alloc::vec::Vec<u8>>, Errno> {
+    fn security_label(
+        &mut self,
+        path: &str,
+        follow: bool,
+    ) -> Result<Option<alloc::vec::Vec<u8>>, Errno> {
         let mut vol = Ext4Volume::mount(&mut self.dev, self.start_lba).map_err(storage_to_errno)?;
         let mut buf = alloc::vec![0; rusnux_security::selinux::SELINUX_MAX_CONTEXT_LEN];
-        match vol.read_security_label(path, follow, &mut buf).map_err(storage_to_errno)? {
-            Some(n) => { buf.truncate(n); Ok(Some(buf)) }
+        match vol
+            .read_security_label(path, follow, &mut buf)
+            .map_err(storage_to_errno)?
+        {
+            Some(n) => {
+                buf.truncate(n);
+                Ok(Some(buf))
+            }
             None => Ok(None),
         }
     }
@@ -138,21 +121,27 @@ fn size<C: FileContext>(file: &File<C>) -> Result<u64, Errno> {
         .ok_or(Errno::ENOENT)
 }
 
-impl<C: Ext4FileHost> FileOperations<C> for Ext4File {
+impl<C: Current> FileOperations<C> for Ext4File {
     fn read(&self, file: &File<C>, cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
-        cx.read_to_user(buf, count, |cx, chunk| self.read_iter(file, cx, chunk))
+        read_to_user(buf, count, false, |chunk| self.read_iter(file, cx, chunk))
     }
 
-    fn write(&self, _file: &File<C>, _cx: &mut C, _buf: usize, _count: usize) -> Result<usize, Errno> {
+    fn write(
+        &self,
+        _file: &File<C>,
+        _cx: &mut C,
+        _buf: usize,
+        _count: usize,
+    ) -> Result<usize, Errno> {
         Err(Errno::EROFS)
     }
 
     fn read_iter(&self, file: &File<C>, _cx: &mut C, out: &mut [u8]) -> Result<usize, Errno> {
         let mut ro = RO_FS.lock();
-        let n = ro
-            .as_deref_mut()
-            .ok_or(Errno::ENOENT)?
-            .read_at(file_path(file), file.pos(), out)?;
+        let n =
+            ro.as_deref_mut()
+                .ok_or(Errno::ENOENT)?
+                .read_at(file_path(file), file.pos(), out)?;
         file.advance(n);
         Ok(n)
     }
@@ -169,12 +158,24 @@ impl<C: Ext4FileHost> FileOperations<C> for Ext4File {
             .read_at(file_path(file), pos, out)
     }
 
-    fn pwrite(&self, _file: &File<C>, _cx: &mut C, _pos: u64, _data: &[u8]) -> Result<usize, Errno> {
+    fn pwrite(
+        &self,
+        _file: &File<C>,
+        _cx: &mut C,
+        _pos: u64,
+        _data: &[u8],
+    ) -> Result<usize, Errno> {
         Err(Errno::EROFS)
     }
 
-    fn llseek(&self, file: &File<C>, cx: &mut C, offset: isize, whence: i32) -> Result<usize, Errno> {
-        cx.generic_file_llseek(file, offset, whence, |_cx| Ok(size(file)? as isize))
+    fn llseek(
+        &self,
+        file: &File<C>,
+        _cx: &mut C,
+        offset: isize,
+        whence: i32,
+    ) -> Result<usize, Errno> {
+        generic_file_llseek(file, offset, whence, || Ok(size(file)? as isize))
     }
 
     fn bytes_available(&self, file: &File<C>, _cx: &mut C) -> Result<usize, Errno> {
@@ -188,7 +189,7 @@ impl<C: Ext4FileHost> FileOperations<C> for Ext4File {
         request: &MmapRequest<C::PageFlags>,
         vma: &mut C::VmArea,
     ) -> Result<(), Errno> {
-        cx.generic_file_mmap(file, request, vma)
+        generic_file_mmap(cx, file, request, vma)
     }
 
     fn getattr(&self, file: &File<C>, _cx: &mut C, fd: i32, stat: &mut Stat) -> Result<(), Errno> {

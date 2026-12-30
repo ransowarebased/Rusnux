@@ -1,11 +1,9 @@
-//! Allocation and release of open files, as in Linux `fs/file_table.c`.
-//!
-//! Open file references for the syscall runtime.
+//! Allocation and release of open files (`include/linux/file.h`).
 
+use crate::fs::{File, FileContext, FileOperations, Path};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use rusnux_linux::fs::{File, FileContext, FileOperations, Path};
 
 /// Allocates a new open file with one reference.
 pub fn alloc_file<C: FileContext>(

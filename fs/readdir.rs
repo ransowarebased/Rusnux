@@ -1,4 +1,9 @@
+//! `getdents64(2)` (Linux `fs/readdir.c`).
+
+use crate::internal::Current;
 use crate::vfs::{DirEntry, NodeKind};
+use rusnux_linux::uaccess;
+use rusnux_security::selinux::hooks::MacHooks;
 use rusnux_uapi::errno::Errno;
 use rusnux_uapi::types::LinuxDirent64;
 
@@ -45,6 +50,24 @@ pub fn getdents64(
         position = (idx + 1) as u64;
     }
     Ok((total, position))
+}
+
+/// `getdents64(2)`.
+pub fn sys_getdents64<C: Current>(
+    rt: &mut C,
+    fd: i32,
+    dirp: usize,
+    count: usize,
+) -> Result<usize, Errno> {
+    rt.mac_fd(fd, &["read"])?;
+    rt.with_file(fd, |rt, file| {
+        let dir = file.f_op.iterate_shared(file, rt)?;
+        let (total, position) = getdents64(&dir, file.pos(), count, |off, record| {
+            uaccess::copy_to_user(dirp.checked_add(off).ok_or(Errno::EFAULT)?, record)
+        })?;
+        file.set_pos(position);
+        Ok(total)
+    })
 }
 
 #[cfg(test)]

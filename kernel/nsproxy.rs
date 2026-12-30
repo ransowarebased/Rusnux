@@ -15,10 +15,16 @@ use rusnux_cgroup::V2_ROOT;
 use rusnux_linux_compat::errno::Errno;
 
 use crate::cgroupfs::CGROUPS;
-use crate::file_table::{alloc_file, File, FileRef};
 use crate::fs::FileOperations;
 use crate::runtime::KernelSyscallRuntime;
+use crate::runtime::{File, FileRef};
+use crate::vfs::ProcFs;
 use crate::vfs::Vfs;
+use crate::vfs::VfsError;
+use rusnux_fs::internal::Current;
+use rusnux_fs::procns::{ProcNsOps, ProcView};
+use rusnux_linux::fdtable::FdTable;
+use rusnux_linux::file::alloc_file;
 use rusnux_linux_compat::types::Stat;
 
 pub(crate) const CLONE_FS: usize = 0x0000_0200;
@@ -558,4 +564,54 @@ impl KernelSyscallRuntime {
         register_process(self.pid, ns);
         self.unshare_namespaces(flags & CLONE_NS_MASK & !CLONE_NEWPID)
     }
+}
+
+// The index also determines the inode number of each namespace link.
+const NS_NAMES: [&str; NsKind::ALL.len()] = {
+    let mut names = [""; NsKind::ALL.len()];
+    let mut i = 0;
+    while i < names.len() {
+        names[i] = NsKind::ALL[i].name();
+        i += 1;
+    }
+    names
+};
+
+/// What `/proc` needs to know about namespaces and cgroups.
+pub(crate) struct KernelProcNsOps;
+
+impl ProcNsOps for KernelProcNsOps {
+    fn init_pid_ns(&self) -> u32 {
+        INIT_PID_NS
+    }
+
+    fn ns_names(&self) -> &'static [&'static str] {
+        &NS_NAMES
+    }
+
+    fn ns_link_target(&self, pid: u64, name: &str) -> Result<String, VfsError> {
+        let kind = NsKind::ALL
+            .into_iter()
+            .find(|k| k.name() == name)
+            .ok_or(VfsError::NotFound)?;
+        let ns = process_ns(pid).ok_or(VfsError::NotFound)?;
+        Ok(alloc::format!("{}:[{}]", kind.name(), ns.id(kind)))
+    }
+
+    fn cgroup_text(&self, pid: u64) -> String {
+        CGROUPS.lock().proc_cgroup(pid, V2_ROOT)
+    }
+
+    fn global_pid(&self, pidns: u32, vpid: u64) -> Option<u64> {
+        global_pid(pidns, vpid)
+    }
+
+    fn vpid(&self, pidns: u32, pid: u64) -> u64 {
+        vpid(pidns, pid)
+    }
+}
+
+/// `procfs` as the pid namespace `pidns` sees it.
+pub(crate) fn new_proc_view(inner: ProcFs, pidns: u32) -> ProcView<KernelProcNsOps> {
+    ProcView::new(inner, pidns, KernelProcNsOps)
 }

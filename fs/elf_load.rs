@@ -506,8 +506,8 @@ fn record_segments(
 /// 16-byte-aligned Linux AArch64 initial stack (`argc`, `argv`, `envp`, `auxv`),
 /// and cleans D-cache, I-cache, and TLB.
 ///
-/// An empty `vdso_bytes` (no vDSO on this architecture) maps none and omits
-/// `AT_SYSINFO_EHDR`.
+/// The built-in vDSO is mapped below the stack. An architecture without one
+/// maps none and omits `AT_SYSINFO_EHDR`.
 ///
 /// When `plan.interp_bytes` is `Some(_)`, [`LoadedUserImage::entry`] is set to
 /// the interpreter's relocated entry point while the main executable's real
@@ -524,8 +524,8 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
     plan: &DynamicLoadPlan<'_>,
     pt: &mut PageTableBuilder<'_, A>,
     mut alloc_pa: F,
-    vdso_bytes: &[u8],
 ) -> Result<LoadedDynamicUserImage, &'static str> {
+    let vdso_bytes: &[u8] = rusnux_arch::abi::VDSO;
     if vdso_bytes.len() > PAGE_SIZE {
         return Err("invalid vDSO image size");
     }

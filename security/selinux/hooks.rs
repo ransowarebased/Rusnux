@@ -385,7 +385,14 @@ pub fn mac_create<C: MacHost>(
     let fs_use = SELINUX.lock().fs_use(dir.fstype);
     if let Some((_, superblock)) = fs_use {
         if SELINUX.lock().class_id("filesystem").is_some() {
-            avc_check(cx, sid, superblock, "filesystem", &["associate"], Some(path))?;
+            avc_check(
+                cx,
+                sid,
+                superblock,
+                "filesystem",
+                &["associate"],
+                Some(path),
+            )?;
         }
     }
     SELINUX
@@ -574,7 +581,12 @@ pub fn mac_binder_context_mgr<C: MacHost>(cx: &C) -> Result<(), Errno> {
     if !mac_active() {
         return Ok(());
     }
-    mac_allow(cx, cx.current_security().sid, "binder", &["set_context_mgr"])
+    mac_allow(
+        cx,
+        cx.current_security().sid,
+        "binder",
+        &["set_context_mgr"],
+    )
 }
 
 /// Checks for one transaction or reply from the current task toward
@@ -664,3 +676,172 @@ pub fn mac_exec<C: MacHost>(cx: &mut C, path: &str) -> Result<u32, Errno> {
     }
     Ok(next)
 }
+
+/// The hooks as methods of the task they check.
+pub trait MacHooks: MacHost + Sized {
+    /// Whether a policy is loaded and checked.
+    fn mac_active(&self) -> bool {
+        mac_active()
+    }
+
+    /// The SID of the inode behind `obj`.
+    fn inode_sid(&mut self, obj: &Object) -> u32 {
+        inode_sid(self, obj)
+    }
+
+    /// Checks `perms` of `source` on `target`, auditing a denial.
+    fn avc_check(
+        &self,
+        source: u32,
+        target: u32,
+        class: &str,
+        perms: &[&str],
+        path: Option<&str>,
+    ) -> Result<(), Errno> {
+        avc_check(self, source, target, class, perms, path)
+    }
+
+    /// Checks `perms` of the current task on `target`.
+    fn mac_allow(&self, target: u32, class: &str, perms: &[&str]) -> Result<(), Errno> {
+        mac_allow(self, target, class, perms)
+    }
+
+    /// Checks a `process` permission of the current task on itself.
+    fn mac_self(&self, perm: &str) -> Result<(), Errno> {
+        mac_self(self, perm)
+    }
+
+    /// Checks a `process` permission of the current task on `target`.
+    fn mac_task(&self, target: u32, perm: &str) -> Result<(), Errno> {
+        mac_task(self, target, perm)
+    }
+
+    /// Checks that `signal` may be sent to `target`.
+    fn mac_signal(&self, target: u32, signal: u32) -> Result<(), Errno> {
+        mac_signal(self, target, signal)
+    }
+
+    /// Checks that the current domain may use `capability`.
+    fn mac_capable(&self, capability: u32) -> Result<(), Errno> {
+        mac_capable(self, capability)
+    }
+
+    /// Checks `search` on every directory leading to `path`.
+    fn mac_walk(&mut self, path: &str) -> Result<(), Errno> {
+        mac_walk(self, path)
+    }
+
+    /// Checks `perms` on the inode at `path`.
+    fn mac_path(&mut self, path: &str, follow: bool, perms: &[&str]) -> Result<(), Errno> {
+        mac_path(self, path, follow, perms)
+    }
+
+    /// Checks that `path` may be opened with the given access.
+    fn mac_open(
+        &mut self,
+        path: &str,
+        follow: bool,
+        read: bool,
+        write: bool,
+        append: bool,
+    ) -> Result<(), Errno> {
+        mac_open(self, path, follow, read, write, append)
+    }
+
+    /// SID and class of the object open at `fd`, if it is labeled.
+    fn fd_security(&mut self, fd: i32) -> Result<Option<(u32, &'static str)>, Errno> {
+        fd_security(self, fd)
+    }
+
+    /// SID and class of the object at `path`, if it is labeled.
+    fn path_security(
+        &mut self,
+        path: &str,
+        ext4: bool,
+    ) -> Result<Option<(u32, &'static str)>, Errno> {
+        path_security(self, path, ext4)
+    }
+
+    /// Checks `perms` on the object open at `fd`.
+    fn mac_fd(&mut self, fd: i32, perms: &[&str]) -> Result<(), Errno> {
+        mac_fd(self, fd, perms)
+    }
+
+    /// Checks creation of `path`; returns the label of the new inode.
+    fn mac_create(
+        &mut self,
+        path: &str,
+        kind: NodeKind,
+        extra: &[&str],
+    ) -> Result<Option<Vec<u8>>, Errno> {
+        mac_create(self, path, kind, extra)
+    }
+
+    /// Checks a hard link from `old` to `new`.
+    fn mac_link(&mut self, old: &str, new: &str) -> Result<(), Errno> {
+        mac_link(self, old, new)
+    }
+
+    /// Checks the removal of `path`.
+    fn mac_unlink(&mut self, path: &str, directory: bool) -> Result<(), Errno> {
+        mac_unlink(self, path, directory)
+    }
+
+    /// Checks a rename from `old` to `new`.
+    fn mac_rename(&mut self, old: &str, new: &str) -> Result<(), Errno> {
+        mac_rename(self, old, new)
+    }
+
+    /// Checks a mapping with the given access.
+    fn mac_map(
+        &self,
+        file: Option<(u32, &'static str)>,
+        shared: bool,
+        write: bool,
+        execute: bool,
+    ) -> Result<(), Errno> {
+        mac_map(self, file, shared, write, execute)
+    }
+
+    /// Checks socket creation; returns the label of the socket.
+    fn mac_socket_create(
+        &self,
+        domain: i32,
+        kind: i32,
+        protocol: i32,
+    ) -> Result<ObjectSecurity, Errno> {
+        mac_socket_create(self, domain, kind, protocol)
+    }
+
+    /// Checks `perm` on an open socket.
+    fn mac_socket(&self, key: (u8, usize), perm: &str) -> Result<(), Errno> {
+        mac_socket(self, key, perm)
+    }
+
+    /// Checks the messages of a netlink `send`.
+    fn mac_netlink_send(&self, id: usize, data: &[u8]) -> Result<(), Errno> {
+        mac_netlink_send(self, id, data)
+    }
+
+    /// Labels a new `memfd`.
+    fn label_memfd(&self, id: usize) {
+        label_memfd(self, id);
+    }
+
+    /// Checks that `tracer` may trace `tracee`.
+    fn mac_ptrace(&self, tracer: u32, tracee: u32) -> Result<(), Errno> {
+        mac_ptrace(self, tracer, tracee)
+    }
+
+    /// Checks a mount on `target`.
+    fn mac_mount(&mut self, target: &str) -> Result<(), Errno> {
+        mac_mount(self, target)
+    }
+
+    /// Checks execution of `path`; returns the domain of the new image.
+    fn mac_exec(&mut self, path: &str) -> Result<u32, Errno> {
+        mac_exec(self, path)
+    }
+}
+
+impl<T: MacHost> MacHooks for T {}

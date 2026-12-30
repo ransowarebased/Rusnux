@@ -231,6 +231,7 @@ dependencies = [
  "rusnux-linux",
  "rusnux-locking",
  "rusnux-mm",
+ "rusnux-security",
  "rusnux-uapi",
 ]
 
@@ -464,6 +465,7 @@ name = "rusnux-linux"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch",
+ "rusnux-lib",
  "rusnux-locking",
  "rusnux-uapi",
 ]

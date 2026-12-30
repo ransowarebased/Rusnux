@@ -1943,10 +1943,12 @@ pub mod ashmem_file {
     use alloc::vec::Vec;
     use rusnux_lib::global::Global;
     use rusnux_linux::char_dev::DeviceContext;
-    use rusnux_linux::fs::{File, FileOperations, MmapRequest};
+    use rusnux_linux::fs::{self, File, FileOperations, MmapRequest};
+    use rusnux_linux::{uaccess, uio};
     use rusnux_mm::pmm::{pmm_alloc_frame_reclaim, pmm_free_frame};
     use rusnux_mm::vmm::{VmArea, VmKind, VmProt};
     use rusnux_mm::{align_up, PAGE_SIZE};
+    use rusnux_security::selinux::hooks::{self, MacHost};
     use rusnux_uapi::errno::Errno;
     use rusnux_uapi::types::{MmapProt, Stat};
 
@@ -1978,7 +1980,7 @@ pub mod ashmem_file {
     }
 
     /// `/dev/ashmem` gives every open its own region.
-    pub fn open_ashmem<C: DeviceContext<VmArea = VmArea>>(
+    pub fn open_ashmem<C: DeviceContext<VmArea = VmArea> + MacHost>(
         cx: &mut C,
         fd_flags: i32,
         status_flags: i32,
@@ -1988,7 +1990,7 @@ pub mod ashmem_file {
         cx.fd_install(file, fd_flags).map(|fd| fd as usize)
     }
 
-    impl<C: DeviceContext<VmArea = VmArea>> FileOperations<C> for AshmemFile {
+    impl<C: DeviceContext<VmArea = VmArea> + MacHost> FileOperations<C> for AshmemFile {
         fn read(
             &self,
             file: &File<C>,
@@ -1996,7 +1998,7 @@ pub mod ashmem_file {
             buf: usize,
             count: usize,
         ) -> Result<usize, Errno> {
-            cx.read_to_user(buf, count, |cx, chunk| self.read_iter(file, cx, chunk))
+            uio::read_to_user(buf, count, false, |chunk| self.read_iter(file, cx, chunk))
         }
 
         fn write(
@@ -2006,7 +2008,7 @@ pub mod ashmem_file {
             buf: usize,
             count: usize,
         ) -> Result<usize, Errno> {
-            cx.write_from_user(buf, count, |cx, chunk| self.write_iter(file, cx, chunk))
+            uio::write_from_user(buf, count, |chunk| self.write_iter(file, cx, chunk))
         }
 
         fn read_iter(&self, file: &File<C>, cx: &mut C, out: &mut [u8]) -> Result<usize, Errno> {
@@ -2050,11 +2052,11 @@ pub mod ashmem_file {
         fn llseek(
             &self,
             file: &File<C>,
-            cx: &mut C,
+            _cx: &mut C,
             offset: isize,
             whence: i32,
         ) -> Result<usize, Errno> {
-            cx.generic_file_llseek(file, offset, whence, |_| {
+            fs::generic_file_llseek(file, offset, whence, || {
                 let size = ASHMEM
                     .lock()
                     .get(self.id)
@@ -2086,7 +2088,7 @@ pub mod ashmem_file {
                         return Err(Errno::EFAULT);
                     }
                     let mut buf = [0u8; ASHMEM_NAME_LEN];
-                    let len = cx.copy_cstr_from_user(arg, &mut buf)?;
+                    let len = uaccess::copy_cstr_bytes_from_user(arg, &mut buf)?;
                     table
                         .lock()
                         .ioctl(id, cmd, &mut AshmemIoctlArg::Name(&buf[..len]))
@@ -2102,7 +2104,7 @@ pub mod ashmem_file {
                         .lock()
                         .ioctl(id, cmd, &mut AshmemIoctlArg::NameOut(&mut buf))
                         .map_err(ashmem_to_errno)?;
-                    cx.copy_to_user(arg, &buf)?;
+                    uaccess::copy_to_user(arg, &buf)?;
                     Ok(ret as usize)
                 }
                 ASHMEM_SET_SIZE => {
@@ -2140,7 +2142,7 @@ pub mod ashmem_file {
                         }
                     } else {
                         let mut bytes = [0u8; 8];
-                        cx.copy_from_user(arg, &mut bytes)?;
+                        uaccess::copy_from_user(arg, &mut bytes)?;
                         let [a, b, c, d, e, f, g, h] = bytes;
                         AshmemPin {
                             offset: u32::from_ne_bytes([a, b, c, d]),
@@ -2241,7 +2243,7 @@ pub mod ashmem_file {
             _file: &File<C>,
             cx: &mut C,
         ) -> Result<Option<(u32, &'static str)>, Errno> {
-            cx.path_security("/dev/ashmem", false)
+            hooks::path_security(cx, "/dev/ashmem", false)
         }
 
         fn release(&self, _file: &File<C>, _cx: &mut C, _put: &mut Vec<Arc<File<C>>>) {

@@ -1,4 +1,5 @@
-use super::{uaccess, KernelSyscallRuntime};
+use rusnux_linux::uaccess;
+use super::KernelSyscallRuntime;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use rusnux_arch::IrqSafeSpinLock;

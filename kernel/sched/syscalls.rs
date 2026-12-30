@@ -1,4 +1,5 @@
-use super::{uaccess, KernelSyscallRuntime};
+use rusnux_linux::uaccess;
+use super::KernelSyscallRuntime;
 use core::mem::size_of;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Timespec;

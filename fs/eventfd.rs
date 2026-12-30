@@ -1,5 +1,17 @@
+//! `eventfd2(2)` (Linux `fs/eventfd.c`).
+
+use crate::internal::Current;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::mem::size_of;
+use rusnux_arch::abi::fcntl::{FD_CLOEXEC, O_CLOEXEC, O_NONBLOCK};
+use rusnux_lib::global::Global;
+use rusnux_linux::file::alloc_file;
+use rusnux_linux::fs::{File, FileOperations, POLLIN, POLLOUT};
+use rusnux_linux::uaccess;
 use rusnux_uapi::errno::Errno;
+use rusnux_uapi::types::Stat;
+
 pub struct EventFdTable {
     slots: Vec<Option<EventFdState>>,
 }
@@ -62,6 +74,114 @@ impl EventFdState {
             .filter(|&sum| sum <= Self::MAX)
             .ok_or(Errno::EAGAIN)?;
         Ok(())
+    }
+}
+
+// `eventfd2` flags.
+const EFD_SEMAPHORE: i32 = 1;
+const EFD_CLOEXEC: i32 = O_CLOEXEC;
+const EFD_NONBLOCK: i32 = O_NONBLOCK;
+
+/// Maximum number of concurrent eventfd counters.
+pub const MAX_EVENTFDS: usize = 16;
+
+/// Global kernel eventfd table.
+pub static EVENTFDS: Global<EventFdTable> = Global::new(|| EventFdTable::new(MAX_EVENTFDS));
+
+/// `eventfd2(2)`.
+pub fn sys_eventfd2<C: Current>(rt: &mut C, initval: u32, flags: i32) -> Result<usize, Errno> {
+    if (flags & !(EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE)) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let fd_flags = if (flags & EFD_CLOEXEC) != 0 {
+        FD_CLOEXEC
+    } else {
+        0
+    };
+    let status_flags = flags & EFD_NONBLOCK;
+    let semaphore = (flags & EFD_SEMAPHORE) != 0;
+    let id = EVENTFDS.lock().create(initval, semaphore)?;
+    let file = alloc_file(EventFd(id), None, status_flags);
+    rt.fd_install(file, fd_flags).map(|fd| fd as usize)
+}
+
+/// The open file of counter `0`.
+struct EventFd(usize);
+
+impl<C: Current> FileOperations<C> for EventFd {
+    fn read(&self, _file: &File<C>, _rt: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
+        if count < size_of::<u64>() {
+            return Err(Errno::EINVAL);
+        }
+        let out = {
+            let mut tbl = EVENTFDS.lock();
+            let slot = tbl.get_mut(self.0)?;
+            if slot.counter == 0 {
+                return Err(Errno::EAGAIN);
+            }
+            if slot.semaphore {
+                slot.counter -= 1;
+                1u64
+            } else {
+                let v = slot.counter;
+                slot.counter = 0;
+                v
+            }
+        };
+        uaccess::write_user_val(buf, out)?;
+        Ok(size_of::<u64>())
+    }
+
+    fn write(
+        &self,
+        _file: &File<C>,
+        _rt: &mut C,
+        buf: usize,
+        count: usize,
+    ) -> Result<usize, Errno> {
+        if count < size_of::<u64>() {
+            return Err(Errno::EINVAL);
+        }
+        let val: u64 = uaccess::read_user_val(buf)?;
+        EVENTFDS.lock().get_mut(self.0)?.add(val)?;
+        Ok(size_of::<u64>())
+    }
+
+    fn poll(&self, _file: &File<C>, _rt: &mut C, requested: i16) -> i16 {
+        let mut events = 0;
+        let mut tbl = EVENTFDS.lock();
+        if let Ok(ev) = tbl.get_mut(self.0) {
+            if (requested & POLLIN) != 0 && ev.counter > 0 {
+                events |= POLLIN;
+            }
+            if (requested & POLLOUT) != 0 && ev.counter < EventFdState::MAX {
+                events |= POLLOUT;
+            }
+        }
+        events
+    }
+
+    fn bytes_available(&self, _file: &File<C>, _rt: &mut C) -> Result<usize, Errno> {
+        Ok(EVENTFDS
+            .lock()
+            .get_mut(self.0)
+            .map_or(0, |_| size_of::<u64>()))
+    }
+
+    fn getattr(
+        &self,
+        _file: &File<C>,
+        _rt: &mut C,
+        _fd: i32,
+        stat: &mut Stat,
+    ) -> Result<(), Errno> {
+        stat.st_ino = 4300 + self.0 as u64;
+        stat.st_mode = 0o010_600;
+        Ok(())
+    }
+
+    fn release(&self, _file: &File<C>, _rt: &mut C, _put: &mut Vec<Arc<File<C>>>) {
+        EVENTFDS.lock().close(self.0);
     }
 }
 

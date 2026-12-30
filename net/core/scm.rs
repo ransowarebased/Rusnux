@@ -1,7 +1,8 @@
 //! `SCM_RIGHTS`: open files passed over a socket, as in Linux `net/core/scm.c`.
 
+use rusnux_linux::uaccess;
 use crate::af_unix::{cmsg_align, CmsgHdr, MSG_CTRUNC, SCM_MAX_FD, SCM_RIGHTS, SOL_SOCKET};
-use crate::socket::{read_user_val, NetHost};
+use crate::socket::NetHost;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -26,7 +27,7 @@ pub fn parse_scm_rights<C: NetHost>(
         .is_some_and(|e| e <= msg_controllen)
     {
         let cmsg_addr = msg_control.checked_add(offset).ok_or(Errno::EFAULT)?;
-        let cmsg: CmsgHdr = read_user_val(cx, cmsg_addr)?;
+        let cmsg: CmsgHdr = uaccess::read_user_val(cmsg_addr)?;
         if cmsg.cmsg_len < hdr_sz
             || offset
                 .checked_add(cmsg.cmsg_len)
@@ -48,7 +49,7 @@ pub fn parse_scm_rights<C: NetHost>(
                 let fd_ptr = payload_addr
                     .checked_add(k * size_of::<i32>())
                     .ok_or(Errno::EFAULT)?;
-                let fd_num: i32 = read_user_val(cx, fd_ptr)?;
+                let fd_num: i32 = uaccess::read_user_val(fd_ptr)?;
                 out_fds.push(cx.fget(fd_num)?);
             }
         }
@@ -140,7 +141,7 @@ pub fn encode_scm_rights<C: NetHost>(
         let off = hdr_sz + idx * size_of::<i32>();
         buf[off..off + 4].copy_from_slice(&fd.to_ne_bytes());
     }
-    if let Err(e) = cx.copy_to_user(msg_control, &buf) {
+    if let Err(e) = uaccess::copy_to_user(msg_control, &buf) {
         for fd in installed {
             let _ = cx.close_fd(fd);
         }

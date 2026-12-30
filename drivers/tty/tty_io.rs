@@ -3,6 +3,8 @@
 
 extern crate alloc;
 
+use rusnux_linux::uio;
+use rusnux_linux::uaccess;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use rusnux_lib::global::Global;
@@ -28,46 +30,6 @@ pub trait TtyHost: FileContext {
     fn vfs_node_rdev(&self, path: &str) -> Option<(NodeKind, u64)>;
     /// Fills `stat` for standard input/output/error console descriptors.
     fn tty_stat(&self, fd: i32, stat: &mut Stat);
-    /// Reads raw bytes from user address `addr`.
-    fn read_user_bytes(&self, addr: usize, dst: &mut [u8]) -> Result<(), Errno>;
-    /// Writes raw bytes to user address `addr`.
-    fn write_user_bytes(&self, addr: usize, src: &[u8]) -> Result<(), Errno>;
-    /// Copies bytes produced by `fill` to userspace memory at `buf`.
-    fn read_to_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        one_shot: bool,
-        fill: impl FnMut(&mut Self, &mut [u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno>;
-    /// Copies bytes from userspace memory at `buf` into `sink`.
-    fn write_from_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        sink: impl FnMut(&mut Self, &[u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno>;
-}
-
-/// Reads a `Copy` value from user memory via [`TtyHost::read_user_bytes`].
-fn read_user_val<C: TtyHost, T: Copy + Default>(cx: &C, addr: usize) -> Result<T, Errno> {
-    let mut val = T::default();
-    // SAFETY: `val` is a `#[repr(C)]` POD value whose bytes are overwritten by
-    // `read_user_bytes` before returning `Ok(val)`.
-    let bytes = unsafe {
-        core::slice::from_raw_parts_mut(core::ptr::from_mut(&mut val).cast::<u8>(), size_of::<T>())
-    };
-    cx.read_user_bytes(addr, bytes)?;
-    Ok(val)
-}
-
-/// Writes a `Copy` value to user memory via [`TtyHost::write_user_bytes`].
-fn write_user_val<C: TtyHost, T: Copy>(cx: &C, addr: usize, val: T) -> Result<(), Errno> {
-    // SAFETY: `val` is a live `#[repr(C)]` POD value on the stack.
-    let bytes = unsafe {
-        core::slice::from_raw_parts(core::ptr::from_ref(&val).cast::<u8>(), size_of::<T>())
-    };
-    cx.write_user_bytes(addr, bytes)
 }
 
 /// Console/controlling TTY state shared across processes.
@@ -242,14 +204,14 @@ pub fn tty_ioctl<C: TtyHost>(cx: &C, cmd: u32, arg: usize) -> Result<usize, Errn
                 return Err(Errno::EFAULT);
             }
             let termios = TTY.lock().termios;
-            write_user_val(cx, arg, termios)?;
+            uaccess::write_user_val(arg, termios)?;
             Ok(0)
         }
         TCSETS | TCSETSW | TCSETSF => {
             if arg == 0 {
                 return Err(Errno::EFAULT);
             }
-            TTY.lock().termios = read_user_val(cx, arg)?;
+            TTY.lock().termios = uaccess::read_user_val(arg)?;
             Ok(0)
         }
         TCGETS2 => {
@@ -257,8 +219,7 @@ pub fn tty_ioctl<C: TtyHost>(cx: &C, cmd: u32, arg: usize) -> Result<usize, Errn
                 return Err(Errno::EFAULT);
             }
             let base = TTY.lock().termios;
-            write_user_val(
-                cx,
+            uaccess::write_user_val(
                 arg,
                 KernelTermios2 {
                     base,
@@ -272,7 +233,7 @@ pub fn tty_ioctl<C: TtyHost>(cx: &C, cmd: u32, arg: usize) -> Result<usize, Errn
             if arg == 0 {
                 return Err(Errno::EFAULT);
             }
-            let t2: KernelTermios2 = read_user_val(cx, arg)?;
+            let t2: KernelTermios2 = uaccess::read_user_val(arg)?;
             TTY.lock().termios = t2.base;
             Ok(0)
         }
@@ -281,14 +242,14 @@ pub fn tty_ioctl<C: TtyHost>(cx: &C, cmd: u32, arg: usize) -> Result<usize, Errn
                 return Err(Errno::EFAULT);
             }
             let winsize = TTY.lock().winsize;
-            write_user_val(cx, arg, winsize)?;
+            uaccess::write_user_val(arg, winsize)?;
             Ok(0)
         }
         TIOCSWINSZ => {
             if arg == 0 {
                 return Err(Errno::EFAULT);
             }
-            TTY.lock().winsize = read_user_val(cx, arg)?;
+            TTY.lock().winsize = uaccess::read_user_val(arg)?;
             Ok(0)
         }
         TIOCGPGRP => {
@@ -296,14 +257,14 @@ pub fn tty_ioctl<C: TtyHost>(cx: &C, cmd: u32, arg: usize) -> Result<usize, Errn
                 return Err(Errno::EFAULT);
             }
             let pgrp = TTY.lock().tty_pgid as i32;
-            write_user_val(cx, arg, pgrp)?;
+            uaccess::write_user_val(arg, pgrp)?;
             Ok(0)
         }
         TIOCSPGRP => {
             if arg == 0 {
                 return Err(Errno::EFAULT);
             }
-            let pgid: i32 = read_user_val(cx, arg)?;
+            let pgid: i32 = uaccess::read_user_val(arg)?;
             if pgid < 0 {
                 return Err(Errno::EINVAL);
             }
@@ -315,7 +276,7 @@ pub fn tty_ioctl<C: TtyHost>(cx: &C, cmd: u32, arg: usize) -> Result<usize, Errn
                 return Err(Errno::EFAULT);
             }
             let sid = cx.session_id() as i32;
-            write_user_val(cx, arg, sid)?;
+            uaccess::write_user_val(arg, sid)?;
             Ok(0)
         }
         TIOCSCTTY | TIOCNOTTY | TCFLSH | TCSBRK | TCXONC => Ok(0),
@@ -422,7 +383,7 @@ impl<C: TtyHost> FileOperations<C> for TtyInput {
     fn read(&self, _file: &File<C>, cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
         // The serial console returns what one read gathered.
         let one_shot = TTY.lock().serial_shell;
-        cx.read_to_user(buf, count, one_shot, |cx, chunk| Ok(tty_read(cx, chunk)))
+        uio::read_to_user(buf, count, one_shot, |chunk| Ok(tty_read(cx, chunk)))
     }
 
     fn poll(&self, _file: &File<C>, _cx: &mut C, requested: i16) -> i16 {
@@ -458,8 +419,8 @@ impl<C: TtyHost> FileOperations<C> for TtyInput {
 }
 
 impl<C: TtyHost> FileOperations<C> for TtyOutput {
-    fn write(&self, _file: &File<C>, cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
-        cx.write_from_user(buf, count, |_cx, chunk| Ok(console_write(chunk)))
+    fn write(&self, _file: &File<C>, _cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
+        uio::write_from_user(buf, count, |chunk| Ok(console_write(chunk)))
     }
 
     fn write_iter(&self, _file: &File<C>, _cx: &mut C, data: &[u8]) -> Result<usize, Errno> {

@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use rusnux_uapi::errno::Errno;
+use rusnux_uapi::linux::fs::{SEEK_CUR, SEEK_END, SEEK_SET};
 use rusnux_uapi::types::{Stat, StatFs};
 
 /// Associated platform types carried by a [`FileOperations`] context `C`.
@@ -229,4 +230,25 @@ impl<C: FileContext> File<C> {
         let any: &dyn Any = &*self.f_op;
         any.downcast_ref()
     }
+}
+
+/// `lseek(2)` of a seekable file; `end` is only asked for with `SEEK_END`.
+pub fn generic_file_llseek<C: FileContext>(
+    file: &File<C>,
+    offset: isize,
+    whence: i32,
+    end: impl FnOnce() -> Result<isize, Errno>,
+) -> Result<usize, Errno> {
+    let base = match whence {
+        SEEK_SET => 0,
+        SEEK_CUR => file.pos() as isize,
+        SEEK_END => end()?,
+        _ => return Err(Errno::EINVAL),
+    };
+    let next = base.checked_add(offset).ok_or(Errno::EINVAL)?;
+    if next < 0 {
+        return Err(Errno::EINVAL);
+    }
+    file.set_pos(next as u64);
+    Ok(next as usize)
 }

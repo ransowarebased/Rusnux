@@ -1,13 +1,12 @@
 //! SELinux host adapters for the kernel syscall runtime.
 
-use crate::file_table::File;
-use crate::namespace::vfs_to_errno;
-use crate::selinux_hooks::{self as hooks, MacHost, Object, ObjectSecurity};
-use crate::selinuxfs::{self, SelinuxFsHost};
+use rusnux_linux::fdtable::FdTable;
+use rusnux_fs::namespace::vfs_to_errno;
+use crate::selinux_hooks::{MacHost, Object};
+use crate::selinuxfs::SelinuxFsHost;
 use crate::vfs::{NodeKind, VfsError};
-use crate::{uaccess, KernelSyscallRuntime};
+use crate::KernelSyscallRuntime;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_security::selinux::TaskSecurity;
@@ -47,7 +46,7 @@ impl MacHost for KernelSyscallRuntime {
                 }
             }
         }
-        let mut ro_fs = crate::ext4_file::RO_FS.lock();
+        let mut ro_fs = rusnux_fs::ext4_file::RO_FS.lock();
         let backend = ro_fs.as_mut().ok_or(Errno::ENOENT)?;
         Ok(Object {
             kind: NodeKind::Regular,
@@ -96,186 +95,5 @@ impl MacHost for KernelSyscallRuntime {
 impl SelinuxFsHost for KernelSyscallRuntime {
     fn euid(&self) -> u32 {
         self.cred.euid
-    }
-
-    fn fd_install(&mut self, file: Arc<File>, fd_flags: i32) -> Result<i32, Errno> {
-        KernelSyscallRuntime::fd_install(self, file, fd_flags)
-    }
-
-    fn validate_user_range(&self, addr: usize, len: usize, write: bool) -> Result<(), Errno> {
-        uaccess::validate_user_range(addr, len, write)
-    }
-
-    fn copy_from_user(&self, src: usize, dst: &mut [u8]) -> Result<(), Errno> {
-        uaccess::copy_from_user(src, dst)
-    }
-
-    fn copy_to_user(&self, dst: usize, src: &[u8]) -> Result<(), Errno> {
-        uaccess::copy_to_user(dst, src)
-    }
-
-    fn generic_file_llseek(
-        &mut self,
-        file: &File,
-        offset: isize,
-        whence: i32,
-        size: impl FnOnce(&mut Self) -> Result<isize, Errno>,
-    ) -> Result<usize, Errno> {
-        crate::read_write::generic_file_llseek(file, offset, whence, || size(self))
-    }
-}
-
-impl KernelSyscallRuntime {
-    pub(crate) fn mac_active(&self) -> bool {
-        hooks::mac_active()
-    }
-    pub(crate) fn security_object(
-        &mut self,
-        path: &str,
-        follow: bool,
-        ext4: bool,
-    ) -> Result<Object, Errno> {
-        <Self as MacHost>::security_object(self, path, follow, ext4)
-    }
-    pub(crate) fn label_created(&self, path: &str, label: Option<Vec<u8>>) -> Result<(), Errno> {
-        <Self as MacHost>::label_created(self, path, label)
-    }
-    pub(crate) fn mac_allow(
-        &mut self,
-        target: u32,
-        class: &str,
-        perms: &[&str],
-    ) -> Result<(), Errno> {
-        hooks::mac_allow(self, target, class, perms)
-    }
-    pub(crate) fn inode_sid(&mut self, obj: &Object) -> u32 {
-        hooks::inode_sid(self, obj)
-    }
-    pub(crate) fn avc_check(
-        &mut self,
-        source: u32,
-        target: u32,
-        class: &str,
-        perms: &[&str],
-        path: Option<&str>,
-    ) -> Result<(), Errno> {
-        hooks::avc_check(self, source, target, class, perms, path)
-    }
-    pub(crate) fn mac_self(&mut self, perm: &str) -> Result<(), Errno> {
-        hooks::mac_self(self, perm)
-    }
-    pub(crate) fn mac_task(&mut self, target: u32, perm: &str) -> Result<(), Errno> {
-        hooks::mac_task(self, target, perm)
-    }
-    pub(crate) fn mac_signal(&mut self, target: u32, signal: u32) -> Result<(), Errno> {
-        hooks::mac_signal(self, target, signal)
-    }
-    pub(crate) fn mac_capable(&mut self, capability: u32) -> Result<(), Errno> {
-        hooks::mac_capable(self, capability)
-    }
-    pub(crate) fn mac_walk(&mut self, path: &str) -> Result<(), Errno> {
-        hooks::mac_walk(self, path)
-    }
-    pub(crate) fn mac_path(
-        &mut self,
-        path: &str,
-        follow: bool,
-        perms: &[&str],
-    ) -> Result<(), Errno> {
-        hooks::mac_path(self, path, follow, perms)
-    }
-    pub(crate) fn mac_open(
-        &mut self,
-        path: &str,
-        follow: bool,
-        read: bool,
-        write: bool,
-        append: bool,
-    ) -> Result<(), Errno> {
-        hooks::mac_open(self, path, follow, read, write, append)
-    }
-    pub(crate) fn fd_security(&mut self, fd: i32) -> Result<Option<(u32, &'static str)>, Errno> {
-        hooks::fd_security(self, fd)
-    }
-    pub(crate) fn path_security(
-        &mut self,
-        path: &str,
-        ext4: bool,
-    ) -> Result<Option<(u32, &'static str)>, Errno> {
-        hooks::path_security(self, path, ext4)
-    }
-    pub(crate) fn or_kernel(&self, sid: u32) -> u32 {
-        hooks::or_kernel(sid)
-    }
-    pub(crate) fn mac_fd(&mut self, fd: i32, perms: &[&str]) -> Result<(), Errno> {
-        hooks::mac_fd(self, fd, perms)
-    }
-    pub(crate) fn mac_create(
-        &mut self,
-        path: &str,
-        kind: NodeKind,
-        extra: &[&str],
-    ) -> Result<Option<Vec<u8>>, Errno> {
-        hooks::mac_create(self, path, kind, extra)
-    }
-    pub(crate) fn mac_link(&mut self, old: &str, new: &str) -> Result<(), Errno> {
-        hooks::mac_link(self, old, new)
-    }
-    pub(crate) fn mac_unlink(&mut self, path: &str, directory: bool) -> Result<(), Errno> {
-        hooks::mac_unlink(self, path, directory)
-    }
-    pub(crate) fn mac_rename(&mut self, old: &str, new: &str) -> Result<(), Errno> {
-        hooks::mac_rename(self, old, new)
-    }
-    pub(crate) fn mac_map(
-        &mut self,
-        file: Option<(u32, &'static str)>,
-        shared: bool,
-        write: bool,
-        execute: bool,
-    ) -> Result<(), Errno> {
-        hooks::mac_map(self, file, shared, write, execute)
-    }
-    pub(crate) fn object_security(&self, key: (u8, usize)) -> ObjectSecurity {
-        hooks::object_security(key)
-    }
-    pub(crate) fn mac_socket_create(
-        &mut self,
-        domain: i32,
-        kind: i32,
-        protocol: i32,
-    ) -> Result<ObjectSecurity, Errno> {
-        hooks::mac_socket_create(self, domain, kind, protocol)
-    }
-    pub(crate) fn mac_socket(&mut self, key: (u8, usize), perm: &str) -> Result<(), Errno> {
-        hooks::mac_socket(self, key, perm)
-    }
-    pub(crate) fn mac_netlink_send(&mut self, id: usize, data: &[u8]) -> Result<(), Errno> {
-        hooks::mac_netlink_send(self, id, data)
-    }
-    pub(crate) fn label_memfd(&mut self, id: usize) {
-        hooks::label_memfd(self, id);
-    }
-    pub(crate) fn mac_ptrace(&mut self, tracer: u32, tracee: u32) -> Result<(), Errno> {
-        hooks::mac_ptrace(self, tracer, tracee)
-    }
-    pub(crate) fn mac_mount(&mut self, target: &str) -> Result<(), Errno> {
-        hooks::mac_mount(self, target)
-    }
-    pub(crate) fn mac_exec(&mut self, path: &str) -> Result<u32, Errno> {
-        hooks::mac_exec(self, path)
-    }
-    pub(crate) fn open_selinuxfs(
-        &mut self,
-        rel: &str,
-        read: bool,
-        write: bool,
-        fd_flags: i32,
-        status_flags: i32,
-    ) -> Result<usize, Errno> {
-        selinuxfs::open_selinuxfs(self, rel, read, write, fd_flags, status_flags)
-    }
-    pub(crate) fn stat_selinuxfs(&mut self, rel: &str) -> Result<(u32, usize), Errno> {
-        selinuxfs::stat_selinuxfs(self, rel)
     }
 }

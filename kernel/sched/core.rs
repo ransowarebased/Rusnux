@@ -1053,7 +1053,7 @@ mod tests {
             &self,
             _file: &crate::fs::File<KernelSyscallRuntime>,
             cx: &mut KernelSyscallRuntime,
-            _put: &mut Vec<crate::file_table::FileRef>,
+            _put: &mut Vec<crate::runtime::FileRef>,
         ) {
             self.releases.fetch_add(1, Ordering::SeqCst);
             self.released_pid.store(cx.pid, Ordering::SeqCst);
@@ -1103,7 +1103,7 @@ mod tests {
         let child_pid = parent_rt.pid;
         let parent_pid = child_state.pid_value();
         if let Some((releases, released_pid)) = spy {
-            let file = crate::file_table::alloc_file(
+            let file = rusnux_linux::file::alloc_file(
                 SpyFd {
                     releases,
                     released_pid,
@@ -1111,7 +1111,7 @@ mod tests {
                 None,
                 0,
             );
-            parent_rt.files.lock().fds[3] = Some(crate::file::FdEntry { file, fd_flags: 0 });
+            parent_rt.files.lock().fds[3] = Some(rusnux_linux::fdtable::FdEntry { file, fd_flags: 0 });
         }
         nsproxy::register_process(child_pid, parent_rt.ns);
         CGROUPS.lock().fork(parent_pid, child_pid);
@@ -1204,8 +1204,8 @@ mod tests {
             // Install a spy FD on parent to ensure quarantining child never closes parent's FDs.
             let parent_releases = Arc::new(AtomicUsize::new(0));
             let parent_released_pid = Arc::new(AtomicU64::new(0));
-            parent_rt.files.lock().fds[3] = Some(crate::file::FdEntry {
-                file: crate::file_table::alloc_file(
+            parent_rt.files.lock().fds[3] = Some(rusnux_linux::fdtable::FdEntry {
+                file: rusnux_linux::file::alloc_file(
                     SpyFd {
                         releases: Arc::clone(&parent_releases),
                         released_pid: Arc::clone(&parent_released_pid),

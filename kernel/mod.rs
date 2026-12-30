@@ -1,9 +1,9 @@
 //! Core kernel runtime modules and syscall dispatch glue.
 
-use crate::{
-    bpf_syscall, d_path, eventfd, eventpoll, exec, fcntl, file, ioctl, log, mmap, namei,
-    namespace, open, pipe, read_write, readdir, rng, select, socket, stat, statfs, uaccess,
-    utimes, xattr,
+use crate::{bpf_syscall, log, mmap, rng, socket};
+use rusnux_fs::{
+    d_path, eventfd, eventpoll, exec, fcntl, file, ioctl, namei, namespace, open, pipe, read_write,
+    readdir, select, stat, statfs, utimes, xattr,
 };
 use runtime::*;
 use rusnux_uapi::linux::prctl::*;
@@ -18,7 +18,6 @@ pub(crate) mod entry;
 pub(crate) mod exec_domain;
 pub(crate) mod exit;
 pub(crate) mod fork;
-pub(crate) mod fs_runtime;
 pub(crate) mod futex;
 pub(crate) mod groups;
 pub(crate) mod nsproxy;

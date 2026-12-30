@@ -1,12 +1,18 @@
-use super::namespace::vfs_to_errno;
+//! Reading a program and its interpreters for `execve` (Linux `fs/exec.c`).
+
 use crate::binfmt_elf::Elf64Image;
 use crate::binfmt_script::parse_shebang;
-use crate::{
-    elf_load::{DynamicLoadPlan, DEFAULT_EXE_LOAD_BIAS},
-    vfs::{NodeKind, Vfs},
-};
+use crate::elf_load::{DynamicLoadPlan, DEFAULT_EXE_LOAD_BIAS};
+use crate::internal::Current;
+use crate::namei::absolute_path;
+use crate::namespace::vfs_to_errno;
+use crate::vfs::{NodeKind, Vfs};
 use alloc::{borrow::Cow, string::String, vec::Vec};
+use rusnux_lib::global::Global;
+use rusnux_linux::uaccess;
+use rusnux_security::selinux::hooks::MacHooks;
 use rusnux_uapi::errno::Errno;
+
 /// Owned arguments copied before switching away from the calling address space.
 pub struct ExecArgs {
     /// Original pathname, also used for AT_EXECFN and script arguments.
@@ -145,3 +151,96 @@ impl<'a> Executable<'a> {
 
 // Within the private 128 MiB user window, above the normal mmap cursor.
 const INTERP_BIAS: u64 = 0x0600_0000;
+
+fn strings(ptr: usize) -> Result<Vec<String>, Errno> {
+    let mut result = Vec::new();
+    if ptr == 0 {
+        return Ok(result);
+    }
+    let mut remaining = 65536;
+    for i in 0..1024 {
+        let p: usize = uaccess::read_user_val(ptr.checked_add(i * 8).ok_or(Errno::EFAULT)?)?;
+        if p == 0 {
+            return Ok(result);
+        }
+        let s = uaccess::copy_cstr_from_user(p, remaining).map_err(|e| {
+            if e == Errno::ENAMETOOLONG {
+                Errno::E2BIG
+            } else {
+                e
+            }
+        })?;
+        remaining = remaining.checked_sub(s.len() + 1).ok_or(Errno::E2BIG)?;
+        result.push(s);
+    }
+    Err(Errno::E2BIG)
+}
+
+/// Copy the three arguments of execve using the caller's page tables.
+pub fn exec_args(args: [usize; 6]) -> Result<ExecArgs, Errno> {
+    let path = uaccess::copy_cstr_from_user(args[0], 4096)?;
+    if path.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    Ok(ExecArgs {
+        path,
+        argv: strings(args[1])?,
+        env: strings(args[2])?,
+    })
+}
+
+/// A program ready to replace the calling image.
+pub struct LinuxBinprm {
+    /// Pathname given to `execve`.
+    pub filename: String,
+    /// Environment of the new program.
+    pub env: Vec<String>,
+    /// The executable with its interpreters.
+    pub exe: Executable<'static>,
+    /// SELinux domain of the new image.
+    pub sid: u32,
+}
+
+/// Copies the arguments of `execve`, checks the permissions and reads the
+/// images, before anything of the caller is replaced.
+pub fn prepare_binprm<C: Current>(rt: &mut C, args: [usize; 6]) -> Result<LinuxBinprm, Errno> {
+    let a = exec_args(args)?;
+    let path = absolute_path(rt, &a.path);
+    let sid = rt.mac_exec(&path)?;
+    let vfs = rt.vfs().ok_or(Errno::ENOENT)?;
+    let bytes = read_executable(vfs, &absolute_path(rt, &a.path))?;
+    let exe = Executable::resolve(vfs, |p| absolute_path(rt, p), &a.path, a.argv, bytes)?;
+    for path in &exe.interpreters {
+        rt.mac_path(path, true, &["execute"])?;
+    }
+    Ok(LinuxBinprm {
+        filename: a.path,
+        env: a.env,
+        exe,
+        sid,
+    })
+}
+
+/// Launches a program in place of the built-in `execve`.
+pub type ExecveHookFn = fn(path: &str) -> Result<i32, Errno>;
+
+/// The registered [`ExecveHookFn`].
+pub static EXECVE_HOOK: Global<Option<ExecveHookFn>> = Global::new(|| None);
+
+/// Implements `execve(2)` for callers without a trap frame, through the hook.
+pub fn sys_execve<C: Current>(
+    rt: &mut C,
+    filename: usize,
+    _argv: usize,
+    _envp: usize,
+) -> Result<usize, Errno> {
+    let path = uaccess::copy_cstr_from_user(filename, 256)?;
+    let hook = *EXECVE_HOOK.lock();
+    if let Some(hook) = hook {
+        let next_sid = rt.mac_exec(&absolute_path(rt, &path))?;
+        let code = hook(&path)?;
+        rt.security_mut().exec(next_sid);
+        return Ok(code as usize);
+    }
+    Err(Errno::ENOENT)
+}

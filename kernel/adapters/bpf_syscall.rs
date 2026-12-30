@@ -1,5 +1,9 @@
 //! `bpf(2)`, bpffs pinning and the socket attach points.
 
+use rusnux_fs::namei::absolute_path;
+use rusnux_security::selinux::hooks::MacHooks;
+use rusnux_linux::fdtable::FdTable;
+use rusnux_linux::uaccess;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -13,13 +17,14 @@ use crate::global::Global;
 use rusnux_linux_compat::errno::Errno;
 
 use crate::cgroupfs::{CGROUP2_SUPER_MAGIC, CGROUPS};
-use crate::file_table::{alloc_file, File, FileRef};
+use crate::runtime::{File, FileRef};
+use rusnux_linux::file::alloc_file;
 use crate::fs::FileOperations;
 use rusnux_linux_compat::types::Stat as AbiStat;
-use crate::namespace::vfs_to_errno;
+use rusnux_fs::namespace::vfs_to_errno;
 use crate::runtime::KernelSyscallRuntime;
 use crate::vfs::{DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
-use crate::{log_info, uaccess, FD_CLOEXEC};
+use crate::{log_info, FD_CLOEXEC};
 
 pub(crate) static BPF: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Registry::new());
 /// BPF metadata for `AF_INET` sockets, keyed by socket slot ID.
@@ -455,7 +460,7 @@ fn prog_load(rt: &mut KernelSyscallRuntime, attr: &Attr) -> Result<usize, Errno>
 }
 
 fn user_path(rt: &KernelSyscallRuntime, ptr: usize) -> Result<String, Errno> {
-    Ok(rt.absolute(&rt.read_cstr(ptr, 256)?))
+    Ok(absolute_path(rt, &uaccess::copy_cstr_from_user(ptr, 256)?))
 }
 
 fn on_bpffs(rt: &KernelSyscallRuntime, path: &str) -> bool {

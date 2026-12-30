@@ -1,11 +1,12 @@
 //! Anonymous memory files (`memfd_create(2)`).
 
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rusnux_lib::global::Global;
-use rusnux_linux::fs::{File, FileContext, FileOperations, MmapRequest};
+use crate::mmap::{generic_file_mmap, MmapHost};
+use rusnux_linux::fs::{self, File, FileOperations, MmapRequest};
+use rusnux_linux::{uaccess, uio};
 use rusnux_uapi::asm_generic::fcntl::FD_CLOEXEC;
 use rusnux_uapi::errno::Errno;
 use rusnux_uapi::types::Stat;
@@ -112,44 +113,11 @@ impl Default for MemfdTable {
 }
 
 /// Kernel operations required by [`sys_memfd_create`] and [`MemfdFile`].
-pub trait MemfdHost: FileContext {
-    /// Reads a NUL-terminated C string from user memory.
-    fn read_cstr(&self, ptr: usize, max_len: usize) -> Result<String, Errno>;
+pub trait MemfdHost: MmapHost {
     /// Labels the newly created memfd slot `id` in the security subsystem.
     fn label_memfd(&mut self, id: usize);
     /// Returns the SELinux `(sid, class)` of memfd slot `id`.
     fn memfd_security(&self, id: usize) -> (u32, &'static str);
-    /// Installs `file` into the calling process descriptor table.
-    fn fd_install(&mut self, file: Arc<File<Self>>, fd_flags: i32) -> Result<i32, Errno>;
-    /// Copies bytes produced by `fill` to userspace memory at `buf`.
-    fn read_to_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        fill: impl FnMut(&mut Self, &mut [u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno>;
-    /// Copies bytes from userspace memory at `buf` into `sink`.
-    fn write_from_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        sink: impl FnMut(&mut Self, &[u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno>;
-    /// Generic `llseek(2)` helper using `size` for `SEEK_END`.
-    fn generic_file_llseek(
-        &mut self,
-        file: &File<Self>,
-        offset: isize,
-        whence: i32,
-        size: impl FnOnce(&mut Self) -> Result<isize, Errno>,
-    ) -> Result<usize, Errno>;
-    /// Maps a file-backed range into the calling process address space.
-    fn generic_file_mmap(
-        &mut self,
-        file: &File<Self>,
-        request: &MmapRequest<Self::PageFlags>,
-        vma: &mut Self::VmArea,
-    ) -> Result<(), Errno>;
 }
 
 /// Implements `memfd_create(2)`.
@@ -158,7 +126,7 @@ pub fn sys_memfd_create<C: MemfdHost>(
     name: usize,
     flags: u32,
 ) -> Result<usize, Errno> {
-    let _name = cx.read_cstr(name, 249)?;
+    let _name = uaccess::copy_cstr_from_user(name, 249)?;
     let fd_flags = if (flags & 1) != 0 { FD_CLOEXEC } else { 0 };
     let id = MEMFDS.lock().create()?;
     cx.label_memfd(id);
@@ -171,11 +139,11 @@ struct MemfdFile(usize);
 
 impl<C: MemfdHost> FileOperations<C> for MemfdFile {
     fn read(&self, file: &File<C>, cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
-        cx.read_to_user(buf, count, |cx, chunk| self.read_iter(file, cx, chunk))
+        uio::read_to_user(buf, count, false, |chunk| self.read_iter(file, cx, chunk))
     }
 
     fn write(&self, file: &File<C>, cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
-        cx.write_from_user(buf, count, |cx, chunk| self.write_iter(file, cx, chunk))
+        uio::write_from_user(buf, count, |chunk| self.write_iter(file, cx, chunk))
     }
 
     fn read_iter(&self, file: &File<C>, _cx: &mut C, out: &mut [u8]) -> Result<usize, Errno> {
@@ -201,11 +169,11 @@ impl<C: MemfdHost> FileOperations<C> for MemfdFile {
     fn llseek(
         &self,
         file: &File<C>,
-        cx: &mut C,
+        _cx: &mut C,
         offset: isize,
         whence: i32,
     ) -> Result<usize, Errno> {
-        cx.generic_file_llseek(file, offset, whence, |_cx| Ok(MEMFDS.lock().size(self.0)? as isize))
+        fs::generic_file_llseek(file, offset, whence, || Ok(MEMFDS.lock().size(self.0)? as isize))
     }
 
     fn bytes_available(&self, file: &File<C>, _cx: &mut C) -> Result<usize, Errno> {
@@ -220,7 +188,7 @@ impl<C: MemfdHost> FileOperations<C> for MemfdFile {
         request: &MmapRequest<C::PageFlags>,
         vma: &mut C::VmArea,
     ) -> Result<(), Errno> {
-        cx.generic_file_mmap(file, request, vma)
+        generic_file_mmap(cx, file, request, vma)
     }
 
     fn getattr(

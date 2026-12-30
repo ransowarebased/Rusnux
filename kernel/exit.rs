@@ -1,4 +1,5 @@
-use super::{itimer, task, uaccess, KernelSyscallRuntime};
+use rusnux_linux::uaccess;
+use super::{itimer, task, KernelSyscallRuntime};
 use crate::cgroupfs::CGROUPS;
 use crate::log_warn;
 use crate::nsproxy;

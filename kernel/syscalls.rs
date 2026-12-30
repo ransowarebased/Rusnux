@@ -4,7 +4,9 @@
 //! entry policy lives in `kernel/entry/syscall_common.rs`. Each binding forwards
 //! the named arguments in order.
 
-use super::{uaccess, KernelSyscallRuntime};
+use rusnux_linux::fdtable::FdTable;
+use rusnux_linux::uaccess;
+use super::KernelSyscallRuntime;
 use crate::entry::SyscallEntry;
 use rusnux_linux_compat::dispatch::{SyscallHandler, SyscallTraceEvent};
 use rusnux_linux_compat::errno::Errno;
@@ -70,15 +72,15 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_flock(&mut self, fd: i32, operation: i32) -> Result<usize, Errno> {
-        rusnux_fs::locks::sys_flock(crate::file::fd_is_open(self, fd), operation)
+        rusnux_fs::locks::sys_flock(self.fd_is_open(fd), operation)
     }
 
     fn sys_fdatasync(&mut self, fd: i32) -> Result<usize, Errno> {
-        rusnux_fs::sync::sys_fdatasync(crate::file::fd_is_open(self, fd))
+        rusnux_fs::sync::sys_fdatasync(self.fd_is_open(fd))
     }
 
     fn sys_fsync(&mut self, fd: i32) -> Result<usize, Errno> {
-        rusnux_fs::sync::sys_fsync(crate::file::fd_is_open(self, fd))
+        rusnux_fs::sync::sys_fsync(self.fd_is_open(fd))
     }
 
     fn sys_sync(&mut self) -> Result<usize, Errno> {
@@ -86,11 +88,11 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_syncfs(&mut self, fd: i32) -> Result<usize, Errno> {
-        rusnux_fs::sync::sys_syncfs(crate::file::fd_is_open(self, fd))
+        rusnux_fs::sync::sys_syncfs(self.fd_is_open(fd))
     }
 
     fn sys_fadvise64(&mut self, fd: i32, offset: isize, len: isize, advice: i32) -> Result<usize, Errno> {
-        rusnux_mm::fadvise::sys_fadvise64(crate::file::fd_is_open(self, fd), offset, len, advice)
+        rusnux_mm::fadvise::sys_fadvise64(self.fd_is_open(fd), offset, len, advice)
     }
 
     fn sys_madvise(&mut self, addr: usize, len: usize, advice: i32) -> Result<usize, Errno> {
@@ -129,7 +131,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_readahead(&mut self, fd: i32, offset: isize, count: usize) -> Result<usize, Errno> {
-        rusnux_mm::readahead::sys_readahead(crate::file::fd_is_open(self, fd), offset, count)
+        rusnux_mm::readahead::sys_readahead(self.fd_is_open(fd), offset, count)
     }
 
     forward! {

@@ -1,5 +1,6 @@
 //! Open file operations, ioctls, and global registry for Android Binder (`binderfs`).
 
+use rusnux_linux::uaccess;
 use super::{
     BinderContext, BinderDomain, BinderError, BinderFdObject, BinderFreezeInfo,
     BinderFrozenStatusInfo, BinderHandleCookie, BinderObjectHeader, BinderTransactionData,
@@ -18,6 +19,7 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use rusnux_linux::fs::{File, FileOperations, MmapRequest};
 use rusnux_locking::IrqSafeSpinLock;
+use rusnux_security::selinux::hooks::{self, MacHost};
 use rusnux_mm::pmm::{pmm_alloc_frame_reclaim, pmm_free_frame};
 use rusnux_mm::vmm::{VmArea, VmKind, VmProt};
 use rusnux_uapi::errno::Errno;
@@ -42,22 +44,8 @@ fn queue(instance: u32) -> DeviceKey {
     }
 }
 
-/// Binder-specific security hooks supplied by the security subsystem.
-pub trait BinderSecurity {
-    /// Authorizes `BINDER_SET_CONTEXT_MGR`.
-    fn mac_binder_context_mgr(&mut self) -> Result<(), Errno>;
-    /// Authorizes a single Binder transaction or reply.
-    fn mac_binder_transaction(
-        &mut self,
-        target: u32,
-        call: bool,
-        transfer: bool,
-        fds: &[i32],
-    ) -> Result<(), Errno>;
-}
-
-trait BinderHost: DeviceContext<VmArea = VmArea> + BinderSecurity {}
-impl<C: DeviceContext<VmArea = VmArea> + BinderSecurity> BinderHost for C {}
+trait BinderHost: DeviceContext<VmArea = VmArea> + MacHost {}
+impl<C: DeviceContext<VmArea = VmArea> + MacHost> BinderHost for C {}
 
 fn getattr(instance: u32, stat: &mut Stat) {
     stat.st_ino = 5000 + u64::from(instance);
@@ -65,7 +53,7 @@ fn getattr(instance: u32, stat: &mut Stat) {
 }
 
 /// Binderfs device operations, including process and mapping cleanup.
-pub const fn driver<C: DeviceContext<VmArea = VmArea> + BinderSecurity>() -> CharDriver<C> {
+pub const fn driver<C: DeviceContext<VmArea = VmArea> + MacHost>() -> CharDriver<C> {
     CharDriver {
         major: MAJOR,
         lookup: binder_lookup_instance,
@@ -74,25 +62,6 @@ pub const fn driver<C: DeviceContext<VmArea = VmArea> + BinderSecurity>() -> Cha
         unmap: binder_free_arena_pages,
         exit: |pid| binder_unregister_pid_all_with(pid, |id, tid| C::wake_device(queue(id), tid)),
     }
-}
-
-fn read_user_val<C: BinderHost, T: Copy + Default>(cx: &C, addr: usize) -> Result<T, Errno> {
-    let mut val = T::default();
-    // SAFETY: `val` is a `#[repr(C)]` POD value whose bytes are overwritten by
-    // `copy_from_user` before returning `Ok(val)`.
-    let bytes = unsafe {
-        core::slice::from_raw_parts_mut(core::ptr::from_mut(&mut val).cast::<u8>(), size_of::<T>())
-    };
-    cx.copy_from_user(addr, bytes)?;
-    Ok(val)
-}
-
-fn write_user_val<C: BinderHost, T: Copy>(cx: &C, addr: usize, val: T) -> Result<(), Errno> {
-    // SAFETY: `val` is a live `#[repr(C)]` POD value on the stack.
-    let bytes = unsafe {
-        core::slice::from_raw_parts(core::ptr::from_ref(&val).cast::<u8>(), size_of::<T>())
-    };
-    cx.copy_to_user(addr, bytes)
 }
 
 struct BinderGlobal {
@@ -434,7 +403,7 @@ fn precopy_binder_txn<C: BinderHost>(
             return Err(Errno::EFAULT);
         }
         let mut dbuf = alloc::vec![0u8; data_size];
-        cx.copy_from_user(txn.data_buffer as usize, &mut dbuf)?;
+        uaccess::copy_from_user(txn.data_buffer as usize, &mut dbuf)?;
         pre.data_addr = txn.data_buffer;
         pre.data_bytes = dbuf;
     }
@@ -443,7 +412,7 @@ fn precopy_binder_txn<C: BinderHost>(
             return Err(Errno::EFAULT);
         }
         let mut obuf = alloc::vec![0u8; offsets_size];
-        cx.copy_from_user(txn.data_offsets as usize, &mut obuf)?;
+        uaccess::copy_from_user(txn.data_offsets as usize, &mut obuf)?;
         pre.offsets_addr = txn.data_offsets;
         pre.offsets_bytes = obuf;
     }
@@ -693,7 +662,7 @@ fn mac_binder_filter<C: BinderHost>(
     pres: &[PreCopiedTxn],
     wakes: &mut Vec<u64>,
 ) -> Result<Vec<ParsedBinderCmd>, Errno> {
-    if !cx.mac_active() {
+    if !hooks::mac_active() {
         return Ok(cmds);
     }
     let pid = cx.pid();
@@ -734,7 +703,7 @@ fn mac_binder_filter<C: BinderHost>(
                 .is_some_and(|header| header.obj_type != BINDER_TYPE_FD)
         });
         let fds: Vec<i32> = pre.duped_fds.iter().map(|&(source, _, _)| source).collect();
-        match cx.mac_binder_transaction(target, !reply, transfer, &fds) {
+        match hooks::mac_binder_transaction(cx, target, !reply, transfer, &fds) {
             Ok(()) => allowed.push(cmd),
             Err(_) => {
                 let waiter = with_binder_ctx(instance_id, |ctx| {
@@ -758,7 +727,7 @@ fn binder_write_read<C: BinderHost>(
     let pid = cx.pid();
     let euid = cx.euid();
     let tid = cx.tid();
-    let mut bwr: BinderWriteRead = read_user_val(cx, arg)?;
+    let mut bwr: BinderWriteRead = uaccess::read_user_val(arg)?;
     if bwr.write_size > MAX_BINDER_RW_BUF as u64 || bwr.read_size > MAX_BINDER_RW_BUF as u64 {
         return Err(Errno::EINVAL);
     }
@@ -767,7 +736,7 @@ fn binder_write_read<C: BinderHost>(
             return Err(Errno::EFAULT);
         }
         let mut wb = alloc::vec![0u8; bwr.write_size as usize];
-        cx.copy_from_user(bwr.write_buffer as usize, &mut wb)?;
+        uaccess::copy_from_user(bwr.write_buffer as usize, &mut wb)?;
         wb
     } else {
         Vec::new()
@@ -952,11 +921,11 @@ fn binder_write_read<C: BinderHost>(
         });
     }
     if rconsumed > 0 {
-        cx.copy_to_user(bwr.read_buffer as usize, &read_buf[..rconsumed])?;
+        uaccess::copy_to_user(bwr.read_buffer as usize, &read_buf[..rconsumed])?;
     }
     bwr.write_consumed = wconsumed as u64;
     bwr.read_consumed = rconsumed as u64;
-    write_user_val(cx, arg, bwr)?;
+    uaccess::write_user_val(arg, bwr)?;
     Ok(0)
 }
 
@@ -994,14 +963,14 @@ impl<C: BinderHost> FileOperations<C> for BinderFile {
                 }
                 let ver: BinderVersion =
                     with_binder_ctx(instance_id, |ctx| ctx.protocol_version())?;
-                write_user_val(cx, arg, ver)?;
+                uaccess::write_user_val(arg, ver)?;
                 Ok(0)
             }
             BINDER_SET_MAX_THREADS => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                let max: u32 = read_user_val(cx, arg)?;
+                let max: u32 = uaccess::read_user_val(arg)?;
                 with_binder_ctx(instance_id, |ctx| {
                     ctx.set_max_threads(max).map_err(binder_to_errno)
                 })??;
@@ -1009,7 +978,7 @@ impl<C: BinderHost> FileOperations<C> for BinderFile {
             }
             BINDER_SET_CONTEXT_MGR => {
                 // Android passes literal integer 0 (not a pointer) for BINDER_SET_CONTEXT_MGR.
-                cx.mac_binder_context_mgr()?;
+                hooks::mac_binder_context_mgr(cx)?;
                 with_binder_ctx(instance_id, |ctx| {
                     ctx.set_context_mgr(pid, 0).map_err(binder_to_errno)
                 })??;
@@ -1019,8 +988,8 @@ impl<C: BinderHost> FileOperations<C> for BinderFile {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                let fbo: FlatBinderObject = read_user_val(cx, arg)?;
-                cx.mac_binder_context_mgr()?;
+                let fbo: FlatBinderObject = uaccess::read_user_val(arg)?;
+                hooks::mac_binder_context_mgr(cx)?;
                 with_binder_ctx(instance_id, |ctx| {
                     ctx.set_context_mgr(pid, fbo.flags).map_err(binder_to_errno)
                 })??;
@@ -1036,7 +1005,7 @@ impl<C: BinderHost> FileOperations<C> for BinderFile {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                let info: BinderFreezeInfo = read_user_val(cx, arg)?;
+                let info: BinderFreezeInfo = uaccess::read_user_val(arg)?;
                 binder_freeze(instance_id, info)?;
                 Ok(0)
             }
@@ -1044,23 +1013,23 @@ impl<C: BinderHost> FileOperations<C> for BinderFile {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                let info: BinderFrozenStatusInfo = read_user_val(cx, arg)?;
+                let info: BinderFrozenStatusInfo = uaccess::read_user_val(arg)?;
                 let status = binder_get_frozen_info(instance_id, info.pid)?;
-                write_user_val(cx, arg, status)?;
+                uaccess::write_user_val(arg, status)?;
                 Ok(0)
             }
             BINDER_CTL_ADD => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                let mut dev: BinderfsDevice = read_user_val(cx, arg)?;
+                let mut dev: BinderfsDevice = uaccess::read_user_val(arg)?;
                 let _id = binder_ctl_add_global(&mut dev, |name, major, minor| {
                     cx.publish_device(
                         "binder", name, &alloc::format!("binderfs/{name}"),
                         major, minor, 0o666,
                     );
                 })?;
-                write_user_val(cx, arg, dev)?;
+                uaccess::write_user_val(arg, dev)?;
                 Ok(0)
             }
             BINDER_WRITE_READ => binder_write_read(cx, instance_id, arg),
@@ -1161,7 +1130,7 @@ impl<C: BinderHost> FileOperations<C> for BinderFile {
         _file: &File<C>,
         cx: &mut C,
     ) -> Result<Option<(u32, &'static str)>, Errno> {
-        cx.path_security("/dev/binderfs/binder", false)
+        hooks::path_security(cx, "/dev/binderfs/binder", false)
     }
 
     fn release(&self, _file: &File<C>, _cx: &mut C, _put: &mut Vec<Arc<File<C>>>) {

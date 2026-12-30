@@ -1,8 +1,9 @@
 //! `AF_NETLINK` sockets: the file and protocol operations over the table in
 //! `rusnux-net`, as in Linux `net/netlink/af_netlink.c`.
 
+use rusnux_linux::uaccess;
 use crate::socket::{
-    net_to_errno, read_user_val, socket_ioctl, write_user_val, NetHost, SocketLabel,
+    net_to_errno, socket_ioctl, NetHost, SocketLabel,
     NETLINK_OBJECT, NETLINK_SOCKS,
 };
 use alloc::sync::Arc;
@@ -29,16 +30,14 @@ fn sockaddr_nl(pid: u32, groups: u32) -> [u8; 12] {
 }
 
 /// Copy a `sockaddr_nl` out through a value-result length.
-fn write_sockaddr_nl<C: NetHost>(
-    cx: &C,
-    addr: usize,
+fn write_sockaddr_nl(addr: usize,
     addrlen: usize,
     raw: [u8; 12],
 ) -> Result<(), Errno> {
-    let cur_len: u32 = read_user_val(cx, addrlen)?;
+    let cur_len: u32 = uaccess::read_user_val(addrlen)?;
     let w = (cur_len as usize).min(raw.len());
-    cx.copy_to_user(addr, &raw[..w])?;
-    write_user_val(cx, addrlen, raw.len() as u32)
+    uaccess::copy_to_user(addr, &raw[..w])?;
+    uaccess::write_user_val(addrlen, raw.len() as u32)
 }
 
 impl NetlinkSocket {
@@ -63,7 +62,7 @@ impl NetlinkSocket {
 
     fn send<C: NetHost>(&self, cx: &mut C, buf: usize, len: usize) -> Result<usize, Errno> {
         let mut data = alloc::vec![0u8; len.min(4096)];
-        cx.copy_from_user(buf, &mut data)?;
+        uaccess::copy_from_user(buf, &mut data)?;
         cx.mac_netlink_send(self.0, &data)?;
         NETLINK_SOCKS.lock().send(self.0, &data).map_err(net_to_errno)
     }
@@ -97,11 +96,11 @@ impl<C: NetHost> FileOperations<C> for NetlinkSocket {
     fn unlocked_ioctl(
         &self,
         _file: &File<C>,
-        cx: &mut C,
+        _cx: &mut C,
         cmd: u32,
         arg: usize,
     ) -> Result<usize, Errno> {
-        socket_ioctl(cx, cmd, arg)
+        socket_ioctl(cmd, arg)
     }
 
     fn bytes_available(&self, _file: &File<C>, _cx: &mut C) -> Result<usize, Errno> {
@@ -148,7 +147,7 @@ impl<C: NetHost> ProtoOps<C> for NetlinkSocket {
             return Err(Errno::EINVAL);
         }
         let mut raw = [0u8; 12];
-        cx.copy_from_user(addr, &mut raw)?;
+        uaccess::copy_from_user(addr, &mut raw)?;
         let family = u16::from_ne_bytes([raw[0], raw[1]]);
         if i32::from(family) != AF_NETLINK {
             return Err(Errno::EAFNOSUPPORT);
@@ -181,14 +180,14 @@ impl<C: NetHost> ProtoOps<C> for NetlinkSocket {
 
     fn recvfrom(
         &self,
-        cx: &mut C,
+        _cx: &mut C,
         buf: usize,
         len: usize,
         flags: i32,
         src_addr: usize,
         addrlen: usize,
     ) -> Result<usize, Errno> {
-        cx.validate_user_range(buf, len, true)?;
+        uaccess::validate_user_range(buf, len, true)?;
         let mut tmp = alloc::vec![0u8; len.min(8192)];
         let (n, pid, groups) = NETLINK_SOCKS
             .lock()
@@ -196,10 +195,10 @@ impl<C: NetHost> ProtoOps<C> for NetlinkSocket {
             .map_err(net_to_errno)?;
         let copy_n = n.min(tmp.len());
         if copy_n > 0 {
-            cx.copy_to_user(buf, &tmp[..copy_n])?;
+            uaccess::copy_to_user(buf, &tmp[..copy_n])?;
         }
         if src_addr != 0 && addrlen != 0 {
-            write_sockaddr_nl(cx, src_addr, addrlen, sockaddr_nl(pid, groups))?;
+            write_sockaddr_nl(src_addr, addrlen, sockaddr_nl(pid, groups))?;
         }
         Ok(n)
     }
@@ -208,12 +207,12 @@ impl<C: NetHost> ProtoOps<C> for NetlinkSocket {
         Ok(0)
     }
 
-    fn getsockname(&self, cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
+    fn getsockname(&self, _cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
         let (pid, groups) = NETLINK_SOCKS
             .lock()
             .getsockname(self.0)
             .map_err(net_to_errno)?;
-        write_sockaddr_nl(cx, addr, addrlen, sockaddr_nl(pid, groups))?;
+        write_sockaddr_nl(addr, addrlen, sockaddr_nl(pid, groups))?;
         Ok(0)
     }
 
@@ -239,7 +238,7 @@ impl<C: NetHost> ProtoOps<C> for NetlinkSocket {
 
     fn recvmsg(
         &self,
-        cx: &mut C,
+        _cx: &mut C,
         msg: &MsgHdr,
         iov_base: usize,
         iov_len: usize,
@@ -259,7 +258,7 @@ impl<C: NetHost> ProtoOps<C> for NetlinkSocket {
         received.len = n;
         let copy_n = n.min(tmp.len());
         if copy_n > 0 {
-            cx.copy_to_user(iov_base, &tmp[..copy_n])?;
+            uaccess::copy_to_user(iov_base, &tmp[..copy_n])?;
         }
         if n > iov_len {
             received.flags |= MSG_TRUNC;
@@ -267,7 +266,7 @@ impl<C: NetHost> ProtoOps<C> for NetlinkSocket {
         if msg.name != 0 {
             let raw = sockaddr_nl(pid, groups);
             let w = (msg.namelen as usize).min(raw.len());
-            cx.copy_to_user(msg.name, &raw[..w])?;
+            uaccess::copy_to_user(msg.name, &raw[..w])?;
             received.namelen = raw.len() as u32;
         }
         Ok(received)

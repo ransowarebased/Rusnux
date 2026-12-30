@@ -3,46 +3,36 @@
 //!
 //! Runtime interface for process security attributes in procfs.
 
-use crate::file_table::alloc_file;
+use rusnux_linux::file::alloc_file;
 use crate::procfs::{self, ATTRS};
 use alloc::vec::Vec;
-use rusnux_linux::fs::{File, FileContext, FileOperations};
+use rusnux_linux::fdtable::FdTable;
+use rusnux_linux::fs::{File, FileOperations};
+use rusnux_linux::uaccess;
+use rusnux_security::selinux::hooks::{MacHooks, MacHost, SELINUX};
+use rusnux_security::selinux::selinuxfs_vfs::selinux_to_errno;
 use rusnux_security::selinux::{TaskSecurity, SELINUX_MAX_CONTEXT_LEN};
 use rusnux_uapi::errno::Errno;
 use rusnux_uapi::types::Stat;
 
 /// Kernel operations required by `/proc/<pid>/attr/*`.
-pub trait ProcAttrHost: FileContext {
-    /// Calling task's PID.
-    fn current_pid(&self) -> u64;
-    /// Calling task's SELinux security attributes.
-    fn current_security(&self) -> TaskSecurity;
+pub trait ProcAttrHost: MacHost + FdTable {
     /// Commits updated SELinux security attributes for the calling task.
     fn set_task_security(&mut self, security: TaskSecurity);
-    /// Installs `file` into the calling process descriptor table.
-    fn fd_install(
-        &mut self,
-        file: alloc::sync::Arc<File<Self>>,
-        fd_flags: i32,
-    ) -> Result<i32, Errno>;
-    /// Validates a user address range for reading or writing.
-    fn validate_user_range(&self, addr: usize, len: usize, write: bool) -> Result<(), Errno>;
-    /// Copies raw bytes from user memory into `dst`.
-    fn copy_from_user(&self, src: usize, dst: &mut [u8]) -> Result<(), Errno>;
-    /// Copies raw bytes from `src` into user memory.
-    fn copy_to_user(&self, dst: usize, src: &[u8]) -> Result<(), Errno>;
-    /// Returns `true` when MAC policy enforcement is active.
-    fn mac_active(&self) -> bool;
-    /// Checks `open(2)` MAC permissions for `path`.
-    fn mac_open(&mut self, path: &str, read: bool, write: bool) -> Result<(), Errno>;
-    /// Checks a `process` permission on the calling domain.
-    fn mac_self(&mut self, perm: &str) -> Result<(), Errno>;
-    /// Checks a `process` permission on another task's SID.
-    fn mac_task(&mut self, target_sid: u32, perm: &str) -> Result<(), Errno>;
-    /// Converts a SID to its NUL-terminated context bytes.
-    fn sid_to_context(&self, sid: u32) -> Result<Vec<u8>, Errno>;
-    /// Converts context bytes to a SID.
-    fn context_to_sid(&self, ctx: &[u8]) -> Result<u32, Errno>;
+}
+
+fn sid_to_context(sid: u32) -> Result<Vec<u8>, Errno> {
+    SELINUX
+        .lock()
+        .sid_to_context(sid)
+        .map_err(selinux_to_errno)
+}
+
+fn context_to_sid(ctx: &[u8]) -> Result<u32, Errno> {
+    SELINUX
+        .lock()
+        .context_to_sid(ctx)
+        .map_err(|_| Errno::EINVAL)
 }
 
 /// Split `/proc/<dir>/attr/<name>` into the task directory and attribute index.
@@ -76,14 +66,14 @@ pub fn open_proc_attr<C: ProcAttrHost>(
         }
         pid
     };
-    cx.mac_open(path, read, write)?;
+    cx.mac_open(path, true, read, write, false)?;
     let file = alloc_file(ProcAttr { pid, attr }, None, status_flags);
     cx.fd_install(file, fd_flags).map(|fd| fd as usize)
 }
 
 fn proc_attr_value<C: ProcAttrHost>(cx: &mut C, pid: u64, attr: usize) -> Result<Vec<u8>, Errno> {
     let security = if pid == cx.current_pid() {
-        cx.current_security()
+        *cx.current_security()
     } else {
         let target = procfs::task_security(&alloc::format!("{pid}")).ok_or(Errno::ESRCH)?;
         cx.mac_task(target.sid, "getattr")?;
@@ -101,7 +91,7 @@ fn proc_attr_value<C: ProcAttrHost>(cx: &mut C, pid: u64, attr: usize) -> Result
     if sid == 0 || !cx.mac_active() {
         return Ok(Vec::new());
     }
-    cx.sid_to_context(sid)
+    sid_to_context(sid)
 }
 
 fn read_proc_attr<C: ProcAttrHost>(
@@ -115,13 +105,13 @@ fn read_proc_attr<C: ProcAttrHost>(
     if count == 0 {
         return Ok(0);
     }
-    cx.validate_user_range(buf, count, true)?;
+    uaccess::validate_user_range(buf, count, true)?;
     let value = proc_attr_value(cx, pid, attr)?;
     if offset >= value.len() {
         return Ok(0);
     }
     let n = count.min(value.len() - offset);
-    cx.copy_to_user(buf, &value[offset..offset + n])?;
+    uaccess::copy_to_user(buf, &value[offset..offset + n])?;
     Ok(n)
 }
 
@@ -150,7 +140,7 @@ fn write_proc_attr<C: ProcAttrHost>(
     }
     let mut data = alloc::vec![0u8; count];
     if count > 0 {
-        cx.copy_from_user(buf, &mut data)?;
+        uaccess::copy_from_user(buf, &mut data)?;
     }
     while matches!(data.last(), Some(0 | b'\n')) {
         data.pop();
@@ -161,9 +151,9 @@ fn write_proc_attr<C: ProcAttrHost>(
         if !cx.mac_active() {
             return Err(Errno::EINVAL);
         }
-        cx.context_to_sid(&data).map_err(|_| Errno::EINVAL)?
+        context_to_sid(&data)?
     };
-    let mut next = cx.current_security();
+    let mut next = *cx.current_security();
     match ATTRS[attr] {
         "current" => {
             if sid == 0 {

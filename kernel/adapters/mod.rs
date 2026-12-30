@@ -7,4 +7,3 @@ pub(crate) mod mm;
 pub(crate) mod net;
 pub(crate) mod reset_keys;
 pub(crate) mod selinux;
-pub(crate) mod uaccess;

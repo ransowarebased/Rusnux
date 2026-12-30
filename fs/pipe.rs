@@ -1,6 +1,29 @@
+//! Anonymous pipes (Linux `fs/pipe.c`).
+
+use crate::internal::Current;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::mem::size_of;
+use rusnux_arch::abi::fcntl::{FD_CLOEXEC, O_CLOEXEC, O_NONBLOCK};
+use rusnux_lib::global::Global;
 use rusnux_lib::kfifo::ByteRing;
+use rusnux_linux::file::alloc_file;
+use rusnux_linux::fs::{File, FileOperations, POLLIN, POLLOUT};
+use rusnux_linux::sched::{WaitReason, WaitRequest};
+use rusnux_linux::uaccess;
+use rusnux_linux::uio::{read_to_user, write_from_user};
 use rusnux_uapi::errno::Errno;
+use rusnux_uapi::poll::{POLLERR, POLLHUP};
+use rusnux_uapi::types::Stat;
+
+/// Maximum number of concurrent pipes.
+pub const MAX_PIPES: usize = 32;
+/// Ring buffer capacity in bytes for each pipe.
+pub const PIPE_BUF_CAP: usize = 65536;
+
+/// Global kernel pipe table. Always drop the guard before waking waiters.
+pub static PIPES: Global<PipeTable<MAX_PIPES, PIPE_BUF_CAP>> = Global::new(PipeTable::new);
+
 struct PipeEntry {
     ring: ByteRing,
     readers: usize,
@@ -182,6 +205,240 @@ impl<const MAX_PIPES: usize, const PIPE_BUF_CAP: usize> PipeTable<MAX_PIPES, PIP
     /// Returns `true` if pipe `id` has free buffer space or would fail with `EPIPE`.
     pub fn writable(&self, id: usize) -> bool {
         matches!(self.slots.get(id), Some(Some(p)) if !p.ring.is_full() || p.readers == 0)
+    }
+}
+
+/// `pipe2(2)`.
+pub fn sys_pipe2<C: Current>(rt: &mut C, pipefd: usize, flags: i32) -> Result<usize, Errno> {
+    if pipefd == 0 {
+        return Err(Errno::EFAULT);
+    }
+    if (flags & !(O_CLOEXEC | O_NONBLOCK)) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    uaccess::validate_user_range(pipefd, size_of::<[i32; 2]>(), true)?;
+    let fd_flags = if (flags & O_CLOEXEC) != 0 {
+        FD_CLOEXEC
+    } else {
+        0
+    };
+    let status_flags = flags & O_NONBLOCK;
+    let id = PIPES.lock().create()?;
+    let reader = alloc_file(PipeReader(id), None, status_flags);
+    let writer = alloc_file(PipeWriter(id), None, status_flags);
+    let rfd = match rt.fd_install(reader, fd_flags) {
+        Ok(fd) => fd,
+        Err(e) => {
+            rt.fput(writer);
+            return Err(e);
+        }
+    };
+    let wfd = match rt.fd_install(writer, fd_flags) {
+        Ok(fd) => fd,
+        Err(e) => {
+            rt.close_fd(rfd)?;
+            return Err(e);
+        }
+    };
+    uaccess::write_user_val(pipefd, [rfd, wfd])?;
+    Ok(0)
+}
+
+/// Read end of pipe `0`.
+struct PipeReader(usize);
+/// Write end of pipe `0`.
+struct PipeWriter(usize);
+
+fn wake_pipe<C: Current>(rt: &C, id: usize, write: bool) {
+    rt.wake_pipe(id, write, true);
+}
+
+/// Block on pipe `id` and return the error that restarts the syscall.
+fn pipe_wait<C: Current>(rt: &mut C, file: &File<C>, id: usize, write: bool) -> Errno {
+    let nonblock = (file.flags() & O_NONBLOCK) != 0;
+    // SVC defers the EL0 unwind while holding the runtime lock. A runnable
+    // peer can still fill or drain this pipe while the caller sleeps.
+    if nonblock || (!rt.may_block() && !rt.other_task_runnable()) {
+        return Errno::EAGAIN;
+    }
+    if rt.signal_pending() {
+        return Errno::EINTR;
+    }
+    let reason = WaitReason::Pipe { id, write };
+    rt.block_now(reason);
+    rt.request_block(WaitRequest {
+        reason,
+        deadline_ns: None,
+    });
+    Errno::EAGAIN
+}
+
+fn pipe_read<C: Current>(rt: &mut C, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
+    let n = PIPES.lock().read(id, out)?;
+    if n > 0 {
+        wake_pipe(rt, id, true);
+    }
+    Ok(n)
+}
+
+fn pipe_write<C: Current>(rt: &mut C, id: usize, data: &[u8]) -> Result<usize, Errno> {
+    let n = PIPES.lock().write(id, data)?;
+    if n > 0 {
+        wake_pipe(rt, id, false);
+    }
+    Ok(n)
+}
+
+fn pipe_stat(id: usize, stat: &mut Stat) {
+    stat.st_ino = 2000 + id as u64;
+    stat.st_mode = 0o010_600; // S_IFIFO | 0600
+}
+
+impl<C: Current> FileOperations<C> for PipeReader {
+    fn read(&self, file: &File<C>, rt: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
+        match read_to_user(buf, count, false, |chunk| pipe_read(rt, self.0, chunk)) {
+            Err(Errno::EAGAIN) => Err(pipe_wait(rt, file, self.0, false)),
+            result => result,
+        }
+    }
+
+    fn read_iter(&self, _file: &File<C>, rt: &mut C, out: &mut [u8]) -> Result<usize, Errno> {
+        pipe_read(rt, self.0, out)
+    }
+
+    fn wait_readable(&self, file: &File<C>, rt: &mut C) -> Errno {
+        pipe_wait(rt, file, self.0, false)
+    }
+
+    fn pread(
+        &self,
+        _file: &File<C>,
+        _rt: &mut C,
+        _pos: u64,
+        _out: &mut [u8],
+    ) -> Result<usize, Errno> {
+        Err(Errno::ESPIPE)
+    }
+
+    fn pwrite(
+        &self,
+        _file: &File<C>,
+        _rt: &mut C,
+        _pos: u64,
+        _data: &[u8],
+    ) -> Result<usize, Errno> {
+        Err(Errno::ESPIPE)
+    }
+
+    fn llseek(
+        &self,
+        _file: &File<C>,
+        _rt: &mut C,
+        _offset: isize,
+        _whence: i32,
+    ) -> Result<usize, Errno> {
+        Err(Errno::ESPIPE)
+    }
+
+    fn poll(&self, _file: &File<C>, _rt: &mut C, requested: i16) -> i16 {
+        let mut events = 0;
+        if (requested & POLLIN) != 0 && PIPES.lock().readable(self.0) {
+            events |= POLLIN;
+        }
+        if PIPES.lock().has_eof(self.0) {
+            events |= POLLHUP;
+        }
+        events
+    }
+
+    fn bytes_available(&self, _file: &File<C>, _rt: &mut C) -> Result<usize, Errno> {
+        Ok(PIPES.lock().bytes_available(self.0))
+    }
+
+    fn getattr(
+        &self,
+        _file: &File<C>,
+        _rt: &mut C,
+        _fd: i32,
+        stat: &mut Stat,
+    ) -> Result<(), Errno> {
+        pipe_stat(self.0, stat);
+        Ok(())
+    }
+
+    fn release(&self, _file: &File<C>, rt: &mut C, _put: &mut Vec<Arc<File<C>>>) {
+        let userspace = PIPES.lock().close_reader(self.0);
+        rt.wake_pipe(self.0, true, userspace);
+    }
+}
+
+impl<C: Current> FileOperations<C> for PipeWriter {
+    fn write(&self, file: &File<C>, rt: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
+        match write_from_user(buf, count, |chunk| pipe_write(rt, self.0, chunk)) {
+            Err(Errno::EAGAIN) => Err(pipe_wait(rt, file, self.0, true)),
+            result => result,
+        }
+    }
+
+    fn write_iter(&self, _file: &File<C>, rt: &mut C, data: &[u8]) -> Result<usize, Errno> {
+        pipe_write(rt, self.0, data)
+    }
+
+    fn pread(
+        &self,
+        _file: &File<C>,
+        _rt: &mut C,
+        _pos: u64,
+        _out: &mut [u8],
+    ) -> Result<usize, Errno> {
+        Err(Errno::ESPIPE)
+    }
+
+    fn pwrite(
+        &self,
+        _file: &File<C>,
+        _rt: &mut C,
+        _pos: u64,
+        _data: &[u8],
+    ) -> Result<usize, Errno> {
+        Err(Errno::ESPIPE)
+    }
+
+    fn llseek(
+        &self,
+        _file: &File<C>,
+        _rt: &mut C,
+        _offset: isize,
+        _whence: i32,
+    ) -> Result<usize, Errno> {
+        Err(Errno::ESPIPE)
+    }
+
+    fn poll(&self, _file: &File<C>, _rt: &mut C, requested: i16) -> i16 {
+        let mut events = 0;
+        if (requested & POLLOUT) != 0 && PIPES.lock().writable(self.0) {
+            events |= POLLOUT;
+        }
+        if PIPES.lock().is_broken(self.0) {
+            events |= POLLERR;
+        }
+        events
+    }
+
+    fn getattr(
+        &self,
+        _file: &File<C>,
+        _rt: &mut C,
+        _fd: i32,
+        stat: &mut Stat,
+    ) -> Result<(), Errno> {
+        pipe_stat(self.0, stat);
+        Ok(())
+    }
+
+    fn release(&self, _file: &File<C>, rt: &mut C, _put: &mut Vec<Arc<File<C>>>) {
+        let userspace = PIPES.lock().close_writer(self.0);
+        rt.wake_pipe(self.0, false, userspace);
     }
 }
 

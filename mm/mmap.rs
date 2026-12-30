@@ -7,7 +7,9 @@ use alloc::vec::Vec;
 use rusnux_arch::mmu::{MemAttr, PageFlags};
 use rusnux_arch::IrqSafeSpinLock;
 use rusnux_lib::global::Global;
+use rusnux_linux::fdtable::FdTable;
 use rusnux_linux::fs::{File, FileContext, MmapRequest};
+use rusnux_linux::uaccess;
 use rusnux_uapi::errno::Errno;
 use rusnux_uapi::types::{MmapFlags, MmapProt};
 
@@ -208,7 +210,7 @@ impl UserPagePool {
 }
 
 /// Kernel operations required by `brk`, `mmap`, `munmap`, and `generic_file_mmap`.
-pub trait MmapHost: FileContext<VmArea = VmArea, PageFlags = PageFlags> {
+pub trait MmapHost: FdTable + FileContext<VmArea = VmArea, PageFlags = PageFlags> {
     /// Returns `(brk_base, brk_cur, va_limit)` for the calling process.
     fn brk_state(&self) -> (u64, u64, u64);
     /// Updates the calling process `brk_cur`.
@@ -235,8 +237,6 @@ pub trait MmapHost: FileContext<VmArea = VmArea, PageFlags = PageFlags> {
     fn alloc_pool_page(&mut self) -> Option<usize>;
     /// Returns `true` when interactive serial shell mode is active.
     fn is_serial_shell(&self) -> bool;
-    /// Validates a user address range for reading or writing.
-    fn validate_user_range(&self, addr: usize, len: usize, write: bool) -> Result<(), Errno>;
     /// Returns the SELinux `(sid, class)` of descriptor `fd`, if MAC is active.
     fn fd_security(&mut self, fd: i32) -> Result<Option<(u32, &'static str)>, Errno>;
     /// Checks `perms` from the calling domain to `(sid, class)`.
@@ -248,13 +248,6 @@ pub trait MmapHost: FileContext<VmArea = VmArea, PageFlags = PageFlags> {
         shared: bool,
         write: bool,
         execute: bool,
-    ) -> Result<(), Errno>;
-    /// Dispatches `file.f_op.mmap` for descriptor `fd`, populating `area.name`.
-    fn call_file_mmap(
-        &mut self,
-        fd: i32,
-        request: &MmapRequest<PageFlags>,
-        area: &mut VmArea,
     ) -> Result<(), Errno>;
     /// Decrements the mapping count on an `ashmem` region after `munmap`.
     fn dec_ashmem_map(&self, id: usize);
@@ -400,7 +393,7 @@ pub fn sys_mmap<C: MmapHost>(
         let mut area = VmArea::new(va, end, vm_prot, VmKind::FileBacked, "[memfd]");
         area.offset = offset as u64;
         area.security = mapped;
-        cx.call_file_mmap(fd, &request, &mut area)?;
+        call_file_mmap(cx, fd, &request, &mut area)?;
         area
     };
     if mflags.is_fixed() {
@@ -410,6 +403,25 @@ pub fn sys_mmap<C: MmapHost>(
     }
     cx.add_vma(area)?;
     Ok(va as usize)
+}
+
+/// Runs `mmap` of the file behind `fd`, naming the area after its path.
+fn call_file_mmap<C: MmapHost>(
+    cx: &mut C,
+    fd: i32,
+    request: &MmapRequest<PageFlags>,
+    area: &mut VmArea,
+) -> Result<(), Errno> {
+    cx.with_file(fd, |cx, file| {
+        if let Some(path) = file.f_path.as_ref() {
+            let bytes = path.name.as_bytes();
+            let n = bytes.len().min(area.name.len());
+            area.name.fill(0);
+            area.name[..n].copy_from_slice(&bytes[..n]);
+            area.name_len = n;
+        }
+        file.f_op.mmap(file, cx, request, area)
+    })
 }
 
 fn unmap_backed_pages<C: MmapHost>(cx: &mut C, start: u64, end: u64) -> Result<(), Errno> {
@@ -483,7 +495,7 @@ pub fn generic_file_mmap<C: MmapHost>(
         let target_pa = if map_page_cb().is_some() {
             alloc_backing_page(cx).ok_or(Errno::ENOMEM)?
         } else {
-            cx.validate_user_range(page_va, page_size, true)?;
+            uaccess::validate_user_range(page_va, page_size, true)?;
             // SAFETY: `validate_user_range` verified writability of this page.
             unsafe { core::ptr::write_bytes(page_va as *mut u8, 0, page_size) };
             page_va
@@ -514,7 +526,7 @@ pub fn map_new_user_pages<C: MmapHost>(
         let pa = match map_page_cb() {
             Some(_) => alloc_backing_page(cx).ok_or(Errno::ENOMEM)?,
             None => {
-                cx.validate_user_range(va, page_size, true)?;
+                uaccess::validate_user_range(va, page_size, true)?;
                 // SAFETY: Without a remap callback, `va` was validated as
                 // non-null, non-wrapping, and (in EL0 mode) EL0-writable via
                 // `AT S1E0W` before zeroing the page.

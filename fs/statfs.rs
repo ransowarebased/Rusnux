@@ -1,3 +1,13 @@
+//! `statfs(2)` and `fstatfs(2)` (Linux `fs/statfs.c`).
+
+use crate::internal::Current;
+use crate::namei::resolve_at;
+use crate::namespace::vfs_to_errno;
+use alloc::string::String;
+use rusnux_arch::abi::fcntl::AT_FDCWD;
+use rusnux_linux::uaccess;
+use rusnux_security::selinux::selinuxfs_vfs::{selinuxfs_rel, selinuxfs_statfs};
+use rusnux_uapi::errno::Errno;
 use rusnux_uapi::types::StatFs;
 
 pub fn to_statfs(sf: crate::vfs::VfsStatFs) -> StatFs {
@@ -15,4 +25,39 @@ pub fn to_statfs(sf: crate::vfs::VfsStatFs) -> StatFs {
         f_flags: sf.flags,
         f_spare: [0; 4],
     }
+}
+
+/// `statfs(2)`.
+pub fn sys_statfs<C: Current>(rt: &mut C, path: usize, buf: usize) -> Result<usize, Errno> {
+    if buf == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let p = resolve_at(rt, AT_FDCWD, path)?;
+    if selinuxfs_rel(&p).is_some() {
+        uaccess::write_user_val(buf, selinuxfs_statfs())?;
+        return Ok(0);
+    }
+    let vfs = rt.vfs().ok_or(Errno::ENOENT)?;
+    let sf = vfs.statfs(&p).map_err(vfs_to_errno)?;
+    let out = to_statfs(sf);
+    uaccess::write_user_val(buf, out)?;
+    Ok(0)
+}
+
+/// `fstatfs(2)`.
+pub fn sys_fstatfs<C: Current>(rt: &mut C, fd: i32, buf: usize) -> Result<usize, Errno> {
+    if buf == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let file = &rt.fdget(fd)?.file;
+    if let Some(out) = file.f_op.super_statfs() {
+        uaccess::write_user_val(buf, out)?;
+        return Ok(0);
+    }
+    let path = String::from(file.vfs_path().unwrap_or("/"));
+    let vfs = rt.vfs().ok_or(Errno::ENOENT)?;
+    let sf = vfs.statfs(&path).map_err(vfs_to_errno)?;
+    let out = to_statfs(sf);
+    uaccess::write_user_val(buf, out)?;
+    Ok(0)
 }

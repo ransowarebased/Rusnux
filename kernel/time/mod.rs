@@ -1,7 +1,7 @@
 //! Timekeeping, timers, and preemptive tick helpers.
 
 use crate::runtime::CAP_SYS_TIME;
-use crate::{signal, task, uaccess, KernelSyscallRuntime};
+use crate::{signal, task, KernelSyscallRuntime};
 
 pub(crate) mod hrtimer;
 pub(crate) mod itimer;

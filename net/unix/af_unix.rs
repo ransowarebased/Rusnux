@@ -1,6 +1,8 @@
+use rusnux_linux::uio;
+use rusnux_linux::uaccess;
 use crate::scm;
 use crate::socket::{
-    accept_flags, install_socket, read_user_val, socket_ioctl, write_user_val, NetHost,
+    accept_flags, install_socket, socket_ioctl, NetHost,
     SocketLabel, UNIX_OBJECT,
 };
 use alloc::sync::Arc;
@@ -1064,13 +1066,11 @@ impl<F> UnixSocketTable<F> {
     }
 }
 
-fn write_sockaddr_un<C: NetHost>(
-    cx: &C,
-    addr: usize,
+fn write_sockaddr_un(addr: usize,
     addrlen: usize,
     path: Option<&[u8]>,
 ) -> Result<(), Errno> {
-    let cur_len: u32 = read_user_val(cx, addrlen)?;
+    let cur_len: u32 = uaccess::read_user_val(addrlen)?;
     let mut raw = [0u8; 110];
     raw[0..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
     let total = if let Some(p) = path {
@@ -1085,23 +1085,23 @@ fn write_sockaddr_un<C: NetHost>(
         2
     };
     let copy_n = (cur_len as usize).min(total);
-    cx.copy_to_user(addr, &raw[..copy_n])?;
-    write_user_val(cx, addrlen, total as u32)?;
+    uaccess::copy_to_user(addr, &raw[..copy_n])?;
+    uaccess::write_user_val(addrlen, total as u32)?;
     Ok(())
 }
 
-fn read_sockaddr_un_path<C: NetHost>(cx: &C, addr: usize, addrlen: u32) -> Result<Vec<u8>, Errno> {
+fn read_sockaddr_un_path(addr: usize, addrlen: u32) -> Result<Vec<u8>, Errno> {
     if addr == 0 || (addrlen as usize) < 3 {
         return Err(Errno::EINVAL);
     }
     let max_path = ((addrlen as usize) - 2).min(MAX_UNIX_PATH);
-    let family: u16 = read_user_val(cx, addr)?;
+    let family: u16 = uaccess::read_user_val(addr)?;
     if i32::from(family) != AF_UNIX {
         return Err(Errno::EAFNOSUPPORT);
     }
     let path_addr = addr.checked_add(2).ok_or(Errno::EFAULT)?;
     let mut raw = alloc::vec![0u8; max_path];
-    cx.copy_from_user(path_addr, &mut raw)?;
+    uaccess::copy_from_user(path_addr, &mut raw)?;
     if raw[0] == 0 {
         // Abstract namespace socket.
         Ok(raw)
@@ -1188,12 +1188,12 @@ impl UnixSocket {
 
 impl<C: NetHost> FileOperations<C> for UnixSocket {
     fn read(&self, _file: &File<C>, cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
-        cx.read_to_user(buf, count, |cx, chunk| unix_read(cx, self.0, chunk))
+        uio::read_to_user(buf, count, false, |chunk| unix_read(cx, self.0, chunk))
     }
 
     fn write(&self, _file: &File<C>, cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
         let id = self.0;
-        cx.write_from_user(buf, count, |cx, chunk| cx.unix_socks().lock().send(id, chunk))
+        uio::write_from_user(buf, count, |chunk| cx.unix_socks().lock().send(id, chunk))
     }
 
     fn read_iter(&self, _file: &File<C>, cx: &mut C, out: &mut [u8]) -> Result<usize, Errno> {
@@ -1253,11 +1253,11 @@ impl<C: NetHost> FileOperations<C> for UnixSocket {
     fn unlocked_ioctl(
         &self,
         _file: &File<C>,
-        cx: &mut C,
+        _cx: &mut C,
         cmd: u32,
         arg: usize,
     ) -> Result<usize, Errno> {
-        socket_ioctl(cx, cmd, arg)
+        socket_ioctl(cmd, arg)
     }
 
     fn bytes_available(&self, _file: &File<C>, cx: &mut C) -> Result<usize, Errno> {
@@ -1300,7 +1300,7 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
     }
 
     fn bind(&self, cx: &mut C, addr: usize, addrlen: u32) -> Result<usize, Errno> {
-        let path = read_sockaddr_un_path(cx, addr, addrlen)?;
+        let path = read_sockaddr_un_path(addr, addrlen)?;
         cx.unix_socks().lock().bind(self.0, &path)?;
         Ok(0)
     }
@@ -1312,7 +1312,7 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
 
     fn connect(&self, cx: &mut C, addr: usize, addrlen: u32) -> Result<usize, Errno> {
         let id = self.0;
-        let path = read_sockaddr_un_path(cx, addr, addrlen)?;
+        let path = read_sockaddr_un_path(addr, addrlen)?;
         let client = cx.get_object_label((UNIX_OBJECT, id));
         let target = cx.unix_socks().lock().find_bound(&path);
         let server = target.map(|slot| cx.get_object_label((UNIX_OBJECT, slot)));
@@ -1352,7 +1352,7 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
             let _ = cx.unix_socks().lock().set_nonblock(conn_id, true);
         }
         if addr != 0 && addrlen != 0 {
-            let _ = write_sockaddr_un(cx, addr, addrlen, peer.as_deref());
+            let _ = write_sockaddr_un(addr, addrlen, peer.as_deref());
         }
         install_socket(cx, UnixSocket(conn_id), fd_flags, status_flags)
     }
@@ -1369,7 +1369,7 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
         let id = self.0;
         cx.mac_socket((UNIX_OBJECT, self.0), "write")?;
         let dest = if dest_addr != 0 && addrlen >= 3 {
-            Some(read_sockaddr_un_path(cx, dest_addr, addrlen)?)
+            Some(read_sockaddr_un_path(dest_addr, addrlen)?)
         } else {
             None
         };
@@ -1377,16 +1377,16 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
         if len == 0 {
             return cx.unix_socks().lock().sendto(id, &[], dest.as_deref(), flags);
         }
-        cx.validate_user_range(buf, len, false)?;
+        uaccess::validate_user_range(buf, len, false)?;
         let mut data = alloc::vec![0u8; len.min(4096)];
         if len <= 4096 {
-            cx.copy_from_user(buf, &mut data)?;
+            uaccess::copy_from_user(buf, &mut data)?;
             return cx.unix_socks().lock().sendto(id, &data, dest.as_deref(), flags);
         }
         let mut total = 0usize;
         while total < len {
             let take = (len - total).min(data.len());
-            cx.copy_from_user(buf + total, &mut data[..take])?;
+            uaccess::copy_from_user(buf + total, &mut data[..take])?;
             match cx
                 .unix_socks()
                 .lock()
@@ -1414,7 +1414,7 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
         addrlen: usize,
     ) -> Result<usize, Errno> {
         if len > 0 {
-            cx.validate_user_range(buf, len, true)?;
+            uaccess::validate_user_range(buf, len, true)?;
         }
         let mut tmp = alloc::vec![0u8; len.min(4096)];
         // Files sent along need `recvmsg`; here they are closed.
@@ -1426,10 +1426,10 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
             cx.fput(file);
         }
         if n > 0 && len > 0 {
-            cx.copy_to_user(buf, &tmp[..n.min(len)])?;
+            uaccess::copy_to_user(buf, &tmp[..n.min(len)])?;
         }
         if src_addr != 0 && addrlen != 0 {
-            let _ = write_sockaddr_un(cx, src_addr, addrlen, peer.as_deref());
+            let _ = write_sockaddr_un(src_addr, addrlen, peer.as_deref());
         }
         Ok(n)
     }
@@ -1441,13 +1441,13 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
 
     fn getsockname(&self, cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
         let path = cx.unix_socks().lock().getsockname(self.0)?;
-        write_sockaddr_un(cx, addr, addrlen, path.as_deref())?;
+        write_sockaddr_un(addr, addrlen, path.as_deref())?;
         Ok(0)
     }
 
     fn getpeername(&self, cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
         let peer = cx.unix_socks().lock().getpeername(self.0)?;
-        write_sockaddr_un(cx, addr, addrlen, peer.as_deref())?;
+        write_sockaddr_un(addr, addrlen, peer.as_deref())?;
         Ok(0)
     }
 
@@ -1477,11 +1477,11 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
         }
         let peer = cx.get_object_label((UNIX_OBJECT, self.0)).peer;
         let context = cx.sid_to_context(peer)?;
-        write_user_val(cx, optlen, context.len() as u32)?;
+        uaccess::write_user_val(optlen, context.len() as u32)?;
         if context.len() > capacity {
             return Err(Errno::ERANGE);
         }
-        cx.copy_to_user(optval, &context)?;
+        uaccess::copy_to_user(optval, &context)?;
         Ok(0)
     }
 
@@ -1494,7 +1494,7 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
                 scm::parse_scm_rights(cx, msg.control, msg.controllen, &mut files)?;
             }
             let dest = if msg.name != 0 && msg.namelen >= 3 {
-                Some(read_sockaddr_un_path(cx, msg.name, msg.namelen)?)
+                Some(read_sockaddr_un_path(msg.name, msg.namelen)?)
             } else {
                 None
             };
@@ -1536,7 +1536,7 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
         received.len = n;
         let copy_n = n.min(tmp.len());
         if copy_n > 0 {
-            if let Err(e) = cx.copy_to_user(iov_base, &tmp[..copy_n]) {
+            if let Err(e) = uaccess::copy_to_user(iov_base, &tmp[..copy_n]) {
                 for file in files {
                     cx.fput(file);
                 }
@@ -1569,7 +1569,7 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
                 2
             };
             let w = (msg.namelen as usize).min(total);
-            cx.copy_to_user(msg.name, &raw[..w])?;
+            uaccess::copy_to_user(msg.name, &raw[..w])?;
             received.namelen = total as u32;
         }
         Ok(received)

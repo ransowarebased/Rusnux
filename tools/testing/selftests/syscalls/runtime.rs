@@ -112,7 +112,7 @@ pub fn selftest_runtime_android() -> bool {
         Ok(fd) => fd as i32,
         Err(_) => return false,
     };
-    if rt.ftruncate_fd(mfd, 128) != Ok(0) {
+    if rt.sys_ftruncate(mfd, 128) != Ok(0) {
         return false;
     }
     let mdata = b"memfd-data";
