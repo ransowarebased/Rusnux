@@ -36,4 +36,7 @@ The panel nodes and their `qcom,mdss-dsi-on-command` sequences are in DTBO 14;
   A610 clock-gating/protect/UCHE tables, GPU PLL and frequency scaling,
   IRQ wiring (SPI 177). Submission cannot work on hardware before these.
 - KGSL: `/dev/kgsl-3d0` node, `mmap`, a `GpuBackend` over real pages, the
-  `GPUOBJ_*` ioctls current userspace uses, per-process page tables.
+  `GPUOBJ_*` ioctls current userspace uses, and hardware per-process page tables
+  / SM6125 SMMU context-bank programming (`TODO(re)`). Per-owner
+  `GpuAddressSpace` isolation is implemented at the `KgslDevice`/`GpuBackend`
+  boundary in `drivers/gpu/msm/kgsl.rs`.

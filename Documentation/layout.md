@@ -287,11 +287,10 @@ Qualcomm hardware watchdog driver.
 - [drivers/lib.rs](../drivers/lib.rs) exports the clock, I2C, power,
   RTC, SMEM and SPMI modules. Board-specific peripheral tables (splash
   geometry, `gpio_keys`, touchscreen variants, vibrator default, PMI632 WLED
-  stub, audio codec table, and `SM6125_ION_HEAPS` / `ION_FLAG_CP_*` /
-  `sm6125_ion_profile()`) live in
+  stub, audio codec table, and `SM6125_ION_HEAPS` / `sm6125_ion_profile()`) live in
   [arch/arm64/boards/sm6125-ginkgo/peripherals.rs](../arch/arm64/boards/sm6125-ginkgo/peripherals.rs)
   rather than in generic drivers (`drivers/video/`, `drivers/input/`,
-  `drivers/dma-buf/ion/ion.rs`, `sound/soc/qcom/`). Generic ABI interface
+  `drivers/dma-buf/ion/ion.rs` — which still retains `ION_FLAG_CP_*` — and `sound/soc/qcom/`). Generic ABI interface
   definitions live in [Documentation/ABI/](ABI/README); see the
   [compatibility matrix](android-compat-matrix.md) and
   [SM6125/ginkgo MIUI profile](boards/sm6125-ginkgo/miui-v12.5.2-profile.md)
