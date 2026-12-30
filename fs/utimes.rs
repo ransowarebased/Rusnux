@@ -48,6 +48,11 @@ pub(super) fn sys_utimensat(
         };
         (parse_one(ts[0])?, parse_one(ts[1])?)
     };
+    if pathname == 0 {
+        rt.mac_fd(dirfd, &["setattr"])?;
+    } else {
+        rt.mac_path(&path, true, &["setattr"])?;
+    }
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     vfs.utimes(&path, atime, mtime).map_err(vfs_to_errno)?;
     Ok(0)

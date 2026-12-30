@@ -315,6 +315,7 @@ struct DevNode {
 pub struct DevFs {
     nodes: Vec<DevNode>,
     dyn_nodes: IrqSafeSpinLock<Vec<DevNode>>,
+    labels: IrqSafeSpinLock<alloc::collections::BTreeMap<u64, Vec<u8>>>,
     next_ino: u64,
     dyn_next_ino: AtomicU64,
 }
@@ -324,6 +325,7 @@ impl DevFs {
     pub const fn new() -> Self {
         Self {
             nodes: Vec::new(),
+            labels: IrqSafeSpinLock::new(alloc::collections::BTreeMap::new()),
             dyn_nodes: IrqSafeSpinLock::new(Vec::new()),
             next_ino: 2,
             dyn_next_ino: AtomicU64::new(0x1_8000),
@@ -458,6 +460,17 @@ impl Default for DevFs {
 impl Filesystem for DevFs {
     fn fs_type(&self) -> &'static str {
         "devtmpfs"
+    }
+
+    fn security_label(&self, ino: u64) -> Result<Option<Vec<u8>>, VfsError> {
+        Ok(self.labels.lock().get(&ino).cloned())
+    }
+
+    fn set_security_label(&self, ino: u64, label: Vec<u8>) -> Result<(), VfsError> {
+        // Synthetic directory entries do not have distinct inode numbers.
+        if ino == 0x1_0000 { return Err(VfsError::NotSupported); }
+        self.labels.lock().insert(ino, label);
+        Ok(())
     }
 
     fn lookup(&self, rel_path: &str) -> Result<Stat, VfsError> {

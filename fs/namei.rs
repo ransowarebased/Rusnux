@@ -25,8 +25,11 @@ pub(super) fn sys_mkdirat(
     if vfs.lstat(&path).is_ok() {
         return Err(Errno::EEXIST);
     }
+    let label = rt.mac_create(&path, NodeKind::Directory, &[])?;
+    let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     vfs.mkdir(&path, (mode & 0o7777) & !rt.umask)
         .map_err(vfs_to_errno)?;
+    rt.label_created(&path, label)?;
     Ok(0)
 }
 
@@ -41,6 +44,7 @@ pub(super) fn sys_unlinkat(
         return Err(Errno::EINVAL);
     }
     let path = rt.resolve_at(dirfd, pathname)?;
+    rt.mac_unlink(&path, (flags & AT_REMOVEDIR) != 0)?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     if (flags & AT_REMOVEDIR) != 0 {
         vfs.rmdir(&path).map_err(vfs_to_errno)?;
@@ -68,6 +72,8 @@ pub(super) fn sys_renameat2(
     if (flags & RENAME_NOREPLACE) != 0 && vfs.lstat(&new).is_ok() {
         return Err(Errno::EEXIST);
     }
+    rt.mac_rename(&old, &new)?;
+    let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     vfs.rename(&old, &new).map_err(vfs_to_errno)?;
     Ok(0)
 }
@@ -85,7 +91,13 @@ pub(super) fn sys_symlinkat(
     }
     let link = rt.resolve_at(newdirfd, linkpath)?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
+    if vfs.lstat(&link).is_ok() {
+        return Err(Errno::EEXIST);
+    }
+    let label = rt.mac_create(&link, NodeKind::Symlink, &[])?;
+    let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     vfs.symlink(&tgt, &link).map_err(vfs_to_errno)?;
+    rt.label_created(&link, label)?;
     Ok(0)
 }
 
@@ -100,6 +112,7 @@ pub(super) fn sys_linkat(
     rt.seccomp_guard()?;
     let old = rt.resolve_at(olddirfd, oldpath)?;
     let new = rt.resolve_at(newdirfd, newpath)?;
+    rt.mac_link(&old, &new)?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     vfs.link(&old, &new).map_err(vfs_to_errno)?;
     Ok(0)
@@ -124,8 +137,14 @@ pub(super) fn sys_mknodat(
         _ => return Err(Errno::EINVAL),
     };
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
+    if vfs.lstat(&path).is_ok() {
+        return Err(Errno::EEXIST);
+    }
+    let label = rt.mac_create(&path, kind, &[])?;
+    let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     vfs.mknod(&path, kind, (mode & 0o7777) & !rt.umask, dev)
         .map_err(vfs_to_errno)?;
+    rt.label_created(&path, label)?;
     Ok(0)
 }
 

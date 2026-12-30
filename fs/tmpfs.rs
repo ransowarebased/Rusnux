@@ -53,6 +53,7 @@ struct TmpInode {
     ctime_sec: u64,
     ctime_nsec: u64,
     content: TmpContent,
+    security_label: Option<Vec<u8>>,
 }
 
 impl TmpInode {
@@ -74,6 +75,7 @@ impl TmpInode {
             ctime_sec: sec,
             ctime_nsec: nsec,
             content,
+            security_label: None,
         }
     }
 
@@ -360,6 +362,19 @@ impl Default for TmpFs {
 impl Filesystem for TmpFs {
     fn fs_type(&self) -> &'static str {
         "tmpfs"
+    }
+
+    fn security_label(&self, ino: u64) -> Result<Option<Vec<u8>>, VfsError> {
+        let inner = self.inner.lock();
+        Ok(inner.inodes.get(&ino).ok_or(VfsError::NotFound)?.security_label.clone())
+    }
+
+    fn set_security_label(&self, ino: u64, label: Vec<u8>) -> Result<(), VfsError> {
+        let mut inner = self.inner.lock();
+        let node = inner.inodes.get_mut(&ino).ok_or(VfsError::NotFound)?;
+        node.security_label = Some(label);
+        node.touch_ctime();
+        Ok(())
     }
 
     fn lookup(&self, rel_path: &str) -> Result<Stat, VfsError> {

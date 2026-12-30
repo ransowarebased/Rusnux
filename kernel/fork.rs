@@ -16,6 +16,7 @@ pub struct ParentState {
     pid: u64,
     tid: u64,
     ppid: u64,
+    selinux_sid: u32,
     fds: Vec<Option<FdEntry>>,
     vmm: AddressSpace,
     brk_base: u64,
@@ -95,9 +96,13 @@ pub(super) fn sys_clone(
     ctid: usize,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
+    rt.mac_self("fork")?;
     let child_pid = rt.next_child_pid;
     rt.next_child_pid += 1;
-    let _ = rt.scheduler.spawn("clone-child", 0, stack);
+    let child_sid = rt.scheduler.spawn("clone-child", 0, stack);
+    if let Some(task) = rt.scheduler.get_mut(child_sid) {
+        task.creds.selinux_sid = rt.selinux_sid;
+    }
     if ptid != 0 {
         uaccess::write_user_val(ptid, child_pid as u32)?;
     }
@@ -136,6 +141,7 @@ impl KernelSyscallRuntime {
             pid: self.pid,
             tid: self.tid,
             ppid: self.ppid,
+            selinux_sid: self.selinux_sid,
             fds,
             vmm: self.vmm.clone(),
             brk_base: self.brk_base,
@@ -173,6 +179,7 @@ impl KernelSyscallRuntime {
         core::mem::swap(&mut self.pid, &mut other.pid);
         core::mem::swap(&mut self.tid, &mut other.tid);
         core::mem::swap(&mut self.ppid, &mut other.ppid);
+        core::mem::swap(&mut self.selinux_sid, &mut other.selinux_sid);
         core::mem::swap(&mut self.fds, &mut other.fds);
         core::mem::swap(&mut self.vmm, &mut other.vmm);
         core::mem::swap(&mut self.brk_base, &mut other.brk_base);
@@ -207,6 +214,7 @@ impl KernelSyscallRuntime {
         self.pid = state.pid;
         self.tid = state.tid;
         self.ppid = state.ppid;
+        self.selinux_sid = state.selinux_sid;
         self.fds = state.fds;
         self.vmm = state.vmm;
         self.brk_base = state.brk_base;
@@ -267,6 +275,7 @@ impl KernelSyscallRuntime {
         self.pid = state.pid;
         self.tid = state.tid;
         self.ppid = state.ppid;
+        self.selinux_sid = state.selinux_sid;
         self.vmm = state.vmm;
         self.brk_base = state.brk_base;
         self.brk_cur = state.brk_cur;
@@ -308,7 +317,8 @@ impl RunQueue {
         rt: &mut KernelSyscallRuntime,
         frame: &mut TrapFrame,
     ) -> Result<isize, Errno> {
-            let args = frame.svc_args();
+        rt.mac_self("fork")?;
+        let args = frame.svc_args();
         if self.tasks.len() >= MAX_TASKS {
             return Err(Errno::EAGAIN);
         }
@@ -387,6 +397,9 @@ impl RunQueue {
             );
 
             let child_sid = rt.scheduler.spawn("vfork-child", 0, frame.sp_el0 as usize);
+            if let Some(task) = rt.scheduler.get_mut(child_sid) {
+                task.creds.selinux_sid = rt.selinux_sid;
+            }
             for _ in 0..self.tasks.len().saturating_add(2) {
                 match rt.scheduler.pick_next() {
                     Some(id) if id == child_sid => break,
@@ -452,6 +465,9 @@ impl RunQueue {
         let child_sid = rt
             .scheduler
             .spawn("fork-child", 0, child_frame.sp_el0 as usize);
+        if let Some(task) = rt.scheduler.get_mut(child_sid) {
+            task.creds.selinux_sid = rt.selinux_sid;
+        }
 
         self.tasks.push(UserTask {
             memory: Some(child_space),

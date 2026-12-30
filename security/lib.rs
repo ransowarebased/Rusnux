@@ -3,11 +3,12 @@
 //! Provides zero-dependency, zero-`unsafe` implementations of:
 //! - A bounded classic BPF `seccomp` virtual machine ([`seccomp`]) matching
 //!   the AArch64 `seccomp_data` and `sock_filter` ABIs.
-//! - A Linux `/sys/fs/selinux` compatibility layer and binary `policydb`
-//!   header loader ([`selinux`]).
+//! - SELinux binary policy loading and access decisions ([`selinux`]).
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 pub mod seccomp;
 pub mod selinux;

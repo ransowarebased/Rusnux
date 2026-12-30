@@ -36,7 +36,7 @@ pub(super) enum FdKind {
     InetSock { id: usize },
     Binder { instance_id: u32, offset: usize },
     Ashmem { id: usize, offset: usize },
-    SelinuxNode { name: String, offset: usize },
+    SelinuxNode { name: String, offset: usize, reply: Vec<u8> },
     Ext4File { path: String, offset: u64 },
     EventFd { id: usize },
 }

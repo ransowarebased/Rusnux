@@ -13,6 +13,7 @@ use rusnux_linux_compat::errno::Errno;
 
 // Open / descriptor flags (Linux AArch64 ABI).
 const O_ACCMODE: i32 = 0o3;
+const O_WRONLY: i32 = 0o1;
 const O_CREAT: i32 = 0o100;
 const O_EXCL: i32 = 0o200;
 const O_TRUNC: i32 = 0o1_000;
@@ -31,6 +32,7 @@ pub(super) fn sys_chdir(rt: &mut KernelSyscallRuntime, ptr: usize) -> Result<usi
     if st.kind != NodeKind::Directory {
         return Err(Errno::ENOTDIR);
     }
+    rt.mac_path(&path, true, &["search"])?;
     rt.cwd = path;
     Ok(0)
 }
@@ -53,8 +55,13 @@ pub(super) fn sys_openat(
         0
     };
     let status_flags = flags & (O_NONBLOCK | O_APPEND);
+    let accmode = flags & O_ACCMODE;
+    let read = accmode != O_WRONLY;
+    let write = accmode != O_RDONLY || (flags & O_TRUNC) != 0;
+    let append = (flags & O_APPEND) != 0;
 
     if let Some(instance_id) = crate::binder_file::binder_lookup_instance(&path) {
+        rt.mac_open(&path, true, read, write, append)?;
         let pid = rt.pid as i32;
         let euid = rt.euid;
         crate::binder_file::binder_open_instance(instance_id, pid, euid)?;
@@ -76,6 +83,7 @@ pub(super) fn sys_openat(
     }
 
     if path == "/dev/ashmem" {
+        rt.mac_open(&path, true, read, write, append)?;
         let id = rt.ashmem.create().map_err(ashmem_to_errno)?;
         match rt.alloc_fd_from(0, FdKind::Ashmem { id, offset: 0 }, fd_flags, status_flags) {
             Ok(fd) => return Ok(fd as usize),
@@ -94,6 +102,7 @@ pub(super) fn sys_openat(
             0,
             FdKind::SelinuxNode {
                 name: String::from(node),
+                reply: alloc::vec::Vec::new(),
                 offset: 0,
             },
             fd_flags,
@@ -102,13 +111,15 @@ pub(super) fn sys_openat(
         return Ok(fd as usize);
     }
 
-    let vfs_err = if let Some(ref vfs) = rt.vfs {
-        let nofollow = (flags & O_NOFOLLOW) != 0;
-        let stat_res = if nofollow {
+    let nofollow = (flags & O_NOFOLLOW) != 0;
+    let stat_res = rt.vfs.as_ref().map(|vfs| {
+        if nofollow {
             vfs.lstat(&path)
         } else {
             vfs.stat(&path)
-        };
+        }
+    });
+    let vfs_err = if let Some(stat_res) = stat_res {
         match stat_res {
             Ok(st) => {
                 if nofollow && st.kind == NodeKind::Symlink {
@@ -120,7 +131,9 @@ pub(super) fn sys_openat(
                 if (flags & O_DIRECTORY) != 0 && st.kind != NodeKind::Directory {
                     return Err(Errno::ENOTDIR);
                 }
+                rt.mac_open(&path, !nofollow, read, write, append)?;
                 if (flags & O_TRUNC) != 0 && st.kind == NodeKind::Regular {
+                    let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
                     vfs.truncate(&path, 0).map_err(vfs_to_errno)?;
                 }
                 let fd = rt.alloc_fd_from(
@@ -134,7 +147,15 @@ pub(super) fn sys_openat(
             Err(VfsError::NotFound) if (flags & O_CREAT) != 0 => {
                 let create_mode = (mode & 0o7777) & !rt.umask;
                 let excl = (flags & O_EXCL) != 0;
+                let perms: &[&str] = match (read, write) {
+                    (true, true) => &["open", "read", "write"],
+                    (false, true) => &["open", "write"],
+                    _ => &["open", "read"],
+                };
+                let label = rt.mac_create(&path, NodeKind::Regular, perms)?;
+                let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
                 vfs.create(&path, create_mode, excl).map_err(vfs_to_errno)?;
+                rt.label_created(&path, label)?;
                 let fd = rt.alloc_fd_from(
                     0,
                     FdKind::VfsFile { path, offset: 0 },
@@ -149,12 +170,13 @@ pub(super) fn sys_openat(
         None
     };
 
-    if let Some(ref mut backend) = rt.ro_fs {
-        let is_write = (flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC)) != 0;
-        if let Some(_size) = backend.stat_size(&path) {
+    if let Some(found) = rt.ro_fs.as_mut().map(|fs| fs.stat_size(&path).is_some()) {
+        let is_write = write || (flags & O_CREAT) != 0;
+        if found {
             if is_write {
                 return Err(Errno::EROFS);
             }
+            rt.mac_open(&path, true, true, false, false)?;
             let fd = rt.alloc_fd_from(
                 0,
                 FdKind::Ext4File { path, offset: 0 },
@@ -187,7 +209,7 @@ pub(super) fn sys_faccessat(
     rt: &mut KernelSyscallRuntime,
     dirfd: i32,
     pathname: usize,
-    _mode: i32,
+    mode: i32,
     _flags: i32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
@@ -202,6 +224,23 @@ pub(super) fn sys_faccessat(
             Err(Errno::ENOENT)
         };
     }
+    let mut perms = [""; 3];
+    let mut n = 0;
+    for (bit, perm) in [(4, "read"), (2, "write"), (1, "execute")] {
+        if (mode & bit) != 0 {
+            perms[n] = perm;
+            n += 1;
+        }
+    }
+    // `X_OK` on a directory means search.
+    if (mode & 1) != 0 {
+        if let Some(Ok(st)) = rt.vfs.as_ref().map(|vfs| vfs.stat(&path)) {
+            if st.kind == NodeKind::Directory {
+                perms[n - 1] = "search";
+            }
+        }
+    }
+    rt.mac_path(&path, true, &perms[..n])?;
     if let Some(ref vfs) = rt.vfs {
         if vfs.stat(&path).is_ok() {
             return Ok(0);
@@ -260,6 +299,7 @@ pub(super) fn sys_fallocate(
             Ok(0)
         }
         FdKind::VfsFile { path, .. } => {
+            rt.mac_fd(fd, &["write"])?;
             if mode != 0 && mode != 1 {
                 return Err(Errno::EOPNOTSUPP);
             }
@@ -301,6 +341,7 @@ pub(super) fn sys_fchdir(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize
     if st.kind != NodeKind::Directory {
         return Err(Errno::ENOTDIR);
     }
+    rt.mac_fd(fd, &["search"])?;
     rt.cwd = path;
     Ok(0)
 }
@@ -320,6 +361,7 @@ pub(super) fn sys_chroot(rt: &mut KernelSyscallRuntime, ptr: usize) -> Result<us
     if st.kind != NodeKind::Directory {
         return Err(Errno::ENOTDIR);
     }
+    rt.mac_path(&path, true, &["search"])?;
     rt.posix.root_dir = path;
     Ok(0)
 }
@@ -334,6 +376,7 @@ pub(super) fn sys_truncate(
         return Err(Errno::EINVAL);
     }
     let p = rt.resolve_at(AT_FDCWD, path)?;
+    rt.mac_path(&p, true, &["write"])?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     vfs.truncate(&p, length as u64).map_err(vfs_to_errno)?;
     Ok(0)
@@ -357,6 +400,7 @@ pub(super) fn sys_fchmod(
         Some(_) => return Ok(0),
         None => return Err(Errno::EBADF),
     };
+    rt.mac_fd(fd, &["setattr"])?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     vfs.chmod(&path, mode & 0o7777).map_err(vfs_to_errno)?;
     Ok(0)
@@ -371,6 +415,7 @@ pub(super) fn sys_fchmodat(
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
+    rt.mac_path(&path, true, &["setattr"])?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     vfs.chmod(&path, mode & 0o7777).map_err(vfs_to_errno)?;
     Ok(0)
@@ -397,6 +442,7 @@ pub(super) fn sys_fchown(
     };
     let uid = (owner != u32::MAX).then_some(owner);
     let gid = (group != u32::MAX).then_some(group);
+    rt.mac_fd(fd, &["setattr"])?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     vfs.chown(&path, uid, gid).map_err(vfs_to_errno)?;
     Ok(0)
@@ -420,6 +466,7 @@ pub(super) fn sys_fchownat(
     let path = rt.resolve_at(dirfd, pathname)?;
     let uid = (owner != u32::MAX).then_some(owner);
     let gid = (group != u32::MAX).then_some(group);
+    rt.mac_path(&path, (flags & AT_SYMLINK_NOFOLLOW) == 0, &["setattr"])?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     if (flags & AT_SYMLINK_NOFOLLOW) != 0 {
         vfs.lchown(&path, uid, gid).map_err(vfs_to_errno)?;
@@ -442,6 +489,7 @@ impl KernelSyscallRuntime {
                 Ok(0)
             }
             FdKind::VfsFile { path, .. } => {
+                self.mac_fd(fd, &["write"])?;
                 let vfs = self.vfs.as_ref().ok_or(Errno::ENOSYS)?;
                 vfs.truncate(&path, length as u64).map_err(vfs_to_errno)?;
                 Ok(0)

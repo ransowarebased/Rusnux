@@ -5,6 +5,8 @@
 
 use crate::{BlockDevice, StorageError};
 
+mod xattr;
+
 /// Byte offset of the primary ext4 superblock from the start of the partition.
 pub const EXT4_SUPER_OFFSET: usize = 1024;
 /// Size in bytes of the ext4 superblock structure.
@@ -411,6 +413,11 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
 
     /// Read and parse inode `inode_num` (1-indexed).
     pub fn read_inode(&mut self, inode_num: u32) -> Result<Ext4Inode, StorageError> {
+        let mut buf = [0u8; EXT4_MAX_BLOCK_SIZE];
+        Ext4Inode::parse(self.raw_inode(inode_num, &mut buf)?)
+    }
+
+    fn raw_inode<'b>(&mut self, inode_num: u32, buf: &'b mut [u8]) -> Result<&'b [u8], StorageError> {
         if inode_num == 0 || inode_num > self.sb.inodes_count {
             return Err(StorageError::OutOfBounds);
         }
@@ -432,9 +439,8 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
         if off + inode_size > fs_bs {
             return Err(StorageError::CorruptMetadata);
         }
-        let mut buf = [0u8; EXT4_MAX_BLOCK_SIZE];
-        self.read_block(blk, &mut buf)?;
-        Ext4Inode::parse(&buf[off..off + inode_size])
+        self.read_block(blk, buf)?;
+        Ok(&buf[off..off + inode_size])
     }
 
     /// Map a logical block index of `inode` to physical block(s) or a zero/sparse run.
@@ -777,6 +783,12 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
         max_hops: usize,
         out_path: &mut [u8],
     ) -> Result<(usize, Ext4Inode), StorageError> {
+        let (len, _, inode) = self.resolve_inode(path, max_hops, out_path, true)?;
+        Ok((len, inode))
+    }
+
+    fn resolve_inode(&mut self, path: &str, max_hops: usize, out_path: &mut [u8], follow_last: bool)
+        -> Result<(usize, u32, Ext4Inode), StorageError> {
         let path_bytes = path.as_bytes();
         if path_bytes.len() > EXT4_MAX_PATH_LEN {
             return Err(StorageError::BufferTooSmall);
@@ -808,7 +820,7 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
                 }
                 out_path[..cur_len].copy_from_slice(&cur_buf[..cur_len]);
                 let inode = self.read_inode(cur_ino)?;
-                return Ok((cur_len, inode));
+                return Ok((cur_len, cur_ino, inode));
             }
 
             let start = pending_pos;
@@ -838,7 +850,7 @@ impl<'a, D: BlockDevice + ?Sized> Ext4Volume<'a, D> {
             let next_ino = self.lookup_in_dir(cur_ino, comp_str)?;
             let next_inode = self.read_inode(next_ino)?;
 
-            if next_inode.is_symlink() {
+            if next_inode.is_symlink() && (follow_last || pending_pos < pending_len) {
                 if hops >= max_hops {
                     return Err(StorageError::InvalidPath);
                 }

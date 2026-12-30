@@ -254,7 +254,15 @@ pub trait Filesystem: Send + Sync {
     fn llookup(&self, rel_path: &str) -> Result<Stat, VfsError> {
         self.lookup(rel_path)
     }
-    /// Reads data from `rel_path` at `offset` into `buf`.
+    /// Security label belonging to an inode on this mount.
+    fn security_label(&self, _ino: u64) -> Result<Option<Vec<u8>>, VfsError> {
+        Ok(None)
+    }
+    /// Replace an inode label after authorization by the security hooks.
+    fn set_security_label(&self, _ino: u64, _label: Vec<u8>) -> Result<(), VfsError> {
+        Err(VfsError::NotSupported)
+    }
+    /// Reads data from a mount-relative path.
     fn read(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError>;
     /// Writes `buf` to `rel_path` at `offset`.
     fn write(&self, rel_path: &str, offset: u64, buf: &[u8]) -> Result<usize, VfsError>;
@@ -505,6 +513,13 @@ impl Vfs {
             }
         }
         Err(VfsError::Loop)
+    }
+
+    /// Resolve the same mount and inode as stat or lstat, including cross-mount links.
+    pub(crate) fn security_inode(&self, path: &str, follow: bool) -> Result<(&dyn Filesystem, Stat), VfsError> {
+        let (mp, rel) = self.resolve_follow(path, follow)?;
+        let stat = if follow { mp.fs.lookup(&rel)? } else { mp.fs.llookup(&rel)? };
+        Ok((mp.fs.as_ref(), stat))
     }
 
     /// Looks up metadata for absolute `path`, following symbolic links.

@@ -164,6 +164,7 @@ pub(super) fn sys_newfstatat(
         uaccess::write_user_val(statbuf, st)?;
         return Ok(0);
     }
+    rt.mac_path(&path, (flags & AT_SYMLINK_NOFOLLOW) == 0, &["getattr"])?;
     if let Some(ref vfs) = rt.vfs {
         let vst_res = if (flags & AT_SYMLINK_NOFOLLOW) != 0 {
             vfs.lstat(&path)
@@ -227,6 +228,7 @@ pub(super) fn sys_fstat(
     if statbuf == 0 || fd < 0 {
         return Err(if fd < 0 { Errno::EBADF } else { Errno::EFAULT });
     }
+    rt.mac_fd(fd, &["getattr"])?;
     let slot = rt.fds.get(fd as usize).and_then(|s| s.as_ref());
     let Some(entry) = slot else {
         return Err(Errno::EBADF);
@@ -528,6 +530,7 @@ impl KernelSyscallRuntime {
             st.st_size = size as i64;
             return Ok(st);
         }
+        self.mac_path(&path, (flags & AT_SYMLINK_NOFOLLOW) == 0, &["getattr"])?;
         if let Some(ref vfs) = self.vfs {
             let vst_res = if (flags & AT_SYMLINK_NOFOLLOW) != 0 {
                 vfs.lstat(&path)
@@ -574,30 +577,6 @@ impl KernelSyscallRuntime {
                 st.st_size = size as i64;
                 st.st_blocks = size.div_ceil(512) as i64;
                 return Ok(st);
-            }
-        }
-        Err(Errno::ENOENT)
-    }
-
-    pub(super) fn ensure_path_exists(&mut self, path: &str) -> Result<(), Errno> {
-        if crate::binder_file::binder_lookup_instance(path).is_some() || path == "/dev/ashmem" {
-            return Ok(());
-        }
-        if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
-            return if is_known_selinux_node(node) {
-                Ok(())
-            } else {
-                Err(Errno::ENOENT)
-            };
-        }
-        if let Some(ref vfs) = self.vfs {
-            if vfs.stat(path).is_ok() {
-                return Ok(());
-            }
-        }
-        if let Some(ref mut backend) = self.ro_fs {
-            if backend.stat_size(path).is_some() {
-                return Ok(());
             }
         }
         Err(Errno::ENOENT)

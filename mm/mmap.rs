@@ -228,6 +228,23 @@ pub(super) fn sys_mmap(
     if is_file_backed && (offset as u64).checked_add(aligned_len).is_none() {
         return Err(Errno::EOVERFLOW);
     }
+    let mapped = if is_file_backed {
+        rt.fd_security(fd)?
+    } else {
+        None
+    };
+    if let Some((sid, class)) = mapped {
+        rt.mac_allow(sid, class, &["map"])?;
+    }
+    // Device and memfd mappings have their own rules and are not mediated here.
+    if mapped.is_some() || !is_file_backed {
+        rt.mac_map(
+            mapped,
+            mflags.is_shared(),
+            mprot.contains(MmapProt::WRITE),
+            mprot.contains(MmapProt::EXEC),
+        )?;
+    }
     let map_flags = PageFlags {
         writable: mprot.contains(MmapProt::WRITE),
         executable: mprot.contains(MmapProt::EXEC),
@@ -451,6 +468,7 @@ pub(super) fn sys_mmap(
         };
         let mut area = VmArea::new(va, end, vm_prot, VmKind::FileBacked, label);
         area.offset = offset as u64;
+        area.security = mapped;
         area
     } else {
         let kind = if reserve {

@@ -36,7 +36,7 @@ impl Creds {
             cap_effective: u64::MAX,
             cap_permitted: u64::MAX,
             cap_inheritable: 0,
-            selinux_sid: 1, // kernel / init SID placeholder
+            selinux_sid: rusnux_security::selinux::SECINITSID_KERNEL,
         }
     }
 

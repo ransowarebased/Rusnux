@@ -15,9 +15,6 @@ use rusnux_arch_aarch64::usermode;
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::IoVec;
-use rusnux_security::selinux::POLICYDB_EXT_HEADER_LEN;
-
-const MAX_SELINUX_NODE_WRITE: usize = 256;
 
 fn wake_pipe_sched(rt: &mut KernelSyscallRuntime, id: usize, write: bool) {
     let _ = rt.scheduler.wake_matching(
@@ -61,6 +58,9 @@ pub(super) fn sys_write(
     if fd < 0 {
         return Err(Errno::EBADF);
     }
+    let append = rt.fds.get(fd as usize).and_then(Option::as_ref)
+        .is_some_and(|e| e.status_flags & O_APPEND != 0);
+    rt.mac_fd(fd, &[if append { "append" } else { "write" }])?;
     let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
@@ -89,31 +89,7 @@ pub(super) fn sys_write(
         return rt.sys_sendto(fd, buf, count, 0, 0, 0);
     }
     if let FdKind::SelinuxNode { name, .. } = &kind {
-        if count == 0 {
-            return rt.selinux.write_node(name, &[]).map_err(selinux_to_errno);
-        }
-        if name == "load" {
-            // Only the binary `policydb` header is parsed, so avoid heap-allocating
-            // large policy blobs on constrained early heaps.
-            uaccess::validate_user_range(buf, count, false)?;
-            let mut hdr = [0u8; POLICYDB_EXT_HEADER_LEN];
-            let take = count.min(hdr.len());
-            uaccess::copy_from_user(buf, &mut hdr[..take])?;
-            rt.selinux
-                .write_node(name, &hdr[..take])
-                .map_err(selinux_to_errno)?;
-            return Ok(count);
-        }
-        if count > MAX_SELINUX_NODE_WRITE {
-            return Err(Errno::EFBIG);
-        }
-        uaccess::validate_user_range(buf, count, false)?;
-        let mut tmp = [0u8; MAX_SELINUX_NODE_WRITE];
-        uaccess::copy_from_user(buf, &mut tmp[..count])?;
-        return rt
-            .selinux
-            .write_node(name, &tmp[..count])
-            .map_err(selinux_to_errno);
+        return rt.write_selinux_node(fd, name, buf, count);
     }
     if !matches!(
         kind,
@@ -284,6 +260,7 @@ pub(super) fn sys_read(
     if fd < 0 {
         return Err(Errno::EBADF);
     }
+    rt.mac_fd(fd, &["read"])?;
     let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
@@ -315,21 +292,24 @@ pub(super) fn sys_read(
     if matches!(kind, FdKind::NetlinkSock { .. } | FdKind::InetSock { .. }) {
         return rt.sys_recvfrom(fd, buf, count, 0, 0, 0);
     }
-    if let FdKind::SelinuxNode { name, offset } = &kind {
+    if let FdKind::SelinuxNode { name, offset, reply } = &kind {
         if count == 0 {
             return Ok(0);
         }
         uaccess::validate_user_range(buf, count, true)?;
         let mut tmp = [0u8; 128];
-        let node_len = rt
-            .selinux
-            .read_node(name, &mut tmp)
-            .map_err(selinux_to_errno)?;
+        let data = if reply.is_empty() {
+            let len = rt.selinux.read_node(name, &mut tmp).map_err(selinux_to_errno)?;
+            &tmp[..len]
+        } else {
+            reply.as_slice()
+        };
+        let node_len = data.len();
         if *offset >= node_len {
             return Ok(0);
         }
         let n = count.min(node_len - *offset);
-        uaccess::copy_to_user(buf, &tmp[*offset..*offset + n])?;
+        uaccess::copy_to_user(buf, &data[*offset..*offset + n])?;
         if let Some(Some(FdEntry {
             kind: FdKind::SelinuxNode { offset: o, .. },
             ..
@@ -637,8 +617,8 @@ pub(super) fn sys_lseek(
             }
             Ok(next as usize)
         }
-        FdKind::SelinuxNode { name, offset: cur } => {
-            let size = rt.selinux_node_size(name).ok_or(Errno::ENOENT)? as isize;
+        FdKind::SelinuxNode { name, offset: cur, reply } => {
+            let size = rt.selinux_node_size(name).ok_or(Errno::ENOENT)?.max(reply.len()) as isize;
             let base = match whence {
                 SEEK_SET => 0,
                 SEEK_CUR => *cur as isize,
@@ -742,6 +722,7 @@ pub(super) fn sys_pread64(
     if fd < 0 {
         return Err(Errno::EBADF);
     }
+    rt.mac_fd(fd, &["read"])?;
     let kind = match rt.fds.get(fd as usize).and_then(|s| s.as_ref()) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
@@ -844,6 +825,7 @@ pub(super) fn sys_pwrite64(
     if fd < 0 {
         return Err(Errno::EBADF);
     }
+    rt.mac_fd(fd, &["write"])?;
     let kind = match rt.fds.get(fd as usize).and_then(Option::as_ref) {
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
@@ -1091,6 +1073,7 @@ impl KernelSyscallRuntime {
         off: u64,
         out: &mut [u8],
     ) -> Result<usize, Errno> {
+        self.mac_fd(fd, &["read"])?;
         let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
@@ -1116,6 +1099,7 @@ impl KernelSyscallRuntime {
     }
 
     pub(super) fn read_kernel_seq(&mut self, fd: i32, out: &mut [u8]) -> Result<usize, Errno> {
+        self.mac_fd(fd, &["read"])?;
         let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
@@ -1181,6 +1165,7 @@ impl KernelSyscallRuntime {
         off: u64,
         data: &[u8],
     ) -> Result<usize, Errno> {
+        self.mac_fd(fd, &["write"])?;
         let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),
@@ -1202,6 +1187,7 @@ impl KernelSyscallRuntime {
     }
 
     pub(super) fn write_kernel_seq(&mut self, fd: i32, data: &[u8]) -> Result<usize, Errno> {
+        self.mac_fd(fd, &["write"])?;
         let kind = match self.fds.get(fd as usize).and_then(Option::as_ref) {
             Some(entry) => entry.kind.clone(),
             None => return Err(Errno::EBADF),

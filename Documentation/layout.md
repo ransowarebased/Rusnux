@@ -31,6 +31,8 @@ as a unified multiplatform image (default) or without vendor/board crates:
 | SMP and synchronization | [smp.rs](../arch/arm64/kernel/smp.rs), [spinlock.rs](../kernel/locking/spinlock.rs), [once.rs](../lib/once.rs) |
 | Firmware calls and ARM64 reset setup | [smccc-call.rs](../arch/arm64/kernel/smccc-call.rs), [PSCI driver](../drivers/firmware/psci/psci.rs), [psci.rs](../arch/arm64/kernel/psci.rs) |
 | EL0 supervision, emergency restart and recovery tests | [kernel/watchdog.rs](../kernel/watchdog.rs), [kernel/reboot.rs](../kernel/reboot.rs), [qcom-wdt.rs](../drivers/watchdog/qcom-wdt.rs), [watchdog tests](../tools/testing/selftests/watchdog.rs) |
+| SELinux policy server, AVC and selinuxfs | [security/selinux](../security/selinux), policy parsing in [ss](../security/selinux/ss) |
+| SELinux task and inode hooks, xattrs and tests | [hooks.rs](../security/selinux/hooks.rs), [xattr.rs](../fs/xattr.rs), [selinuxfs.rs](../fs/selinuxfs.rs), [policy and unit tests](../tools/testing/selinux), [syscall tests](../tools/testing/selftests/syscalls/selinux.rs) |
 | Device Tree and ARM64 setup | [drivers/of/platform.rs](../drivers/of/platform.rs), [setup.rs](../arch/arm64/kernel/setup.rs), [board code](../arch/arm64/boards), [vmlinux.lds](../arch/arm64/kernel/vmlinux.lds) |
 | Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/exec.rs](../fs/exec.rs), [user.rs](../arch/arm64/mm/user.rs) |
 | EL0 scheduling and waits | [kernel/sched/core.rs](../kernel/sched/core.rs), [kernel/sched/wait.rs](../kernel/sched/wait.rs) |

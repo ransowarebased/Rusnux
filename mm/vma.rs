@@ -136,6 +136,8 @@ pub struct VmArea {
     pub name: [u8; 32],
     /// Number of valid bytes stored in [`Self::name`].
     pub name_len: usize,
+    /// SELinux SID and object class of the backing inode, captured at `mmap`.
+    pub security: Option<(u32, &'static str)>,
 }
 
 impl VmArea {
@@ -156,6 +158,7 @@ impl VmArea {
             prot_mask: 0,
             name,
             name_len: n,
+            security: None,
         }
     }
 

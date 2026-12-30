@@ -64,6 +64,28 @@ pub(super) fn sys_mprotect(
         cursor = area.end.min(end);
     }
 
+    cursor = start;
+    while rt.mac_active() && cursor < end {
+        let area = rt.vmm.find(cursor).ok_or(Errno::ENOMEM)?;
+        cursor = area.end.min(end);
+        let shared = area.prot.contains(VmProt::SHARED);
+        let write = mprot.contains(MmapProt::WRITE);
+        let execute = mprot.contains(MmapProt::EXEC) && !area.prot.contains(VmProt::EXEC);
+        let (kind, file) = (area.kind, area.security);
+        // Only a newly added permission is checked.
+        if !execute && !(shared && write && !area.prot.contains(VmProt::WRITE)) {
+            continue;
+        }
+        match kind {
+            VmKind::Heap if execute => rt.mac_self("execheap")?,
+            VmKind::Stack if execute => rt.mac_self("execstack")?,
+            VmKind::FileBacked | VmKind::Anonymous | VmKind::Reserved => {
+                rt.mac_map(file, shared, write, execute)?;
+            }
+            _ => (),
+        }
+    }
+
     let flags = PageFlags {
         user: req_rwx != 0,
         writable: mprot.contains(MmapProt::WRITE),

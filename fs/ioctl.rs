@@ -411,6 +411,10 @@ pub(super) fn sys_ioctl(
         Some(entry) => entry.kind.clone(),
         None => return Err(Errno::EBADF),
     };
+    // Descriptor flags are not an operation on the file itself.
+    if !matches!(cmd, FIOCLEX | FIONCLEX) {
+        rt.mac_fd(fd, &["ioctl"])?;
+    }
     match kind {
         FdKind::Binder { instance_id, .. } => {
             let pid = rt.pid as i32;

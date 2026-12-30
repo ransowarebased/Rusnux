@@ -126,6 +126,9 @@ mod xattr;
 mod capability;
 #[path = "../tools/testing/selftests/syscalls/runtime.rs"]
 mod syscall_tests;
+#[cfg(feature = "selftests")]
+#[path = "../tools/testing/selftests/syscalls/selinux.rs"]
+mod selinux_tests;
 #[path = "../arch/arm64/kernel/sys.rs"]
 mod syscalls;
 #[path = "entry/syscall-common.rs"]
@@ -173,7 +176,9 @@ mod memfd;
 mod socket;
 #[path = "../net/unix/af_unix.rs"]
 mod af_unix;
-#[path = "../security/selinux/selinuxfs.rs"]
+#[path = "../security/selinux/hooks.rs"]
+mod selinux_hooks;
+#[path = "../fs/selinuxfs.rs"]
 mod selinuxfs;
 
 #[path = "../include/uapi/asm-generic/fcntl.rs"]

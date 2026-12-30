@@ -27,6 +27,7 @@ use rusnux_ipc::{selftest_ashmem, selftest_binder, AshmemRegion, BinderContext, 
 use rusnux_kernel_core::elf::selftest_elf_dynamic;
 use rusnux_kernel_core::runtime::{
     selftest_runtime_android, selftest_runtime_phase2, selftest_runtime_phase3,
+    selftest_selinux_hooks,
 };
 use rusnux_kernel_core::{log_info, log_warn};
 use rusnux_linux_compat::dispatch::dispatch_syscall;
@@ -171,6 +172,7 @@ pub(super) fn run_driver_smoke_checks() {
         selftest_runtime_phase3(),
         selftest_boot_root()
     );
+    log_info!("phase4-test", "selinux_hooks={}", selftest_selinux_hooks());
 
     #[cfg(all(feature = "qcom-drivers", feature = "board-sm6125-ginkgo"))]
     log_info!(

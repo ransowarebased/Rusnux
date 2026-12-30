@@ -9,6 +9,11 @@ pub trait ReadOnlyFsBackend {
     /// Returns the regular file size in bytes if `path` exists in the backend.
     fn stat_size(&mut self, path: &str) -> Option<u64>;
 
+    /// Read security.selinux without assuming all backends support xattrs.
+    fn security_label(&mut self, path: &str, _follow: bool) -> Result<Option<alloc::vec::Vec<u8>>, Errno> {
+        self.stat_size(path).map(|_| None).ok_or(Errno::ENOENT)
+    }
+
     /// Reads bytes from `path` starting at `offset` into `out`, returning bytes read (`0` at EOF).
     fn read_at(&mut self, path: &str, offset: u64, out: &mut [u8]) -> Result<usize, Errno>;
 }
@@ -36,6 +41,15 @@ impl<D: BlockDevice> Ext4RoBackend<D> {
 }
 
 impl<D: BlockDevice> ReadOnlyFsBackend for Ext4RoBackend<D> {
+    fn security_label(&mut self, path: &str, follow: bool) -> Result<Option<alloc::vec::Vec<u8>>, Errno> {
+        let mut vol = Ext4Volume::mount(&mut self.dev, self.start_lba).map_err(storage_to_errno)?;
+        let mut buf = alloc::vec![0; rusnux_security::selinux::SELINUX_MAX_CONTEXT_LEN];
+        match vol.read_security_label(path, follow, &mut buf).map_err(storage_to_errno)? {
+            Some(n) => { buf.truncate(n); Ok(Some(buf)) }
+            None => Ok(None),
+        }
+    }
+
     fn stat_size(&mut self, path: &str) -> Option<u64> {
         let mut vol = Ext4Volume::mount(&mut self.dev, self.start_lba).ok()?;
         let mut resolved = [0u8; EXT4_MAX_PATH_LEN];

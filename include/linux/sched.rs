@@ -45,6 +45,8 @@ pub use crate::namespace::init_vfs_mounts_with_android_ipc as init_boot_vfs;
 pub use crate::namespace::{init_vfs_mounts, init_vfs_mounts_with_android_ipc};
 pub use crate::pipe::PipeTable;
 pub use crate::sys::{compat_release, set_compat_release};
+#[cfg(feature = "selftests")]
+pub use crate::selinux_tests::selftest_selinux_hooks;
 pub use crate::syscall_tests::{
     selftest_runtime_android, selftest_runtime_phase2, selftest_runtime_phase3,
 };
@@ -183,6 +185,8 @@ pub struct KernelSyscallRuntime {
     pub vfs: Option<Vfs>,
     /// Linux `/sys/fs/selinux` policy and enforcement state.
     pub selinux: SelinuxState,
+    /// Active process SID. Saved on task switch separately from the shared policy.
+    pub selinux_sid: u32,
     /// Total number of syscalls observed via `on_syscall_enter`.
     pub syscall_count: u64,
     /// Total number of syscalls blocked by `seccomp`.

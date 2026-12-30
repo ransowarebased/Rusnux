@@ -55,7 +55,9 @@ pub(super) fn sys_execve(
     rt.seccomp_guard()?;
     let path = rt.read_cstr(filename, 256)?;
     if let Some(hook) = rt.execve_hook {
+        let next_sid = rt.mac_exec(&rt.absolute(&path))?;
         let code = hook(&path)?;
+        rt.selinux_sid = next_sid;
         return Ok(code as usize);
     }
     Err(Errno::ENOENT)
@@ -155,6 +157,7 @@ fn read_executable(vfs: &Vfs, path: &str) -> Result<Cow<'static, [u8]>, Errno> {
 
 struct Executable<'a> {
     path: String,
+    interpreters: Vec<String>,
     argv: Vec<String>,
     bytes: Cow<'a, [u8]>,
     interpreter: Option<Cow<'static, [u8]>>,
@@ -170,12 +173,14 @@ impl<'a> Executable<'a> {
         mut bytes: Cow<'a, [u8]>,
     ) -> Result<Self, Errno> {
         let mut name = String::from(filename);
+        let mut interpreters = Vec::new();
         let mut depth = 0;
         while let Some((interp, opt)) = parse_shebang(&bytes)? {
             if depth == 4 {
                 return Err(Errno::ELOOP);
             }
             depth += 1;
+            interpreters.push(absolute(&interp));
             bytes = read_executable(vfs, &absolute(&interp))?;
             let mut next = Vec::with_capacity(argv.len() + 2);
             next.push(interp.clone());
@@ -197,6 +202,7 @@ impl<'a> Executable<'a> {
         elf.validate_exec(bias, 0x0200_0000)
             .map_err(|_| Errno::ENOEXEC)?;
         let interpreter = if let Some(path) = elf.interp() {
+            interpreters.push(absolute(path));
             let data = read_executable(vfs, &absolute(path))?;
             let ld = Elf64Image::parse(&data).map_err(|_| Errno::ELIBBAD)?;
             let bias = if ld.is_pie() { INTERP_BIAS } else { 0 };
@@ -209,6 +215,7 @@ impl<'a> Executable<'a> {
         };
         Ok(Self {
             path: absolute(&name),
+            interpreters,
             argv,
             bytes,
             interpreter,
@@ -303,9 +310,13 @@ impl RunQueue {
         frame: &mut TrapFrame,
     ) -> Result<isize, Errno> {
         let a = rt.exec_args(frame.svc_args())?;
+        let next_sid = rt.mac_exec(&rt.absolute(&a.path))?;
         let vfs = rt.vfs.as_ref().ok_or(Errno::ENOENT)?;
         let bytes = read_executable(vfs, &rt.absolute(&a.path))?;
         let exe = Executable::resolve(vfs, |p| rt.absolute(p), &a.path, a.argv, bytes)?;
+        for path in &exe.interpreters {
+            rt.mac_path(path, true, &["execute"])?;
+        }
         let env: Vec<_> = a.env.iter().map(String::as_str).collect();
         let argv: Vec<_> = exe.argv.iter().map(String::as_str).collect();
         let mut plan = exe.plan(&a.path, &argv, &env);
@@ -323,6 +334,10 @@ impl RunQueue {
         self.active_mem.sync_tables();
         fresh.activate()?;
         fresh.install(rt, &exe.path, &image);
+        rt.selinux_sid = next_sid;
+        if let Some(task) = rt.scheduler.get_mut(self.tasks[self.active_idx].sched_id) {
+            task.creds.selinux_sid = next_sid;
+        }
         rt.reset_sigactions_on_exec(rt.pid);
         procfs::publish_process(rt.pid, rt.ppid, &argv, &exe.path, &image);
         let old_mem = core::mem::replace(&mut self.active_mem, fresh);
