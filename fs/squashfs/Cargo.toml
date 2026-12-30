@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-squashfs"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+rusnux-block = { path = "../../block" }
+ruzstd = { version = "0.9.1", default-features = false }
+
+[lib]
+path = "super.rs"
+
+[lints]
+workspace = true

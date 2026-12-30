@@ -42,6 +42,9 @@ members = [
     "drivers/usb",
     "drivers/video",
     "fs",
+    "fs/isofs",
+    "fs/overlayfs",
+    "fs/squashfs",
     "include/asm-generic",
     "include/linux",
     "include/uapi",
@@ -60,6 +63,7 @@ members = [
     "sound/soc/qcom",
     "tools/testing/selftests",
     "tools/testing/selftests/filesystems",
+    "tools/testing/selftests/filesystems/overlayfs",
     "tools/testing/selftests/selinux",
 ]
 

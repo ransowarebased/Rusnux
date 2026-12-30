@@ -381,6 +381,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-isofs"
+version = "0.1.0"
+dependencies = [
+ "rusnux-block",
+]
+
+[[package]]
 name = "rusnux-kernel-core"
 version = "0.1.0"
 dependencies = [
@@ -484,6 +491,23 @@ name = "rusnux-of"
 version = "0.1.0"
 
 [[package]]
+name = "rusnux-overlayfs"
+version = "0.1.0"
+dependencies = [
+ "rusnux-block",
+ "rusnux-squashfs",
+]
+
+[[package]]
+name = "rusnux-overlayfs-tests"
+version = "0.1.0"
+dependencies = [
+ "rusnux-block",
+ "rusnux-isofs",
+ "rusnux-overlayfs",
+]
+
+[[package]]
 name = "rusnux-platform"
 version = "0.1.0"
 dependencies = [
@@ -531,6 +555,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-squashfs"
+version = "0.1.0"
+dependencies = [
+ "rusnux-block",
+ "ruzstd",
+]
+
+[[package]]
 name = "rusnux-tty"
 version = "0.1.0"
 dependencies = [
@@ -542,3 +574,9 @@ dependencies = [
 [[package]]
 name = "rusnux-uapi"
 version = "0.1.0"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"

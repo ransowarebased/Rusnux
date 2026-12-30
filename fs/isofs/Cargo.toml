@@ -1,0 +1,14 @@
+[package]
+name = "rusnux-isofs"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+rusnux-block = { path = "../../block" }
+
+[lib]
+path = "inode.rs"
+
+[lints]
+workspace = true

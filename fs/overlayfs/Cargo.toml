@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-overlayfs"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+rusnux-block = { path = "../../block" }
+rusnux-squashfs = { path = "../squashfs" }
+
+[lib]
+path = "super.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "rusnux-overlayfs-tests"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[[test]]
+name = "overlayfs"
+path = "overlayfs.rs"
+
+[dev-dependencies]
+rusnux-block = { path = "../../../../../block" }
+rusnux-isofs = { path = "../../../../../fs/isofs" }
+rusnux-overlayfs = { path = "../../../../../fs/overlayfs" }
+
+[lints]
+workspace = true
