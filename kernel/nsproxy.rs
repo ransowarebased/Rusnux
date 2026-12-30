@@ -14,13 +14,13 @@ use rusnux_arch::IrqSafeSpinLock;
 use rusnux_cgroup::V2_ROOT;
 use rusnux_linux_compat::errno::Errno;
 
-use crate::cgroupfs::CGROUPS;
 use crate::fs::FileOperations;
 use crate::runtime::KernelSyscallRuntime;
 use crate::runtime::{File, FileRef};
 use crate::vfs::ProcFs;
 use crate::vfs::Vfs;
 use crate::vfs::VfsError;
+use rusnux_cgroup::CGROUPS;
 use rusnux_fs::internal::Current;
 use rusnux_fs::procns::{ProcNsOps, ProcView};
 use rusnux_linux::fdtable::FdTable;
@@ -471,8 +471,8 @@ impl KernelSyscallRuntime {
                 }
             }
         }
-        crate::af_unix::UNIX_SOCKS.lock().netns = new.net;
-        crate::socket::INET_SOCKS.lock().set_netns(new.net);
+        rusnux_net::af_unix::UNIX_SOCKS.lock().netns = new.net;
+        rusnux_net::socket::INET_SOCKS.lock().set_netns(new.net);
     }
 
     /// Moves the running process into `ns`.

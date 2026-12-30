@@ -6,6 +6,13 @@ description = "Clean-room eBPF verifier, interpreter, maps and object registry f
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+rusnux-arch = { path = "../../arch" }
+rusnux-cgroup = { path = "../cgroup" }
+rusnux-fs = { path = "../../fs" }
+rusnux-linux = { path = "../../include/linux", features = ["alloc"] }
+rusnux-locking = { path = "../locking" }
+rusnux-printk = { path = "../printk" }
+rusnux-security = { path = "../../security" }
 rusnux-uapi = { path = "../../include/uapi" }
 
 [lib]

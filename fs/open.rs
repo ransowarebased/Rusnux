@@ -76,7 +76,7 @@ pub fn sys_openat<C: Current>(
 ) -> Result<usize, Errno> {
     let path = resolve_at(rt, dirfd, pathname)?;
     if path.starts_with("/proc/") && (path.ends_with("/maps") || path.ends_with("/smaps")) {
-        crate::procfs::update_maps(rt.current_pid(), rt.proc_maps());
+        crate::procfs::update_maps(rt.current_pid(), rt.mm().lock().vmm.format_proc_maps());
     }
     if path.starts_with("/proc/") && path.ends_with("/mounts") {
         if let Some(vfs) = rt.vfs() {

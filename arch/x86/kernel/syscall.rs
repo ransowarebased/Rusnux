@@ -14,7 +14,6 @@ const AT_SYMLINK_NOFOLLOW: usize = fcntl::AT_SYMLINK_NOFOLLOW as usize;
 const AT_REMOVEDIR: usize = fcntl::AT_REMOVEDIR as usize;
 const AT_EMPTY_PATH: usize = fcntl::AT_EMPTY_PATH as usize;
 const RENAME_NOREPLACE: usize = fcntl::RENAME_NOREPLACE as usize;
-const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
 const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 
 impl Task {
@@ -456,7 +455,7 @@ impl Task {
                     }
                 } else {
                     StatFs {
-                        f_type: OVERLAYFS_SUPER_MAGIC,
+                        f_type: rusnux_overlayfs::OVERLAYFS_SUPER_MAGIC,
                         f_bsize: 512,
                         f_blocks: (capacity / 512) as u64,
                         f_bfree: free,

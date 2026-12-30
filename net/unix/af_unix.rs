@@ -7,7 +7,9 @@ use crate::socket::{
 };
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::mem::size_of;
+use rusnux_lib::global::Global;
 use rusnux_lib::kfifo::ByteRing;
 use rusnux_linux::fs::{File, FileOperations, POLLIN, POLLOUT};
 use rusnux_linux::net::{MsgHdr, ProtoOps, RecvMsg};
@@ -1115,6 +1117,18 @@ fn read_sockaddr_un_path(addr: usize, addrlen: u32) -> Result<Vec<u8>, Errno> {
     }
 }
 
+/// All `AF_UNIX` sockets. Drop the guard before dropping drained files.
+pub static UNIX_SOCKS: Global<UnixSocketTable<PassedFile>> = Global::new(UnixSocketTable::new);
+
+/// An open file in flight. The table is shared by every kind of task.
+pub type PassedFile = Arc<dyn Any + Send + Sync>;
+
+fn received_files<C: NetHost>(files: Vec<PassedFile>) -> impl Iterator<Item = Arc<File<C>>> {
+    files
+        .into_iter()
+        .filter_map(|file| file.downcast::<File<C>>().ok())
+}
+
 /// `unix_dgram_socket { sendto }` toward the receiving socket.
 fn mac_unix_sendto<C: NetHost>(cx: &mut C, id: usize, dest: Option<&[u8]>) -> Result<(), Errno> {
     if !cx.mac_active() {
@@ -1125,8 +1139,8 @@ fn mac_unix_sendto<C: NetHost>(cx: &mut C, id: usize, dest: Option<&[u8]>) -> Re
         return Ok(());
     }
     let slot = match dest {
-        Some(path) => cx.unix_socks().lock().find_bound(path),
-        None => cx.unix_socks().lock().peer_slot(id),
+        Some(path) => UNIX_SOCKS.lock().find_bound(path),
+        None => UNIX_SOCKS.lock().peer_slot(id),
     };
     let Some(slot) = slot else { return Ok(()) };
     let target = cx.get_object_label((UNIX_OBJECT, slot));
@@ -1135,8 +1149,8 @@ fn mac_unix_sendto<C: NetHost>(cx: &mut C, id: usize, dest: Option<&[u8]>) -> Re
 
 /// `read` of a socket: files that came with the data are closed.
 fn unix_read<C: NetHost>(cx: &mut C, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
-    let (n, _, files) = cx.unix_socks().lock().recvfrom_with_fds(id, out, 0)?;
-    for file in files {
+    let (n, _, files) = UNIX_SOCKS.lock().recvfrom_with_fds(id, out, 0)?;
+    for file in received_files::<C>(files) {
         cx.fput(file);
     }
     Ok(n)
@@ -1153,10 +1167,10 @@ impl UnixSocket {
         label: SocketLabel,
         nonblock: bool,
     ) -> Result<Self, Errno> {
-        let id = cx.unix_socks().lock().create_with_type(sock_type)?;
+        let id = UNIX_SOCKS.lock().create_with_type(sock_type)?;
         cx.set_object_label((UNIX_OBJECT, id), label);
         if nonblock {
-            let _ = cx.unix_socks().lock().set_nonblock(id, true);
+            let _ = UNIX_SOCKS.lock().set_nonblock(id, true);
         }
         Ok(Self(id))
     }
@@ -1168,7 +1182,7 @@ impl UnixSocket {
         label: SocketLabel,
         nonblock: bool,
     ) -> Result<(Self, Self), Errno> {
-        let (a, b) = cx.unix_socks().lock().create_pair_with_type(sock_type)?;
+        let (a, b) = UNIX_SOCKS.lock().create_pair_with_type(sock_type)?;
         for id in [a, b] {
             cx.set_object_label(
                 (UNIX_OBJECT, id),
@@ -1179,8 +1193,8 @@ impl UnixSocket {
             );
         }
         if nonblock {
-            let _ = cx.unix_socks().lock().set_nonblock(a, true);
-            let _ = cx.unix_socks().lock().set_nonblock(b, true);
+            let _ = UNIX_SOCKS.lock().set_nonblock(a, true);
+            let _ = UNIX_SOCKS.lock().set_nonblock(b, true);
         }
         Ok((Self(a), Self(b)))
     }
@@ -1191,17 +1205,17 @@ impl<C: NetHost> FileOperations<C> for UnixSocket {
         uio::read_to_user(buf, count, false, |chunk| unix_read(cx, self.0, chunk))
     }
 
-    fn write(&self, _file: &File<C>, cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
+    fn write(&self, _file: &File<C>, _cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
         let id = self.0;
-        uio::write_from_user(buf, count, |chunk| cx.unix_socks().lock().send(id, chunk))
+        uio::write_from_user(buf, count, |chunk| UNIX_SOCKS.lock().send(id, chunk))
     }
 
     fn read_iter(&self, _file: &File<C>, cx: &mut C, out: &mut [u8]) -> Result<usize, Errno> {
         unix_read(cx, self.0, out)
     }
 
-    fn write_iter(&self, _file: &File<C>, cx: &mut C, data: &[u8]) -> Result<usize, Errno> {
-        cx.unix_socks().lock().send(self.0, data)
+    fn write_iter(&self, _file: &File<C>, _cx: &mut C, data: &[u8]) -> Result<usize, Errno> {
+        UNIX_SOCKS.lock().send(self.0, data)
     }
 
     fn pread(
@@ -1234,9 +1248,9 @@ impl<C: NetHost> FileOperations<C> for UnixSocket {
         Err(Errno::ESPIPE)
     }
 
-    fn poll(&self, _file: &File<C>, cx: &mut C, requested: i16) -> i16 {
+    fn poll(&self, _file: &File<C>, _cx: &mut C, requested: i16) -> i16 {
         let mut events = 0;
-        if let Ok((r, w, hup)) = cx.unix_socks().lock().poll_ready(self.0) {
+        if let Ok((r, w, hup)) = UNIX_SOCKS.lock().poll_ready(self.0) {
             if r && (requested & POLLIN) != 0 {
                 events |= POLLIN;
             }
@@ -1260,12 +1274,12 @@ impl<C: NetHost> FileOperations<C> for UnixSocket {
         socket_ioctl(cmd, arg)
     }
 
-    fn bytes_available(&self, _file: &File<C>, cx: &mut C) -> Result<usize, Errno> {
-        Ok(cx.unix_socks().lock().bytes_available(self.0).unwrap_or(0))
+    fn bytes_available(&self, _file: &File<C>, _cx: &mut C) -> Result<usize, Errno> {
+        Ok(UNIX_SOCKS.lock().bytes_available(self.0).unwrap_or(0))
     }
 
-    fn fionbio(&self, _file: &File<C>, cx: &mut C, nonblock: bool) {
-        let _ = cx.unix_socks().lock().set_nonblock(self.0, nonblock);
+    fn fionbio(&self, _file: &File<C>, _cx: &mut C, nonblock: bool) {
+        let _ = UNIX_SOCKS.lock().set_nonblock(self.0, nonblock);
     }
 
     fn getattr(
@@ -1289,8 +1303,8 @@ impl<C: NetHost> FileOperations<C> for UnixSocket {
         Some(self)
     }
 
-    fn release(&self, _file: &File<C>, cx: &mut C, put: &mut Vec<Arc<File<C>>>) {
-        put.extend(cx.unix_socks().lock().close_take_fds(self.0));
+    fn release(&self, _file: &File<C>, _cx: &mut C, put: &mut Vec<Arc<File<C>>>) {
+        put.extend(received_files::<C>(UNIX_SOCKS.lock().close_take_fds(self.0)));
     }
 }
 
@@ -1299,14 +1313,14 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
         (UNIX_OBJECT, self.0)
     }
 
-    fn bind(&self, cx: &mut C, addr: usize, addrlen: u32) -> Result<usize, Errno> {
+    fn bind(&self, _cx: &mut C, addr: usize, addrlen: u32) -> Result<usize, Errno> {
         let path = read_sockaddr_un_path(addr, addrlen)?;
-        cx.unix_socks().lock().bind(self.0, &path)?;
+        UNIX_SOCKS.lock().bind(self.0, &path)?;
         Ok(0)
     }
 
-    fn listen(&self, cx: &mut C, backlog: i32) -> Result<usize, Errno> {
-        cx.unix_socks().lock().listen(self.0, backlog)?;
+    fn listen(&self, _cx: &mut C, backlog: i32) -> Result<usize, Errno> {
+        UNIX_SOCKS.lock().listen(self.0, backlog)?;
         Ok(0)
     }
 
@@ -1314,7 +1328,7 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
         let id = self.0;
         let path = read_sockaddr_un_path(addr, addrlen)?;
         let client = cx.get_object_label((UNIX_OBJECT, id));
-        let target = cx.unix_socks().lock().find_bound(&path);
+        let target = UNIX_SOCKS.lock().find_bound(&path);
         let server = target.map(|slot| cx.get_object_label((UNIX_OBJECT, slot)));
         let stream = client.class == "unix_stream_socket";
         if let Some(server) = server {
@@ -1322,7 +1336,7 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
                 cx.mac_allow(server.sid, client.class, &["connectto"])?;
             }
         }
-        cx.unix_socks().lock().connect(id, &path)?;
+        UNIX_SOCKS.lock().connect(id, &path)?;
         if let Some(server) = server {
             cx.set_object_label(
                 (UNIX_OBJECT, id),
@@ -1332,7 +1346,7 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
                 },
             );
             // The server end of a stream takes the listener's label.
-            if let Some(slot) = cx.unix_socks().lock().peer_slot(id).filter(|_| stream) {
+            if let Some(slot) = UNIX_SOCKS.lock().peer_slot(id).filter(|_| stream) {
                 cx.set_object_label(
                     (UNIX_OBJECT, slot),
                     SocketLabel {
@@ -1347,9 +1361,9 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
 
     fn accept(&self, cx: &mut C, addr: usize, addrlen: usize, flags: i32) -> Result<usize, Errno> {
         let (fd_flags, status_flags) = accept_flags(flags);
-        let (conn_id, peer) = cx.unix_socks().lock().accept_with_peer(self.0)?;
+        let (conn_id, peer) = UNIX_SOCKS.lock().accept_with_peer(self.0)?;
         if status_flags != 0 {
-            let _ = cx.unix_socks().lock().set_nonblock(conn_id, true);
+            let _ = UNIX_SOCKS.lock().set_nonblock(conn_id, true);
         }
         if addr != 0 && addrlen != 0 {
             let _ = write_sockaddr_un(addr, addrlen, peer.as_deref());
@@ -1375,20 +1389,19 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
         };
         mac_unix_sendto(cx, id, dest.as_deref())?;
         if len == 0 {
-            return cx.unix_socks().lock().sendto(id, &[], dest.as_deref(), flags);
+            return UNIX_SOCKS.lock().sendto(id, &[], dest.as_deref(), flags);
         }
         uaccess::validate_user_range(buf, len, false)?;
         let mut data = alloc::vec![0u8; len.min(4096)];
         if len <= 4096 {
             uaccess::copy_from_user(buf, &mut data)?;
-            return cx.unix_socks().lock().sendto(id, &data, dest.as_deref(), flags);
+            return UNIX_SOCKS.lock().sendto(id, &data, dest.as_deref(), flags);
         }
         let mut total = 0usize;
         while total < len {
             let take = (len - total).min(data.len());
             uaccess::copy_from_user(buf + total, &mut data[..take])?;
-            match cx
-                .unix_socks()
+            match UNIX_SOCKS
                 .lock()
                 .sendto(id, &data[..take], dest.as_deref(), flags)
             {
@@ -1418,11 +1431,10 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
         }
         let mut tmp = alloc::vec![0u8; len.min(4096)];
         // Files sent along need `recvmsg`; here they are closed.
-        let (n, peer, files) = cx
-            .unix_socks()
+        let (n, peer, files) = UNIX_SOCKS
             .lock()
             .recvfrom_with_fds(self.0, &mut tmp, flags)?;
-        for file in files {
+        for file in received_files::<C>(files) {
             cx.fput(file);
         }
         if n > 0 && len > 0 {
@@ -1434,32 +1446,32 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
         Ok(n)
     }
 
-    fn shutdown(&self, cx: &mut C, how: i32) -> Result<usize, Errno> {
-        cx.unix_socks().lock().shutdown(self.0, how)?;
+    fn shutdown(&self, _cx: &mut C, how: i32) -> Result<usize, Errno> {
+        UNIX_SOCKS.lock().shutdown(self.0, how)?;
         Ok(0)
     }
 
-    fn getsockname(&self, cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
-        let path = cx.unix_socks().lock().getsockname(self.0)?;
+    fn getsockname(&self, _cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
+        let path = UNIX_SOCKS.lock().getsockname(self.0)?;
         write_sockaddr_un(addr, addrlen, path.as_deref())?;
         Ok(0)
     }
 
-    fn getpeername(&self, cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
-        let peer = cx.unix_socks().lock().getpeername(self.0)?;
+    fn getpeername(&self, _cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
+        let peer = UNIX_SOCKS.lock().getpeername(self.0)?;
         write_sockaddr_un(addr, addrlen, peer.as_deref())?;
         Ok(0)
     }
 
-    fn setsockopt(&self, cx: &mut C, level: i32, optname: i32, value: &[u8]) -> Result<usize, Errno> {
-        cx.unix_socks()
+    fn setsockopt(&self, _cx: &mut C, level: i32, optname: i32, value: &[u8]) -> Result<usize, Errno> {
+        UNIX_SOCKS
             .lock()
             .setsockopt(self.0, level, optname, value)?;
         Ok(0)
     }
 
-    fn getsockopt(&self, cx: &mut C, level: i32, optname: i32, out: &mut [u8]) -> Result<usize, Errno> {
-        cx.unix_socks()
+    fn getsockopt(&self, _cx: &mut C, level: i32, optname: i32, out: &mut [u8]) -> Result<usize, Errno> {
+        UNIX_SOCKS
             .lock()
             .getsockopt(self.0, level, optname, out)
     }
@@ -1472,7 +1484,7 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
         optlen: usize,
         capacity: usize,
     ) -> Result<usize, Errno> {
-        if !cx.mac_active() || cx.unix_socks().lock().peer_slot(self.0).is_none() {
+        if !cx.mac_active() || UNIX_SOCKS.lock().peer_slot(self.0).is_none() {
             return Err(Errno::EOPNOTSUPP);
         }
         let peer = cx.get_object_label((UNIX_OBJECT, self.0)).peer;
@@ -1489,9 +1501,12 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
         let id = self.0;
         cx.mac_socket((UNIX_OBJECT, self.0), "write")?;
         let mut files = Vec::new();
+        let mut passed: Vec<PassedFile> = Vec::new();
         let result = (|| {
             if msg.control != 0 && msg.controllen >= size_of::<CmsgHdr>() {
-                scm::parse_scm_rights(cx, msg.control, msg.controllen, &mut files)?;
+                let parsed = scm::parse_scm_rights(cx, msg.control, msg.controllen, &mut files);
+                passed.extend(files.drain(..).map(|file| file as PassedFile));
+                parsed?;
             }
             let dest = if msg.name != 0 && msg.namelen >= 3 {
                 Some(read_sockaddr_un_path(msg.name, msg.namelen)?)
@@ -1499,12 +1514,12 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
                 None
             };
             mac_unix_sendto(cx, id, dest.as_deref())?;
-            cx.unix_socks()
+            UNIX_SOCKS
                 .lock()
-                .sendto_with_fds(id, data, dest.as_deref(), flags, &mut files)
+                .sendto_with_fds(id, data, dest.as_deref(), flags, &mut passed)
         })();
         // Whatever was not queued is released.
-        for file in files {
+        for file in received_files::<C>(passed) {
             cx.fput(file);
         }
         result
@@ -1529,15 +1544,14 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
             flags: 0,
         };
         let mut tmp = alloc::vec![0u8; iov_len.min(8192)];
-        let (n, peer, files) = cx
-            .unix_socks()
+        let (n, peer, files) = UNIX_SOCKS
             .lock()
             .recvfrom_with_fds(self.0, &mut tmp, flags)?;
         received.len = n;
         let copy_n = n.min(tmp.len());
         if copy_n > 0 {
             if let Err(e) = uaccess::copy_to_user(iov_base, &tmp[..copy_n]) {
-                for file in files {
+                for file in received_files::<C>(files) {
                     cx.fput(file);
                 }
                 return Err(e);
@@ -1549,7 +1563,7 @@ impl<C: NetHost> ProtoOps<C> for UnixSocket {
                 cx,
                 msg.control,
                 msg.controllen,
-                files,
+                received_files::<C>(files).collect(),
                 cloexec,
                 &mut received.flags,
             )?;

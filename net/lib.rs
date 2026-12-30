@@ -17,6 +17,7 @@ pub mod netlink;
 pub use netlink::af_netlink_file as af_netlink;
 pub use unix::af_unix;
 pub use rusnux_drv_net::loopback;
+pub use core::filter;
 pub use core::rtnetlink;
 pub use core::scm;
 pub mod socket;

@@ -5,7 +5,6 @@ use crate::fs_struct::FsStruct;
 use crate::proc_attr::ProcAttrHost;
 use crate::vfs::{Filesystem, Vfs};
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::sync::Arc;
 use rusnux_arch::IrqSafeSpinLock;
 use rusnux_linux::char_dev::CharDriver;
@@ -29,8 +28,6 @@ pub trait Current: FdTable + MmapHost + SelinuxFsHost + ProcAttrHost {
     fn vfs_mut(&mut self) -> Option<&mut Vfs>;
     /// Path of the running executable.
     fn exec_path(&self) -> &str;
-    /// The address space in the format of `/proc/<pid>/maps`.
-    fn proc_maps(&self) -> String;
     /// Security attributes, for the exec transition.
     fn security_mut(&mut self) -> &mut TaskSecurity;
     /// Gives the task its own descriptor table if it shares one.
@@ -54,9 +51,9 @@ pub trait Current: FdTable + MmapHost + SelinuxFsHost + ProcAttrHost {
     fn request_block(&self, request: WaitRequest);
     /// Marks the task blocked in the scheduler at once.
     fn block_now(&self, reason: WaitReason);
-    /// Wakes the tasks sleeping on one end of pipe `id`, and with `userspace`
-    /// also those of the userspace runner.
-    fn wake_pipe(&self, id: usize, write: bool, userspace: bool);
+    /// Wakes the tasks sleeping on `reason`, and with `userspace` also those
+    /// of the userspace runner.
+    fn wake_up(&self, reason: WaitReason, userspace: bool);
     /// Reads ahead from the console so that pollers see its input.
     fn poll_console(&self);
 

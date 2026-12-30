@@ -101,6 +101,8 @@ pub const EXT4_MAX_PATH_LEN: usize = 512;
 mod extents;
 pub mod file;
 pub mod selftest;
+// `super` is a keyword, so the module cannot carry the file name.
+#[path = "super.rs"]
 mod superblock;
 
 pub use extents::*;

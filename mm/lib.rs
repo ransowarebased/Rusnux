@@ -9,6 +9,7 @@ pub mod slob;
 pub use slob as heap;
 pub mod madvise;
 pub mod memfd;
+pub mod memory;
 pub mod mlock;
 pub mod mmap;
 pub mod mprotect;

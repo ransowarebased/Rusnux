@@ -102,6 +102,12 @@ pub trait FileOperations<C: FileContext>: Any + Send + Sync {
         Err(Errno::ENOTDIR)
     }
 
+    /// Whether `epoll` can watch the file. Linux refuses files without a poll
+    /// operation, such as regular files and directories.
+    fn can_poll(&self, _file: &File<C>, _cx: &mut C) -> bool {
+        true
+    }
+
     /// Ready events among `requested`, plus `POLLHUP` and `POLLERR`.
     fn poll(&self, _file: &File<C>, _cx: &mut C, requested: i16) -> i16 {
         requested & (POLLIN | POLLOUT)

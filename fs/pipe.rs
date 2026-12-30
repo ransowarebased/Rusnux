@@ -250,21 +250,20 @@ struct PipeReader(usize);
 struct PipeWriter(usize);
 
 fn wake_pipe<C: Current>(rt: &C, id: usize, write: bool) {
-    rt.wake_pipe(id, write, true);
+    rt.wake_up(WaitReason::Pipe { id, write }, true);
 }
 
-/// Block on pipe `id` and return the error that restarts the syscall.
-fn pipe_wait<C: Current>(rt: &mut C, file: &File<C>, id: usize, write: bool) -> Errno {
+/// Block until `reason` is woken and return the error that restarts the syscall.
+pub(crate) fn wait_event<C: Current>(rt: &mut C, file: &File<C>, reason: WaitReason) -> Errno {
     let nonblock = (file.flags() & O_NONBLOCK) != 0;
     // SVC defers the EL0 unwind while holding the runtime lock. A runnable
-    // peer can still fill or drain this pipe while the caller sleeps.
+    // peer can still make progress while the caller sleeps.
     if nonblock || (!rt.may_block() && !rt.other_task_runnable()) {
         return Errno::EAGAIN;
     }
     if rt.signal_pending() {
         return Errno::EINTR;
     }
-    let reason = WaitReason::Pipe { id, write };
     rt.block_now(reason);
     rt.request_block(WaitRequest {
         reason,
@@ -297,7 +296,14 @@ fn pipe_stat(id: usize, stat: &mut Stat) {
 impl<C: Current> FileOperations<C> for PipeReader {
     fn read(&self, file: &File<C>, rt: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
         match read_to_user(buf, count, false, |chunk| pipe_read(rt, self.0, chunk)) {
-            Err(Errno::EAGAIN) => Err(pipe_wait(rt, file, self.0, false)),
+            Err(Errno::EAGAIN) => Err(wait_event(
+                rt,
+                file,
+                WaitReason::Pipe {
+                    id: self.0,
+                    write: false,
+                },
+            )),
             result => result,
         }
     }
@@ -307,7 +313,14 @@ impl<C: Current> FileOperations<C> for PipeReader {
     }
 
     fn wait_readable(&self, file: &File<C>, rt: &mut C) -> Errno {
-        pipe_wait(rt, file, self.0, false)
+        wait_event(
+            rt,
+            file,
+            WaitReason::Pipe {
+                id: self.0,
+                write: false,
+            },
+        )
     }
 
     fn pread(
@@ -368,14 +381,27 @@ impl<C: Current> FileOperations<C> for PipeReader {
 
     fn release(&self, _file: &File<C>, rt: &mut C, _put: &mut Vec<Arc<File<C>>>) {
         let userspace = PIPES.lock().close_reader(self.0);
-        rt.wake_pipe(self.0, true, userspace);
+        rt.wake_up(
+            WaitReason::Pipe {
+                id: self.0,
+                write: true,
+            },
+            userspace,
+        );
     }
 }
 
 impl<C: Current> FileOperations<C> for PipeWriter {
     fn write(&self, file: &File<C>, rt: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
         match write_from_user(buf, count, |chunk| pipe_write(rt, self.0, chunk)) {
-            Err(Errno::EAGAIN) => Err(pipe_wait(rt, file, self.0, true)),
+            Err(Errno::EAGAIN) => Err(wait_event(
+                rt,
+                file,
+                WaitReason::Pipe {
+                    id: self.0,
+                    write: true,
+                },
+            )),
             result => result,
         }
     }
@@ -438,7 +464,13 @@ impl<C: Current> FileOperations<C> for PipeWriter {
 
     fn release(&self, _file: &File<C>, rt: &mut C, _put: &mut Vec<Arc<File<C>>>) {
         let userspace = PIPES.lock().close_writer(self.0);
-        rt.wake_pipe(self.0, false, userspace);
+        rt.wake_up(
+            WaitReason::Pipe {
+                id: self.0,
+                write: false,
+            },
+            userspace,
+        );
     }
 }
 

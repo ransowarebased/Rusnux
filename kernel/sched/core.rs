@@ -1,20 +1,20 @@
 //! Task representation, POSIX credentials, and round-robin scheduler.
 
 use crate::itimer;
-use crate::memory::{Space, UserLayout};
 use crate::runtime::{exit_devices, KernelSyscallRuntime, ParentState, RUNTIME};
 use crate::vfs::procfs;
 use crate::wait::{apply_wakeup_result, wake_hook, wake_tid_hook};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use rusnux_cgroup::CGROUPS;
+use rusnux_mm::memory::{Space, UserLayout};
 use rusnux_arch::{
     exceptions::{SyscallRestart, TrapFrame},
     processor, timer, usermode, IrqSafeSpinLock, TaskContext,
 };
 use rusnux_linux_compat::errno::Errno;
 
-use crate::cgroupfs::CGROUPS;
 use crate::global::Global;
 use crate::log_error;
 use crate::mm::vmm::AddressSpace;
@@ -122,11 +122,6 @@ pub fn wake_child_exit(ppid: u64, child_pid: u64) -> usize {
     }
     woken += wake_by_hook(WaitReason::WaitChild { target_pid: -1 }, usize::MAX);
     woken
-}
-
-/// Wakes tasks blocked on pipe `id` for readability (`write = false`) or writability (`write = true`).
-pub fn wake_pipe_waiters(id: usize, write: bool) -> usize {
-    wake_by_hook(WaitReason::Pipe { id, write }, usize::MAX)
 }
 
 impl Task {
@@ -1228,7 +1223,7 @@ mod tests {
             let child_sid = spawn_sched_task("child");
             let parent_mem = alloc_space(&layout);
             let child_mem = alloc_space(&layout);
-            let child_mem_base = child_mem.base;
+            let child_mem_base = child_mem.base();
 
             let parent_task = UserTask::new(
                 parent_pid,
@@ -1264,7 +1259,7 @@ mod tests {
             assert_eq!(parent_rt.pid, parent_pid);
 
             assert_eq!(rq.spare.len(), 1);
-            assert_eq!(rq.spare[0].base, child_mem_base);
+            assert_eq!(rq.spare[0].base(), child_mem_base);
 
             assert_eq!(parent_rt.zombies.len(), 1);
             assert_eq!(parent_rt.zombies[0].0, child_pid);
@@ -1358,7 +1353,7 @@ mod tests {
             TaskState::Ready,
         );
         let child_mem = alloc_space(&layout);
-        let child_mem_base = child_mem.base;
+        let child_mem_base = child_mem.base();
         child_task.memory = Some(child_mem);
         child_task.runtime = Some(child_state);
 
@@ -1374,7 +1369,7 @@ mod tests {
         assert_eq!(rq.tasks.len(), 2);
         assert_eq!(rq.active_idx, 0);
         assert_eq!(rq.spare.len(), 1);
-        assert_eq!(rq.spare[0].base, child_mem_base);
+        assert_eq!(rq.spare[0].base(), child_mem_base);
         assert_eq!(child_releases.load(Ordering::SeqCst), 1);
         assert_eq!(child_released_pid.load(Ordering::SeqCst), child_pid);
         assert!(active_rt.zombies.is_empty());
@@ -1463,7 +1458,7 @@ mod tests {
             TaskState::Ready,
         );
         let shared_mem = alloc_space(&layout);
-        let shared_mem_base = shared_mem.base;
+        let shared_mem_base = shared_mem.base();
         child_task.memory = Some(shared_mem);
         child_task.runtime = Some(child_state);
         child_task.vfork_parent_pid = Some(parent_pid);
@@ -1490,7 +1485,7 @@ mod tests {
         assert_eq!(parent.wait_reason, WaitReason::None);
         assert_eq!(parent.wakeup_deadline_ns, None);
         assert_eq!(
-            parent.memory.as_ref().expect("vfork Space restored").base,
+            parent.memory.as_ref().expect("vfork Space restored").base(),
             shared_mem_base
         );
 
@@ -1552,7 +1547,7 @@ mod tests {
             TaskState::Ready,
         );
         let orphan_mem = alloc_space(&layout);
-        let orphan_mem_base = orphan_mem.base;
+        let orphan_mem_base = orphan_mem.base();
         orphan_task.memory = Some(orphan_mem);
         orphan_task.runtime = Some(child_state);
 
@@ -1568,7 +1563,7 @@ mod tests {
         assert_eq!(rq.tasks.len(), 1);
         assert_eq!(rq.active_idx, 0);
         assert_eq!(rq.spare.len(), 1);
-        assert_eq!(rq.spare[0].base, orphan_mem_base);
+        assert_eq!(rq.spare[0].base(), orphan_mem_base);
         assert_eq!(child_releases.load(Ordering::SeqCst), 1);
         assert_eq!(child_released_pid.load(Ordering::SeqCst), child_pid);
         assert!(active_rt.zombies.is_empty());

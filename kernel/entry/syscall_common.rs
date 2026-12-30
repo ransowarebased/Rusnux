@@ -90,7 +90,7 @@ impl KernelSyscallRuntime {
         if msgs.is_empty() {
             return;
         }
-        let mut netlink = crate::socket::NETLINK_SOCKS.lock();
+        let mut netlink = rusnux_net::socket::NETLINK_SOCKS.lock();
         for msg in msgs {
             netlink.broadcast(NETLINK_KOBJECT_UEVENT, 1, &msg);
         }

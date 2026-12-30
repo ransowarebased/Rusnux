@@ -16,17 +16,17 @@
 //! 4. Subsystem globals (leaf locks unless noted):
 //!    - `SCHEDULER` (`kernel/sched/core.rs`)
 //!    - `NS_TABLES` / `PIDS` (`kernel/nsproxy.rs`)
-//!    - `CGROUPS` (`kernel/cgroup/cgroupfs.rs`)
-//!    - `BPF` / `INET_META` (`kernel/bpf/syscall.rs`)
+//!    - `CGROUPS` (`kernel/cgroup/cgroup.rs`)
+//!    - `BPF` (`kernel/bpf/syscall.rs`) / `INET_META` (`net/core/filter.rs`)
 //!    - `SELINUX` / `OBJECT_LABELS` (`security/selinux/hooks.rs`)
 //!    - `RO_FS` (`fs/ext4/file.rs`)
-//!    - `PIPES` (`fs/pipe.rs`) — drop before calling `wake_pipe_waiters`
+//!    - `PIPES` (`fs/pipe.rs`) — drop before waking waiters
 //!    - `MEMFDS` (`mm/memfd.rs`)
 //!    - `ASHMEM` (`drivers/android/ashmem.rs`)
 //!    - `EVENTFDS` (`fs/eventfd.rs`)
 //!    - `UNIX_SOCKS` (`net/unix/af_unix.rs`) — drop before dropping drained FDs
 //!    - `NETLINK_SOCKS` (`net/socket.rs`)
-//!    - `INET_SOCKS` (`net/socket.rs`) — `INET_META` -> `INET_SOCKS` -> `CGROUPS`/`BPF` during `inet_send`
+//!    - `INET_SOCKS` (`net/socket.rs`) — `INET_META` -> `INET_SOCKS` -> `CGROUPS`/`BPF` during `sk_send`
 //!    - `TTY` (`drivers/tty/tty_io.rs`)
 //!    - `FUTEX_QUEUE` (`kernel/futex/core.rs`) — drop before waking tasks
 //!    - `TRACE` (`kernel/trace/trace_syscalls.rs`)

@@ -294,6 +294,10 @@ impl<C: SelinuxFsHost> FileOperations<C> for SelinuxNode {
             .collect())
     }
 
+    fn can_poll(&self, _file: &File<C>, _cx: &mut C) -> bool {
+        false
+    }
+
     fn getattr(
         &self,
         _file: &File<C>,

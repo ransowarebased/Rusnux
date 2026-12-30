@@ -1,12 +1,16 @@
 //! security.selinux through path, l* and f* syscall variants.
 
+use crate::ext4_file::RO_FS;
 use crate::internal::Current;
 use crate::namei::resolve_at;
 use crate::namespace::vfs_to_errno;
+use crate::vfs::{NodeKind, Vfs, VfsError};
+use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 use rusnux_arch::abi::fcntl::AT_FDCWD;
 use rusnux_linux::uaccess;
-use rusnux_security::selinux::hooks::{class, MacHooks, SELINUX};
+use rusnux_security::selinux::hooks::{class, MacHooks, Object, SELINUX};
 use rusnux_security::selinux::selinuxfs_vfs::selinux_to_errno;
 use rusnux_security::selinux::SELINUX_MAX_CONTEXT_LEN;
 use rusnux_uapi::errno::Errno;
@@ -14,6 +18,58 @@ use rusnux_uapi::errno::Errno;
 pub const NAME: &str = "security.selinux";
 const CREATE: i32 = 1;
 const REPLACE: i32 = 2;
+
+/// The inode behind `path` as the security module sees it, on the mounted
+/// filesystems or, with `ext4`, only on the read-only backend.
+pub fn security_object(
+    vfs: Option<&Vfs>,
+    path: &str,
+    follow: bool,
+    ext4: bool,
+) -> Result<Object, Errno> {
+    if let Some(vfs) = vfs.filter(|_| !ext4) {
+        match vfs.security_inode(path, follow) {
+            Ok((fs, st, rel)) => {
+                return Ok(Object {
+                    kind: st.kind,
+                    label: fs.security_label(st.ino).map_err(vfs_to_errno)?,
+                    readonly: false,
+                    fstype: fs.fs_type(),
+                    path: alloc::format!("/{rel}"),
+                })
+            }
+            Err(VfsError::NotFound) => (),
+            Err(err) => return Err(vfs_to_errno(err)),
+        }
+    }
+    let mut ro_fs = RO_FS.lock();
+    let backend = ro_fs.as_mut().ok_or(Errno::ENOENT)?;
+    Ok(Object {
+        kind: NodeKind::Regular,
+        label: backend.security_label(path, follow)?,
+        readonly: true,
+        fstype: "ext4",
+        path: String::from(path),
+    })
+}
+
+/// Stores the label of a new inode, removing the inode if that fails.
+pub fn label_created(vfs: Option<&Vfs>, path: &str, label: Option<Vec<u8>>) -> Result<(), Errno> {
+    let Some(label) = label else { return Ok(()) };
+    let vfs = vfs.ok_or(Errno::ENOENT)?;
+    let (fs, st, _) = vfs.security_inode(path, false).map_err(vfs_to_errno)?;
+    match fs.set_security_label(st.ino, label) {
+        Ok(()) | Err(VfsError::NotSupported) => Ok(()),
+        Err(err) => {
+            let _ = if st.kind == NodeKind::Directory {
+                vfs.rmdir(path)
+            } else {
+                vfs.unlink(path)
+            };
+            Err(vfs_to_errno(err))
+        }
+    }
+}
 
 pub fn output(ptr: usize, size: usize, data: &[u8]) -> Result<usize, Errno> {
     if size > 0 && !data.is_empty() {

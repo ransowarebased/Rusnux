@@ -25,6 +25,16 @@ fn wake_reason_matches(waiter: WaitReason, target: WaitReason) -> bool {
                 id: tid,
                 write: twrite,
             },
+        )
+        | (
+            WaitReason::EventFd {
+                id: wid,
+                write: wwrite,
+            },
+            WaitReason::EventFd {
+                id: tid,
+                write: twrite,
+            },
         ) => wid == tid && wwrite == twrite,
         (WaitReason::WaitChild { target_pid: wt }, WaitReason::WaitChild { target_pid: child }) => {
             wt <= 0 || wt == child
@@ -124,15 +134,20 @@ pub(crate) fn apply_wakeup_result(
         }
         WaitReason::Epoll { .. } => {
             if signaled {
+                rt.poll_end_ns = None;
                 frame.set_return_val(Errno::EINTR.as_isize());
             } else if timed_out {
+                rt.poll_end_ns = None;
                 frame.set_return_val(0);
             } else {
                 task.blocked_syscall.restore(frame);
             }
         }
         // A timed out `poll` restarts too: it writes its empty result itself.
-        WaitReason::WaitChild { .. } | WaitReason::Pipe { .. } | WaitReason::Poll => {
+        WaitReason::WaitChild { .. }
+        | WaitReason::Pipe { .. }
+        | WaitReason::EventFd { .. }
+        | WaitReason::Poll => {
             if signaled {
                 rt.poll_end_ns = None;
                 frame.set_return_val(Errno::EINTR.as_isize());
@@ -196,7 +211,9 @@ impl RunQueue {
                 task.woke_by_signal = task.pending_kill
                     || !matches!(
                         task.wait_reason,
-                        WaitReason::WaitChild { .. } | WaitReason::Pipe { .. }
+                        WaitReason::WaitChild { .. }
+                            | WaitReason::Pipe { .. }
+                            | WaitReason::EventFd { .. }
                     )
                     || task
                         .runtime

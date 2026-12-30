@@ -20,6 +20,9 @@ use alloc::vec::Vec;
 use rusnux_arch::mmu::MemAttr;
 use rusnux_arch::mmu::PageFlags;
 use rusnux_arch::{IrqSafeSpinLock, TaskContext};
+use rusnux_bpf::inode::BpfFs;
+use rusnux_bpf::syscall::{BpfHost, RunEnv};
+use rusnux_cgroup::CGROUPS;
 use rusnux_fs::exec::{ExecveHookFn, EXECVE_HOOK};
 use rusnux_fs::ext4_file::RO_FS;
 pub(crate) use rusnux_fs::fs_struct::FsStruct;
@@ -31,16 +34,23 @@ use rusnux_linux::fdtable::{FdEntry, FdTable, FilesStruct};
 use rusnux_linux::file::alloc_file;
 use rusnux_linux::fs::FileOperations;
 use rusnux_linux::sched::DeviceKey;
+use rusnux_linux::vfs::NodeKind;
 use rusnux_linux_compat::errno::Errno;
+use rusnux_linux_compat::types::Stat;
 use rusnux_linux_compat::types::{KernelSigAction, Rlimit, SigAltStack};
+use rusnux_net::filter::SockMeta;
+use rusnux_net::socket::{NetHost, SocketLabel};
+use rusnux_of::kobj::OfKobjOps;
+use rusnux_security::selinux::hooks::{self, ObjectSecurity};
+use rusnux_security::selinux::selinuxfs_vfs::selinux_to_errno;
 use rusnux_security::selinux::TaskSecurity;
 use rusnux_tty::ConsoleFile;
+use rusnux_tty::TtyHost;
 
 pub use crate::entry::SyscallEntry;
 pub use crate::fcntl_flags::AT_FDCWD;
 pub use crate::fork::run_elf_in_el0;
 pub use crate::fork::ParentState;
-pub use crate::mmap::UserPagePool;
 pub use crate::sys::{compat_release, set_compat_release};
 pub use crate::trace::{
     SyscallTraceEntry, SyscallTraceSummary, MAX_SYSCALL_TRACE, SYSCALL_TRACE_HEAD,
@@ -62,6 +72,7 @@ pub use rusnux_fs::eventpoll::MAX_EPOLL_EVENTS;
 pub use rusnux_fs::exec::ExecArgs;
 pub use rusnux_fs::ext4_file::{Ext4RoBackend, ReadOnlyFsBackend};
 pub use rusnux_fs::pipe::{MAX_PIPES, PIPE_BUF_CAP};
+pub use rusnux_mm::mmap::{MmStruct, UserPagePool};
 pub use rusnux_net::af_unix::UnixSocketTable;
 
 /// Maximum number of open file descriptors per process runtime.
@@ -143,39 +154,6 @@ impl Seccomp {
             mode: self.mode,
             denials: 0,
             filter: self.filter.clone(),
-        }
-    }
-}
-
-/// Process address space descriptor (Linux `struct mm_struct`).
-#[derive(Clone, Debug)]
-pub struct MmStruct {
-    /// Virtual memory area tracker for this address space.
-    pub vmm: AddressSpace,
-    /// Initial page-aligned program break virtual address.
-    pub brk_base: u64,
-    /// Current program break virtual address.
-    pub brk_cur: u64,
-    /// Next candidate virtual address for non-fixed `mmap` allocations.
-    pub mmap_cursor: u64,
-    pub(crate) fallback_pool: UserPagePool,
-}
-
-impl Default for MmStruct {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MmStruct {
-    /// Creates an empty address space with default break and mmap cursors.
-    pub const fn new() -> Self {
-        Self {
-            vmm: AddressSpace::new(rusnux_arch::mmu::USER_VA_LIMIT as u64),
-            brk_base: DEFAULT_USER_BRK_BASE,
-            brk_cur: DEFAULT_USER_BRK_BASE,
-            mmap_cursor: DEFAULT_USER_MMAP_BASE,
-            fallback_pool: UserPagePool::empty(),
         }
     }
 }
@@ -386,7 +364,10 @@ impl KernelSyscallRuntime {
             robust_list_len: 0,
             exit_status: None,
             unwind_on_exit: true,
-            mm: Arc::new(IrqSafeSpinLock::new(MmStruct::new())),
+            mm: Arc::new(IrqSafeSpinLock::new(MmStruct::new(
+                DEFAULT_USER_BRK_BASE,
+                DEFAULT_USER_MMAP_BASE,
+            ))),
             vfs: None,
             seccomp: Seccomp::disabled(),
             exec_path: String::from("/init"),
@@ -456,10 +437,6 @@ impl Current for KernelSyscallRuntime {
         &self.exec_path
     }
 
-    fn proc_maps(&self) -> String {
-        self.mm.lock().vmm.format_proc_maps()
-    }
-
     fn security_mut(&mut self) -> &mut TaskSecurity {
         &mut self.cred_mut().security
     }
@@ -508,13 +485,13 @@ impl Current for KernelSyscallRuntime {
             .block_task_with(self.tid, reason, None);
     }
 
-    fn wake_pipe(&self, id: usize, write: bool, userspace: bool) {
+    fn wake_up(&self, reason: WaitReason, userspace: bool) {
         if userspace {
-            let _ = task::wake_pipe_waiters(id, write);
+            let _ = task::wake_by_hook(reason, usize::MAX);
         }
-        let _ = task::SCHEDULER.lock().wake_matching(
-            |t| matches!(t.wait_reason, WaitReason::Pipe { id: wid, write: ww } if wid == id && ww == write),
-        );
+        let _ = task::SCHEDULER
+            .lock()
+            .wake_matching(|t| t.wait_reason == reason);
     }
 
     fn poll_console(&self) {
@@ -556,9 +533,12 @@ impl Current for KernelSyscallRuntime {
                 ProcFs::new(),
                 self.ns.pid_children,
             )),
-            "bpf" => crate::bpf_syscall::BpfFs::boxed(),
-            "cgroup2" => crate::cgroupfs::cgroup2_get_tree(self.ns.cgroup),
-            "cgroup" => crate::cgroupfs::cgroup1_get_tree(options)?,
+            "bpf" => BpfFs::boxed(),
+            "cgroup2" => {
+                let root = crate::nsproxy::NS_TABLES.lock().cgroup_root(self.ns.cgroup);
+                rusnux_cgroup::cgroup2_get_tree(root, rusnux_bpf::cgroup::offline)
+            }
+            "cgroup" => rusnux_cgroup::cgroup1_get_tree(options, rusnux_bpf::cgroup::offline)?,
             "devtmpfs" => devtmpfs::system_fs(),
             _ => return Err(Errno::ENODEV),
         })
@@ -573,6 +553,194 @@ impl ProcAttrHost for KernelSyscallRuntime {
         }
         procfs::set_task_security(self.pid, security);
     }
+}
+
+impl BpfHost for KernelSyscallRuntime {
+    fn egid(&self) -> u32 {
+        self.cred.egid
+    }
+}
+
+impl NetHost for KernelSyscallRuntime {
+    fn pid(&self) -> u64 {
+        self.pid
+    }
+
+    fn mac_active(&self) -> bool {
+        hooks::mac_active()
+    }
+
+    fn mac_allow(&mut self, target: u32, class: &str, perms: &[&str]) -> Result<(), Errno> {
+        hooks::mac_allow(self, target, class, perms)
+    }
+
+    fn mac_fd(&mut self, fd: i32, perms: &[&str]) -> Result<(), Errno> {
+        hooks::mac_fd(self, fd, perms)
+    }
+
+    fn get_object_label(&self, key: (u8, usize)) -> SocketLabel {
+        let obj = hooks::object_security(key);
+        SocketLabel {
+            sid: obj.sid,
+            class: obj.class,
+            peer: obj.peer,
+        }
+    }
+
+    fn set_object_label(&self, key: (u8, usize), label: SocketLabel) {
+        hooks::OBJECT_LABELS.lock().insert(
+            key,
+            ObjectSecurity {
+                sid: label.sid,
+                class: label.class,
+                peer: label.peer,
+            },
+        );
+    }
+
+    fn mac_socket_create(
+        &mut self,
+        domain: i32,
+        kind: i32,
+        protocol: i32,
+    ) -> Result<SocketLabel, Errno> {
+        let obj = hooks::mac_socket_create(self, domain, kind, protocol)?;
+        Ok(SocketLabel {
+            sid: obj.sid,
+            class: obj.class,
+            peer: obj.peer,
+        })
+    }
+
+    fn mac_socket(&mut self, key: (u8, usize), perm: &str) -> Result<(), Errno> {
+        hooks::mac_socket(self, key, perm)
+    }
+
+    fn mac_netlink_send(&mut self, id: usize, data: &[u8]) -> Result<(), Errno> {
+        hooks::mac_netlink_send(self, id, data)
+    }
+
+    fn sid_to_context(&self, sid: u32) -> Result<Vec<u8>, Errno> {
+        hooks::SELINUX
+            .lock()
+            .sid_to_context(sid)
+            .map_err(selinux_to_errno)
+    }
+
+    fn bpf_sock_create(&mut self, domain: i32, sock_type: i32, protocol: i32) -> Result<(), Errno> {
+        rusnux_bpf::cgroup::run_sock_create(RunEnv::current(self), domain, sock_type, protocol)
+    }
+
+    fn sk_owner(&self) -> (u64, u64, u32) {
+        (
+            crate::entry::syscall_count(),
+            CGROUPS.lock().v2_node(self.pid),
+            self.cred.euid,
+        )
+    }
+
+    fn bpf_prog_get(&mut self, fd: i32) -> Result<u32, Errno> {
+        rusnux_bpf::syscall::socket_filter_get(self, fd)
+    }
+
+    fn bpf_prog_put(&mut self, id: u32) {
+        rusnux_bpf::syscall::prog_put(id);
+    }
+
+    fn bpf_skb_egress(&self, sk: &SockMeta, data: &[u8]) -> Result<(), Errno> {
+        let env = RunEnv {
+            cgroup: sk.cgroup,
+            cookie: sk.cookie,
+            sock_uid: sk.uid,
+            ..RunEnv::current(self)
+        };
+        rusnux_bpf::cgroup::run_egress(env, data)
+    }
+
+    fn bpf_deliver_len(sk: &SockMeta, data: &[u8]) -> usize {
+        let env = RunEnv {
+            cgroup: sk.cgroup,
+            cookie: sk.cookie,
+            sock_uid: sk.uid,
+            ..RunEnv::default()
+        };
+        if !rusnux_bpf::cgroup::run_ingress(env, data) {
+            return 0;
+        }
+        sk.filter.map_or(data.len(), |prog| {
+            rusnux_bpf::syscall::sk_filter(prog, env, data)
+        })
+    }
+}
+
+impl TtyHost for KernelSyscallRuntime {
+    fn user_mode_active(&self) -> bool {
+        rusnux_arch::usermode::is_user_mode_active()
+    }
+
+    fn session_id(&self) -> u64 {
+        self.signal.lock().sid
+    }
+
+    fn vfs_node_rdev(&self, path: &str) -> Option<(NodeKind, u64)> {
+        self.vfs
+            .as_ref()
+            .and_then(|vfs| vfs.stat(path).ok())
+            .map(|st| (st.kind, st.rdev))
+    }
+
+    fn tty_stat(&self, fd: i32, stat: &mut Stat) {
+        if let Some(vst) = self.vfs.as_ref().and_then(|v| v.stat("/dev/console").ok()) {
+            stat.st_ino = vst.ino;
+            stat.st_mode = 0o020_000 | (vst.mode & 0o7777);
+            stat.st_rdev = vst.rdev;
+        } else {
+            stat.st_ino = (fd + 1) as u64;
+            stat.st_mode = 0o020_666; // S_IFCHR | 0666
+            stat.st_rdev = 0x0501; // /dev/console (5, 1)
+        }
+    }
+}
+
+struct KernelOfKobjOps;
+
+impl OfKobjOps for KernelOfKobjOps {
+    fn driver_init(&self) {
+        crate::device::driver_init();
+    }
+    fn add_device(
+        &self,
+        name: String,
+        parent: String,
+        bus: &'static str,
+        env: Vec<String>,
+    ) -> Option<String> {
+        device_add(Device {
+            name,
+            parent,
+            subsystem: crate::device::Subsystem::Bus(bus),
+            node: None,
+            env,
+        })
+        .ok()
+    }
+    fn create_blob(&self, path: &str, mode: u32, data: &'static [u8]) {
+        let _ = crate::vfs::sysfs::create_blob(path, mode, data);
+    }
+    fn create_attr(&self, path: &str, value: &str) {
+        let _ = crate::vfs::sysfs::create_attr(path, value);
+    }
+    fn create_link(&self, path: &str, target: &str) {
+        let _ = crate::vfs::sysfs::create_link(path, target);
+    }
+    fn create_dt_dir(&self, path: &str, dt: crate::fdt::FdtNode<'static>) {
+        let _ = crate::vfs::sysfs::create_dt_dir(path, dt);
+    }
+}
+
+/// Publishes the firmware device tree under `/sys`. Only the first call has an effect.
+pub fn publish_firmware_tree(blob: &'static [u8]) {
+    rusnux_of::kobj::publish_firmware_tree(blob, &KernelOfKobjOps);
 }
 
 /// Character drivers above the VFS.
@@ -613,19 +781,19 @@ impl DeviceContext for KernelSyscallRuntime {
     }
 
     fn zero_phys_page(&self, pa: u64) {
-        crate::mmap::zero_phys_page(pa);
+        rusnux_mm::mmap::zero_phys_page(pa);
     }
 
     fn zero_phys_range(&self, pa: u64, off: usize, len: usize) {
-        crate::mmap::zero_phys_range(pa, off, len);
+        rusnux_mm::mmap::zero_phys_range(pa, off, len);
     }
 
     fn copy_from_phys_page(&self, pa: u64, off: usize, dst: &mut [u8]) {
-        crate::mmap::copy_from_phys_page(pa, off, dst);
+        rusnux_mm::mmap::copy_from_phys_page(pa, off, dst);
     }
 
     fn copy_to_phys_page(&self, pa: u64, off: usize, src: &[u8]) {
-        crate::mmap::copy_to_phys_page(pa, off, src);
+        rusnux_mm::mmap::copy_to_phys_page(pa, off, src);
     }
 
     fn readonly_user_flags(&self) -> PageFlags {
@@ -639,11 +807,11 @@ impl DeviceContext for KernelSyscallRuntime {
     }
 
     fn map_shared_page(&self, page_va: usize, pa: usize, flags: &PageFlags) -> Result<(), Errno> {
-        crate::mmap::map_shared_page_hw(crate::mmap::map_page_cb(), page_va, pa, *flags)
+        rusnux_mm::mmap::map_shared_page_hw(rusnux_mm::mmap::map_page_cb(), page_va, pa, *flags)
     }
 
     fn finish_shared_map(&self, executable: bool) {
-        crate::mmap::finish_shared_map_hw(crate::mmap::map_page_cb(), executable);
+        rusnux_mm::mmap::finish_shared_map_hw(rusnux_mm::mmap::map_page_cb(), executable);
     }
 
     fn publish_device(

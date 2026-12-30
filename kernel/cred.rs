@@ -1,5 +1,10 @@
+use crate::runtime::KernelSyscallRuntime;
 use alloc::vec::Vec;
+use rusnux_linux::fdtable::FdTable;
+use rusnux_security::selinux::hooks::{MacHost, Object};
+use rusnux_security::selinux::selinuxfs_vfs::SelinuxFsHost;
 use rusnux_security::selinux::{TaskSecurity, SECINITSID_KERNEL};
+use rusnux_uapi::errno::Errno;
 
 /// Task credentials, Linux capability masks, supplementary groups, and SELinux SID
 /// (Linux `struct cred`).
@@ -88,5 +93,54 @@ impl crate::runtime::KernelSyscallRuntime {
     /// Returns a mutable reference to this task's credentials, cloning first if shared.
     pub(crate) fn cred_mut(&mut self) -> &mut Cred {
         alloc::sync::Arc::make_mut(&mut self.cred)
+    }
+}
+
+impl MacHost for KernelSyscallRuntime {
+    fn current_security(&self) -> &TaskSecurity {
+        &self.cred.security
+    }
+
+    fn current_pid(&self) -> u64 {
+        self.pid
+    }
+
+    fn current_comm(&self) -> &[u8] {
+        &self.comm
+    }
+
+    fn no_new_privs(&self) -> bool {
+        self.no_new_privs
+    }
+
+    fn security_object(&mut self, path: &str, follow: bool, ext4: bool) -> Result<Object, Errno> {
+        rusnux_fs::xattr::security_object(self.vfs.as_ref(), path, follow, ext4)
+    }
+
+    fn proc_task_sid(&self, component: &str) -> Option<u32> {
+        crate::vfs::procfs::task_sid(component)
+    }
+
+    fn fd_file_security(&mut self, fd: i32) -> Result<Option<(u32, &'static str)>, Errno> {
+        self.with_file(fd, |rt, file| file.f_op.security(file, rt))
+    }
+
+    fn label_created(&self, path: &str, label: Option<Vec<u8>>) -> Result<(), Errno> {
+        rusnux_fs::xattr::label_created(self.vfs.as_ref(), path, label)
+    }
+
+    fn file_access(&self, fd: i32) -> Result<&'static [&'static str], Errno> {
+        let flags = self.fdget(fd)?.file.flags();
+        Ok(match flags & 3 {
+            0 => &["read"],
+            1 => &["write"],
+            _ => &["read", "write"],
+        })
+    }
+}
+
+impl SelinuxFsHost for KernelSyscallRuntime {
+    fn euid(&self) -> u32 {
+        self.cred.euid
     }
 }

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Generic evdev-compatible input, touchscreen, sensor, GPIO key, and haptic frameworks"
 
 [dependencies]
+rusnux-arch = { path = "../../arch" }
 rusnux-iio = { path = "../iio" }
 rusnux-linux = { path = "../../include/linux" }
 

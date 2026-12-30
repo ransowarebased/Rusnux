@@ -1,8 +1,14 @@
 //! Emergency and panic reset paths.
 use crate::platform_ops;
 use rusnux_arch::power;
+use rusnux_drv_input::keyreset;
 
-pub use crate::reset_keys::{buttons_ready, enable_buttons, monitor_buttons};
+pub use rusnux_drv_input::keyreset::{enable as enable_buttons, ready as buttons_ready};
+
+/// Dedicated CPU for the emergency reset keys.
+pub fn monitor_buttons() -> ! {
+    keyreset::monitor(platform_ops::reset_requested, emergency_restart)
+}
 
 /// Reset without acquiring locks, even when the primary CPU has stopped.
 pub fn emergency_restart() -> ! {

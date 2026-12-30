@@ -19,7 +19,7 @@ pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opt
     let pid = rt.pid;
     let pidns = rt.ns.pid;
     crate::vfs::procfs::set_caller(pid);
-    crate::cgroupfs::set_caller(pid, rt.cred.euid);
+    rusnux_cgroup::set_caller(pid, rt.cred.euid);
     // The one `seccomp` check, on the raw registers, ahead of every handler.
     let entry = rt.enter_syscall(nr, args);
     if entry != SyscallEntry::Run {

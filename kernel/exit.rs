@@ -1,6 +1,6 @@
 use rusnux_linux::uaccess;
 use super::{itimer, task, KernelSyscallRuntime};
-use crate::cgroupfs::CGROUPS;
+use rusnux_cgroup::CGROUPS;
 use crate::log_warn;
 use crate::nsproxy;
 use crate::runtime::{exit_devices, RUNTIME};

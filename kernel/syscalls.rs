@@ -71,6 +71,14 @@ impl SyscallHandler for KernelSyscallRuntime {
         rusnux_block::ioprio::sys_ioprio_set(which, who, ioprio)
     }
 
+    fn sys_getrandom(&mut self, buf: usize, buflen: usize, flags: u32) -> Result<usize, Errno> {
+        rusnux_char::getrandom::getrandom(buf, buflen, flags)
+    }
+
+    fn sys_syslog(&mut self, ty: i32, bufp: usize, len: i32) -> Result<usize, Errno> {
+        Ok(rusnux_printk::syslog::syslog(ty, bufp, len))
+    }
+
     fn sys_flock(&mut self, fd: i32, operation: i32) -> Result<usize, Errno> {
         rusnux_fs::locks::sys_flock(self.fd_is_open(fd), operation)
     }
@@ -135,7 +143,6 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     forward! {
-        rng::sys_getrandom(buf: usize, buflen: usize, _flags: u32);
 
         d_path::sys_getcwd(buf: usize, size: usize);
 
@@ -152,7 +159,7 @@ impl SyscallHandler for KernelSyscallRuntime {
             sigsetsize: usize,
         );
 
-        bpf_syscall::sys_bpf(cmd: i32, attr: usize, size: u32);
+        bpf::sys_bpf(cmd: i32, attr: usize, size: u32);
 
         namespace::sys_mount(source: usize, target: usize, fstype: usize, flags: usize, data: usize);
         namespace::sys_umount2(target: usize, flags: i32);
@@ -290,7 +297,6 @@ impl SyscallHandler for KernelSyscallRuntime {
         groups::sys_getgroups(size: i32, list: usize);
         groups::sys_setgroups(size: i32, list: usize);
 
-        log::sys_syslog(ty: i32, _bufp: usize, _len: i32);
 
         sched::sys_sched_get_priority_max(policy: i32);
         sched::sys_sched_get_priority_min(policy: i32);
@@ -365,9 +371,9 @@ impl SyscallHandler for KernelSyscallRuntime {
         mmap::sys_mmap(addr: usize, len: usize, prot: u32, flags: u32, fd: i32, offset: usize);
         mmap::sys_munmap(addr: usize, len: usize);
 
-        mmap::sys_mprotect(addr: usize, len: usize, prot: u32);
+        mprotect::sys_mprotect(addr: usize, len: usize, prot: u32);
 
-        mmap::sys_memfd_create(name: usize, flags: u32);
+        memfd::sys_memfd_create(name: usize, flags: u32);
 
         socket::sys_accept4(sockfd: i32, addr: usize, addrlen: usize, flags: i32);
         socket::sys_bind(sockfd: i32, addr: usize, addrlen: u32);

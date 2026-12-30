@@ -8,35 +8,50 @@ use rusnux_kernel_core::fdt::Fdt;
 
 mod base;
 pub mod clk;
-#[path = "usb/dwc3/dwc3_qcom.rs"]
-pub mod dwc3_qcom;
-#[path = "video/fbdev/mod.rs"]
-mod fbdev;
 mod i2c;
-#[path = "input/keyboard/mod.rs"]
-mod keyboard;
+mod input {
+    pub(crate) mod keyboard;
+}
+mod mmc {
+    pub(crate) mod host {
+        pub mod sdhci_msm;
+    }
+}
 mod phy;
 mod power;
 pub mod rtc;
-#[path = "mmc/host/sdhci_msm.rs"]
-pub mod sdhci_msm;
-#[path = "tty/serial/mod.rs"]
-mod serial;
-#[path = "soc/qcom/smem.rs"]
-pub mod smem;
+mod soc {
+    pub(crate) mod qcom {
+        pub mod smem;
+    }
+}
 pub mod spmi;
+mod tty {
+    pub(crate) mod serial;
+}
+mod usb {
+    pub(crate) mod dwc3 {
+        pub mod dwc3_qcom;
+    }
+}
+mod video {
+    pub(crate) mod fbdev;
+}
 mod watchdog;
 
 pub use base::platform;
 pub use clk::qcom::gcc_sm6125;
-pub use fbdev::{fbcon, simplefb};
 pub use i2c::qcom_geni_i2c;
-pub use keyboard::gpio_keys;
+pub use input::keyboard::gpio_keys;
+pub use mmc::host::sdhci_msm;
 pub use phy::phy_qcom_qusb2;
 pub use power::msm_poweroff;
 pub use power::supply as power_supply;
-pub use serial::{amba_pl011, qcom_geni_serial};
+pub use soc::qcom::smem;
 pub use spmi::spmi_pmic_arb;
+pub use tty::serial::{amba_pl011, qcom_geni_serial};
+pub use usb::dwc3::dwc3_qcom;
+pub use video::fbdev::{fbcon, simplefb};
 pub use watchdog::qcom_wdt;
 
 pub use clk::{ClockController, ClockDesc, ClockTableProfile, ResetController, ResetDesc};

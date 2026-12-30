@@ -120,7 +120,7 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch::Gic>
         .checked_sub(text_start)
         .filter(|&len| len > 0)
         .map(|len| (text_start, len));
-    if rusnux_kernel_core::UserLayout::map_ram_wx(&mut pt, base, size, text).is_err() {
+    if rusnux_arch::map_ram_wx(&mut pt, base, size, text).is_err() {
         log_warn!("el0", "RAM identity map failed");
         return false;
     }

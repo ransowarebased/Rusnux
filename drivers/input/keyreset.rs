@@ -1,20 +1,22 @@
-//! Poll the platform reset keys independently of the progress watchdog.
-use crate::{platform_ops, reboot::emergency_restart};
+//! Polls the platform reset keys independently of the progress watchdog
+//! (Linux `drivers/input/keyreset.c`).
+
 use rusnux_arch::smp::BootSignal;
 use rusnux_arch::timer;
 
 static KEYS_ENABLED: BootSignal = BootSignal::new();
 static KEYS_READY: BootSignal = BootSignal::new();
 
-/// Dedicated CPU for emergency keys. Polling never feeds the progress watchdog.
-pub fn monitor_buttons() -> ! {
+/// Dedicated CPU for emergency keys. `reset_requested` returns `None` while the
+/// keys cannot be read. Polling never feeds the progress watchdog.
+pub fn monitor(reset_requested: fn() -> Option<bool>, restart: fn() -> !) -> ! {
     while KEYS_ENABLED.load() == 0 {
         core::hint::spin_loop();
     }
     loop {
-        if let Some(pressed) = platform_ops::reset_requested() {
+        if let Some(pressed) = reset_requested() {
             if pressed {
-                emergency_restart();
+                restart();
             }
             KEYS_READY.publish(timer::ticks());
         }
@@ -23,12 +25,12 @@ pub fn monitor_buttons() -> ! {
 }
 
 /// Returns `true` when the button observer CPU heartbeat is advancing.
-pub fn buttons_ready() -> bool {
+pub fn ready() -> bool {
     KEYS_READY.advancing()
 }
 
 /// Enables the dedicated button observer CPU and waits for readiness.
-pub fn enable_buttons() -> bool {
+pub fn enable() -> bool {
     KEYS_ENABLED.publish(1);
-    buttons_ready()
+    ready()
 }

@@ -1,17 +1,18 @@
 //! Core kernel runtime modules and syscall dispatch glue.
 
-use crate::{bpf_syscall, log, mmap, rng, socket};
 use rusnux_fs::{
     d_path, eventfd, eventpoll, exec, fcntl, file, ioctl, namei, namespace, open, pipe, read_write,
     readdir, select, stat, statfs, utimes, xattr,
 };
 use runtime::*;
+use rusnux_bpf::syscall as bpf;
+use rusnux_mm::{memfd, mmap, mprotect};
+use rusnux_net::socket;
 use rusnux_uapi::linux::prctl::*;
 use rusnux_uapi::linux::seccomp::*;
 
 pub(crate) mod lib;
 
-pub(crate) mod adapters;
 pub(crate) mod capability;
 pub(crate) mod cred;
 pub(crate) mod entry;

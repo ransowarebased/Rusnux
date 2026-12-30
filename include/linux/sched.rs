@@ -56,6 +56,13 @@ pub enum WaitReason {
     Sleep,
     /// Interruptible device wait that preserves the syscall result on wake.
     Device(DeviceKey),
+    /// Waiting for an eventfd counter to change.
+    EventFd {
+        /// Eventfd table slot ID.
+        id: usize,
+        /// `true` when waiting for room to add, `false` for a nonzero value.
+        write: bool,
+    },
     /// Waiting for pipe readability or writability.
     Pipe {
         /// Pipe table slot ID.

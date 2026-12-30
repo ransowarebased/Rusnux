@@ -10,7 +10,7 @@ use rusnux_linux::uio::{read_to_user, write_from_user};
 use rusnux_mm::mmap::generic_file_mmap;
 use rusnux_security::selinux::hooks::MacHooks;
 
-use crate::vfs::{DirEntry, Vfs};
+use crate::vfs::{DirEntry, NodeKind, Vfs};
 use alloc::vec::Vec;
 use rusnux_uapi::errno::Errno;
 use rusnux_uapi::types::Stat;
@@ -98,6 +98,13 @@ impl<C: Current> FileOperations<C> for VfsFile {
         vfs(rt, Errno::ENOENT)?
             .readdir(path(file))
             .map_err(vfs_to_errno)
+    }
+
+    fn can_poll(&self, file: &File<C>, rt: &mut C) -> bool {
+        // A node that no longer resolves was unlinked: an ordinary file.
+        rt.vfs()
+            .and_then(|vfs| vfs.stat(path(file)).ok())
+            .is_some_and(|st| !matches!(st.kind, NodeKind::Regular | NodeKind::Directory))
     }
 
     fn unlocked_ioctl(

@@ -192,6 +192,10 @@ impl<C: Current> FileOperations<C> for Ext4File {
         generic_file_mmap(cx, file, request, vma)
     }
 
+    fn can_poll(&self, _file: &File<C>, _cx: &mut C) -> bool {
+        false
+    }
+
     fn getattr(&self, file: &File<C>, _cx: &mut C, fd: i32, stat: &mut Stat) -> Result<(), Errno> {
         let size = size(file)?;
         stat.st_ino = 8000 + fd as u64;

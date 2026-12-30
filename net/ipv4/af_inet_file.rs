@@ -3,6 +3,7 @@
 
 use rusnux_linux::uaccess;
 use crate::inet::InetAddr;
+use crate::filter;
 use crate::socket::{
     accept_flags, install_socket, net_to_errno, socket_ioctl, NetHost, SocketLabel, INET_OBJECT, INET_SOCKS,
 };
@@ -59,7 +60,7 @@ impl InetSocket {
             .create(domain as u16, sock_type, protocol)
             .map_err(net_to_errno)?;
         cx.set_object_label((INET_OBJECT, id), label);
-        cx.init_inet_meta(id);
+        filter::sk_alloc(cx, id);
         if nonblock {
             let _ = INET_SOCKS.lock().set_nonblock(id, true);
         }
@@ -83,7 +84,7 @@ impl InetSocket {
         };
         let mut data = alloc::vec![0u8; len.min(4096)];
         uaccess::copy_from_user(buf, &mut data)?;
-        cx.inet_send(self.0, &data, dest, flags)
+        filter::sk_send(cx, self.0, &data, dest, flags)
     }
 }
 
@@ -153,7 +154,7 @@ impl<C: NetHost> FileOperations<C> for InetSocket {
 
     fn release(&self, _file: &File<C>, cx: &mut C, _put: &mut Vec<Arc<File<C>>>) {
         INET_SOCKS.lock().close(self.0);
-        cx.release_inet_meta(self.0);
+        filter::sk_free(cx, self.0);
     }
 }
 
@@ -204,7 +205,7 @@ impl<C: NetHost> ProtoOps<C> for InetSocket {
                 let _ = write_sockaddr_inet(addr, addrlen, ia);
             }
         }
-        cx.init_inet_meta(conn_id);
+        filter::sk_alloc(cx, conn_id);
         install_socket(cx, InetSocket(conn_id), fd_flags, status_flags)
     }
 
@@ -275,9 +276,9 @@ impl<C: NetHost> ProtoOps<C> for InetSocket {
 
     fn setsockopt(&self, cx: &mut C, level: i32, optname: i32, value: &[u8]) -> Result<usize, Errno> {
         if level == SOL_SOCKET && optname == SO_ATTACH_BPF {
-            cx.set_socket_filter(self.0, true, value)?;
+            filter::sk_attach_bpf(cx, self.0, value)?;
         } else if level == SOL_SOCKET && optname == SO_DETACH_FILTER {
-            cx.set_socket_filter(self.0, false, &[])?;
+            filter::sk_detach_filter(cx, self.0)?;
         } else {
             INET_SOCKS
                 .lock()
@@ -287,9 +288,9 @@ impl<C: NetHost> ProtoOps<C> for InetSocket {
         Ok(0)
     }
 
-    fn getsockopt(&self, cx: &mut C, level: i32, optname: i32, out: &mut [u8]) -> Result<usize, Errno> {
+    fn getsockopt(&self, _cx: &mut C, level: i32, optname: i32, out: &mut [u8]) -> Result<usize, Errno> {
         if level == SOL_SOCKET && optname == SO_COOKIE {
-            let cookie = cx.socket_cookie(self.0);
+            let cookie = filter::sock_cookie(self.0);
             let n = out.len().min(8);
             out[..n].copy_from_slice(&cookie.to_ne_bytes()[..n]);
             return Ok(n);
@@ -307,7 +308,7 @@ impl<C: NetHost> ProtoOps<C> for InetSocket {
         } else {
             None
         };
-        cx.inet_send(self.0, data, dest, flags)
+        filter::sk_send(cx, self.0, data, dest, flags)
     }
 
     fn recvmsg(

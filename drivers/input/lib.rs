@@ -2,6 +2,7 @@
 //! Input devices, touch controllers, sensors and haptic feedback.
 
 pub mod evdev;
+pub mod keyreset;
 pub mod misc;
 pub use rusnux_iio as sensors;
 pub use rusnux_linux::input::InputError;

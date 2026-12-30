@@ -5,6 +5,11 @@ edition = "2021"
 description = "Cgroup v1/v2 hierarchy, accounting and limits for Rusnux"
 license = "MIT OR Apache-2.0"
 
+[dependencies]
+rusnux-linux = { path = "../../include/linux", features = ["alloc"] }
+rusnux-locking = { path = "../locking" }
+rusnux-uapi = { path = "../../include/uapi" }
+
 [lib]
 path = "lib.rs"
 

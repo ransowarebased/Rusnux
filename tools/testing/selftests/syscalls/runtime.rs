@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use rusnux_arch::abi::EpollEvent;
 use rusnux_arch::mmu::PAGE_SIZE;
 use rusnux_drv_android::ashmem::{
     AshmemPin, ASHMEM_GET_NAME, ASHMEM_GET_PIN_STATUS, ASHMEM_GET_PROT_MASK, ASHMEM_GET_SIZE,
@@ -19,7 +20,9 @@ use rusnux_kernel_core::runtime::{
 };
 use rusnux_kernel_core::seccomp::SockFprog;
 use rusnux_kernel_core::seccomp::{SockFilter, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO};
+use rusnux_kernel_core::task;
 use rusnux_kernel_core::selftest::{ashmem_id, ashmem_map_count, file_refs, reclaim_ashmem};
+use rusnux_linux::sched::{WaitReason, WaitRequest};
 use rusnux_linux::socket::{AF_UNIX, SOCK_CLOEXEC, SOCK_STREAM};
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
@@ -29,6 +32,7 @@ use rusnux_arch::abi::fcntl::{
     O_CLOEXEC, O_NONBLOCK,
 };
 use rusnux_uapi::linux::capability::{CapUserData, CapUserHeader, LINUX_CAPABILITY_VERSION_3};
+use rusnux_uapi::linux::eventpoll::{EPOLLIN, EPOLL_CTL_ADD, EPOLL_CTL_MOD};
 use rusnux_uapi::linux::fs::{SEEK_CUR, SEEK_END, SEEK_SET};
 use rusnux_uapi::linux::prctl::{
     PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_SECCOMP, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
@@ -245,7 +249,132 @@ pub fn selftest_runtime_android() -> bool {
         return false;
     }
 
+    runtime_events()
+}
+
+/// `epoll` keys items by file and descriptor and refuses files without a poll
+/// operation, blocking `eventfd` calls sleep, and a restarted `epoll_pwait`
+/// keeps its deadline.
+fn runtime_events() -> bool {
+    let mut rt = Box::new(KernelSyscallRuntime::new());
+    rt.unwind_on_exit = false;
+    rt.attach_vfs(init_vfs_mounts());
+    epoll_keys(&mut rt) && epoll_refuses_files(&mut rt) && eventfd_blocks(&mut rt)
+}
+
+fn epoll_ctl(rt: &mut KernelSyscallRuntime, epfd: i32, op: i32, fd: i32) -> Result<usize, Errno> {
+    let event = EpollEvent::new(EPOLLIN, fd as u64);
+    rt.sys_epoll_ctl(epfd, op, fd, core::ptr::from_ref(&event) as usize)
+}
+
+/// Ready items now: how many, and the data of the first.
+fn epoll_now(rt: &mut KernelSyscallRuntime, epfd: i32) -> Option<(usize, u64)> {
+    let mut out = [EpollEvent::default(); 4];
+    let ready = rt
+        .sys_epoll_pwait(epfd, out.as_mut_ptr() as usize, out.len() as i32, 0, 0, 8)
+        .ok()?;
+    let data = out[0].data;
+    Some((ready, data))
+}
+
+fn epoll_keys(rt: &mut KernelSyscallRuntime) -> bool {
+    let (mut old, mut new) = ([-1i32; 2], [-1i32; 2]);
+    let Ok(epfd) = rt.sys_epoll_create1(0) else {
+        return false;
+    };
+    let epfd = epfd as i32;
+    if rt.sys_pipe2(core::ptr::from_mut(&mut old) as usize, O_NONBLOCK) != Ok(0)
+        || epoll_ctl(rt, epfd, EPOLL_CTL_ADD, old[0]) != Ok(0)
+    {
+        return false;
+    }
+    // A duplicate keeps the file, and with it the item, past `close`.
+    let Ok(dup) = rt.sys_fcntl(old[0], F_DUPFD_CLOEXEC, 20) else {
+        return false;
+    };
+    let byte = 1u8;
+    if rt.sys_close(old[0]) != Ok(0)
+        || rt.sys_write(old[1], core::ptr::from_ref(&byte) as usize, 1) != Ok(1)
+        || epoll_now(rt, epfd) != Some((1, old[0] as u64))
+    {
+        return false;
+    }
+    // The freed number names another file, which can be added under it.
+    if rt.sys_pipe2(core::ptr::from_mut(&mut new) as usize, O_NONBLOCK) != Ok(0)
+        || new[0] != old[0]
+        || epoll_ctl(rt, epfd, EPOLL_CTL_MOD, new[0]) != Err(Errno::ENOENT)
+        || epoll_ctl(rt, epfd, EPOLL_CTL_ADD, new[0]) != Ok(0)
+        || epoll_ctl(rt, epfd, EPOLL_CTL_ADD, new[0]) != Err(Errno::EEXIST)
+    {
+        return false;
+    }
+    // The last close releases the file and drops its item.
+    rt.sys_close(dup as i32) == Ok(0) && epoll_now(rt, epfd) == Some((0, 0))
+}
+
+fn epoll_refuses_files(rt: &mut KernelSyscallRuntime) -> bool {
+    let Ok(epfd) = rt.sys_epoll_create1(0) else {
+        return false;
+    };
+    for path in [b"/proc/version\0".as_slice(), b"/proc\0"] {
+        let Ok(fd) = rt.sys_openat(AT_FDCWD, path.as_ptr() as usize, 0, 0) else {
+            return false;
+        };
+        if epoll_ctl(rt, epfd as i32, EPOLL_CTL_ADD, fd as i32) != Err(Errno::EPERM) {
+            return false;
+        }
+    }
     true
+}
+
+fn eventfd_blocks(rt: &mut KernelSyscallRuntime) -> bool {
+    let mut value = 0u64;
+    let out = core::ptr::from_mut(&mut value) as usize;
+    let Ok(nonblock) = rt.sys_eventfd2(0, O_NONBLOCK) else {
+        return false;
+    };
+    let Ok(fd) = rt.sys_eventfd2(0, 0) else {
+        return false;
+    };
+    let fd = fd as i32;
+    rt.unwind_on_exit = true;
+    let blocked = |write: bool| {
+        matches!(
+            task::take_pending_block(),
+            Some(WaitRequest { reason: WaitReason::EventFd { write: end, .. }, .. }) if end == write
+        )
+    };
+    let _ = task::take_pending_block();
+    if rt.sys_read(nonblock as i32, out, 8) != Err(Errno::EAGAIN)
+        || task::take_pending_block().is_some()
+        || rt.sys_read(fd, out, 8) != Err(Errno::EAGAIN)
+        || !blocked(false)
+    {
+        return false;
+    }
+    let (most, one) = (u64::MAX - 1, 1u64);
+    if rt.sys_write(fd, core::ptr::from_ref(&most) as usize, 8) != Ok(8)
+        || rt.sys_write(fd, core::ptr::from_ref(&one) as usize, 8) != Err(Errno::EAGAIN)
+        || !blocked(true)
+        || rt.sys_read(fd, out, 8) != Ok(8)
+        || value != most
+    {
+        return false;
+    }
+
+    // The restart of a timed `epoll_pwait` waits for the same deadline.
+    let Ok(epfd) = rt.sys_epoll_create1(0) else {
+        return false;
+    };
+    let mut event = [EpollEvent::default(); 1];
+    let mut deadline = || {
+        let events = event.as_mut_ptr() as usize;
+        rt.sys_epoll_pwait(epfd as i32, events, 1, 10_000, 0, 8)
+            .ok()?;
+        task::take_pending_block()?.deadline_ns
+    };
+    let first = deadline();
+    first.is_some() && deadline() == first
 }
 
 /// Phase-2 self-test verifying wired Android/security/ext4 syscall paths

@@ -13,16 +13,19 @@
 extern crate alloc;
 
 pub use rusnux_uapi::linux::bpf as insn;
-mod bpf_core;
+pub mod cgroup;
+mod core;
+pub mod inode;
 mod map;
 mod registry;
+pub mod syscall;
 mod verifier;
 
 #[cfg(test)]
 mod tests;
 
 pub use insn::Insn;
-pub use bpf_core::{run, Env, Fault};
+pub use self::core::{run, Env, Fault};
 pub use map::{Map, MapStore, MapType, BPF_ANY, BPF_EXIST, BPF_NOEXIST};
 pub use registry::{ObjRef, Program, Registry};
 pub use verifier::{verify, VerifyError};

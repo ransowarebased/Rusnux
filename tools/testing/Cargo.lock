@@ -8,7 +8,11 @@ version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
  "rusnux-arch-x86",
+ "rusnux-arm64-mm",
+ "rusnux-arm64-process",
+ "rusnux-arm64-traps",
  "rusnux-asm-generic",
+ "rusnux-uapi",
 ]
 
 [[package]]
@@ -35,6 +39,29 @@ name = "rusnux-arm-smccc"
 version = "0.1.0"
 dependencies = [
  "rusnux-of",
+]
+
+[[package]]
+name = "rusnux-arm64-mm"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-of",
+]
+
+[[package]]
+name = "rusnux-arm64-process"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-arm64-mm",
+]
+
+[[package]]
+name = "rusnux-arm64-traps"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
 ]
 
 [[package]]
@@ -143,6 +170,7 @@ name = "rusnux-linux"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch",
+ "rusnux-lib",
  "rusnux-locking",
  "rusnux-uapi",
 ]

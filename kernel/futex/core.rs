@@ -48,15 +48,6 @@ impl FutexQueue {
             .take(limit)
             .filter_map(|slot| slot.take().map(|waiter| waiter.tid))
     }
-
-    #[allow(dead_code)]
-    pub(crate) fn remove_waiter(&mut self, tid: TaskId) {
-        for slot in &mut self.slots {
-            if slot.is_some_and(|w| w.tid == tid) {
-                *slot = None;
-            }
-        }
-    }
 }
 
 /// Computes the futex wait-queue key for `uaddr` and `op`.

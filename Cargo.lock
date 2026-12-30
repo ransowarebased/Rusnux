@@ -169,12 +169,24 @@ dependencies = [
 name = "rusnux-bpf"
 version = "0.1.0"
 dependencies = [
+ "rusnux-arch",
+ "rusnux-cgroup",
+ "rusnux-fs",
+ "rusnux-linux",
+ "rusnux-locking",
+ "rusnux-printk",
+ "rusnux-security",
  "rusnux-uapi",
 ]
 
 [[package]]
 name = "rusnux-cgroup"
 version = "0.1.0"
+dependencies = [
+ "rusnux-linux",
+ "rusnux-locking",
+ "rusnux-uapi",
+]
 
 [[package]]
 name = "rusnux-char"
@@ -295,6 +307,7 @@ dependencies = [
 name = "rusnux-drv-input"
 version = "0.1.0"
 dependencies = [
+ "rusnux-arch",
  "rusnux-iio",
  "rusnux-linux",
 ]
@@ -424,6 +437,7 @@ dependencies = [
  "rusnux-char",
  "rusnux-drv-android",
  "rusnux-drv-base",
+ "rusnux-drv-input",
  "rusnux-fs",
  "rusnux-lib",
  "rusnux-linux",

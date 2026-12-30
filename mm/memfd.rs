@@ -191,6 +191,10 @@ impl<C: MemfdHost> FileOperations<C> for MemfdFile {
         generic_file_mmap(cx, file, request, vma)
     }
 
+    fn can_poll(&self, _file: &File<C>, _cx: &mut C) -> bool {
+        false
+    }
+
     fn getattr(
         &self,
         _file: &File<C>,

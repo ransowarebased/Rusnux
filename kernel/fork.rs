@@ -1,9 +1,8 @@
 //! Process creation and saved per-task state. Open pipes stay in the shared kernel table.
-use super::{nsproxy, KernelSyscallRuntime, UserPagePool};
+use super::{nsproxy, KernelSyscallRuntime};
 use crate::global::Global;
 use crate::itimer::ItimerVal;
-use crate::memory::{Space, UserLayout};
-use crate::runtime::{FsStruct, MmStruct, Seccomp, SighandStruct, SignalStruct, UtsState, RUNTIME};
+use crate::runtime::{FsStruct, Seccomp, SighandStruct, SignalStruct, UtsState, RUNTIME};
 use crate::task::{
     InitImage, RunQueue, TaskState, UserTask, WaitReason, MAX_TASKS, USER_TIMESLICE_TICKS,
 };
@@ -18,14 +17,24 @@ use rusnux_arch::{
     exceptions::{CloneArgs, TrapFrame},
     processor, IrqSafeSpinLock,
 };
-use rusnux_fs::elf_load::{load_elf_user_image, DEFAULT_USER_STACK_PAGES, DEFAULT_USER_STACK_TOP};
+use rusnux_fs::elf_load::{
+    load_dynamic_elf_user_image_with_backing, load_elf_user_image, LoadedDynamicUserImage,
+    DEFAULT_USER_STACK_PAGES, DEFAULT_USER_STACK_TOP,
+};
 use rusnux_fs::exec::{prepare_binprm, Executable, LinuxBinprm};
 use rusnux_fs::file::do_close_on_exec;
 use rusnux_linux::fdtable::{FdTable, FilesStruct};
 use rusnux_linux::uaccess;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::SigAltStack;
-use rusnux_security::selinux::hooks::MacHooks;
+use rusnux_mm::memfd::MemfdHost;
+use rusnux_mm::memory::{Space, UserLayout};
+use rusnux_mm::mmap::{
+    self, MapPageFn, MmStruct, MmapHost, ProtectPageFn, UnmapPageFn, UserPagePool,
+};
+use rusnux_mm::mprotect::MprotectHost;
+use rusnux_mm::vmm::AddressSpace;
+use rusnux_security::selinux::hooks::{self, MEMFD_OBJECT};
 
 /// Next process id to hand out; 1 is the initial process.
 pub(crate) static NEXT_PID: Global<u64> = Global::new(|| 2);
@@ -480,7 +489,7 @@ impl RunQueue {
             let parent_idx = self.active_idx;
             let mut parent_frame = *frame;
             let parent_tls = processor::get_user_tls();
-            let base = self.active_mem.base;
+            let base = self.active_mem.base();
             // SAFETY: vfork shares the active Space and MmStruct with the parent until execve or _exit.
             let parent_state = unsafe { rt.fork_process_with_flags(base, base, flags) };
             let child_pid = rt.pid;
@@ -562,8 +571,8 @@ impl RunQueue {
         let mut child_space = self.spare()?;
         let pool_next = rt.pool_next_pa();
         self.active_mem.copy_to(&mut child_space, pool_next);
-        let parent_base = self.active_mem.base;
-        let child_base = child_space.base;
+        let parent_base = self.active_mem.base();
+        let child_base = child_space.base();
         child_space.activate()?;
 
         // SAFETY: copy_to duplicated the active prefix including the current pool.
@@ -623,6 +632,121 @@ impl RunQueue {
     }
 }
 
+impl MmapHost for KernelSyscallRuntime {
+    fn mm(&self) -> &Arc<IrqSafeSpinLock<MmStruct>> {
+        &self.mm
+    }
+
+    fn is_serial_shell(&self) -> bool {
+        crate::tty_io::TTY.lock().serial_shell
+    }
+
+    fn fd_security(&mut self, fd: i32) -> Result<Option<(u32, &'static str)>, Errno> {
+        hooks::fd_security(self, fd)
+    }
+
+    fn mac_allow(&mut self, sid: u32, class: &str, perms: &[&str]) -> Result<(), Errno> {
+        hooks::mac_allow(self, sid, class, perms)
+    }
+
+    fn mac_map(
+        &mut self,
+        file: Option<(u32, &'static str)>,
+        shared: bool,
+        write: bool,
+        execute: bool,
+    ) -> Result<(), Errno> {
+        hooks::mac_map(self, file, shared, write, execute)
+    }
+
+    fn dec_ashmem_map(&self, id: usize) {
+        if let Some(entry) = crate::ashmem_file::ASHMEM.lock().get_mut(id) {
+            entry.dec_map();
+        }
+    }
+
+    fn unmap_device(&self, key: rusnux_linux::sched::DeviceKey) {
+        crate::runtime::unmap_device(key, self.pid as i32);
+    }
+}
+
+impl MprotectHost for KernelSyscallRuntime {
+    fn mac_active(&self) -> bool {
+        hooks::mac_active()
+    }
+
+    fn mac_self(&mut self, perm: &str) -> Result<(), Errno> {
+        hooks::mac_self(self, perm)
+    }
+}
+
+impl MemfdHost for KernelSyscallRuntime {
+    fn label_memfd(&mut self, id: usize) {
+        hooks::label_memfd(self, id);
+    }
+
+    fn memfd_security(&self, id: usize) -> (u32, &'static str) {
+        let object = hooks::object_security((MEMFD_OBJECT, id));
+        (object.sid, object.class)
+    }
+}
+
+impl KernelSyscallRuntime {
+    /// Returns the high-water physical address of the active user page pool.
+    pub fn pool_next_pa(&self) -> usize {
+        self.mm.lock().fallback_pool.next_pa
+    }
+
+    /// Registers a callback that maps newly allocated 4 KiB pages into the active page table.
+    pub fn set_map_page_cb(&mut self, cb: MapPageFn) {
+        mmap::set_map_page_cb(cb);
+    }
+
+    /// Registers a callback that unmaps a 4 KiB L3 user page from the active page table.
+    pub fn set_unmap_page_cb(&mut self, cb: UnmapPageFn) {
+        mmap::set_unmap_page_cb(cb);
+    }
+
+    /// Registers a callback that updates permissions on a 4 KiB L3 user page.
+    pub fn set_protect_page_cb(&mut self, cb: ProtectPageFn) {
+        mmap::set_protect_page_cb(cb);
+    }
+
+    /// Configures a contiguous physical pool used to back `brk` and `mmap` pages
+    /// when `PMM` has no mapped frames or isn't initialized yet.
+    ///
+    /// # Safety
+    /// Same requirements as [`UserPagePool::new`]: `[base_pa, base_pa + size)`
+    /// must be valid, writable, directly addressable backing RAM that outlives
+    /// `self` (and any page mappings installed from it) and is not aliased by
+    /// active Rust references while managed by `self`.
+    pub unsafe fn set_user_page_pool(&mut self, base_pa: usize, size: usize) {
+        // SAFETY: Caller upholds `UserPagePool::new`'s contract for `[base_pa, base_pa + size)`.
+        self.mm.lock().fallback_pool = unsafe { UserPagePool::new(base_pa, size) };
+    }
+
+    /// Resets heap/mmap cursors and exit status for launching a fresh EL0 process.
+    /// Detaches from any shared `MmStruct` (e.g. after `vfork`).
+    pub fn reset_for_process(&mut self, brk_base: u64, mmap_base: u64) {
+        if Arc::strong_count(&self.mm) > 1 {
+            self.mm = Arc::new(IrqSafeSpinLock::new(MmStruct::new(brk_base, mmap_base)));
+        } else {
+            let mut mm = self.mm.lock();
+            mm.brk_base = brk_base;
+            mm.brk_cur = brk_base;
+            mm.mmap_cursor = mmap_base;
+            mm.vmm = AddressSpace::new(rusnux_arch::mmu::USER_VA_LIMIT as u64);
+        }
+        self.exit_status = None;
+    }
+
+    /// Replaces the address space with the image loaded into `space`.
+    fn exec_mmap(&mut self, space: &Space, path: &str, image: &LoadedDynamicUserImage) {
+        self.commit_exec(path, image.image.brk_base);
+        space.install(&mut self.mm.lock(), &image.mappings);
+    }
+}
+
 fn exec_random() -> [u8; 16] {
     let mut bytes = [0; 16];
     crate::rng::fill_random(&mut bytes);
@@ -670,17 +794,18 @@ pub unsafe fn prepare_init(
     let exec_argv_refs: Vec<_> = exe.argv.iter().map(String::as_str).collect();
     let exec_path = &exe.path;
     let mut memory = Space::allocate(&layout)?;
-    let loaded = memory.load(
-        &layout,
-        &exe.plan(exec_random(), path, &exec_argv_refs, envp),
-    )?;
+    let plan = exe.plan(exec_random(), path, &exec_argv_refs, envp);
+    // SAFETY: `Space::load` hands out distinct writable frames.
+    let loaded = memory.load(&layout, |pt, page| unsafe {
+        load_dynamic_elf_user_image_with_backing(&plan, pt, page)
+    })?;
     let sched_id = {
         let mut lock = RUNTIME.lock();
         let rt = lock.as_mut().ok_or(Errno::EIO)?;
         rt.attach_vfs(vfs);
         rt.unwind_on_exit = true;
         memory.activate()?;
-        memory.install(rt, exec_path, &loaded);
+        rt.exec_mmap(&memory, exec_path, &loaded);
         let id = {
             let mut sched = crate::task::SCHEDULER.lock();
             sched.set_timeslice(USER_TIMESLICE_TICKS);
@@ -724,7 +849,11 @@ impl RunQueue {
         plan.gid = rt.cred.gid;
         plan.effective_ids = (rt.cred.euid, rt.cred.egid);
         let mut fresh = self.spare()?;
-        let image = match fresh.load(&self.layout, &plan) {
+        // SAFETY: `Space::load` hands out distinct writable frames.
+        let loaded = fresh.load(&self.layout, |pt, page| unsafe {
+            load_dynamic_elf_user_image_with_backing(&plan, pt, page)
+        });
+        let image = match loaded {
             Ok(img) => img,
             Err(e) => {
                 self.spare.push(fresh);
@@ -733,7 +862,7 @@ impl RunQueue {
         };
         self.active_mem.sync_tables();
         fresh.activate()?;
-        fresh.install(rt, &exe.path, &image);
+        rt.exec_mmap(&fresh, &exe.path, &image);
         rt.cred_mut().security.exec(next_sid);
         if let Some(task) = crate::task::SCHEDULER
             .lock()

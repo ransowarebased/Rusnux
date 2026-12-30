@@ -1,8 +1,9 @@
 //! Virtual memory mapping syscalls (`brk`, `mmap`, `munmap`) and user page callbacks.
 
 use crate::pmm::PMM;
-use crate::vmm::{VmArea, VmKind, VmProt};
+use crate::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 use crate::{align_up, PAGE_SIZE};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rusnux_arch::mmu::{MemAttr, PageFlags};
 use rusnux_arch::IrqSafeSpinLock;
@@ -209,32 +210,83 @@ impl UserPagePool {
     }
 }
 
+/// Process address space (Linux `struct mm_struct`), shared on `CLONE_VM`.
+#[derive(Clone, Debug)]
+pub struct MmStruct {
+    /// Virtual memory area tracker for this address space.
+    pub vmm: AddressSpace,
+    /// Initial page-aligned program break virtual address.
+    pub brk_base: u64,
+    /// Current program break virtual address.
+    pub brk_cur: u64,
+    /// Next candidate virtual address for non-fixed `mmap` allocations.
+    pub mmap_cursor: u64,
+    /// Frames backing `brk` and `mmap` pages.
+    pub fallback_pool: UserPagePool,
+}
+
+impl MmStruct {
+    /// Creates an empty address space with the given break and mmap cursors.
+    pub const fn new(brk_base: u64, mmap_base: u64) -> Self {
+        Self {
+            vmm: AddressSpace::new(rusnux_arch::mmu::USER_VA_LIMIT as u64),
+            brk_base,
+            brk_cur: brk_base,
+            mmap_cursor: mmap_base,
+            fallback_pool: UserPagePool::empty(),
+        }
+    }
+
+    fn has_non_heap_overlap(&self, start: u64, end: u64) -> bool {
+        self.vmm
+            .areas()
+            .iter()
+            .any(|a| a.kind != VmKind::Heap && a.overlaps(start, end))
+    }
+
+    fn has_protected_overlap(&self, start: u64, end: u64) -> bool {
+        self.vmm
+            .areas()
+            .iter()
+            .any(|a| a.overlaps(start, end) && matches!(a.kind, VmKind::Kernel | VmKind::SharedMem))
+    }
+
+    fn find_free_gap(&self, aligned_len: u64) -> Option<u64> {
+        self.vmm
+            .find_free_gap(aligned_len, PAGE_SIZE, self.mmap_cursor)
+    }
+
+    /// Removes the areas in `[start, end)` and returns those that carry driver
+    /// mapping state.
+    fn remove_range_collecting(&mut self, start: u64, end: u64) -> Vec<VmArea> {
+        let removed = self
+            .vmm
+            .areas()
+            .iter()
+            .filter(|a| {
+                a.start >= start && a.end <= end && (a.ashmem_id.is_some() || a.device.is_some())
+            })
+            .cloned()
+            .collect();
+        self.vmm.remove_range(start, end);
+        removed
+    }
+
+    /// The parts of `[start, end)` that have frames behind them.
+    fn backed_overlap_ranges(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        self.vmm
+            .areas()
+            .iter()
+            .filter(|area| area.kind != VmKind::Reserved && area.overlaps(start, end))
+            .map(|area| (start.max(area.start), end.min(area.end)))
+            .collect()
+    }
+}
+
 /// Kernel operations required by `brk`, `mmap`, `munmap`, and `generic_file_mmap`.
 pub trait MmapHost: FdTable + FileContext<VmArea = VmArea, PageFlags = PageFlags> {
-    /// Returns `(brk_base, brk_cur, va_limit)` for the calling process.
-    fn brk_state(&self) -> (u64, u64, u64);
-    /// Updates the calling process `brk_cur`.
-    fn set_brk_cur(&mut self, req: u64);
-    /// Returns `va_limit` for the calling process address space.
-    fn va_limit(&self) -> u64;
-    /// Returns `true` if a non-heap VMA overlaps `[start, end)`.
-    fn has_non_heap_overlap(&self, start: u64, end: u64) -> bool;
-    /// Returns `true` if a kernel or shared-memory VMA overlaps `[start, end)`.
-    fn has_protected_overlap(&self, start: u64, end: u64) -> bool;
-    /// Finds a free gap of `aligned_len` bytes starting from `mmap_cursor`.
-    fn find_free_gap(&self, aligned_len: u64) -> Option<u64>;
-    /// Advances `mmap_cursor` to `end`.
-    fn set_mmap_cursor(&mut self, end: u64);
-    /// Inserts a new [`VmArea`] into the calling process address space.
-    fn add_vma(&mut self, area: VmArea) -> Result<(), Errno>;
-    /// Removes VMAs in `[start, end)` and returns any that carried driver mapping state.
-    fn remove_vma_range_collecting(&mut self, start: u64, end: u64) -> Vec<VmArea>;
-    /// Returns non-reserved VMA sub-ranges overlapping `[start, end)`.
-    fn backed_overlap_ranges(&self, start: u64, end: u64) -> Vec<(u64, u64)>;
-    /// Releases an unmapped page back to the calling process fallback pool.
-    fn release_pool_page(&mut self, pa: usize);
-    /// Allocates and zeroes a page from the calling process fallback pool, if available.
-    fn alloc_pool_page(&mut self) -> Option<usize>;
+    /// The address space of the calling process.
+    fn mm(&self) -> &Arc<IrqSafeSpinLock<MmStruct>>;
     /// Returns `true` when interactive serial shell mode is active.
     fn is_serial_shell(&self) -> bool;
     /// Returns the SELinux `(sid, class)` of descriptor `fd`, if MAC is active.
@@ -258,7 +310,10 @@ pub trait MmapHost: FdTable + FileContext<VmArea = VmArea, PageFlags = PageFlags
 /// Implements `brk(2)`.
 pub fn sys_brk<C: MmapHost>(cx: &mut C, brk: usize) -> Result<usize, Errno> {
     let req = brk as u64;
-    let (brk_base, brk_cur, va_limit) = cx.brk_state();
+    let (brk_base, brk_cur, va_limit) = {
+        let mm = cx.mm().lock();
+        (mm.brk_base, mm.brk_cur, mm.vmm.va_limit)
+    };
     if req == 0 || req < brk_base {
         return Ok(brk_cur as usize);
     }
@@ -267,12 +322,17 @@ pub fn sys_brk<C: MmapHost>(cx: &mut C, brk: usize) -> Result<usize, Errno> {
         return Ok(brk_cur as usize);
     }
     let aligned_new = align_up(req, PAGE_SIZE);
-    if aligned_new > aligned_old && cx.has_non_heap_overlap(aligned_old, aligned_new) {
+    if aligned_new > aligned_old
+        && cx
+            .mm()
+            .lock()
+            .has_non_heap_overlap(aligned_old, aligned_new)
+    {
         return Ok(brk_cur as usize);
     }
     if aligned_new > aligned_old {
         map_new_user_pages(cx, aligned_old, aligned_new, PageFlags::user_rw())?;
-        let _ = cx.add_vma(VmArea::new(
+        let _ = cx.mm().lock().vmm.add_area(VmArea::new(
             aligned_old,
             aligned_new,
             VmProt::rw().union(VmProt::USER),
@@ -280,7 +340,7 @@ pub fn sys_brk<C: MmapHost>(cx: &mut C, brk: usize) -> Result<usize, Errno> {
             "[heap]",
         ));
     }
-    cx.set_brk_cur(req);
+    cx.mm().lock().brk_cur = req;
     Ok(req as usize)
 }
 
@@ -298,7 +358,7 @@ pub fn sys_mmap<C: MmapHost>(
     if len == 0 {
         return Err(Errno::EINVAL);
     }
-    let va_limit = cx.va_limit();
+    let va_limit = cx.mm().lock().vmm.va_limit;
     if len as u64 > va_limit {
         return Err(Errno::ENOMEM);
     }
@@ -315,14 +375,17 @@ pub fn sys_mmap<C: MmapHost>(
         }
         addr as u64
     } else {
-        cx.find_free_gap(aligned_len).ok_or(Errno::ENOMEM)?
+        cx.mm()
+            .lock()
+            .find_free_gap(aligned_len)
+            .ok_or(Errno::ENOMEM)?
     };
 
     let end = va
         .checked_add(aligned_len)
         .filter(|&end| end <= va_limit)
         .ok_or(Errno::ENOMEM)?;
-    if cx.has_protected_overlap(va, end) {
+    if cx.mm().lock().has_protected_overlap(va, end) {
         return Err(Errno::EACCES);
     }
     let is_file_backed = !mflags.is_anonymous();
@@ -397,11 +460,15 @@ pub fn sys_mmap<C: MmapHost>(
         area
     };
     if mflags.is_fixed() {
-        let _ = cx.remove_vma_range_collecting(va, end);
+        let _ = cx.mm().lock().remove_range_collecting(va, end);
     } else {
-        cx.set_mmap_cursor(end);
+        cx.mm().lock().mmap_cursor = end;
     }
-    cx.add_vma(area)?;
+    cx.mm()
+        .lock()
+        .vmm
+        .add_area(area)
+        .map_err(|_| Errno::ENOMEM)?;
     Ok(va as usize)
 }
 
@@ -426,11 +493,11 @@ fn call_file_mmap<C: MmapHost>(
 
 fn unmap_backed_pages<C: MmapHost>(cx: &mut C, start: u64, end: u64) -> Result<(), Errno> {
     let page_size = PAGE_SIZE as usize;
-    let ranges = cx.backed_overlap_ranges(start, end);
+    let ranges = cx.mm().lock().backed_overlap_ranges(start, end);
     for (a, b) in ranges {
         for page in (a..b).step_by(page_size) {
             if let Some(pa) = unmap_user_page_hw(page as usize).map_err(|()| Errno::ENOMEM)? {
-                cx.release_pool_page(pa);
+                cx.mm().lock().fallback_pool.release(pa);
             }
         }
     }
@@ -444,14 +511,14 @@ pub fn sys_munmap<C: MmapHost>(cx: &mut C, addr: usize, len: usize) -> Result<us
         return Err(Errno::EINVAL);
     }
     let start = addr as u64;
-    let va_limit = cx.va_limit();
+    let va_limit = cx.mm().lock().vmm.va_limit;
     let end = start
         .checked_add(len as u64)
         .filter(|&end| end <= va_limit)
         .map(|end| align_up(end, PAGE_SIZE))
         .ok_or(Errno::EINVAL)?;
     unmap_backed_pages(cx, start, end)?;
-    let removed = cx.remove_vma_range_collecting(start, end);
+    let removed = cx.mm().lock().remove_range_collecting(start, end);
     for area in removed {
         if let Some(id) = area.ashmem_id {
             cx.dec_ashmem_map(id);
@@ -465,8 +532,9 @@ pub fn sys_munmap<C: MmapHost>(cx: &mut C, addr: usize, len: usize) -> Result<us
 
 /// Allocates and zeroes a backing page from the fallback pool or PMM.
 pub fn alloc_backing_page<C: MmapHost>(cx: &mut C) -> Option<usize> {
-    if let Some(pa) = cx.alloc_pool_page() {
-        return Some(pa);
+    let pooled = cx.mm().lock().fallback_pool.alloc_zeroed_page();
+    if pooled.is_some() {
+        return pooled;
     }
     if cx.is_serial_shell() {
         return None;

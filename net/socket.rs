@@ -4,8 +4,9 @@
 use rusnux_linux::uaccess;
 use crate::af_inet::InetSocket;
 use crate::af_netlink::NetlinkSocket;
-use crate::af_unix::{UnixSocket, UnixSocketTable, SOL_SOCKET};
-use crate::inet::{InetAddr, InetSocketTable};
+use crate::af_unix::{UnixSocket, SOL_SOCKET};
+use crate::filter::SockMeta;
+use crate::inet::{InetSocketTable};
 use crate::loopback;
 use crate::netbuf::NetError;
 use crate::netlink::NetlinkSocketTable;
@@ -49,8 +50,6 @@ pub struct SocketLabel {
 pub trait NetHost: FdTable {
     /// Calling process TGID (`pid`).
     fn pid(&self) -> u64;
-    /// Global `AF_UNIX` socket table owned by the kernel.
-    fn unix_socks(&self) -> &'static Global<UnixSocketTable<Arc<File<Self>>>>;
     /// Returns `true` when MAC policy enforcement is active.
     fn mac_active(&self) -> bool;
     /// Checks `perms` from the calling domain to `(target, class)`.
@@ -76,22 +75,17 @@ pub trait NetHost: FdTable {
     fn sid_to_context(&self, sid: u32) -> Result<Vec<u8>, Errno>;
     /// Runs cgroup BPF `sock_create` hook.
     fn bpf_sock_create(&mut self, domain: i32, sock_type: i32, protocol: i32) -> Result<(), Errno>;
-    /// Initializes BPF metadata for an `AF_INET`/`AF_INET6` socket.
-    fn init_inet_meta(&mut self, id: usize);
-    /// Releases BPF metadata for an `AF_INET`/`AF_INET6` socket.
-    fn release_inet_meta(&mut self, id: usize);
-    /// Sends bytes over `AF_INET`/`AF_INET6` through BPF egress/ingress hooks.
-    fn inet_send(
-        &mut self,
-        id: usize,
-        data: &[u8],
-        dest: Option<InetAddr>,
-        flags: i32,
-    ) -> Result<usize, Errno>;
-    /// Applies `SO_ATTACH_BPF` or `SO_DETACH_FILTER` on socket `id`.
-    fn set_socket_filter(&mut self, id: usize, attach: bool, value: &[u8]) -> Result<(), Errno>;
-    /// Reads the `SO_COOKIE` value for socket `id`.
-    fn socket_cookie(&self, id: usize) -> u64;
+    /// A new cookie, and the cgroup and user that own a socket created now.
+    fn sk_owner(&self) -> (u64, u64, u32);
+    /// A reference to the socket filter program behind `fd`.
+    fn bpf_prog_get(&mut self, fd: i32) -> Result<u32, Errno>;
+    /// Drops a program reference.
+    fn bpf_prog_put(&mut self, id: u32);
+    /// Runs the egress programs of the sending socket's cgroup.
+    fn bpf_skb_egress(&self, sk: &SockMeta, data: &[u8]) -> Result<(), Errno>;
+    /// How many bytes of `data` reach `sk` past its cgroup's ingress programs
+    /// and its own filter.
+    fn bpf_deliver_len(sk: &SockMeta, data: &[u8]) -> usize;
 }
 
 /// Maps a [`NetError`] to its Linux `errno`.

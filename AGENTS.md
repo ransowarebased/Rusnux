@@ -21,9 +21,10 @@
 
 The x86-64 image does not link `rusnux-kernel-core` yet. It has its own entry,
 memory setup, scheduler, ELF loader and system calls under `arch/x86/`, and
-shares the storage crates (`block/`, `drivers/ata/`, `fs/{isofs,squashfs,overlayfs}/`)
-and `lib/fonts/`. A change to shared system call code therefore does not reach
-x86-64, and the reverse is also true. State which architecture a change was
+shares the storage crates (`block/`, `drivers/ata/`, `fs/{isofs,squashfs,overlayfs}/`),
+`lib/fonts/`, the architecture facade `rusnux-arch` and the userspace ABI crate
+`rusnux-uapi`. A change to system call code therefore does not reach x86-64,
+and the reverse is also true. State which architecture a change was
 verified on.
 
 ---
@@ -133,7 +134,7 @@ rusnux/
 ├── init/                     # Kernel entry, mounts, initramfs, boot profiles and checks
 ├── kernel/                   # sched/, time/, futex/, locking/, printk/, trace/, entry/, bpf/, cgroup/
 ├── lib/                      # Common software routines (crypto/, fonts/, kfifo, once, regio)
-├── mm/                       # Physical memory, heap (slob), virtual memory, shmem
+├── mm/                       # Physical memory, heap (slob), virtual memory, address spaces, shmem
 ├── net/                      # core/, ipv4/, netlink/, unix/, socket
 ├── security/                 # SELinux
 ├── sound/soc/qcom/           # Qualcomm ASoC codecs and audio crate

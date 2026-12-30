@@ -191,6 +191,10 @@ impl<C: ProcAttrHost> FileOperations<C> for ProcAttr {
         write_proc_attr(cx, self.pid, self.attr, buf, count)
     }
 
+    fn can_poll(&self, _file: &File<C>, _cx: &mut C) -> bool {
+        false
+    }
+
     fn getattr(
         &self,
         _file: &File<C>,

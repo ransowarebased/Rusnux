@@ -9,14 +9,15 @@ use rusnux_uapi::types::MmapProt;
 
 /// Extra kernel operations required by [`sys_mprotect`].
 pub trait MprotectHost: MmapHost {
-    /// Returns a clone of the VMA covering `va`, if any.
-    fn vma_at(&self, va: u64) -> Option<VmArea>;
     /// Returns `true` when MAC policy enforcement is active.
     fn mac_active(&self) -> bool;
     /// Checks a `process` permission of the calling domain on itself.
     fn mac_self(&mut self, perm: &str) -> Result<(), Errno>;
-    /// Updates protection bits for VMAs covering `[start, end)`.
-    fn set_vma_protection(&mut self, start: u64, end: u64, prot: VmProt);
+}
+
+fn vma_at<C: MmapHost>(cx: &C, va: u64) -> Result<VmArea, Errno> {
+    let area = cx.mm().lock().vmm.find(va).cloned();
+    area.ok_or(Errno::ENOMEM)
 }
 
 /// Implements `mprotect(2)`.
@@ -31,7 +32,7 @@ pub fn sys_mprotect<C: MprotectHost>(
         return Err(Errno::EINVAL);
     }
     let start = addr as u64;
-    let va_limit = cx.va_limit();
+    let va_limit = cx.mm().lock().vmm.va_limit;
     let end = start
         .checked_add(len as u64)
         .filter(|&end| end <= va_limit)
@@ -53,7 +54,7 @@ pub fn sys_mprotect<C: MprotectHost>(
 
     let mut cursor = start;
     while cursor < end {
-        let area = cx.vma_at(cursor).ok_or(Errno::ENOMEM)?;
+        let area = vma_at(cx, cursor)?;
         if area.kind == VmKind::Kernel && mprot.contains(MmapProt::WRITE) {
             return Err(Errno::EACCES);
         }
@@ -77,7 +78,7 @@ pub fn sys_mprotect<C: MprotectHost>(
 
     cursor = start;
     while cx.mac_active() && cursor < end {
-        let area = cx.vma_at(cursor).ok_or(Errno::ENOMEM)?;
+        let area = vma_at(cx, cursor)?;
         let (next, kind, file, prot_cur) = (area.end.min(end), area.kind, area.security, area.prot);
         cursor = next;
         let shared = prot_cur.contains(VmProt::SHARED);
@@ -105,7 +106,7 @@ pub fn sys_mprotect<C: MprotectHost>(
     };
     cursor = start;
     while cursor < end {
-        let area = cx.vma_at(cursor).ok_or(Errno::ENOMEM)?;
+        let area = vma_at(cx, cursor)?;
         let (next, is_reserved) = (area.end.min(end), area.kind == VmKind::Reserved);
         if is_reserved {
             if req_rwx != 0 {
@@ -118,6 +119,6 @@ pub fn sys_mprotect<C: MprotectHost>(
         }
         cursor = next;
     }
-    cx.set_vma_protection(start, end, vm_prot);
+    cx.mm().lock().vmm.set_protection(start, end, vm_prot);
     Ok(0)
 }
