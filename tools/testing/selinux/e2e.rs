@@ -566,7 +566,7 @@ fn access_vector() -> isize {
     };
     match (
         allowed("u:object_r:public_t:s0"),
-        allowed("u:object_r:secret_t:s0"),
+        allowed("u:object_r:passed_t:s0"),
     ) {
         (Ok(public), Ok(secret)) if public & read != 0 && secret & read == 0 => 0,
         (Err(e), _) | (_, Err(e)) => e,
