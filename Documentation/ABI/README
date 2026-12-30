@@ -19,6 +19,9 @@ Interface index
 - testing/procfs-entries      Process and kernel information under /proc.
 - testing/sysfs-entries       Device and subsystem attributes under /sys.
 
+Entries describe the ARM64 kernel unless they say otherwise. The x86-64 UEFI
+image implements a smaller set of interfaces, listed in its test guides.
+
 Stable entries describe contracts expected to persist across releases.
 Testing entries may change as implementation and verification progress.
 Availability depends on the build, boot profile and registered drivers.

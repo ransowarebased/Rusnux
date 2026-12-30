@@ -1,6 +1,7 @@
 # Linux / Android ABI Compatibility Matrix — `rusnux`
 
 > **Scope**: Tracks Rusnux's **generic AArch64 Linux & Android userspace ABI** compatibility alongside reference **board/distro bring-up notes** for our first hardware target.
+> **Architecture**: This matrix covers the ARM64 image only. The x86-64 image is documented in [`tools/testing/x86_64/`](../tools/testing/x86_64/README.md).
 > **Reference device profile**: Xiaomi Redmi Note 8 (`ginkgo` / Qualcomm `SM6125` / Snapdragon 665 / `trinket`), Android 11 (SDK 30), MIUI `V12.5.2.0.RCOMIXM` (`RKQ1.201004.002`), security patch `2022-02-01` — see [`Documentation/boards/sm6125-ginkgo/miui-v12.5.2-profile.md`](boards/sm6125-ginkgo/miui-v12.5.2-profile.md).
 > **Generic ABI specs**: [`Documentation/ABI/`](ABI/README) (`stable/dev-core`, `testing/dev-android-ipc`, `testing/dev-qcom-platform`, `testing/procfs-entries`, `testing/sysfs-entries`).
 > **Reference stock kernel**: `4.14.190-perf-gceaf914a4ae1-dirty` (AArch64, 4K pages, `VA_BITS=39`, non-A/B eMMC).

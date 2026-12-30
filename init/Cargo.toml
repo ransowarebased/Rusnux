@@ -1,5 +1,5 @@
 [package]
-description = "Independent no_std ARM64 kernel written in Rust"
+description = "ARM64 image of the Rusnux kernel: entry point, root discovery and first process"
 name = "rusnux"
 version = "0.1.0"
 edition = "2021"

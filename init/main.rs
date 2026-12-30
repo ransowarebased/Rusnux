@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! `rusnux` — Generic ARM64 Rust (`no_std`) kernel binary.
+//! `rusnux` — ARM64 kernel image of Rusnux. The x86-64 image is `arch/x86`.
 //!
 //! One relocatable Image binds the BSP using the bootloader FDT.
 

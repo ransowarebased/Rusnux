@@ -7,18 +7,35 @@
 - Do not use detached HEAD or auxiliary worktrees for development. If the current directory is on another branch or detached, locate the primary `main` working tree with `git worktree list` and work there. Preserve all pending changes.
 - Apply this policy to every agent, script, and automation working on Rusnux.
 
-> Independent, zero-Linux-dependency, **generic multi-device ARM64 kernel**
+> Independent, zero-Linux-dependency, **generic kernel for ARM64 and x86-64**
 > written in Rust (`no_std`), structured like the upstream Linux kernel so
-> vendor, SoC, and board code stays strictly isolated in its own vendor/board
-> directories. `qemu-virt` and `sm6125-ginkgo` are two supported platforms —
-> not the identity of the kernel.
+> architecture, vendor, SoC, and board code stays strictly isolated in its own
+> directories. No architecture, device, or distribution is the identity of the
+> kernel: QEMU `virt`, x86-64 UEFI machines and `sm6125-ginkgo` are targets.
+
+| Target | Image | State |
+| --- | --- | --- |
+| ARM64, QEMU `virt` | `out/rusnux.Image` | Initramfs userspace and syscall self-tests on GICv2 and GICv3 |
+| x86-64, UEFI on QEMU and VMware | `BOOTX64.EFI` | TrixiePup shell from an ISO with a writable SATA overlay, or an embedded ELF test suite |
+| ARM64, Redmi Note 8 (`SM6125` / `ginkgo`) | `out/rusnux.Image` | Experimental board bring-up |
+
+The x86-64 image does not link `rusnux-kernel-core` yet. It has its own entry,
+memory setup, scheduler, ELF loader and system calls under `arch/x86/`, and
+shares the storage crates (`block/`, `drivers/ata/`, `fs/{isofs,squashfs,overlayfs}/`)
+and `lib/fonts/`. A change to shared system call code therefore does not reach
+x86-64, and the reverse is also true. State which architecture a change was
+verified on.
 
 ---
 
 ## 1. Build environment
 
 Follow [README.md](README.md) for the Windows toolchain, QEMU boot and
-Clippy commands. Use the workspace target `aarch64-unknown-none`.
+Clippy commands.
+
+### ARM64
+
+The workspace default target is `aarch64-unknown-none`.
 By default `.\scripts\build.ps1` emits only `out/rusnux.Image` and
 `out/rusnux.elf`; board-named alias copies are emitted only when `-Board`
 explicitly selects a board.
@@ -28,8 +45,27 @@ Cargo feature flags on `init` (all enabled by default for the unified image):
 - `board-sm6125-ginkgo` — Redmi Note 8 (`SM6125` / `ginkgo`) board support
 - `qcom-drivers` — Qualcomm vendor drivers (GPU/KGSL, TrustZone, IPA/WLAN, modem, audio)
 - `android-compat` — Optional Android boot profile and IPC compatibility hooks
+- `input-drivers` — Optional generic input drivers
+- `selftests` — Embedded boot-time self-tests and driver smoke checks
 
-## 2. Board Profiles & External Reference Artifacts
+### x86-64
+
+The target is `x86_64-unknown-uefi` and the package is `rusnux-arch-x86`
+(binary `BOOTX64`). Use [`scripts/build-x86_64.ps1`](scripts/build-x86_64.ps1):
+
+- no switches: firmware handoff only; `-Test` boots it in QEMU
+- `-Fixtures <cases.rs>`: RAM-only userspace suite (`userspace` feature)
+- `-DiskRoot`: ISO root with a writable SATA overlay (`disk-root` feature)
+
+Test procedures, required external files and limits are in
+[tools/testing/x86_64/](tools/testing/x86_64/README.md) and its
+[storage guide](tools/testing/x86_64/storage.md).
+
+## 2. Target Profiles & External Reference Artifacts
+
+The x86-64 disk profile uses a TrixiePup reference ISO that stays outside this
+repository. Its digest is in the storage guide, and the plan is in
+[Documentation/trixiepup-roadmap.md](Documentation/trixiepup-roadmap.md).
 
 Device-specific documentation, ABI expectations, and bring-up notes live under
 `Documentation/boards/<board>/` rather than in generic kernel docs or code.
@@ -55,10 +91,13 @@ See [Documentation/layout.md](Documentation/layout.md) for the source map, crate
 
 ```text
 rusnux/
-├── arch/arm64/               # Generic ARM64 HAL, kernel/, mm/, include/asm/, and boards/
-├── block/                    # BlockDevice, ioprio, partitions/efi
+├── arch/                     # Architecture facade (lib.rs), ABI and task runtime
+│   ├── arm64/                # ARM64 HAL, kernel/, mm/, include/asm/, and boards/
+│   └── x86/                  # x86-64 UEFI boot/, entry/, kernel/, mm/, pci/
+├── block/                    # BlockDevice, bio, ioprio, partitions/efi
 ├── drivers/                  # Generic frameworks + isolated vendor subdirs:
 │   ├── android/              # Android Binder and ashmem
+│   ├── ata/                  # AHCI for SATA disks and ATAPI media
 │   ├── base/                 # Driver core, devtmpfs
 │   ├── block/                # RAM disk (brd)
 │   ├── char/                 # mem, random, adsprpc
@@ -88,7 +127,8 @@ rusnux/
 │   ├── usb/                  # dwc3/, gadget/
 │   ├── video/                # backlight/, fbdev/
 │   └── watchdog/             # qcom-wdt
-├── fs/                       # VFS, proc/, sysfs/, ext4/, f2fs/, crypto/, pstore/ and ELF
+├── fs/                       # VFS, proc/, sysfs/, ext4/, f2fs/, isofs/, squashfs/,
+│                             # overlayfs/, crypto/, pstore/ and ELF
 ├── include/                  # linux/ (internal interfaces) and uapi/ (AArch64 UAPI)
 ├── init/                     # Kernel entry, mounts, initramfs, boot profiles and checks
 ├── kernel/                   # sched/, time/, futex/, locking/, printk/, trace/, entry/, bpf/, cgroup/
@@ -104,8 +144,8 @@ rusnux/
 
 ### Strict Rules for Agents
 1. **Zero Linux code dependency**: Do not link against or vendor Linux kernel C source/headers. Clean-room Rust `no_std` implementation informed by hardware specs, extracted DTBs, and reverse engineering.
-2. **Never flash eMMC automatically**: Only produce bootable `Image`/`boot.img` artifacts and verify in QEMU; on-device testing uses `fastboot boot` explicitly requested by the user.
-3. **Evidence over guessing**: Extract every SoC MMIO address, IRQ, and reserved-memory range from device DTBs (via `tools/re/`) or binary analysis of stock firmware/images and clearly mark any unverified register offset as `TODO(re)`.
-4. **Keep vendor/board isolation clean**: Do not leak board names, vendor MMIO addresses, or distro-specific policy into generic core crates, `include/uapi/`, `arch/arm64/` core, or generic `Documentation/ABI/` files.
-5. **Always keep the build green**: `cargo check` / `.\scripts\build.ps1` and `.\tools\testing\run-qemu.ps1` must pass before merging changes.
+2. **Never write to real storage automatically**: Only produce bootable `Image`, `boot.img` and EFI artifacts and verify them in virtual machines. Never flash eMMC; on-device testing uses `fastboot boot` explicitly requested by the user. x86-64 tests use new, dedicated disk images, never host disks or another VM's disks.
+3. **Evidence over guessing**: Extract every SoC MMIO address, IRQ, and reserved-memory range from device DTBs (via `tools/re/`) or binary analysis of stock firmware/images and clearly mark any unverified register offset as `TODO(re)`. On x86-64, discover devices through firmware and PCI and follow the public hardware specifications.
+4. **Keep architecture, vendor and board isolation clean**: Do not leak board names, vendor MMIO addresses, or distro-specific policy into generic core crates, `include/uapi/`, the `arch/arm64/` or `arch/x86/` core, or generic `Documentation/ABI/` files. Generic crates select the architecture through `rusnux-arch`, not through `target_arch`.
+5. **Always keep the build green**: `cargo check --workspace --locked`, `.\scripts\build.ps1` and `.\tools\testing\run-qemu.ps1` must pass before merging changes. A change to `arch/x86/` or to a crate it links must also build with `.\scripts\build-x86_64.ps1 -DiskRoot`, and run the x86-64 tests when their external files are available.
 6. **Commit cleanly**: Small, logical git commits with clear prefixes (`arch:`, `kernel:`, `drivers:`, `board:`, `abi:`, `re:`, `docs:`, `build:`).

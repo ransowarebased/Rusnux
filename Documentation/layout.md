@@ -7,13 +7,19 @@ current mainline for what v4.14 lacks, and the Qualcomm msm-4.14 vendor tree for
 downstream drivers. Only paths, names and the division of responsibility are
 mirrored; no Linux code is used. See [the path table](#rusnux-path---linux-path)
 and [what is still mixed](#responsibility-mismatches-still-open).
-Each Cargo manifest names its entry file directly. By default, the kernel
-links enabled ARM64 platforms into one generic `out/rusnux.Image` and selects
-the active platform from the bootloader DTB.
+Each Cargo manifest names its entry file directly.
+
+Rusnux builds two kernel images. The ARM64 build links the enabled platforms
+into one generic `out/rusnux.Image` and selects the active platform from the
+bootloader DTB. The x86-64 build is a UEFI executable, `BOOTX64.EFI`, built
+from [arch/x86](../arch/x86). It does not link the generic kernel core yet and
+shares only the storage and font crates with ARM64.
 
 ## Feature flags
 
-The `init` package supports Cargo feature flags so Rusnux can be built either
+The `rusnux-arch-x86` package selects its boot profile with `uefi-boot`
+(firmware handoff), `userspace` (ring 3 processes and the RAM test suite) and
+`disk-root` (ISO root and writable SATA disk). For ARM64, the `init` package supports Cargo feature flags so Rusnux can be built either
 as a unified multiplatform image (default) or without vendor/board crates:
 
 - `mach-qemu-virt`: QEMU `virt` machine support
@@ -33,10 +39,12 @@ the services that their syscall handlers need from the calling task.
 
 | Directory | Contents |
 | --- | --- |
+| `arch/` | architecture facade (`lib.rs`), userspace ABI selection, task runtime |
 | `arch/arm64/` | `kernel/` (head, entry, traps, irq, process, signal, sys, syscall, smp, setup, devtree, vDSO), `mm/`, `include/asm/`, `boards/` |
-| `block/` | block device trait, `ioprio`, `partitions/efi` |
-| `drivers/` | `android/` (Binder, ashmem), `dma-buf/ion/`, `base/`, `block/brd`, `char/`, `clk/`, `clocksource/`, `crypto/msm/`, `firmware/`, `gpu/{msm,drm/msm}/`, `i2c/busses/`, `iio/`, `input/`, `iommu/`, `irqchip/`, `md/`, `misc/`, `mmc/{core,host}/`, `net/` (including `wireless/qcom/qcacld-3.0/`), `of/`, `phy/qualcomm/`, `power/supply/`, `rpmsg/`, `rtc/`, `soc/qcom/`, `spmi/`, `tty/`, `usb/{dwc3,gadget}/`, `video/{backlight,fbdev}/`, `watchdog/` |
-| `fs/` | VFS and syscall handlers, `proc/`, `sysfs/`, `ext4/`, `f2fs/`, `crypto/`, `pstore/` |
+| `arch/x86/` | `boot/` (EFI), `entry/`, `kernel/` (scheduler, system calls, ELF, signals, console), `mm/`, `pci/` |
+| `block/` | block device trait, `bio` byte reads, `ioprio`, `partitions/efi` |
+| `drivers/` | `android/` (Binder, ashmem), `ata/` (AHCI), `dma-buf/ion/`, `base/`, `block/brd`, `char/`, `clk/`, `clocksource/`, `crypto/msm/`, `firmware/`, `gpu/{msm,drm/msm}/`, `i2c/busses/`, `iio/`, `input/`, `iommu/`, `irqchip/`, `md/`, `misc/`, `mmc/{core,host}/`, `net/` (including `wireless/qcom/qcacld-3.0/`), `of/`, `phy/qualcomm/`, `power/supply/`, `rpmsg/`, `rtc/`, `soc/qcom/`, `spmi/`, `tty/`, `usb/{dwc3,gadget}/`, `video/{backlight,fbdev}/`, `watchdog/` |
+| `fs/` | VFS and syscall handlers, `proc/`, `sysfs/`, `ext4/`, `f2fs/`, `isofs/`, `squashfs/`, `overlayfs/`, `crypto/`, `pstore/` |
 | `include/` | `linux/` (kernel-internal interfaces), `uapi/` (userspace ABI) |
 | `init/` | entry point, root discovery, initramfs, first process |
 | `kernel/` | `sched/`, `time/`, `futex/`, `locking/`, `printk/`, `trace/`, `entry/`, `bpf/`, `cgroup/` and core services (fork, exit, signal, sys, seccomp, nsproxy) |
@@ -51,6 +59,9 @@ the services that their syscall handlers need from the calling task.
 
 | Area | Entry points |
 | --- | --- |
+| x86-64 EFI entry and ring transitions | [boot/efi.rs](../arch/x86/boot/efi.rs), [entry](../arch/x86/entry/mod.rs), [boot_entry.rs](../arch/x86/boot_entry.rs) |
+| x86-64 processes and system calls | [kernel/mod.rs](../arch/x86/kernel/mod.rs), [sched.rs](../arch/x86/kernel/sched.rs), [syscall.rs](../arch/x86/kernel/syscall.rs), [elf.rs](../arch/x86/kernel/elf.rs), [signal.rs](../arch/x86/kernel/signal.rs), [mm](../arch/x86/mm/mod.rs) |
+| x86-64 storage and root filesystem | [pci/direct.rs](../arch/x86/pci/direct.rs), [ahci.rs](../drivers/ata/ahci.rs), [bio.rs](../block/bio.rs), [isofs](../fs/isofs/inode.rs), [squashfs](../fs/squashfs/super.rs), [overlayfs](../fs/overlayfs/namei.rs), [setup.rs](../arch/x86/kernel/setup.rs) |
 | Boot sequence, root discovery and first process | [init/main.rs](../init/main.rs), [init/do_mounts.rs](../init/do_mounts.rs), [init/exec.rs](../init/exec.rs) |
 | Initial executable, ELF parsing and loading | [init/elf_files.rs](../init/elf_files.rs), [fs/binfmt_elf.rs](../fs/binfmt_elf.rs), [fs/elf_load.rs](../fs/elf_load.rs) |
 | ARM64 system registers, CPU identification, barriers, cache and I/O | [sysreg.rs](../arch/arm64/include/asm/sysreg.rs), [include/asm](../arch/arm64/include/asm), [mm/mmu.rs](../arch/arm64/mm/mmu.rs) |
@@ -81,6 +92,11 @@ the services that their syscall handlers need from the calling task.
 | Kernel self-checks and EL0 tests | [init/selftests.rs](../init/selftests.rs), [init_smoke.rs](../init/init_smoke.rs), [tools/testing/selftests](../tools/testing/selftests) |
 
 ## System calls
+
+The path and table below describe the ARM64 image. The x86-64 image handles
+its subset of the Linux x86-64 system calls in
+[arch/x86/kernel](../arch/x86/kernel/mod.rs), with file operations of the disk
+profile in [syscall.rs](../arch/x86/kernel/syscall.rs).
 
 The [ARM64 trap handler](../arch/arm64/kernel/traps.rs) passes the saved
 registers to [user.rs](../kernel/entry/user.rs).
@@ -119,6 +135,19 @@ signature in `forward!`. Add a regression case in
 [the runtime tests](../tools/testing/selftests/syscalls/runtime.rs).
 
 ## Boot sequence
+
+### x86-64
+
+The firmware loads [efi_main](../arch/x86/boot/efi.rs), which sets up COM1,
+takes the memory map and exits boot services. Without the `userspace` feature
+it stops there. The RAM profile then runs the ELF files compiled into the
+image. The `disk-root` profile [sets up its heap and stack](../arch/x86/mm/init.rs),
+[finds the AHCI controller](../arch/x86/pci/direct.rs),
+[mounts the SquashFS layers and save disk](../arch/x86/kernel/setup.rs) and
+starts `/bin/dash` as PID 1. Both run on one CPU. See the
+[storage guide](../tools/testing/x86_64/storage.md) for the disk layout and limits.
+
+### ARM64
 
 [ARM64 entry](../arch/arm64/kernel/head.rs) preserves the DTB pointer from
 `x0`. Before accessing device registers, the [matcher](../arch/arm64/kernel/devtree.rs)
@@ -304,6 +333,10 @@ python scripts/lint.py
 cargo doc --workspace --locked --no-deps
 ```
 
+These commands cover ARM64. For x86-64, build with
+`.\scripts\build-x86_64.ps1 -DiskRoot` and follow the
+[x86-64 test guide](../tools/testing/x86_64/README.md).
+
 For a host-side DTB check, compile the matcher with a host Rust compiler.
 Pass the byte offset as a second argument for a concatenated DTB file.
 
@@ -395,6 +428,10 @@ Each line names a file that mixes what Linux keeps apart, or a structural
 difference. Arrows give the Linux destination.
 
 ### Structure
+
+`arch/x86/kernel/` carries its own scheduler, system calls, ELF loader and
+signals, which Linux keeps in the generic `kernel/`, `fs/` and `mm/` trees.
+They move there when the x86-64 image links the generic kernel core.
 
 The [crate map](crate-boundaries.md) describes how Cargo dependencies and
 runtime adapters connect the kernel to other subsystems. Module paths stay

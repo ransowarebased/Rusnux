@@ -35,8 +35,25 @@ flowchart TD
 
 [The architecture facade](../arch/lib.rs) selects one backend for the target.
 Generic code imports `rusnux_arch`. The Windows host uses the generic backend.
-The x86 UEFI boot test covers firmware handoff. ARM64 QEMU exercises the
-kernel, userspace and recovery paths.
+ARM64 QEMU exercises the kernel, userspace and recovery paths.
+
+## x86-64 image
+
+The `BOOTX64` binary belongs to `rusnux-arch-x86` and is a separate root of the
+graph. It does not depend on `rusnux-kernel-core`. Its features add the crates
+it needs, and the [x86-64 tests](../tools/testing/x86_64/README.md) exercise it.
+
+```mermaid
+flowchart TD
+    boot["BOOTX64 (rusnux-arch-x86)"] --> generic["rusnux-asm-generic"]
+    boot --> fonts["rusnux-fonts"]
+    boot --> ahci["rusnux-ahci"]
+    boot --> overlay["rusnux-overlayfs"]
+    boot --> isofs["rusnux-isofs"]
+    boot --> block["rusnux-block"]
+    overlay --> squashfs["rusnux-squashfs"]
+    overlay --> block
+```
 
 ## Process and filesystem ownership
 

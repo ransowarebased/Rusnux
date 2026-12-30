@@ -144,6 +144,13 @@ python scripts/lint.py
 cargo doc --workspace --locked --no-deps
 ```
 
+These check the ARM64 build. After changing `arch/x86` or a crate it links,
+also build the x86-64 image and run the [x86-64 tests](tools/testing/x86_64/README.md).
+
+```powershell
+.\scripts\build-x86_64.ps1 -DiskRoot
+```
+
 ## License
 
 Rusnux is licensed under [GNU GPL version 2 only](LICENSE) with the
