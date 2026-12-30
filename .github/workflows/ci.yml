@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Workspace & Target Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM toolchain (for ARM64 vDSO assembly)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-none,x86_64-unknown-uefi
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace (ARM64 default target)
+        run: cargo check --workspace --locked
+
+      - name: Check minimal ARM64 QEMU virt build
+        run: cargo check -p rusnux --target aarch64-unknown-none --no-default-features --features mach-qemu-virt --locked
+
+      - name: Check x86-64 UEFI target
+        run: cargo check -p rusnux-arch-x86 --target x86_64-unknown-uefi --features uefi-boot --locked
+
+      - name: Build workspace documentation
+        run: cargo doc --workspace --locked --no-deps
+
+  host-tests:
+    name: Host Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run documented host unit tests
+        run: |
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          cargo test --locked --target "$HOST_TRIPLE" \
+            -p rusnux-fs \
+            -p rusnux-net \
+            -p rusnux-lib \
+            -p rusnux-security \
+            -p rusnux-bpf \
+            -p rusnux-cgroup \
+            -p rusnux-drv-storage \
+            -p rusnux-overlayfs-tests \
+            -p rusnux-kernel-selftests \
+            --features rusnux-kernel-selftests/selftests
+
+      - name: Run driver and selinux host unit tests
+        run: |
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          cargo test --locked --target "$HOST_TRIPLE" \
+            -p rusnux-drv-gpu \
+            -p rusnux-drm-msm \
+            -p rusnux-drv-iommu \
+            -p rusnux-dm \
+            -p rusnux-drv-display \
+            -p rusnux-selinux-selftests
+
+      - name: Run synthetic DTB matcher test
+        run: |
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          cargo build --manifest-path tools/testing/Cargo.toml --locked --target "$HOST_TRIPLE"
+          python3 tools/testing/test-device-tree.py "tools/testing/target/${HOST_TRIPLE}/debug/check-dtb"
+
+  arm64-qemu:
+    name: ARM64 Build & QEMU Verification
+    runs-on: ubuntu-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM, QEMU, curl and Python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm qemu-system-arm curl python3
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-none
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build unified ARM64 Image (release)
+        run: bash scripts/build.sh --release
+
+      - name: Boot pinned Alpine static BusyBox in QEMU (GICv2, syscall trace)
+        run: bash scripts/run-busybox.sh --test --no-build --trace --gic 2
+
+      - name: Boot pinned Alpine static BusyBox in QEMU (GICv3)
+        run: bash scripts/run-busybox.sh --test --no-build --gic 3
+
+      - name: Run ARM64 SELinux userspace enforcement tests (GICv2 & GICv3)
+        run: |
+          python3 tools/testing/selftests/selinux/run.py --gic 2
+          python3 tools/testing/selftests/selinux/run.py --gic 3
+
+      - name: Run ARM64 containers namespace/cgroup/BPF selftest
+        run: python3 tools/testing/selftests/containers/run.py
+
+      # Note: scripts/run-qemu.sh (tools/testing/run-qemu.ps1) requires
+      # init-smoke.cpio built by the external sibling repository `../Rusnux OS`
+      # (`scripts/pack-init-smoke.py`), which is not part of this repository.
+      # Once that initramfs artifact or packer is checked in or fetched, add:
+      #   bash scripts/run-qemu.sh --gic both --initrd <path/to/init-smoke.cpio>
+
+      - name: Upload QEMU serial logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-qemu-logs
+          path: |
+            out/busybox-gic*.log
+            out/selinux-e2e/
+            out/containers/
+            out/qemu-boot.log
+          if-no-files-found: ignore

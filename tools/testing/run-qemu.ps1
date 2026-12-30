@@ -11,10 +11,12 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $Qemu = if ($env:QEMU_SYSTEM_AARCH64) {
     $env:QEMU_SYSTEM_AARCH64
-} elseif (Get-Command qemu-system-aarch64.exe -ErrorAction SilentlyContinue) {
-    "qemu-system-aarch64.exe"
+} elseif ($cmd = Get-Command qemu-system-aarch64 -ErrorAction SilentlyContinue) {
+    $cmd.Source
+} elseif ($env:ProgramFiles -and (Test-Path -LiteralPath (Join-Path $env:ProgramFiles "qemu\qemu-system-aarch64.exe"))) {
+    Join-Path $env:ProgramFiles "qemu\qemu-system-aarch64.exe"
 } else {
-    "D:\Programacao\qemu\qemu-system-aarch64.exe"
+    throw "qemu-system-aarch64 not found. Set QEMU_SYSTEM_AARCH64 or add QEMU to PATH."
 }
 $Image = Join-Path $RepoRoot "out\rusnux.Image"
 $LogOut = Join-Path $RepoRoot "out\qemu-boot.log"

@@ -17,8 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import initramfs  # noqa: E402
 
-QEMU = (os.getenv("QEMU_SYSTEM_AARCH64") or shutil.which("qemu-system-aarch64")
-        or r"D:\Programacao\qemu\qemu-system-aarch64.exe")
+QEMU = os.getenv("QEMU_SYSTEM_AARCH64") or shutil.which("qemu-system-aarch64")
 
 ERRNO_NAMES = {
     1: "EPERM", 2: "ENOENT", 3: "ESRCH", 4: "EINTR", 5: "EIO", 6: "ENXIO",
@@ -625,6 +624,10 @@ def main():
     parser.add_argument("--only", default="", help="Comma-separated applet filter")
     parser.add_argument("--json", default="out/busybox-audit.json")
     args = parser.parse_args()
+    if not QEMU:
+        raise SystemExit(
+            "qemu-system-aarch64 not found. Set QEMU_SYSTEM_AARCH64 or add QEMU to PATH."
+        )
 
     applets = initramfs.applet_list()
     specs = build_specs()

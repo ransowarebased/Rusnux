@@ -2,7 +2,7 @@
 target = "aarch64-unknown-none"
 
 [target.aarch64-unknown-none]
-linker = "ld.lld.exe"
+linker = "rust-lld"
 rustflags = [
     "-C", "target-cpu=cortex-a53",
     "-C", "force-frame-pointers=yes",

@@ -63,11 +63,11 @@ if ([string]::IsNullOrWhiteSpace($OutLog)) {
 
 function Resolve-ToolPath {
     param(
-        [string]$Preferred,
+        [string]$EnvOverride,
         [string]$FallbackName
     )
-    if (Test-Path -LiteralPath $Preferred) {
-        return $Preferred
+    if ($EnvOverride -and (Test-Path -LiteralPath $EnvOverride)) {
+        return $EnvOverride
     }
     $cmd = Get-Command $FallbackName -ErrorAction SilentlyContinue
     if ($null -ne $cmd) {
@@ -76,9 +76,9 @@ function Resolve-ToolPath {
     return ""
 }
 
-$Python   = Resolve-ToolPath -Preferred "D:\Programacao\Python\python.exe" -FallbackName "python"
-$Adb      = Resolve-ToolPath -Preferred "D:\Programacao\Android\android-sdk-local\platform-tools\adb.exe" -FallbackName "adb"
-$Fastboot = Resolve-ToolPath -Preferred "D:\Programacao\Android\android-sdk-local\platform-tools\fastboot.exe" -FallbackName "fastboot"
+$Python   = Resolve-ToolPath -EnvOverride $env:PYTHON -FallbackName "python"
+$Adb      = Resolve-ToolPath -EnvOverride $env:ADB -FallbackName "adb"
+$Fastboot = Resolve-ToolPath -EnvOverride $env:FASTBOOT -FallbackName "fastboot"
 
 function Get-ComPortSnapshot {
     $ports = @()

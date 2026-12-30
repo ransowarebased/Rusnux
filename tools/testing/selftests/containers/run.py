@@ -14,8 +14,11 @@ REPO = HERE.parents[3]
 OUT = REPO / "out" / "containers"
 
 
-def tool(name: str, fallback: str) -> str:
-    return shutil.which(name) or fallback
+def tool(name: str, env_var: str) -> str:
+    found = os.environ.get(env_var) or shutil.which(name)
+    if not found:
+        raise SystemExit(f"{name} not found. Set {env_var} or add {name} to PATH.")
+    return found
 
 
 def pack_newc(entries) -> bytes:
@@ -35,7 +38,7 @@ def build() -> Path:
     OUT.mkdir(parents=True, exist_ok=True)
     obj, elf, cpio = OUT / "init.o", OUT / "init.elf", OUT / "init.cpio"
     subprocess.run(
-        [tool("clang", r"D:\Programacao\LLVM\bin\clang.exe"),
+        [tool("clang", "CLANG"),
          "-target", "aarch64-none-elf", "-ffreestanding", "-nostdlib", "-fno-pic",
          "-fno-builtin", "-mgeneral-regs-only", "-mstrict-align", "-O1",
          "-Wall", "-Wextra", "-Wno-unused-parameter",
@@ -43,7 +46,7 @@ def build() -> Path:
         check=True,
     )
     subprocess.run(
-        [tool("ld.lld", r"D:\Programacao\LLVM\bin\ld.lld.exe"),
+        [tool("ld.lld", "LD_LLD"),
          "-static", "-z", "max-page-size=4096", "-T", str(HERE / "init.ld"),
          str(obj), "-o", str(elf)],
         check=True,
@@ -57,8 +60,7 @@ def build() -> Path:
 def main() -> int:
     cpio = build()
     image = REPO / "out" / "rusnux.Image"
-    qemu = os.environ.get("QEMU_SYSTEM_AARCH64") or tool(
-        "qemu-system-aarch64", r"D:\Programacao\qemu\qemu-system-aarch64.exe")
+    qemu = tool("qemu-system-aarch64", "QEMU_SYSTEM_AARCH64")
     status = 0
     for machine in ("virt", "virt,gic-version=3"):
         print(f"=== {machine} ===")

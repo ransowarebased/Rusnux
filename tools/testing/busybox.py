@@ -11,8 +11,7 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-QEMU = (os.getenv("QEMU_SYSTEM_AARCH64") or shutil.which("qemu-system-aarch64")
-        or r"D:\Programacao\qemu\qemu-system-aarch64.exe")
+QEMU = os.getenv("QEMU_SYSTEM_AARCH64") or shutil.which("qemu-system-aarch64")
 TEST = b"""echo shell-ready
 ls /
 cat /proc/version
@@ -79,6 +78,10 @@ def main():
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--gic", choices=("2", "3"), default="2")
     args = parser.parse_args()
+    if not QEMU:
+        raise SystemExit(
+            "qemu-system-aarch64 not found. Set QEMU_SYSTEM_AARCH64 or add QEMU to PATH."
+        )
     serial = bytearray()
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

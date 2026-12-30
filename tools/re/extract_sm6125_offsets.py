@@ -17,14 +17,16 @@ Note: `_text` in Image header is mapped at `0xffffff8008080000` (file_off == va 
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import struct
 import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 IMAGE_PATH = Path(__file__).resolve().parents[3] / "devices/redminote8/work/stock_boot/Image"
-OBJDUMP = Path(r"D:\Programacao\LLVM\bin\llvm-objdump.exe")
+OBJDUMP = Path(os.getenv("LLVM_OBJDUMP") or shutil.which("llvm-objdump") or "llvm-objdump")
 RE_WORK = Path(__file__).resolve().parents[2] / "re-work"
 KALLSYMS_TXT = RE_WORK / "ginkgo_kallsyms.txt"
 DISASM_DIR = RE_WORK / "disasm"
@@ -53,7 +55,7 @@ def load_kallsyms(data: bytes) -> List[Tuple[int, str, str]]:
     return syms
 
 
-OBJCOPY = Path(r"D:\Programacao\LLVM\bin\llvm-objcopy.exe")
+OBJCOPY = Path(os.getenv("LLVM_OBJCOPY") or shutil.which("llvm-objcopy") or "llvm-objcopy")
 
 
 def disasm_func(data: bytes, foff: int, size: int, name: str) -> str:

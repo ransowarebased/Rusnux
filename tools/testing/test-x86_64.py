@@ -1,6 +1,7 @@
 """Extract trusted TrixiePup fixtures without mounting the ISO. Run on Windows."""
 import argparse
 import hashlib
+import os
 import shutil
 import subprocess
 import sys
@@ -45,11 +46,15 @@ def extract(iso):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--iso", type=Path, default=Path(r"N:\VMs\TrixiePup64-Wayland-2606-260701.iso"))
+    env_iso = os.getenv("RUSNUX_X86_ISO")
+    parser.add_argument("--iso", type=Path, default=Path(env_iso) if env_iso else None,
+                        help="Path to the TrixiePup64 Wayland 2606 ISO (or set RUSNUX_X86_ISO)")
     parser.add_argument("--reuse", action="store_true", help="Reuse previously verified inputs")
     opts = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     if not opts.reuse:
+        if opts.iso is None:
+            parser.error("Specify --iso PATH or set RUSNUX_X86_ISO (or pass --reuse).")
         extract(opts.iso.resolve())
     tests = KERNEL / "tools" / "testing" / "x86_64"
     for line in (tests / "SHA256SUMS").read_text().splitlines():
@@ -58,13 +63,23 @@ def main():
             raise SystemExit(f"Unexpected binary: {name}")
     cases = OUT / "cases.rs"
     shutil.copyfile(tests / "cases.rs", cases)
-    subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", "-c", tests / "abi.S",
+    clang = os.getenv("CLANG") or shutil.which("clang")
+    if not clang:
+        raise SystemExit("clang not found. Set CLANG or add clang to PATH.")
+    lld = os.getenv("LD_LLD") or shutil.which("ld.lld")
+    if not lld:
+        raise SystemExit("ld.lld not found. Set LD_LLD or add ld.lld to PATH.")
+    subprocess.run([clang, "--target=x86_64-unknown-linux-gnu", "-c", tests / "abi.S",
                     "-o", OUT / "abi.o"], check=True)
-    subprocess.run([shutil.which("ld.lld") or "ld.lld.exe", "-pie", "--no-dynamic-linker", OUT / "abi.o",
+    subprocess.run([lld, "-pie", "--no-dynamic-linker", OUT / "abi.o",
                     "-o", OUT / "abi.elf"], check=True)
-    ps = shutil.which("pwsh") or "powershell"
-    result = subprocess.run([ps, "-NoProfile", "-File", KERNEL / "scripts/build-x86_64.ps1",
-                             "-Fixtures", cases, "-Test"])
+    ps = shutil.which("pwsh") or (shutil.which("powershell") if os.name == "nt" else None)
+    if ps:
+        result = subprocess.run([ps, "-NoProfile", "-File", KERNEL / "scripts/build-x86_64.ps1",
+                                 "-Fixtures", cases, "-Test"])
+    else:
+        result = subprocess.run(["bash", KERNEL / "scripts/build-x86_64.sh",
+                                 "--fixtures", cases, "--test"])
     log = KERNEL / "out/x86_64/userspace/serial.log"
     if log.exists():
         print(log.read_text(errors="replace").split("ExitBootServices OK")[-1])

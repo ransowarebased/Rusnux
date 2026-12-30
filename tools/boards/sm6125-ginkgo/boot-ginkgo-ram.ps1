@@ -34,7 +34,13 @@ $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..\..")
 if ([string]::IsNullOrWhiteSpace($BootImg)) {
     $BootImg = Join-Path $RepoRoot "out\rusnux-ginkgo-boot.img"
 }
-$Fastboot = "D:\Programacao\Android\android-sdk-local\platform-tools\fastboot.exe"
+$Fastboot = if ($env:FASTBOOT) {
+    $env:FASTBOOT
+} elseif ($fbCmd = Get-Command fastboot -ErrorAction SilentlyContinue) {
+    $fbCmd.Source
+} else {
+    ""
+}
 
 if ($DryRun -and $Execute) {
     throw "Cannot specify both -DryRun and -Execute."
@@ -169,8 +175,8 @@ if (-not $DoExecute) {
     exit 0
 }
 
-if (-not (Test-Path -LiteralPath $Fastboot)) {
-    throw "fastboot.exe not found at: $Fastboot"
+if ([string]::IsNullOrWhiteSpace($Fastboot) -or -not (Test-Path -LiteralPath $Fastboot)) {
+    throw "fastboot not found. Set FASTBOOT or add fastboot to PATH."
 }
 
 Write-Host ""

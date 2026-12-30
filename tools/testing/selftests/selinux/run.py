@@ -8,6 +8,7 @@ at a time and requires the run to fail on exactly that case.
 """
 
 import argparse
+import os
 import re
 import shutil
 import subprocess
@@ -268,12 +269,14 @@ def run_stock(args, init, policy):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--qemu", default=shutil.which("qemu-system-aarch64") or r"D:\Programacao\qemu\qemu-system-aarch64.exe")
+    parser.add_argument("--qemu", default=os.getenv("QEMU_SYSTEM_AARCH64") or shutil.which("qemu-system-aarch64"))
     parser.add_argument("--image", default=str(ROOT / "out" / "rusnux.Image"))
     parser.add_argument("--gic", type=int, choices=(2, 3), default=2)
     parser.add_argument("--no-controls", action="store_true")
     parser.add_argument("--stock", metavar="SEPOLICY", help="only boot a device's precompiled_sepolicy")
     args = parser.parse_args()
+    if not args.qemu:
+        sys.exit("qemu-system-aarch64 not found. Pass --qemu, set QEMU_SYSTEM_AARCH64, or add QEMU to PATH.")
 
     OUT.mkdir(parents=True, exist_ok=True)
     init = build_init()

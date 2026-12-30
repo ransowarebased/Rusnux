@@ -1,6 +1,7 @@
 """Boot a fresh x86-64 disk-root guest and exercise the original ISO in place."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
@@ -11,12 +12,93 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "out/x86_64/storage"
-ISO = Path(r"N:\VMs\TrixiePup64-Wayland-2606-260701.iso")
-QEMU = Path(r"D:\Programacao\qemu")
-VMWARE = Path(r"C:\Program Files\VMware\VMware Workstation")
 DIGEST = "55b9f0dabd79863d6bb34b4234a57461fbc21968d70958f5e920bc98ad555080"
 SHELL = "a6f559e00b69a4aa4d8cb607be18d9386c5aee55c509e2c075549dcf00e00fc7"
 PROMPT = b"rusnux# "
+
+
+def _default_iso():
+    env = os.getenv("RUSNUX_X86_ISO")
+    return Path(env) if env else None
+
+
+def _default_qemu_dir():
+    env = os.getenv("QEMU_DIR")
+    if env:
+        return Path(env)
+    exe = os.getenv("QEMU_SYSTEM_X86_64") or shutil.which("qemu-system-x86_64")
+    if exe:
+        return Path(exe).resolve().parent
+    if os.name == "nt":
+        prog = os.getenv("ProgramFiles")
+        if prog:
+            candidate = Path(prog) / "qemu"
+            if candidate.is_dir():
+                return candidate
+    return None
+
+
+def _default_vmware_dir():
+    env = os.getenv("VMWARE_DIR")
+    if env:
+        return Path(env)
+    if os.name == "nt":
+        prog = os.getenv("ProgramFiles")
+        if prog:
+            candidate = Path(prog) / "VMware" / "VMware Workstation"
+            if candidate.is_dir():
+                return candidate
+    return None
+
+
+def _tool_exe(directory, name):
+    suffix = ".exe" if os.name == "nt" else ""
+    if directory is not None:
+        candidate = Path(directory) / (name + suffix)
+        if candidate.is_file():
+            return str(candidate)
+        plain = Path(directory) / name
+        if plain.is_file():
+            return str(plain)
+    found = shutil.which(name)
+    if found:
+        return found
+    raise FileNotFoundError(
+        f"{name} not found. Pass --qemu (or set QEMU_DIR) or add {name} to PATH."
+    )
+
+
+def _find_edk2_firmware(qemu_dir):
+    code_candidates = [os.getenv("RUSNUX_OVMF_CODE")]
+    vars_candidates = [os.getenv("RUSNUX_OVMF_VARS")]
+    if qemu_dir is not None:
+        q = Path(qemu_dir)
+        code_candidates.extend([
+            q / "share" / "edk2-x86_64-code.fd",
+            q.parent / "share" / "qemu" / "edk2-x86_64-code.fd",
+        ])
+        vars_candidates.extend([
+            q / "share" / "edk2-i386-vars.fd",
+            q.parent / "share" / "qemu" / "edk2-i386-vars.fd",
+        ])
+    code_candidates.extend([
+        "/usr/share/OVMF/OVMF_CODE_4M.fd",
+        "/usr/share/OVMF/OVMF_CODE.fd",
+        "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+    ])
+    vars_candidates.extend([
+        "/usr/share/OVMF/OVMF_VARS_4M.fd",
+        "/usr/share/OVMF/OVMF_VARS.fd",
+        "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+    ])
+    code = next((Path(p) for p in code_candidates if p and Path(p).is_file()), None)
+    vars_ = next((Path(p) for p in vars_candidates if p and Path(p).is_file()), None)
+    if not code or not vars_:
+        raise FileNotFoundError(
+            "EDK2/OVMF firmware not found. Set RUSNUX_OVMF_CODE/RUSNUX_OVMF_VARS "
+            "or install QEMU with EDK2 firmware."
+        )
+    return code, vars_
 
 
 def digest(path):
@@ -33,7 +115,7 @@ def provision(path):
 def convert(qemu, src, dst):
     if dst.exists():
         raise FileExistsError(dst)
-    sp.run([qemu / "qemu-img.exe", "convert", "-f", "raw", "-O", "vmdk", "-o",
+    sp.run([_tool_exe(qemu, "qemu-img"), "convert", "-f", "raw", "-O", "vmdk", "-o",
             "subformat=monolithicSparse,adapter_type=ide", src, dst], cwd=OUT, check=True)
 
 
@@ -176,12 +258,13 @@ class QemuGuest(Guest):
         self.process = None
         save = directory / "save.raw"
         provision(save)
-        firmware = qemu / "share"
+        fw_code, fw_vars = _find_edk2_firmware(qemu)
+        qemu_exe = os.getenv("QEMU_SYSTEM_X86_64") or _tool_exe(qemu, "qemu-system-x86_64")
         self.command = [
-            qemu / "qemu-system-x86_64.exe", "-machine", "q35", "-cpu", "max", "-m", "1024",
+            qemu_exe, "-machine", "q35", "-cpu", "max", "-m", "1024",
             "-nic", "none", "-display", "none", "-monitor", "none", "-no-reboot",
-            "-drive", f"if=pflash,format=raw,readonly=on,file={firmware / 'edk2-x86_64-code.fd'}",
-            "-drive", f"if=pflash,format=raw,snapshot=on,file={firmware / 'edk2-i386-vars.fd'}",
+            "-drive", f"if=pflash,format=raw,readonly=on,file={fw_code}",
+            "-drive", f"if=pflash,format=raw,snapshot=on,file={fw_vars}",
             "-drive", "if=none,id=esp,format=raw,snapshot=on,file=fat:ro:esp",
             "-device", "ide-hd,drive=esp,bus=ide.0,bootindex=1",
             "-drive", f"media=cdrom,if=none,id=cd,readonly=on,format=raw,file={iso}",
@@ -283,8 +366,12 @@ class VMwareGuest(Guest):
     def __init__(self, station, vmx):
         self.vmx = vmx
         self.directory = vmx.parent
-        self.vmrun = [station / "vmrun.exe", "-T", "ws"]
-        self.mks = [station / "vmcli.exe", vmx, "MKS"]
+        if station is None:
+            raise FileNotFoundError(
+                "VMware directory not found. Pass --station or set VMWARE_DIR."
+            )
+        self.vmrun = [_tool_exe(station, "vmrun"), "-T", "ws"]
+        self.mks = [_tool_exe(station, "vmcli"), vmx, "MKS"]
         self.console = self.directory / "console.log"
 
     def start(self):
@@ -328,15 +415,20 @@ class VMwareGuest(Guest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--iso", type=Path, default=ISO)
-    parser.add_argument("--qemu", type=Path, default=QEMU)
-    parser.add_argument("--station", type=Path, default=VMWARE)
+    parser.add_argument("--iso", type=Path, default=_default_iso(),
+                        help="Path to the TrixiePup64 Wayland 2606 ISO (or set RUSNUX_X86_ISO)")
+    parser.add_argument("--qemu", type=Path, default=_default_qemu_dir(),
+                        help="QEMU directory (or set QEMU_DIR / add qemu-system-x86_64 to PATH)")
+    parser.add_argument("--station", type=Path, default=_default_vmware_dir(),
+                        help="VMware Workstation directory (or set VMWARE_DIR)")
     parser.add_argument("--vmware-new", type=Path, metavar="DIR",
                         help="Test with VMware in a new directory, instead of QEMU")
     parser.add_argument("--interactive", action="store_true",
                         help="Create a clean VMware guest, boot it and leave it at the prompt")
     parser.add_argument("--no-build", action="store_true", help="Reuse the disk-root EFI binary")
     opts = parser.parse_args()
+    if opts.iso is None:
+        parser.error("Specify --iso PATH or set RUSNUX_X86_ISO.")
     iso = opts.iso.resolve(strict=True)
     if opts.interactive and not opts.vmware_new:
         parser.error("--interactive requires --vmware-new")
@@ -345,8 +437,12 @@ def main():
     if digest(iso) != DIGEST:
         raise SystemExit("Unexpected TrixiePup64 Wayland 2606 ISO digest")
     if not opts.no_build:
-        sp.run([shutil.which("pwsh") or "powershell", "-NoProfile", "-File",
-                ROOT / "scripts/build-x86_64.ps1", "-DiskRoot"], cwd=ROOT, check=True)
+        ps = shutil.which("pwsh") or (shutil.which("powershell") if os.name == "nt" else None)
+        if ps:
+            sp.run([ps, "-NoProfile", "-File",
+                    ROOT / "scripts/build-x86_64.ps1", "-DiskRoot"], cwd=ROOT, check=True)
+        else:
+            sp.run(["bash", ROOT / "scripts/build-x86_64.sh", "--disk-root"], cwd=ROOT, check=True)
     efi = OUT / "esp/EFI/BOOT/BOOTX64.EFI"
     if not efi.is_file():
         raise FileNotFoundError(efi)
