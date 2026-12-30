@@ -111,7 +111,7 @@ pub(super) fn sys_openat(
                 // Device nodes are served by the driver their number names.
                 if (flags & O_PATH) == 0 {
                     if st.kind == NodeKind::CharDevice && st.rdev == ASHMEM_CHAR_RDEV {
-                        return rt.open_ashmem(fd_flags, status_flags);
+                        return crate::ashmem_file::open_ashmem(rt, fd_flags, status_flags);
                     }
                     let has_driver = match st.kind {
                         NodeKind::CharDevice => chrdev(st.rdev).is_some(),
@@ -182,13 +182,13 @@ fn install_vfs_file(
     fd_flags: i32,
     status_flags: i32,
 ) -> Result<usize, Errno> {
-    let console = rt.is_console_node(&path);
+    let console = crate::tty_io::is_console_node(rt, &path);
     let f_path = Some(Path {
         name: path,
         ext4: false,
     });
     let file = if console {
-        alloc_file(ConsoleFile, f_path, status_flags)
+        alloc_file(ConsoleFile(VfsFile), f_path, status_flags)
     } else {
         alloc_file(VfsFile, f_path, status_flags)
     };

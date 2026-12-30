@@ -13,7 +13,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::mmu::PageFlags;
 use rusnux_arch_aarch64::{IrqSafeSpinLock, TaskContext};
-use rusnux_drv_android::ashmem::AshmemError;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{KernelSigAction, Rlimit, SigAltStack};
 use crate::seccomp::SeccompFilterStack;
@@ -81,7 +80,6 @@ pub const MAX_SECCOMP_INSNS: usize = 64;
 pub const MAX_ASHMEM: usize = 8;
 /// Maximum byte size permitted for an in-kernel ashmem backing buffer.
 pub const MAX_ASHMEM_BACKING_SIZE: usize = 64 * 1024;
-pub(crate) const SELINUX_FS_PATH: &str = "/sys/fs/selinux";
 
 // Capability numbers, as in `include/uapi/linux/capability.h`.
 pub(crate) const CAP_CHOWN: u32 = 0;
@@ -290,23 +288,6 @@ pub struct KernelSyscallRuntime {
     pub(crate) uts: UtsState,
     /// Namespaces of the active process.
     pub(crate) ns: crate::nsproxy::NsProxy,
-}
-
-/// Maps an [`AshmemError`] from `rusnux-drv-android` to a Linux [`Errno`].
-pub(crate) fn ashmem_to_errno(err: AshmemError) -> Errno {
-    match err {
-        AshmemError::UnsupportedIoctl => Errno::ENOTTY,
-        AshmemError::TableFull => Errno::EMFILE,
-        AshmemError::RangeTableFull | AshmemError::NoMemory => Errno::ENOMEM,
-        AshmemError::NotFound => Errno::EBADF,
-        AshmemError::AlreadySized
-        | AshmemError::NotSized
-        | AshmemError::InvalidRange
-        | AshmemError::InvalidProtMask
-        | AshmemError::InvalidArg
-        | AshmemError::NameTooLong
-        | AshmemError::NoBacking => Errno::EINVAL,
-    }
 }
 
 /// Unique task/thread identifier.

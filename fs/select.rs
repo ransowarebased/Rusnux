@@ -109,7 +109,7 @@ pub(super) fn sys_ppoll(
             break ready;
         }
         if watches_stdin {
-            let _ = rt.stdin_has_byte();
+            let _ = crate::tty_io::stdin_has_byte();
         }
         core::hint::spin_loop();
     };

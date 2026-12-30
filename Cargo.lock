@@ -86,6 +86,9 @@ dependencies = [
 name = "rusnux-ashmem"
 version = "0.1.0"
 dependencies = [
+ "rusnux-lib",
+ "rusnux-linux",
+ "rusnux-mm",
  "rusnux-uapi",
 ]
 
@@ -379,6 +382,7 @@ dependencies = [
  "rusnux-of",
  "rusnux-printk",
  "rusnux-security",
+ "rusnux-tty",
  "rusnux-uapi",
 ]
 
@@ -473,12 +477,28 @@ version = "0.1.0"
 [[package]]
 name = "rusnux-security"
 version = "0.1.0"
+dependencies = [
+ "rusnux-lib",
+ "rusnux-linux",
+ "rusnux-locking",
+ "rusnux-printk",
+ "rusnux-uapi",
+]
 
 [[package]]
 name = "rusnux-selinux-selftests"
 version = "0.1.0"
 dependencies = [
  "rusnux-security",
+]
+
+[[package]]
+name = "rusnux-tty"
+version = "0.1.0"
+dependencies = [
+ "rusnux-lib",
+ "rusnux-linux",
+ "rusnux-uapi",
 ]
 
 [[package]]

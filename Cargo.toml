@@ -36,6 +36,7 @@ members = [
     "drivers/staging/android",
     "drivers/staging/android/ion",
     "drivers/staging/qcacld-3.0",
+    "drivers/tty",
     "drivers/tty/serial",
     "drivers/usb",
     "drivers/video",

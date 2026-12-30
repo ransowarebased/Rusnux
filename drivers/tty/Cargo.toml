@@ -1,0 +1,17 @@
+[package]
+name = "rusnux-tty"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "TTY line discipline and console file operations (Linux drivers/tty)"
+
+[lib]
+path = "tty_io.rs"
+
+[dependencies]
+rusnux-lib = { path = "../../lib", features = ["global"] }
+rusnux-linux = { path = "../../include/linux", features = ["alloc"] }
+rusnux-uapi = { path = "../../include/uapi" }
+
+[lints]
+workspace = true

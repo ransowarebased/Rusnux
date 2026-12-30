@@ -164,7 +164,6 @@ use seccomp_flags::*;
 use seek::*;
 use socket_flags::*;
 use stat_flags::*;
-use termbits::*;
 
 use mm::align_up as align_up_u64;
 
@@ -176,12 +175,10 @@ use rusnux_lib::kfifo::ByteRing;
 #[path = "../arch/arm64/include/asm/uaccess.rs"]
 mod uaccess;
 pub(crate) use rusnux_fs::ext4_file;
-#[path = "../drivers/staging/android/ashmem_file.rs"]
-mod ashmem_file;
+pub(crate) use rusnux_drv_android::ashmem::ashmem_file;
 #[path = "../drivers/android/binder/rust_binder_main.rs"]
 mod binder_file;
-#[path = "../drivers/tty/tty_io.rs"]
-mod tty_io;
+pub(crate) use rusnux_tty as tty_io;
 #[path = "../fs/d_path.rs"]
 mod d_path;
 #[path = "../fs/elf_load.rs"]
@@ -278,10 +275,9 @@ mod af_netlink;
 mod af_inet;
 #[path = "../net/core/scm.rs"]
 mod scm;
-#[path = "../security/selinux/hooks.rs"]
-mod selinux_hooks;
-#[path = "../security/selinux/selinuxfs_vfs.rs"]
-mod selinuxfs;
+pub(crate) use rusnux_security::selinux::hooks as selinux_hooks;
+pub(crate) use rusnux_security::selinux::selinuxfs_vfs as selinuxfs;
+mod security;
 #[path = "../fs/proc/attr.rs"]
 mod proc_attr;
 mod ptrace;
@@ -290,7 +286,6 @@ use rusnux_linux::socket as socket_flags;
 use rusnux_uapi::asm_generic::fcntl as fcntl_flags;
 use rusnux_uapi::asm_generic::ioctls;
 use rusnux_uapi::asm_generic::poll as poll_flags;
-use rusnux_uapi::asm_generic::termbits;
 use rusnux_uapi::linux::fs as seek;
 use rusnux_uapi::linux::prctl;
 use rusnux_uapi::linux::seccomp as seccomp_flags;
