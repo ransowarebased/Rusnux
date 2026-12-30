@@ -46,6 +46,15 @@ jobs:
           cargo check -p rusnux-kernel-core --target x86_64-unknown-uefi --locked
           cargo check -p rusnux-boot-x86 --bin BOOTX64 --target x86_64-unknown-uefi --features uefi-boot --locked
 
+      - name: Lint workspace with Clippy (ARM64)
+        run: cargo clippy --workspace --target aarch64-unknown-none --locked -- -D warnings
+
+      - name: Lint x86-64 HAL, core kernel, and UEFI boot image with Clippy
+        run: |
+          cargo clippy -p rusnux-arch-x86 --target x86_64-unknown-uefi --locked --no-deps -- -D warnings
+          cargo clippy -p rusnux-kernel-core --target x86_64-unknown-uefi --locked --no-deps -- -D warnings
+          cargo clippy -p rusnux-boot-x86 --bin BOOTX64 --target x86_64-unknown-uefi --features uefi-boot --locked --no-deps -- -D warnings -W missing_docs
+
       - name: Build workspace documentation
         run: cargo doc --workspace --locked --no-deps
 
@@ -64,6 +73,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Run core kernel host unit tests
+        run: |
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          cargo test --locked --target "$HOST_TRIPLE" -p rusnux-kernel-core
 
       - name: Run documented host unit tests
         run: |
