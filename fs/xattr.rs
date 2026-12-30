@@ -67,18 +67,21 @@ fn xattr(
     match op {
         Operation::Read(ptr, size) => {
             rt.mac_allow(old, class, &["getattr"])?;
-            output(ptr, size, obj.label.as_deref().ok_or(Errno::ENODATA)?)
+            // With a policy every inode has a context, stored or derived.
+            let context = if rt.mac_active() && old != 0 {
+                rt.selinux.sid_to_context(old).map_err(selinux_to_errno)?
+            } else {
+                obj.label.clone().ok_or(Errno::ENODATA)?
+            };
+            output(ptr, size, &context)
         }
         Operation::List(ptr, size) => {
             rt.mac_allow(old, class, &["getattr"])?;
+            let labeled = obj.label.is_some() || rt.mac_active();
             output(
                 ptr,
                 size,
-                if obj.label.is_some() {
-                    b"security.selinux\0"
-                } else {
-                    b""
-                },
+                if labeled { b"security.selinux\0" } else { b"" },
             )
         }
         // Removing a mandatory label is not a relabel operation.
@@ -105,23 +108,24 @@ fn xattr(
                 return Err(Errno::ENODATA);
             }
             let vfs = rt.vfs.as_ref().ok_or(Errno::ENOENT)?;
-            let (fs, st) = vfs.security_inode(&path, follow).map_err(vfs_to_errno)?;
-            if rt.euid != 0 && rt.euid != st.uid {
+            let owner = vfs
+                .security_inode(&path, follow)
+                .map_err(vfs_to_errno)?
+                .1
+                .uid;
+            if rt.euid != 0 && rt.euid != owner {
                 return Err(Errno::EPERM);
             }
             let mut data = vec![0; size];
             uaccess::copy_from_user(ptr, &mut data)?;
             if rt.selinux.policy_info().is_some() {
                 let new = rt.selinux.context_to_sid(&data).map_err(selinux_to_errno)?;
-                rt.selinux
-                    .authorize(rt.selinux_sid, old, class, &["relabelfrom"])
-                    .map_err(selinux_to_errno)?;
-                rt.selinux
-                    .authorize(rt.selinux_sid, new, class, &["relabelto"])
-                    .map_err(selinux_to_errno)?;
+                let current = rt.security.sid;
+                rt.avc_check(current, old, class, &["relabelfrom"], Some(&path))?;
+                rt.avc_check(current, new, class, &["relabelto"], Some(&path))?;
                 if let Some(id) = rt.selinux.class_id(class) {
                     rt.selinux
-                        .validate_transition(old, new, rt.selinux_sid, id)
+                        .validate_transition(old, new, current, id)
                         .map_err(selinux_to_errno)?;
                 }
             } else {
@@ -133,6 +137,8 @@ fn xattr(
                     return Err(Errno::EINVAL);
                 }
             }
+            let vfs = rt.vfs.as_ref().ok_or(Errno::ENOENT)?;
+            let (fs, st, _) = vfs.security_inode(&path, follow).map_err(vfs_to_errno)?;
             fs.set_security_label(st.ino, data).map_err(|e| {
                 if e == crate::vfs::VfsError::NotSupported {
                     Errno::EOPNOTSUPP

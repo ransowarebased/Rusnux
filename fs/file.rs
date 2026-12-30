@@ -38,6 +38,8 @@ pub(super) enum FdKind {
     Ashmem { id: usize, offset: usize },
     SelinuxNode { name: String, offset: usize, reply: Vec<u8> },
     Ext4File { path: String, offset: u64 },
+    /// `/proc/<pid>/attr/*`; `attr` indexes `procfs::ATTRS`.
+    ProcAttr { pid: u64, attr: usize, offset: usize },
     EventFd { id: usize },
 }
 

@@ -313,7 +313,8 @@ impl KernelSyscallRuntime {
             | FdKind::Memfd { .. }
             | FdKind::Ext4File { .. }
             | FdKind::Ashmem { .. }
-            | FdKind::SelinuxNode { .. } => {
+            | FdKind::SelinuxNode { .. }
+            | FdKind::ProcAttr { .. } => {
                 rev |= requested & (POLLIN | POLLOUT);
             }
             FdKind::Epoll { .. } | FdKind::Binder { .. } => {}

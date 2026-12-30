@@ -70,12 +70,14 @@ pub struct SelinuxState {
     policyvers: u32,
     mls: u32,
     deny_unknown: u32,
+    reject_unknown: u32,
     policyload: u32,
     sequence: u32,
     pub(super) denial_count: u32,
     policy: Option<SelinuxPolicyInfo>,
     pub(super) server: Option<Box<ss::Policy>>,
     pub(super) avc: avc::Avc,
+    pub(super) audit_queue: alloc::vec::Vec<avc::AvcAudit>,
 }
 
 // Keep `SelinuxState` compact so callers never risk large stack/static frames.
@@ -96,12 +98,14 @@ impl SelinuxState {
             policyvers: DEFAULT_POLICYVERS,
             mls: 1,
             deny_unknown: 0,
+            reject_unknown: 0,
             policyload: 0,
             sequence: 0,
             denial_count: 0,
             policy: None,
             server: None,
             avc: avc::Avc::new(),
+            audit_queue: alloc::vec::Vec::new(),
         }
     }
 
@@ -133,6 +137,12 @@ impl SelinuxState {
     #[inline]
     pub const fn deny_unknown(&self) -> u32 {
         self.deny_unknown
+    }
+
+    /// Current `reject_unknown` flag reported by `/sys/fs/selinux/reject_unknown`.
+    #[inline]
+    pub const fn reject_unknown(&self) -> u32 {
+        self.reject_unknown
     }
 
     /// Number of successful policy loads.
@@ -171,6 +181,7 @@ impl SelinuxState {
         if new_mode != self.mode {
             self.mode = new_mode;
             self.sequence = self.sequence.wrapping_add(2);
+            self.avc.clear();
         }
         Ok(())
     }
@@ -187,16 +198,29 @@ impl SelinuxState {
         let mut server = Box::new(ss::Policy::parse(bytes, summary)?);
         if let Some(previous) = &self.server {
             server.migrate(previous)?;
+            server.preserve_booleans(previous)?;
         }
         self.server = Some(server);
         self.avc.clear();
         self.policyvers = summary.version;
         self.mls = u32::from(summary.mls);
         self.deny_unknown = u32::from(summary.deny_unknown);
+        self.reject_unknown = u32::from(summary.handle_unknown == HandleUnknown::Reject);
         self.policy = Some(summary.to_policy_info());
         self.policyload = self.policyload.wrapping_add(1);
         self.sequence = self.sequence.wrapping_add(2);
         Ok(summary)
+    }
+    /// Apply every pending boolean value at once.
+    pub fn commit_booleans(&mut self) -> Result<(), SelinuxError> {
+        self.server
+            .as_mut()
+            .ok_or(SelinuxError::InvalidValue)?
+            .commit_booleans()?;
+        self.avc.clear();
+        self.policyload = self.policyload.wrapping_add(1);
+        self.sequence = self.sequence.wrapping_add(2);
+        Ok(())
     }
     /// Install a full binary policy and return its metadata.
     pub fn load_policy(&mut self, bytes: &[u8]) -> Result<SelinuxPolicyInfo, SelinuxError> {

@@ -107,6 +107,7 @@ pub(super) fn sys_memfd_create(
     let _name = rt.read_cstr(name, 249)?;
     let fd_flags = if (flags & 1) != 0 { FD_CLOEXEC } else { 0 };
     let id = rt.memfds.create()?;
+    rt.label_memfd(id);
     match rt.alloc_fd_from(0, FdKind::Memfd { id, offset: 0 }, fd_flags, 0) {
         Ok(fd) => Ok(fd as usize),
         Err(e) => {

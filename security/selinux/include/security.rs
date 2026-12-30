@@ -92,3 +92,5 @@ pub const SECINITSID_KERNEL: u32 = 1;
 pub const SECINITSID_SECURITY: u32 = 2;
 /// Objects without a security label.
 pub const SECINITSID_UNLABELED: u32 = 3;
+/// Files on a labeled filesystem that carry no xattr.
+pub const SECINITSID_FILE: u32 = 5;

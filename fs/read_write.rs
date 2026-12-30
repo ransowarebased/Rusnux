@@ -2,7 +2,6 @@ use super::ashmem_to_errno;
 use super::file::{FdEntry, FdKind};
 use super::mmap::{copy_from_phys_page, copy_to_phys_page, zero_phys_page};
 use super::namespace::vfs_to_errno;
-use super::selinuxfs::selinux_to_errno;
 use super::{
     signal, task, uaccess, KernelSyscallRuntime, ECHO, ICANON, ICRNL, MAX_ASHMEM_BACKING_SIZE,
     O_APPEND, O_NONBLOCK, SEEK_CUR, SEEK_END, SEEK_SET,
@@ -90,6 +89,9 @@ pub(super) fn sys_write(
     }
     if let FdKind::SelinuxNode { name, .. } = &kind {
         return rt.write_selinux_node(fd, name, buf, count);
+    }
+    if let FdKind::ProcAttr { pid, attr, .. } = kind {
+        return rt.write_proc_attr(pid, attr, buf, count);
     }
     if !matches!(
         kind,
@@ -292,18 +294,15 @@ pub(super) fn sys_read(
     if matches!(kind, FdKind::NetlinkSock { .. } | FdKind::InetSock { .. }) {
         return rt.sys_recvfrom(fd, buf, count, 0, 0, 0);
     }
+    if let FdKind::ProcAttr { pid, attr, offset } = kind {
+        return rt.read_proc_attr(fd, pid, attr, offset, buf, count);
+    }
     if let FdKind::SelinuxNode { name, offset, reply } = &kind {
         if count == 0 {
             return Ok(0);
         }
         uaccess::validate_user_range(buf, count, true)?;
-        let mut tmp = [0u8; 128];
-        let data = if reply.is_empty() {
-            let len = rt.selinux.read_node(name, &mut tmp).map_err(selinux_to_errno)?;
-            &tmp[..len]
-        } else {
-            reply.as_slice()
-        };
+        let data = rt.selinuxfs_contents(name, reply)?;
         let node_len = data.len();
         if *offset >= node_len {
             return Ok(0);
@@ -618,7 +617,7 @@ pub(super) fn sys_lseek(
             Ok(next as usize)
         }
         FdKind::SelinuxNode { name, offset: cur, reply } => {
-            let size = rt.selinux_node_size(name).ok_or(Errno::ENOENT)?.max(reply.len()) as isize;
+            let size = rt.selinuxfs_contents(name, reply).map_or(0, |data| data.len()) as isize;
             let base = match whence {
                 SEEK_SET => 0,
                 SEEK_CUR => *cur as isize,

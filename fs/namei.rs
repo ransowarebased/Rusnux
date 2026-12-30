@@ -140,6 +140,9 @@ pub(super) fn sys_mknodat(
     if vfs.lstat(&path).is_ok() {
         return Err(Errno::EEXIST);
     }
+    if matches!(kind, NodeKind::CharDevice | NodeKind::BlockDevice) {
+        rt.mac_capable(super::CAP_MKNOD)?;
+    }
     let label = rt.mac_create(&path, kind, &[])?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     vfs.mknod(&path, kind, (mode & 0o7777) & !rt.umask, dev)

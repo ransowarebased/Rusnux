@@ -184,6 +184,9 @@ mod af_unix;
 mod selinux_hooks;
 #[path = "../fs/selinuxfs.rs"]
 mod selinuxfs;
+#[path = "../fs/proc/attr.rs"]
+mod proc_attr;
+mod ptrace;
 
 #[path = "../include/uapi/asm-generic/fcntl.rs"]
 mod fcntl_flags;

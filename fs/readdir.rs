@@ -1,7 +1,8 @@
 use super::file::FdKind;
 use super::namespace::vfs_to_errno;
+use super::selinuxfs::selinuxfs_ino;
 use super::{uaccess, KernelSyscallRuntime};
-use crate::vfs::NodeKind;
+use crate::vfs::{DirEntry, NodeKind};
 use rusnux_linux_compat::errno::Errno;
 
 pub(super) fn sys_getdents64(
@@ -17,17 +18,37 @@ pub(super) fn sys_getdents64(
         .get_mut(fd as usize)
         .and_then(Option::as_mut)
         .ok_or(Errno::EBADF)?;
-    let FdKind::VfsFile { path, offset } = &mut entry.kind else {
-        return Err(Errno::ENOTDIR);
+    // Directory positions of a selinuxfs node share its byte offset.
+    let (dir, mut position) = match &entry.kind {
+        FdKind::VfsFile { path, offset } => (
+            rt.vfs
+                .as_ref()
+                .ok_or(Errno::ENOENT)?
+                .readdir(path)
+                .map_err(vfs_to_errno)?,
+            *offset,
+        ),
+        FdKind::SelinuxNode { name, offset, .. } => (
+            rt.selinux
+                .list_dir(name)
+                .ok_or(Errno::ENOTDIR)?
+                .into_iter()
+                .map(|(child, directory)| DirEntry {
+                    ino: selinuxfs_ino(&child),
+                    kind: if directory {
+                        NodeKind::Directory
+                    } else {
+                        NodeKind::Regular
+                    },
+                    name: child,
+                })
+                .collect(),
+            *offset as u64,
+        ),
+        _ => return Err(Errno::ENOTDIR),
     };
-    let dir = rt
-        .vfs
-        .as_ref()
-        .ok_or(Errno::ENOENT)?
-        .readdir(path)
-        .map_err(vfs_to_errno)?;
     let mut total = 0;
-    for (idx, e) in dir.iter().enumerate().skip(*offset as usize) {
+    for (idx, e) in dir.iter().enumerate().skip(position as usize) {
         let size = (20 + e.name.len()).next_multiple_of(8);
         if size > count - total {
             if total == 0 {
@@ -51,7 +72,12 @@ pub(super) fn sys_getdents64(
         record[19..19 + e.name.len()].copy_from_slice(e.name.as_bytes());
         uaccess::copy_to_user(dirp.checked_add(total).ok_or(Errno::EFAULT)?, &record)?;
         total += size;
-        *offset = (idx + 1) as u64;
+        position = (idx + 1) as u64;
+    }
+    match &mut entry.kind {
+        FdKind::VfsFile { offset, .. } => *offset = position,
+        FdKind::SelinuxNode { offset, .. } => *offset = position as usize,
+        _ => (),
     }
     Ok(total)
 }

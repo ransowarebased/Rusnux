@@ -57,7 +57,7 @@ pub(super) fn sys_execve(
     if let Some(hook) = rt.execve_hook {
         let next_sid = rt.mac_exec(&rt.absolute(&path))?;
         let code = hook(&path)?;
-        rt.selinux_sid = next_sid;
+        rt.security.exec(next_sid);
         return Ok(code as usize);
     }
     Err(Errno::ENOENT)
@@ -334,12 +334,13 @@ impl RunQueue {
         self.active_mem.sync_tables();
         fresh.activate()?;
         fresh.install(rt, &exe.path, &image);
-        rt.selinux_sid = next_sid;
+        rt.security.exec(next_sid);
         if let Some(task) = rt.scheduler.get_mut(self.tasks[self.active_idx].sched_id) {
             task.creds.selinux_sid = next_sid;
         }
         rt.reset_sigactions_on_exec(rt.pid);
         procfs::publish_process(rt.pid, rt.ppid, &argv, &exe.path, &image);
+        procfs::set_task_security(rt.pid, rt.security);
         let old_mem = core::mem::replace(&mut self.active_mem, fresh);
         if let Some(vparent_pid) = self.tasks[self.active_idx].vfork_parent_pid.take() {
             if let Some(parent) = self.tasks.iter_mut().find(|t| t.pid == vparent_pid) {

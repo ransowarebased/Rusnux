@@ -515,6 +515,29 @@ impl UnixSocketTable {
         self.accept_with_peer(listener_id).map(|(id, _)| id)
     }
 
+    /// Slot listening or receiving datagrams on `path`.
+    pub(crate) fn find_bound(&self, path: &[u8]) -> Option<usize> {
+        self.slots.iter().position(|slot| {
+            matches!(
+                slot,
+                Some(UnixSockEntry {
+                    state: UnixSockState::Listening { path: p, .. }
+                        | UnixSockState::Dgram { path: Some(p), .. },
+                    ..
+                }) if p.as_slice() == path
+            )
+        })
+    }
+
+    /// Slot at the other end of a connected socket.
+    pub(crate) fn peer_slot(&self, id: usize) -> Option<usize> {
+        match &self.slots.get(id)?.as_ref()?.state {
+            UnixSockState::Connected { peer, .. } => *peer,
+            UnixSockState::Dgram { peer_slot, .. } => *peer_slot,
+            _ => None,
+        }
+    }
+
     /// Dequeues the oldest pending connection and returns `(conn_id, peer_path)`.
     pub fn accept_with_peer(
         &mut self,

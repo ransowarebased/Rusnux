@@ -62,6 +62,7 @@ pub(super) fn sys_mount(
     if rt.euid != 0 {
         return Err(Errno::EPERM);
     }
+    rt.mac_capable(super::CAP_SYS_ADMIN)?;
     // Bind, move and remount are not implemented.
     if (flags & (MS_REMOUNT | MS_BIND | MS_MOVE)) != 0 {
         return Err(Errno::EINVAL);
@@ -81,7 +82,7 @@ pub(super) fn sys_mount(
         return Ok(0);
     }
     let fstype = rt.read_cstr(fstype, 32)?;
-    rt.mac_path(&target, true, &["mounton"])?;
+    rt.mac_mount(&target)?;
     let fs = filesystem_by_name(&fstype).ok_or(Errno::ENODEV)?;
     rt.vfs
         .as_mut()
@@ -100,6 +101,7 @@ pub(super) fn sys_umount2(
     if rt.euid != 0 {
         return Err(Errno::EPERM);
     }
+    rt.mac_capable(super::CAP_SYS_ADMIN)?;
     let target = rt.resolve_at(AT_FDCWD, target)?;
     let inside = |path: &str| {
         path.strip_prefix(target.as_str())

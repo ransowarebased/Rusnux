@@ -1,7 +1,7 @@
 use super::file::FdKind;
 use super::namespace::vfs_to_errno;
-use super::selinuxfs::is_known_selinux_node;
-use super::{uaccess, KernelSyscallRuntime, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, SELINUX_FS_PREFIX};
+use super::selinuxfs::{selinuxfs_ino, selinuxfs_rel};
+use super::{uaccess, KernelSyscallRuntime, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
 use crate::vfs::{NodeKind, VfsError};
 use core::mem::size_of;
 use rusnux_linux_compat::dispatch::SyscallHandler;
@@ -92,8 +92,8 @@ pub(super) fn sys_readlinkat(
         }
         return Ok(n);
     }
-    if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
-        return if is_known_selinux_node(node) {
+    if let Some(node) = selinuxfs_rel(&path) {
+        return if rt.selinux.node_is_dir(node).is_some() {
             Err(Errno::EINVAL)
         } else {
             Err(Errno::ENOENT)
@@ -156,10 +156,10 @@ pub(super) fn sys_newfstatat(
         uaccess::write_user_val(statbuf, st)?;
         return Ok(0);
     }
-    if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
-        let size = rt.selinux_node_size(node).ok_or(Errno::ENOENT)?;
-        st.st_ino = 7000;
-        st.st_mode = 0o100_644;
+    if let Some(node) = selinuxfs_rel(&path) {
+        let (mode, size) = rt.stat_selinuxfs(node)?;
+        st.st_ino = selinuxfs_ino(node);
+        st.st_mode = mode;
         st.st_size = size as i64;
         uaccess::write_user_val(statbuf, st)?;
         return Ok(0);
@@ -282,10 +282,15 @@ pub(super) fn sys_fstat(
             st.st_rdev = crate::vfs::ASHMEM_CHAR_RDEV;
             st.st_size = rt.ashmem.get(*id).ok_or(Errno::EBADF)?.region.size() as i64;
         }
+        FdKind::ProcAttr { pid, attr, .. } => {
+            st.st_ino = 0x10_0000 + *pid * 16 + *attr as u64;
+            st.st_mode = 0o100_666;
+        }
         FdKind::SelinuxNode { name, .. } => {
-            st.st_ino = 7000 + fd as u64;
-            st.st_mode = 0o100_644; // S_IFREG | 0644
-            st.st_size = rt.selinux_node_size(name).ok_or(Errno::ENOENT)? as i64;
+            let (mode, size) = rt.selinuxfs_attr(name).ok_or(Errno::ENOENT)?;
+            st.st_ino = selinuxfs_ino(name);
+            st.st_mode = mode;
+            st.st_size = size as i64;
         }
         FdKind::Ext4File { path, .. } => {
             let file_path = path.clone();
@@ -452,10 +457,15 @@ impl KernelSyscallRuntime {
                 st.st_rdev = crate::vfs::ASHMEM_CHAR_RDEV;
                 st.st_size = self.ashmem.get(*id).ok_or(Errno::EBADF)?.region.size() as i64;
             }
+            FdKind::ProcAttr { pid, attr, .. } => {
+                st.st_ino = 0x10_0000 + *pid * 16 + *attr as u64;
+                st.st_mode = 0o100_666;
+            }
             FdKind::SelinuxNode { name, .. } => {
-                st.st_ino = 7000 + fd as u64;
-                st.st_mode = 0o100_644;
-                st.st_size = self.selinux_node_size(name).ok_or(Errno::ENOENT)? as i64;
+                let (mode, size) = self.selinuxfs_attr(name).ok_or(Errno::ENOENT)?;
+                st.st_ino = selinuxfs_ino(name);
+                st.st_mode = mode;
+                st.st_size = size as i64;
             }
             FdKind::Ext4File { path, .. } => {
                 let file_path = path.clone();
@@ -516,10 +526,10 @@ impl KernelSyscallRuntime {
             st.st_mode = 0o020_666;
             return Ok(st);
         }
-        if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
-            let size = self.selinux_node_size(node).ok_or(Errno::ENOENT)?;
-            st.st_ino = 7000;
-            st.st_mode = 0o100_644;
+        if let Some(node) = selinuxfs_rel(&path) {
+            let (mode, size) = self.stat_selinuxfs(node)?;
+            st.st_ino = selinuxfs_ino(node);
+            st.st_mode = mode;
             st.st_size = size as i64;
             return Ok(st);
         }
