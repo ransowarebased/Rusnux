@@ -82,7 +82,7 @@ impl PageFlags {
             attr: MemAttr::NormalWb,
         }
     }
-    /// Kernel RWX normal memory.
+    /// Kernel RWX normal memory (legacy helper; prefer [`Self::kernel_rw`] / [`Self::kernel_rx`] for W^X).
     pub const fn kernel_rwx() -> Self {
         Self::kernel(true, true, MemAttr::NormalWb)
     }
@@ -353,9 +353,24 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
         self.identity_map(base, size, PageFlags::mmio())
     }
 
-    /// Identity-maps a kernel RAM window, with 2 MiB pages where aligned.
+    /// Identity-maps a kernel RAM window as writable and non-executable (W^X),
+    /// with 2 MiB pages where aligned.
+    ///
+    /// Callers that execute kernel code from identity-mapped RAM must map the
+    /// code range separately via [`Self::identity_map_text`] so data, heap, and
+    /// stacks remain non-executable (`NX` requires `EFER.NXE`, enabled by
+    /// `mmu_context::switch_mm`).
     pub fn identity_map_ram(&mut self, base: usize, size: usize) -> Result<(), MmuError> {
-        self.identity_map(base, size, PageFlags::kernel_rwx())
+        self.identity_map(base, size, PageFlags::kernel_rw())
+    }
+
+    /// Identity-maps a kernel code (`.text`) window as read-only and executable
+    /// (W^X), with 2 MiB pages where aligned.
+    ///
+    /// Must not overlap writable windows mapped with [`Self::identity_map_ram`]
+    /// or [`Self::identity_map_mmio`].
+    pub fn identity_map_text(&mut self, base: usize, size: usize) -> Result<(), MmuError> {
+        self.identity_map(base, size, PageFlags::kernel_rx())
     }
 
     /// Maps one 4 KiB page, refusing to replace a different mapping.
@@ -607,6 +622,10 @@ mod tests {
 
     #[test]
     fn entry_encoding() {
+        assert_eq!(PageFlags::kernel_rwx().entry_bits(), PRESENT | WRITE);
+        assert_eq!(PageFlags::kernel_rw().entry_bits(), PRESENT | WRITE | NX);
+        assert_eq!(PageFlags::kernel_rx().entry_bits(), PRESENT);
+        assert_eq!(PageFlags::kernel_ro().entry_bits(), PRESENT | NX);
         assert_eq!(
             PageFlags::user_rw().entry_bits(),
             PRESENT | WRITE | USER | NX
@@ -619,6 +638,56 @@ mod tests {
         assert_eq!(
             PageFlags::normal_nc().entry_bits(),
             PRESENT | WRITE | PCD | NX
+        );
+    }
+
+    #[test]
+    fn identity_map_enforces_wx_and_mmio_attributes() {
+        let mut arena = Arena::new();
+        let (root, mut pt) = builder(&mut arena);
+        let perm_mask = PRESENT | WRITE | USER | PWT | PCD | NX;
+
+        // Data RAM: writable, non-executable, supervisor, WB cacheable (2 MiB + 4 KiB).
+        let ram_base = 0x1000_0000;
+        let ram_len = BLOCK_2M + PAGE_SIZE;
+        pt.identity_map_ram(ram_base, ram_len).unwrap();
+        for (va, expect_level) in [(ram_base, 1), (ram_base + BLOCK_2M, 0)] {
+            // SAFETY: The test tree lives in the arena.
+            let (entry, level, _) = unsafe { walk(root, va) }.unwrap();
+            assert_eq!(level, expect_level);
+            assert_eq!(entry & perm_mask, PRESENT | WRITE | NX);
+        }
+
+        // Kernel text: read-only, executable, supervisor, WB cacheable (2 MiB + 4 KiB).
+        let text_base = 0x1040_0000;
+        let text_len = BLOCK_2M + PAGE_SIZE;
+        pt.identity_map_text(text_base, text_len).unwrap();
+        for (va, expect_level) in [(text_base, 1), (text_base + BLOCK_2M, 0)] {
+            // SAFETY: The test tree lives in the arena.
+            let (entry, level, _) = unsafe { walk(root, va) }.unwrap();
+            assert_eq!(level, expect_level);
+            assert_eq!(entry & perm_mask, PRESENT);
+        }
+
+        // MMIO: writable, non-executable, supervisor, uncached (2 MiB + 4 KiB).
+        let mmio_base = 0x1080_0000;
+        let mmio_len = BLOCK_2M + PAGE_SIZE;
+        pt.identity_map_mmio(mmio_base, mmio_len).unwrap();
+        for (va, expect_level) in [(mmio_base, 1), (mmio_base + BLOCK_2M, 0)] {
+            // SAFETY: The test tree lives in the arena.
+            let (entry, level, _) = unsafe { walk(root, va) }.unwrap();
+            assert_eq!(level, expect_level);
+            assert_eq!(entry & perm_mask, PRESENT | WRITE | PCD | PWT | NX);
+        }
+
+        // W^X: text and writable RAM must refuse to overlap.
+        assert_eq!(
+            pt.identity_map_text(ram_base, PAGE_SIZE),
+            Err(MmuError::AlreadyMapped)
+        );
+        assert_eq!(
+            pt.identity_map_ram(text_base, PAGE_SIZE),
+            Err(MmuError::AlreadyMapped)
         );
     }
 
