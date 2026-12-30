@@ -1,4 +1,6 @@
-# SELinux tests
+# ARM64 SELinux tests
+
+Run from the repository root with the [ARM64 toolchain](../../../../README.md#quick-start-on-arm64-with-qemu) and Python on Windows.
 
 ## Enforcement from userspace
 
@@ -17,7 +19,14 @@ requires the check to fail on exactly that case:
 - `extra-allow` adds a rule, so the forbidden read is no longer refused;
 - `drop-allow` removes a rule, so a permitted write is refused.
 
-The logs are left in `out/selinux-e2e/`.
+The runner writes logs to `out/selinux-e2e/`. To repeat a run on one
+interrupt controller with an existing kernel image, use
+
+```powershell
+.\tools\testing\run-selinux.ps1 -NoBuild -GicVersion 3
+```
+
+Use `-NoControls` to skip the two policy variations during development.
 
 `ptrace` only has its permission check: a permitted call returns `ENOSYS`.
 
@@ -28,10 +37,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 ```
 
 ```powershell
-python tools\testing\selftests\selinux\run.py --stock <path to precompiled_sepolicy>
+python tools\testing\selftests\selinux\run.py --stock 'C:\firmware\precompiled_sepolicy'
 ```
 
-This loads an Android policy, moves `/init` into its `shell` domain, enforces and
+Replace the example path with your local file. This loads an Android policy, moves `/init` into its `shell` domain, enforces and
 checks one allowed access and three refused ones. The policy stays outside the
 repository: take it from the device's stock firmware.
 

@@ -1,27 +1,25 @@
 # Rusnux
 
-**An independent, generic multi-device ARM64 kernel written in Rust.**
-Rusnux follows the Linux kernel source layout, keeping generic core subsystems
-separate from vendor, SoC, and board directories. It currently includes platform
-support for QEMU `virt` and experimental board support for the Redmi Note 8
-(`ginkgo`, Qualcomm `SM6125`), with an optional Linux/Android syscall and IPC
-compatibility layer.
-
-The kernel uses `no_std` Rust and AArch64 assembly. It implements its own kernel
-services and drivers without linking the Linux kernel.
+Rusnux is an independent operating system kernel for **ARM64 and x86-64**.
+It uses `no_std` Rust and architecture-specific assembly. Its own drivers,
+filesystems and system calls run selected Linux userspace binaries without
+linking or booting a Linux kernel.
 
 ## What runs today
 
-| Target | Current scope |
+| Target | Working boot path |
 | --- | --- |
-| QEMU `virt` | Boots at EL1, enables the MMU, runs kernel self-tests and starts a static AArch64 BusyBox shell at EL0 from an initramfs. |
-| Redmi Note 8 | Experimental board support for the SM6125, including early display, USB serial diagnostics, secondary CPU bring-up and read-only eMMC probing. |
-| Android compatibility | Work in progress on Linux syscalls, Binder, ashmem, device nodes and filesystem access. Booting Android or MIUI and running arbitrary APKs remain future milestones. |
+| ARM64 · QEMU `virt` | Boot a static BusyBox shell as PID 1 from an initramfs, or run the embedded EL0 syscall tests with GICv2 and GICv3. |
+| x86-64 · UEFI on QEMU and VMware | Start the original TrixiePup `/bin/dash` as PID 1 from six SquashFS layers on an ISO. A separate SATA disk keeps changes across reboots. |
+| ARM64 · Redmi Note 8 | Experimental SM6125 board support covers early display, USB serial diagnostics, secondary CPU bring-up and read-only eMMC probing. See the [RAM boot guide](Documentation/boards/sm6125-ginkgo/ginkgo-ram-boot.md). |
 
-Start with QEMU and trusted programs. Application isolation is incomplete.
-The phone target is experimental.
+Use trusted programs only. Process isolation is incomplete. The x86-64 profile
+starts a shell directly and skips the distribution's init sequence and desktop.
+On ARM64, [Android compatibility](Documentation/android-compat-matrix.md)
+includes work on Binder, ashmem and SELinux. A full Android boot and arbitrary
+APK execution remain future milestones.
 
-## Boot in QEMU
+## Quick start on ARM64 with QEMU
 
 The tested host is Windows with PowerShell, Rust via rustup, LLVM and QEMU.
 Put Cargo, `clang.exe`, `ld.lld.exe`, `llvm-objcopy.exe`, `llvm-readelf.exe`
@@ -50,9 +48,9 @@ exit 0
 ```
 
 The shell runs as PID 1 on the serial port. Job control is unavailable.
-The current fork implementation runs children to completion before resuming
-the parent. Keep pipelines small enough to fit the 64 KiB pipe buffer.
-See the [boot sequence](Documentation/layout.md#boot-sequence) for limits.
+The scheduler tracks up to 16 EL0 tasks on the boot CPU. See the
+[boot sequence](Documentation/layout.md#boot-sequence) for details on
+process creation, executable loading and address spaces.
 
 ### Automated checks
 
@@ -65,9 +63,11 @@ See the [boot sequence](Documentation/layout.md#boot-sequence) for limits.
 
 The first two QEMU runs exercise the shell with GICv2 and GICv3. The last
 boots without an initramfs to run [init-smoke](init/init_smoke.rs).
-Look for `BusyBox serial regression PASSED` and `[SELFTEST] ALL PASSED (11/11)`.
+Look for `BusyBox serial regression PASSED` and `[SELFTEST] ALL PASSED (15/15)`.
+The [SELinux suite](tools/testing/selftests/selinux/README.md) also checks
+access decisions and audit records from userspace on both interrupt controllers.
 
-### Build outputs and feature flags
+### ARM64 build outputs and feature flags
 
 By default, `scripts/build.ps1` writes only the generic `out/rusnux.Image` and
 `out/rusnux.elf`. The kernel selects a supported platform from the bootloader
@@ -77,7 +77,7 @@ only if you need legacy board-named alias copies of the same binary.
 The `init` crate exposes Cargo features (`mach-qemu-virt`,
 `board-sm6125-ginkgo`, `qcom-drivers`, `android-compat`, `input-drivers`,
 `selftests`), all enabled by default for the unified multiplatform image. To
-check a lean production kernel without vendor/board crates, input drivers,
+check a minimal build without vendor/board crates, input drivers,
 Android IPC hooks, or embedded self-tests:
 
 ```powershell
@@ -90,13 +90,38 @@ Building the kernel requires no phone or Android firmware. Board packaging
 (`-PackBootImg`) requires external device files; see the
 [SM6125/ginkgo bring-up notes](Documentation/boards/sm6125-ginkgo/ginkgo-ram-boot.md).
 
+## Boot x86-64 from disk
+
+The x86-64 build produces a separate UEFI executable. On Windows, install
+Python 3.11+ and QEMU with EDK2. Set the two paths below to your local copy
+of the reference ISO and the directory containing `qemu-system-x86_64.exe`.
+
+```powershell
+rustup target add x86_64-unknown-uefi
+$iso = 'C:\ISOs\TrixiePup64-Wayland-2606-260701.iso'
+$qemu = 'C:\Program Files\qemu'
+python tools/testing/test-x86_64-storage.py --iso $iso --qemu $qemu
+```
+
+The test builds the EFI image and creates disposable disks. It checks file
+contents, metadata and deletions across three cold boots, then tests recovery
+from a damaged checkpoint and verifies that an unmarked disk stays unchanged.
+Use only dedicated test disks. The save format is specific to Rusnux.
+
+See the [x86-64 test guide](tools/testing/x86_64/README.md) for the RAM-only
+ELF suite and the [storage guide](tools/testing/x86_64/storage.md) for the ISO
+digest, a persistent VMware session and filesystem limits.
+
 ## Explore the code
 
+- Follow [x86-64 setup](arch/x86/kernel/setup.rs) through [AHCI](drivers/ata/ahci.rs),
+  [ISO9660](fs/isofs/inode.rs), [SquashFS](fs/squashfs/super.rs) and the
+  [writable overlay](fs/overlayfs/namei.rs).
 - Follow the boot path from [ARM64 entry](arch/arm64/kernel/head.rs) to
   [kernel initialization](init/main.rs), then follow [initramfs setup](init/initramfs.rs),
   [ELF execution](fs/exec.rs), the [embedded EL0 test](init/init_smoke.rs)
   or [root partition discovery](init/do_mounts.rs) and [first process](init/exec.rs).
-- Trace a syscall through [ABI dispatch](kernel/compat/dispatch.rs) and
+- Trace an ARM64 syscall through [ABI dispatch](kernel/compat/dispatch.rs) and
   [the runtime bindings](kernel/syscalls.rs) to its
   [subsystem implementation](Documentation/layout.md#system-calls).
 - Browse the [source map](Documentation/layout.md), [ABI contracts](Documentation/ABI/README),

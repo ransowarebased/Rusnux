@@ -10,12 +10,20 @@ modes, SELinux domain rules, and SoC/board facts) live separately under
 `Documentation/boards/<board>/` rather than inside generic ABI files or
 kernel source code.
 
-Subdirectories
---------------
+Interface index
+---------------
 
-- `stable/`   — Core interfaces expected to remain stable across releases.
-- `testing/`  — Interfaces under active development or pending full
-                verification on real hardware and userspace stacks.
+- stable/dev-core             Core character devices.
+- testing/dev-android-ipc     Binderfs nodes and Android IPC interfaces.
+- testing/dev-qcom-platform   Platform device interfaces under review.
+- testing/procfs-entries      Process and kernel information under /proc.
+- testing/sysfs-entries       Device and subsystem attributes under /sys.
+
+Stable entries describe contracts expected to persist across releases.
+Testing entries may change as implementation and verification progress.
+Availability depends on the build, boot profile and registered drivers.
+For example, userspace assigns permissions and labels to binderfs nodes
+and creates any compatibility symlinks.
 
 Entry Format
 ------------
@@ -36,6 +44,5 @@ Related Documentation
 
 - `Documentation/layout.md` — Source tree map, crate boundaries, and boot flow.
 - `Documentation/android-compat-matrix.md` — Generic Linux/Android ABI status.
-- `Documentation/boards/sm6125-ginkgo/miui-v12.5.2-profile.md` — Example
-  device/distro profile capturing Redmi Note 8 (`ginkgo`) / MIUI V12.5.2.0
-  ownership, permissions, SELinux notes, and hardware details.
+- `Documentation/boards/` — Device profiles and userspace policy.
+- `tools/testing/x86_64/README.md` — Coverage of the separate UEFI profiles.

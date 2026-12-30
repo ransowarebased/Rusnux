@@ -1,14 +1,25 @@
-# x86-64 TrixiePup regression tests
+# x86-64 TrixiePup tests
 
-For the phase 5 disk-backed shell, see [Storage and persistence](storage.md). The steps below cover the earlier RAM-only profile.
+Both profiles run original x86-64 ELF programs in ring 3 after Rusnux exits
+UEFI boot services. Each uses a separate EFI build and a single virtual CPU.
 
-This suite runs the original ELF files in ring 3 after Rusnux exits UEFI boot services. The Rust kernel harness is built separately from ARM64. Linux is not booted in this VM. File inputs come from the local TrixiePup64-Wayland-2606-260701 ISO. Keep the resulting test image local.
+| Profile | Inputs and checks |
+| --- | --- |
+| [Disk root](storage.md) | Mount the reference ISO directly, start dash and test a writable overlay across three cold boots. QEMU also checks two failure cases. |
+| [RAM-only](#ram-only-regression-suite) | Embed selected files in the EFI image and check 13 cases covering the ABI, dynamic linking, processes, pipes and signals. |
 
-## Run from the Rusnux directory
+For an interactive session with persistent files, follow the
+[VMware setup](storage.md#start-a-new-guest). Keep the ISO, extracted binaries
+and generated guest images local.
 
-Use Clang, ld.lld, Python 3.11+ and Windows tar with ISO and cpio support. Install the x86_64-unknown-uefi Rust target. The verified local test dependencies already live in the kernel's ignored output directory.
+## RAM-only regression suite
+
+Run these commands from the repository root on Windows with Clang, ld.lld,
+Python 3.11+, QEMU with EDK2 and Windows tar with ISO and cpio support.
+Adjust the ISO path to match your local copy.
 
 ~~~powershell
+rustup target add x86_64-unknown-uefi
 $env:PYTHONPATH = "$PWD\out\x86_64\deps"
 # Only needed when setting up a fresh checkout
 python -m pip install --target $env:PYTHONPATH PySquashfsImage==0.9.0 zstandard==0.26.0
@@ -16,9 +27,17 @@ python tools/testing/test-x86_64.py --iso 'N:\VMs\TrixiePup64-Wayland-2606-26070
 python tools/testing/test-x86_64.py --reuse
 ~~~
 
+The RAM runner uses the default QEMU directory `D:\Programacao\qemu`.
+If QEMU is installed elsewhere, the launch step can fail after the fixtures
+have been generated. Run the build with your QEMU directory in that case.
+
+~~~powershell
+.\scripts\build-x86_64.ps1 -Fixtures "$PWD\out\x86_64\fixtures\cases.rs" -Test -QemuDir 'C:\Program Files\qemu'
+~~~
+
 The first run checks the ISO digest and extracts the static BusyBox from initrd.gz and six files from the main SquashFS. Both modes check SHA256SUMS. The trusted Rust test manifest is compiled into a separate EFI image. No other SFS layers are used. The baseline EFI build without -Fixtures remains available.
 
-## Expected results
+### Expected RAM-only results
 
 | Origin | Program | Checked stdout | Exit |
 | --- | --- | --- | --- |
@@ -40,9 +59,13 @@ Each nonempty expected line ends in LF. The guest checks stdout and exit separat
 
 QEMU log: out\x86_64\userspace\serial.log
 
-## Interactive VMware session
+## RAM-only VMware session
 
-Open the existing N:\VMs\Rusnux Shell\Rusnux Shell.vmx in Workstation. This guest runs the Rust image. The separate TrixiePup64 Reference VM boots Linux. The recorded run is in verified.log and verified.png in the Rusnux Shell directory. The live COM1 log is interactive.log.
+Run the test script first and convert from the kernel's out\x86_64\userspace directory. Use a new disk while the test guest is off. Set SATA 0:0 to the new disk, EFI with Secure Boot off, one vCPU, 512 MiB, virtual PS/2 keyboard, no NIC and COM1 redirected to a file. The firmware-only build has a separate output directory.
+
+~~~powershell
+qemu-img.exe convert -f raw -O vmdk -o subformat=monolithicSparse,adapter_type=ide fat:ro:esp "shell-$([guid]::NewGuid()).vmdk"
+~~~
 
 The shell starts automatically after 13 cases pass. Click the console to capture the keyboard. Use the US keyboard layout. Try these commands one at a time, waiting for the prompt between them.
 
@@ -57,13 +80,7 @@ cat
 
 Press Ctrl+C while cat waits. The shell should return to the prompt and accept echo shell-ok | cat. Backspace edits a line, Ctrl+U clears it and Ctrl+D supplies EOF. Exiting restarts dash. This console has no persistent storage. Rapid serial input spanning multiple commands can lose characters, so prefer the VMware keyboard.
 
-To update the disk, run the test script first and convert from the kernel's out\x86_64\userspace directory. Use a new disk while the test guest is off. Set SATA 0:0 to the new disk, EFI with Secure Boot off, one vCPU, 512 MiB, virtual PS/2 keyboard, no NIC and COM1 redirected to a file. The firmware-only build has a separate output directory.
-
-~~~powershell
-& D:\Programacao\qemu\qemu-img.exe convert -f raw -O vmdk -o subformat=monolithicSparse,adapter_type=ide fat:ro:esp "shell-$([guid]::NewGuid()).vmdk"
-~~~
-
-## Scope and limits
+## RAM-only scope and limits
 
 - Experimental x86 Rust image built separately from ARM64. Requires EFI identity mappings below 4 GiB, NX, xAPIC and RDRAND. Uses the firmware stack and calibrated TSC. The verified guests use one CPU. Only use trusted programs.
 - Five fixed 20 MiB process slots including the shell, 32 descriptors per task, four pipes of 4096 bytes each. The scheduler switches on local APIC interrupts and syscall boundaries. Blocking calls are retried. Fork copies mapped pages. Clone and vfork support only the shell use cases. No general threading or shared-memory semantics.
