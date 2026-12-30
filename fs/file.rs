@@ -39,6 +39,8 @@ pub(super) enum FdKind {
     SelinuxNode { name: String, offset: usize, reply: Vec<u8> },
     Ext4File { path: String, offset: u64 },
     EventFd { id: usize },
+    Namespace { kind: crate::nsproxy::NsKind, id: u32 },
+    Bpf { obj: rusnux_bpf::ObjRef },
 }
 
 pub(super) fn sys_close_range(
@@ -225,6 +227,14 @@ impl KernelSyscallRuntime {
                 self.posix.inc_eventfd(*id);
                 FdKind::EventFd { id: *id }
             }
+            FdKind::Namespace { kind, id } => {
+                self.namespaces.get(*kind, *id);
+                FdKind::Namespace { kind: *kind, id: *id }
+            }
+            FdKind::Bpf { obj } => {
+                crate::bpf_syscall::BPF.lock().get(*obj);
+                FdKind::Bpf { obj: *obj }
+            }
             other => other.clone(),
         }
     }
@@ -251,7 +261,12 @@ impl KernelSyscallRuntime {
                     pending.extend(drained);
                 }
                 FdKind::NetlinkSock { id } => self.netlink_socks.close(id),
-                FdKind::InetSock { id } => self.inet_socks.close(id),
+                FdKind::InetSock { id } => {
+                    self.inet_socks.close(id);
+                    self.release_inet_meta(id);
+                }
+                FdKind::Namespace { kind, id } => self.namespaces.put(kind, id),
+                FdKind::Bpf { obj } => crate::bpf_syscall::BPF.lock().put(obj),
                 FdKind::Ashmem { id, .. } => {
                     let _ = self.ashmem.close_with(id, crate::mm::pmm::pmm_free_frame);
                 }

@@ -228,6 +228,12 @@ pub struct KernelSyscallRuntime {
     pub(crate) next_child_pid: u64,
     pub(crate) execve_hook: Option<ExecveHookFn>,
     pub(crate) posix: Box<PosixState>,
+    /// Namespaces of the active process.
+    pub(crate) ns: crate::nsproxy::NsProxy,
+    /// Data of every other namespace.
+    pub(crate) namespaces: crate::nsproxy::NsTables,
+    /// BPF state of `AF_INET` sockets, by socket slot.
+    pub(crate) inet_meta: alloc::collections::BTreeMap<usize, crate::bpf_syscall::SockMeta>,
 }
 
 /// Maps an [`AshmemError`] from `rusnux-ipc` to a Linux [`Errno`].

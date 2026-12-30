@@ -315,7 +315,10 @@ impl KernelSyscallRuntime {
             | FdKind::SelinuxNode { .. } => {
                 rev |= requested & (POLLIN | POLLOUT);
             }
-            FdKind::Epoll { .. } | FdKind::Binder { .. } => {}
+            FdKind::Epoll { .. }
+            | FdKind::Binder { .. }
+            | FdKind::Namespace { .. }
+            | FdKind::Bpf { .. } => {}
         }
         rev
     }

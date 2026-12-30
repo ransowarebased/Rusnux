@@ -103,6 +103,15 @@ mod locks;
 mod namei;
 #[path = "../fs/namespace.rs"]
 mod namespace;
+mod nsproxy;
+#[path = "cgroup/cgroupfs.rs"]
+mod cgroupfs;
+#[path = "bpf/syscall.rs"]
+mod bpf_syscall;
+#[path = "../fs/mount.rs"]
+mod mount;
+#[path = "../fs/proc/namespaces.rs"]
+mod procns;
 #[path = "../fs/open.rs"]
 mod open;
 #[path = "../fs/pipe.rs"]

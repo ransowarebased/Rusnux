@@ -10,6 +10,7 @@ pub mod tmpfs;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -50,6 +51,8 @@ pub enum VfsError {
     CrossDevice,
     /// Too many levels of symbolic links (`ELOOP`).
     Loop,
+    /// Object is in use (`EBUSY`).
+    Busy,
 }
 
 /// Classification of a VFS node.
@@ -361,8 +364,8 @@ pub trait Filesystem: Send + Sync {
 pub struct MountPoint {
     /// Normalized absolute mount path (no trailing slash except for `"/"`).
     pub path: String,
-    /// Mounted filesystem implementation.
-    pub fs: Box<dyn Filesystem>,
+    /// Mounted filesystem, shared between mount namespaces and bind mounts.
+    pub fs: Arc<dyn Filesystem>,
 }
 
 /// Mount-table VFS dispatching absolute paths by longest mount prefix with
@@ -385,8 +388,49 @@ impl Vfs {
         }
         self.mounts.push(MountPoint {
             path: normalized,
-            fs,
+            fs: Arc::from(fs),
         });
+        Ok(())
+    }
+
+    /// Copies the mount table for a new mount namespace.
+    pub fn clone_table(&self) -> Self {
+        Self {
+            mounts: self
+                .mounts
+                .iter()
+                .map(|m| MountPoint {
+                    path: m.path.clone(),
+                    fs: Arc::clone(&m.fs),
+                })
+                .collect(),
+        }
+    }
+
+    /// The filesystem and mount-relative path behind absolute `path`.
+    pub fn backing(&self, path: &str) -> Result<(Arc<dyn Filesystem>, String), VfsError> {
+        let (mp, rel) = self.resolve_follow(path, true)?;
+        Ok((Arc::clone(&mp.fs), rel))
+    }
+
+    /// Unmounts the mount at exactly `path`. `detach` also drops mounts below it.
+    pub fn unmount(&mut self, path: &str, detach: bool) -> Result<(), VfsError> {
+        let target = normalize_mount_path(path);
+        if target == "/" {
+            return Err(VfsError::Busy);
+        }
+        if !self.mounts.iter().any(|m| m.path == target) {
+            return Err(VfsError::InvalidArg);
+        }
+        let below = |m: &MountPoint| {
+            m.path
+                .strip_prefix(target.as_str())
+                .is_some_and(|r| r.starts_with('/'))
+        };
+        if !detach && self.mounts.iter().any(below) {
+            return Err(VfsError::Busy);
+        }
+        self.mounts.retain(|m| m.path != target && !below(m));
         Ok(())
     }
 

@@ -131,6 +131,9 @@ impl KernelSyscallRuntime {
             next_child_pid: 2,
             execve_hook: None,
             posix: Box::new(PosixState::new()),
+            ns: crate::nsproxy::NsProxy::INIT,
+            namespaces: crate::nsproxy::NsTables::new(),
+            inet_meta: alloc::collections::BTreeMap::new(),
         }
     }
 }

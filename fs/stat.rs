@@ -164,6 +164,14 @@ pub(super) fn sys_newfstatat(
         uaccess::write_user_val(statbuf, st)?;
         return Ok(0);
     }
+    if (flags & AT_SYMLINK_NOFOLLOW) == 0 {
+        if let Some(id) = crate::nsproxy::ns_file_id(rt, &path) {
+            st.st_ino = u64::from(id?);
+            st.st_mode = 0o100_444;
+            uaccess::write_user_val(statbuf, st)?;
+            return Ok(0);
+        }
+    }
     rt.mac_path(&path, (flags & AT_SYMLINK_NOFOLLOW) == 0, &["getattr"])?;
     if let Some(ref vfs) = rt.vfs {
         let vst_res = if (flags & AT_SYMLINK_NOFOLLOW) != 0 {
@@ -278,6 +286,14 @@ pub(super) fn sys_fstat(
         FdKind::EventFd { id } => {
             st.st_ino = 4300 + *id as u64;
             st.st_mode = 0o010_600;
+        }
+        FdKind::Namespace { id, .. } => {
+            st.st_ino = u64::from(*id);
+            st.st_mode = 0o100_444;
+        }
+        FdKind::Bpf { .. } => {
+            st.st_ino = 4400 + fd as u64;
+            st.st_mode = 0o100_600;
         }
         FdKind::Binder { instance_id, .. } => {
             st.st_ino = 5000 + u64::from(*instance_id);
@@ -449,6 +465,14 @@ impl KernelSyscallRuntime {
                 st.st_ino = 4300 + *id as u64;
                 st.st_mode = 0o010_600;
             }
+            FdKind::Namespace { id, .. } => {
+                st.st_ino = u64::from(*id);
+                st.st_mode = 0o100_444;
+            }
+            FdKind::Bpf { .. } => {
+                st.st_ino = 4400 + fd as u64;
+                st.st_mode = 0o100_600;
+            }
             FdKind::Binder { instance_id, .. } => {
                 st.st_ino = 5000 + u64::from(*instance_id);
                 st.st_mode = 0o020_666;
@@ -529,6 +553,13 @@ impl KernelSyscallRuntime {
             st.st_mode = 0o100_644;
             st.st_size = size as i64;
             return Ok(st);
+        }
+        if (flags & AT_SYMLINK_NOFOLLOW) == 0 {
+            if let Some(id) = crate::nsproxy::ns_file_id(self, &path) {
+                st.st_ino = u64::from(id?);
+                st.st_mode = 0o100_444;
+                return Ok(st);
+            }
         }
         self.mac_path(&path, (flags & AT_SYMLINK_NOFOLLOW) == 0, &["getattr"])?;
         if let Some(ref vfs) = self.vfs {

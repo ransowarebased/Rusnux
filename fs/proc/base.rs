@@ -32,6 +32,10 @@ static PROCESSES: IrqSafeSpinLock<Vec<Process>> = IrqSafeSpinLock::new(Vec::new(
 // independently of the order in which siblings were published.
 static CALLER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
+pub(crate) fn current_caller() -> u64 {
+    CALLER.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn set_caller(pid: u64) {
     CALLER.store(pid, core::sync::atomic::Ordering::Relaxed);
 }

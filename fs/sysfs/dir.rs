@@ -189,7 +189,8 @@ impl Filesystem for SysFs {
                 Some((dir, _)) => (dir, NodeKind::Directory, 1),
                 None => (rest, NodeKind::Regular, ino),
             };
-            if !out.iter().any(|e: &DirEntry| e.name == name) {
+            // A trailing "." attribute only declares an empty directory.
+            if name != "." && !out.iter().any(|e: &DirEntry| e.name == name) {
                 out.push(DirEntry {
                     ino: entry_ino,
                     kind,

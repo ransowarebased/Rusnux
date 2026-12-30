@@ -27,10 +27,13 @@ pub fn init_vfs_mounts_with_android_ipc() -> Vfs {
 
 fn mount_default_vfs(dev: DevFs) -> Vfs {
     let mut vfs = Vfs::new();
-    let proc_fs = ProcFs::new();
+    let proc_fs = crate::procns::ProcView::new(ProcFs::new(), crate::nsproxy::INIT_PID_NS);
     let mut sys = SysFs::new();
     sys.set_attr("kernel/name", "rusnux\n");
     sys.set_attr("kernel/version", "0.1.0\n");
+    // Mount points for userspace to put cgroupfs and bpffs on.
+    sys.set_attr("fs/cgroup/.", "");
+    sys.set_attr("fs/bpf/.", "");
     let _ = vfs.mount("/dev", Box::new(dev));
     let _ = vfs.mount("/proc", Box::new(proc_fs));
     let _ = vfs.mount("/sys", Box::new(sys));
@@ -52,6 +55,7 @@ pub(super) fn vfs_to_errno(err: VfsError) -> Errno {
         VfsError::NotEmpty => Errno::ENOTEMPTY,
         VfsError::CrossDevice => Errno::EXDEV,
         VfsError::Loop => Errno::ELOOP,
+        VfsError::Busy => Errno::EBUSY,
     }
 }
 

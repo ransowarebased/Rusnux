@@ -65,6 +65,14 @@ impl SyscallHandler for KernelSyscallRuntime {
             _sigsetsize: usize,
         );
 
+        bpf_syscall::sys_bpf(cmd: i32, attr: usize, size: u32);
+
+        mount::sys_mount(source: usize, target: usize, fstype: usize, flags: usize, data: usize);
+        mount::sys_umount2(target: usize, flags: i32);
+
+        nsproxy::sys_unshare(flags: usize);
+        nsproxy::sys_setns(fd: i32, nstype: i32);
+
         exec::sys_execve(filename: usize, _argv: usize, _envp: usize);
 
         fcntl::sys_fcntl(fd: i32, cmd: i32, arg: usize);
