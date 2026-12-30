@@ -5,8 +5,13 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
+rusnux-arch = { path = "../../arch" }
 rusnux-block = { path = "../../block" }
+rusnux-linux = { path = "../../include/linux", features = ["alloc"] }
 rusnux-squashfs = { path = "../squashfs" }
+
+[dev-dependencies]
+rusnux-fs = { path = ".." }
 
 [lib]
 path = "super.rs"

@@ -12,7 +12,9 @@ use alloc::{
     vec::Vec,
 };
 use core::cell::RefCell;
+use rusnux_arch::IrqSafeSpinLock;
 use rusnux_block::{BlockDevice, StorageError};
+use rusnux_linux::vfs::{normalize_abs, VfsError};
 
 mod copy_up;
 mod dir;
@@ -255,5 +257,90 @@ impl<B: BlockDevice, D: BlockDevice> Root<B, D> {
             self.dirty = false
         }
         Ok(())
+    }
+}
+
+/// Linux `OVERLAYFS_SUPER_MAGIC` reported by `statfs`.
+pub const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
+
+struct OverlayInner<B, D>(Root<B, D>);
+
+// SAFETY: All `Rc` and `RefCell` values inside `Root` and its
+// internal `Reader` are private to the `Root` instance and
+// never escape through its public API. `OverlayFs` never clones or returns a
+// `Node` outside the `IrqSafeSpinLock`, and both backing
+// block devices `B` and `D` are bounded by `Send`. Every access to `Root` is
+// serialized by `IrqSafeSpinLock`.
+unsafe impl<B: Send, D: Send> Send for OverlayInner<B, D> {}
+
+/// Thread-safe [`Filesystem`] adapter wrapping a persistent [`Root`].
+///
+/// [`Filesystem`]: rusnux_linux::vfs::Filesystem
+pub struct OverlayFs<B, D> {
+    pub(crate) inner: IrqSafeSpinLock<OverlayInner<B, D>>,
+    pub(crate) read_only: bool,
+}
+
+impl<B: BlockDevice + Send, D: BlockDevice + Send> OverlayFs<B, D> {
+    /// Wraps an already-mounted [`Root`] as a read-write VFS `Filesystem`.
+    pub fn new(root: Root<B, D>) -> Self {
+        Self {
+            inner: IrqSafeSpinLock::new(OverlayInner(root)),
+            read_only: false,
+        }
+    }
+
+    /// Mounts ordered SquashFS `images` (highest priority first) over `save`
+    /// and wraps the resulting [`Root`] as a VFS `Filesystem`.
+    pub fn mount(media: Media<B>, images: &[Extent], save: D) -> Result<Self> {
+        Ok(Self::new(Root::mount(media, images, save)?))
+    }
+
+    /// Configures whether VFS mutating operations are rejected with [`VfsError::ReadOnly`].
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Sets the whole-second Unix timestamp recorded on subsequent writes.
+    pub fn set_time(&self, now: u32) {
+        self.inner.lock().0.set_time(now);
+    }
+
+    /// Returns the durable checkpoint generation (`0` for a fresh save volume).
+    pub fn generation(&self) -> u64 {
+        self.inner.lock().0.generation()
+    }
+
+    /// Flushes a new checkpoint to the save device if the upper layer is dirty.
+    pub fn sync(&self) -> core::result::Result<(), VfsError> {
+        self.inner
+            .lock()
+            .0
+            .sync()
+            .map_err(inode::overlay_to_vfs_error)
+    }
+
+    /// Covers an existing directory with an immutable, boot-only snapshot tree.
+    /// Entries are never written to the save device.
+    pub fn mount_snapshot(
+        &self,
+        at: &str,
+        entries: &[(&str, u32, &[u8])],
+    ) -> core::result::Result<(), VfsError> {
+        let abs = normalize_abs(at);
+        self.inner
+            .lock()
+            .0
+            .mount_snapshot(&abs, entries)
+            .map_err(inode::overlay_to_vfs_error)
+    }
+
+    pub(crate) fn writable(&self) -> core::result::Result<(), VfsError> {
+        if self.read_only {
+            Err(VfsError::ReadOnly)
+        } else {
+            Ok(())
+        }
     }
 }

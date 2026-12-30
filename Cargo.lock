@@ -520,7 +520,10 @@ version = "0.1.0"
 name = "rusnux-overlayfs"
 version = "0.1.0"
 dependencies = [
+ "rusnux-arch",
  "rusnux-block",
+ "rusnux-fs",
+ "rusnux-linux",
  "rusnux-squashfs",
 ]
 
