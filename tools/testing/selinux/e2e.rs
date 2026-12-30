@@ -871,7 +871,8 @@ fn probe(harness: isize) {
 
 // --- the harness ------------------------------------------------------------
 
-static mut BLOB: [u8; 32 * 1024] = [0; 32 * 1024];
+/// Room for a device policy (`--stock`).
+static mut BLOB: [u8; 2 * 1024 * 1024] = [0; 2 * 1024 * 1024];
 
 fn copy(from: &[u8], to: &[u8]) {
     let source = open(from, O_RDONLY);
@@ -1027,9 +1028,13 @@ fn harness() {
     must("open load", errno(fd));
     must("load policy", errno(write(fd, &blob[..size as usize])));
     close(fd);
-    // The host script packs `/control` to weaken one rule of the policy.
+    // The host script packs `/control` to weaken one rule of the policy, or to
+    // run the few cases that make sense under a device's own policy.
     let mut control = [0u8; 32];
     let control = read_file(b"/control\0", &mut control).unwrap_or(b"");
+    if control == b"stock" {
+        return stock();
+    }
     for (word, path, value) in [
         (
             &b"extra-allow"[..],
@@ -1110,6 +1115,77 @@ fn harness() {
     write_file(b"/sys/fs/selinux/enforce\0", b"0");
     close(service_stop);
     wait(service_pid);
+    out(b"E2E DONE\n");
+}
+
+// --- an Android device policy -------------------------------------------------
+
+fn show_context(what: &str, path: &[u8]) {
+    let mut buf = [0u8; 96];
+    let n = sys!(
+        GETXATTR,
+        path.as_ptr(),
+        b"security.selinux\0".as_ptr(),
+        buf.as_mut_ptr(),
+        buf.len()
+    );
+    let n = n.max(0) as usize;
+    let context = buf[..n].strip_suffix(b"\0").unwrap_or(&buf[..n]);
+    say!(
+        "context of {}: {}",
+        what,
+        core::str::from_utf8(context).unwrap_or("?")
+    );
+}
+
+fn show_domain() {
+    let mut buf = [0u8; 96];
+    let context = read_file(b"/proc/self/attr/current\0", &mut buf).unwrap_or(b"?");
+    let context = context.strip_suffix(b"\0").unwrap_or(context);
+    say!("domain: {}", core::str::from_utf8(context).unwrap_or("?"));
+}
+
+/// The policy was built for Android: act as its `shell` domain. It is entered
+/// while the kernel is still permissive, which then also allows `setenforce 1`.
+fn stock() {
+    out(b"E2E STOCK\n");
+    let data = b"u:object_r:shell_data_file:s0\0";
+    must("label /tmp", set_label(b"/tmp\0", data));
+    make_dir(b"/tmp/s\0", data);
+    create(b"/tmp/s/allowed\0", b"x", data);
+    create(
+        b"/tmp/s/forbidden\0",
+        b"x",
+        b"u:object_r:keystore_data_file:s0\0",
+    );
+    show_domain();
+    must(
+        "enter shell",
+        write_file(b"/proc/self/attr/current\0", b"u:r:shell:s0\0"),
+    );
+    show_domain();
+    show_context("/proc/version", b"/proc/version\0");
+    show_context("/proc/cmdline", b"/proc/cmdline\0");
+    show_context("/sys", b"/sys\0");
+    show_context("/dev/null", b"/dev/null\0");
+    show_context("/tmp/s/forbidden", b"/tmp/s/forbidden\0");
+
+    out(b"E2E MODE enforcing\n");
+    must(
+        "setenforce 1",
+        write_file(b"/sys/fs/selinux/enforce\0", b"1"),
+    );
+    run!("read-allowed", try_open(b"/tmp/s/allowed\0", O_RDONLY));
+    run!("read-forbidden", try_open(b"/tmp/s/forbidden\0", O_RDONLY));
+    run!("capability-forbidden", {
+        let mut time = [0u64; 2];
+        sys!(CLOCK_GETTIME, 0, time.as_mut_ptr());
+        errno(sys!(CLOCK_SETTIME, 0, time.as_ptr()))
+    });
+    run!(
+        "setenforce-forbidden",
+        write_file(b"/sys/fs/selinux/enforce\0", b"0")
+    );
     out(b"E2E DONE\n");
 }
 

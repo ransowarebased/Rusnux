@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -218,16 +219,50 @@ def report(log):
                 print(f"  [{name}] {records[-1][1]}")
 
 
+# What Android's `shell` domain may do under the stock policy of a device.
+STOCK = {
+    "read-allowed": 0,
+    "read-forbidden": EACCES,
+    "capability-forbidden": EPERM,
+    "setenforce-forbidden": EACCES,
+}
+
+
+def run_stock(args, init, policy):
+    """Boot with a policy of the caller's. It is not left in the repository."""
+    entries = [
+        (".", 0o40755, b""),
+        ("init", 0o100755, init),
+        ("policy", 0o100644, Path(policy).read_bytes()),
+        ("control", 0o100644, b"stock"),
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        initrd = Path(directory) / "stock.cpio"
+        initrd.write_bytes(newc(entries))
+        log = boot(args.qemu, args.image, initrd, args.gic)
+    (OUT / f"stock-gic{args.gic}.log").write_text(log, encoding="utf-8")
+    start = log.find("E2E START")
+    print(log[start:] if start >= 0 else log[-6000:])
+    results = parse(log).get("enforcing", {})
+    got = {name: results.get(name, (None, []))[0] for name in STOCK}
+    if got != STOCK:
+        sys.exit(f"stock policy: expected {STOCK}, got {got}")
+    print("PASS the stock policy loads and is enforced")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qemu", default=shutil.which("qemu-system-aarch64") or r"D:\Programacao\qemu\qemu-system-aarch64.exe")
     parser.add_argument("--image", default=str(ROOT / "out" / "rusnux.Image"))
     parser.add_argument("--gic", type=int, choices=(2, 3), default=2)
     parser.add_argument("--no-controls", action="store_true")
+    parser.add_argument("--stock", metavar="SEPOLICY", help="only boot a device's precompiled_sepolicy")
     args = parser.parse_args()
 
     OUT.mkdir(parents=True, exist_ok=True)
     init = build_init()
+    if args.stock:
+        return run_stock(args, init, args.stock)
     policy = (HERE / "e2e.30").read_bytes()
 
     def run(control):

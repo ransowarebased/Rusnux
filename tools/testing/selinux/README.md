@@ -22,6 +22,20 @@ The logs are left in `out/selinux-e2e/`.
 `mount` and `ptrace` only have their permission checks: a permitted call returns
 `ENOSYS`.
 
+## A device's policy
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
+```
+
+```powershell
+python tools\testing\selinux\run.py --stock <path to precompiled_sepolicy>
+```
+
+This loads an Android policy, moves `/init` into its `shell` domain, enforces and
+checks one allowed access and three refused ones. The policy stays outside the
+repository: take it from the device's stock firmware.
+
 ## Rebuilding the policies
 
 The binaries are committed because `secilc` does not run on Windows. On Linux:
