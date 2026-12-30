@@ -139,6 +139,27 @@ impl BinderContext {
         }
     }
 
+    /// Refuse the pending command of `sender`, which receives `BR_FAILED_REPLY`.
+    /// A refused reply also fails the waiting caller, whose thread is returned.
+    pub fn fail_command(&mut self, sender: i32, reply: bool) -> Result<Option<u64>, BinderError> {
+        let caller = match self.proc_state_mut(sender) {
+            Some(proc) => {
+                proc.push_event(BinderReturnEvent::FailedReply)?;
+                if reply {
+                    proc.pop_reply_waiter()
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let Some(proc) = caller.and_then(|pid| self.proc_state_mut(pid)) else {
+            return Ok(None);
+        };
+        proc.push_event(BinderReturnEvent::FailedReply)?;
+        Ok(proc.take_waiter())
+    }
+
     /// Takes and clears the scheduler task ID blocked waiting for work in `pid`, if any.
     pub fn take_waiter(&mut self, pid: i32) -> Option<u64> {
         self.proc_state_mut(pid).and_then(BinderProcState::take_waiter)
