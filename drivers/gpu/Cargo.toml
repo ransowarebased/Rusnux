@@ -6,7 +6,7 @@ license.workspace = true
 description = "Clean-room no_std Qualcomm Adreno GPU (KGSL, CP ringbuffer, GMU) and ARM SMMU v2 descriptors"
 
 [dependencies]
-rusnux-ipc = { path = "../../ipc" }
+rusnux-drv-android = { path = "../android" }
 
 [lib]
 path = "lib.rs"

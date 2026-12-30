@@ -1,6 +1,6 @@
 //! Build the initial task, including its credentials and standard descriptors.
 
-use rusnux_ipc::ashmem::AshmemRuntimeTable;
+use rusnux_drv_android::ashmem::AshmemRuntimeTable;
 use crate::file::{FdEntry, FdKind};
 use crate::futex::FutexQueue;
 use crate::itimer::ItimerVal;

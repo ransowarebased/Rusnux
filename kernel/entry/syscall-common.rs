@@ -5,7 +5,7 @@ use rusnux_arch_aarch64::usermode;
 use rusnux_linux_compat::dispatch::SyscallTraceEvent;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_net::netlink::NETLINK_KOBJECT_UEVENT;
-use rusnux_security::seccomp::{
+use super::seccomp::{
     seccomp_ret_action, seccomp_ret_data, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_LOG,
     SECCOMP_RET_TRACE, SECCOMP_RET_TRAP, SECCOMP_RET_USER_NOTIF,
 };

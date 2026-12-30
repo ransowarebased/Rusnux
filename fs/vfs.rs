@@ -8,6 +8,7 @@ pub mod devtmpfs;
 pub mod procfs;
 #[path = "sysfs/dir.rs"]
 pub mod sysfs;
+#[path = "../mm/shmem.rs"]
 pub mod tmpfs;
 
 use alloc::boxed::Box;

@@ -9,6 +9,7 @@ dependencies = [
  "rusnux-arch-aarch64",
  "rusnux-board-qemu-virt",
  "rusnux-board-sm6125-ginkgo",
+ "rusnux-drv-android",
  "rusnux-drv-audio",
  "rusnux-drv-bus",
  "rusnux-drv-console",
@@ -20,7 +21,6 @@ dependencies = [
  "rusnux-drv-trustzone",
  "rusnux-drv-usb",
  "rusnux-fs",
- "rusnux-ipc",
  "rusnux-kernel-core",
  "rusnux-linux-compat",
  "rusnux-security",
@@ -54,7 +54,7 @@ dependencies = [
  "rusnux-drv-display",
  "rusnux-drv-gpu",
  "rusnux-drv-input",
- "rusnux-drv-ipc",
+ "rusnux-drv-ion",
  "rusnux-drv-storage",
  "rusnux-drv-trustzone",
  "rusnux-drv-usb",
@@ -71,10 +71,14 @@ name = "rusnux-cgroup"
 version = "0.1.0"
 
 [[package]]
+name = "rusnux-drv-android"
+version = "0.1.0"
+
+[[package]]
 name = "rusnux-drv-audio"
 version = "0.1.0"
 dependencies = [
- "rusnux-ipc",
+ "rusnux-drv-android",
 ]
 
 [[package]]
@@ -93,7 +97,7 @@ version = "0.1.0"
 name = "rusnux-drv-gpu"
 version = "0.1.0"
 dependencies = [
- "rusnux-ipc",
+ "rusnux-drv-android",
 ]
 
 [[package]]
@@ -101,10 +105,10 @@ name = "rusnux-drv-input"
 version = "0.1.0"
 
 [[package]]
-name = "rusnux-drv-ipc"
+name = "rusnux-drv-ion"
 version = "0.1.0"
 dependencies = [
- "rusnux-ipc",
+ "rusnux-drv-android",
 ]
 
 [[package]]
@@ -126,7 +130,7 @@ dependencies = [
 name = "rusnux-drv-trustzone"
 version = "0.1.0"
 dependencies = [
- "rusnux-ipc",
+ "rusnux-drv-android",
 ]
 
 [[package]]
@@ -142,18 +146,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusnux-ipc"
-version = "0.1.0"
-
-[[package]]
 name = "rusnux-kernel-core"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
  "rusnux-bpf",
  "rusnux-cgroup",
+ "rusnux-drv-android",
  "rusnux-fs",
- "rusnux-ipc",
  "rusnux-linux-compat",
  "rusnux-mm",
  "rusnux-net",

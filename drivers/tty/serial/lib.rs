@@ -1,7 +1,9 @@
 #![no_std]
 //! Generic serial console trait and UART backends.
 
+#[path = "amba-pl011.rs"]
 pub mod pl011;
+#[path = "qcom_geni_serial.rs"]
 pub mod qcom_geni;
 
 use core::fmt;

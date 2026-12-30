@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-drv-android"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[features]
+default = []
+alloc = []
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

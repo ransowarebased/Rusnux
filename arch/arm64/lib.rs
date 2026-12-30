@@ -5,11 +5,11 @@
 //! Targets ARMv8-A EL1/EL2 execution on generic AArch64 platforms.
 //! Zero external crates and zero Linux dependencies.
 
-#[path = "kernel/boot.rs"]
+#[path = "kernel/head.rs"]
 pub mod boot;
-#[path = "kernel/context.rs"]
+#[path = "include/asm/processor.rs"]
 pub mod context;
-#[path = "kernel/exceptions.rs"]
+#[path = "kernel/entry.rs"]
 pub mod exceptions;
 #[path = "../../drivers/irqchip/irq-gic-common.rs"]
 pub mod gic;
@@ -17,7 +17,7 @@ pub mod gic;
 pub mod mmu;
 #[path = "../../lib/once.rs"]
 pub mod once;
-#[path = "../../drivers/firmware/psci/psci.rs"]
+#[path = "../../drivers/firmware/psci.rs"]
 pub mod psci;
 #[path = "kernel/smccc-call.rs"]
 pub mod smccc;

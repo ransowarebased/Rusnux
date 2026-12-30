@@ -14,7 +14,7 @@ pub mod dispatch;
 mod syscalls;
 #[path = "asm-generic/errno.rs"]
 pub mod errno;
-#[path = "../../arch/arm64/include/uapi/asm/unistd.rs"]
+#[path = "asm-generic/unistd.rs"]
 pub mod syscall_nr;
 #[path = "linux/types.rs"]
 pub mod types;

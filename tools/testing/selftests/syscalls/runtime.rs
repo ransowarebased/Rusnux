@@ -13,12 +13,12 @@ use super::{
 };
 use alloc::boxed::Box;
 use rusnux_arch_aarch64::mmu::PAGE_SIZE;
-use rusnux_ipc::ashmem::{
+use rusnux_drv_android::ashmem::{
     AshmemPin, ASHMEM_GET_NAME, ASHMEM_GET_PIN_STATUS, ASHMEM_GET_PROT_MASK, ASHMEM_GET_SIZE,
     ASHMEM_NAME_LEN, ASHMEM_PIN, ASHMEM_SET_NAME, ASHMEM_SET_PROT_MASK, ASHMEM_SET_SIZE,
     ASHMEM_UNPIN,
 };
-use rusnux_ipc::binder::{
+use rusnux_drv_android::binder::{
     BinderHandleCookie, BinderTransactionData, BinderVersion, BinderWriteRead, BinderfsDevice,
     FlatBinderObject, BC_ACQUIRE, BC_FREE_BUFFER, BC_REQUEST_DEATH_NOTIFICATION, BC_TRANSACTION,
     BINDER_CTL_ADD, BINDER_SET_CONTEXT_MGR, BINDER_SET_MAX_THREADS, BINDER_THREAD_EXIT,
@@ -28,7 +28,7 @@ use rusnux_ipc::binder::{
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{IoVec, MmapFlags, MmapProt, Rlimit, Stat as AbiStat, Timespec};
-use rusnux_security::seccomp::{SockFilter, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO};
+use super::seccomp::{SockFilter, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO};
 
 /// Self-test verifying runtime syscall primitives (< 4 KiB stack):
 /// `pipe2` R/W + `EAGAIN` + `EPIPE`, `dup3`, `fcntl`, `memfd_create` + `ftruncate` + `lseek`,
@@ -248,11 +248,11 @@ pub fn selftest_runtime_android() -> bool {
 /// - `sys_seccomp` (`GET_ACTION_AVAIL`, `SET_MODE_FILTER`, `SET_MODE_STRICT`)
 /// - Pluggable [`ReadOnlyFsBackend`] (`O_RDONLY` open/stat/read/lseek, write `EROFS`)
 pub fn selftest_runtime_phase2() -> bool {
-    use rusnux_ipc::ashmem::{ASHMEM_IS_PINNED, ASHMEM_IS_UNPINNED, ASHMEM_NOT_PURGED};
-    use rusnux_ipc::binder::{BC_ENTER_LOOPER, BINDER_CURRENT_PROTOCOL_VERSION};
+    use rusnux_drv_android::ashmem::{ASHMEM_IS_PINNED, ASHMEM_IS_UNPINNED, ASHMEM_NOT_PURGED};
+    use rusnux_drv_android::binder::{BC_ENTER_LOOPER, BINDER_CURRENT_PROTOCOL_VERSION};
     use rusnux_linux_compat::dispatch::dispatch_syscall;
     use rusnux_linux_compat::syscall_nr::{SYS_GETPID, SYS_OPENAT};
-    use rusnux_security::seccomp::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W};
+    use super::seccomp::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W};
     use rusnux_security::selinux::SELINUX_STATUS_LEN;
 
     const BUILD_PROP_FIXTURE: &[u8] = b"ro.product.device=rusnux-test\n";
@@ -531,7 +531,7 @@ pub fn selftest_runtime_phase2() -> bool {
         // in-place `BINDER_TYPE_BINDER` -> `BINDER_TYPE_HANDLE` translation, and untouched sender buffer.
         let fbo_sz = core::mem::size_of::<FlatBinderObject>();
         let fbo = FlatBinderObject {
-            hdr: rusnux_ipc::binder::BinderObjectHeader {
+            hdr: rusnux_drv_android::binder::BinderObjectHeader {
                 obj_type: BINDER_TYPE_BINDER,
             },
             flags: 0,
@@ -919,7 +919,7 @@ pub fn selftest_runtime_phase2() -> bool {
         || rt.ashmem.count_reclaimable_pages() < 1
         || rt.ashmem.shrink_unpinned(1, crate::mm::pmm::pmm_free_frame) < 1
         || rt.sys_ioctl(afd, ASHMEM_PIN, core::ptr::from_ref(&pin) as usize)
-            != Ok(rusnux_ipc::ashmem::ASHMEM_WAS_PURGED as usize)
+            != Ok(rusnux_drv_android::ashmem::ASHMEM_WAS_PURGED as usize)
     {
         return false;
     }

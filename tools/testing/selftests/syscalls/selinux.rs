@@ -1,5 +1,5 @@
 //! SELinux hooks exercised through the file syscalls, with the policy compiled
-//! from `tools/testing/selinux/test.cil`.
+//! from `tools/testing/selftests/selinux/test.cil`.
 use super::{init_vfs_mounts, KernelSyscallRuntime, AT_FDCWD};
 use crate::mm::vmm::{VmArea, VmKind, VmProt};
 use crate::vfs::TmpFs;
@@ -152,7 +152,7 @@ pub fn selftest_selinux_hooks() -> bool {
         return false;
     }
     rt.attach_vfs(vfs);
-    let blob = include_bytes!("../../selinux/policy.30");
+    let blob = include_bytes!("../selinux/policy.30");
     if rt.selinux.load_policy(blob).is_err() || setup(&mut rt).is_err() {
         return false;
     }

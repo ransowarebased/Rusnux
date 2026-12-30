@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+#[path = "slob.rs"]
 pub mod heap;
 #[path = "page_alloc.rs"]
 pub mod pmm;

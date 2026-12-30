@@ -9,12 +9,12 @@ use super::{
 use crate::mm::pmm::pmm_free_frame;
 use crate::task::{request_block, wake_binder_waiters, WaitReason, WaitRequest};
 use alloc::vec::Vec;
-use rusnux_ipc::ashmem::{
+use rusnux_drv_android::ashmem::{
     AshmemIoctlArg, AshmemPin, ASHMEM_GET_NAME, ASHMEM_GET_PIN_STATUS, ASHMEM_GET_PROT_MASK,
     ASHMEM_GET_SIZE, ASHMEM_NAME_LEN, ASHMEM_PIN, ASHMEM_PURGE_ALL_CACHES, ASHMEM_SET_NAME,
     ASHMEM_SET_PROT_MASK, ASHMEM_SET_SIZE, ASHMEM_UNPIN,
 };
-use rusnux_ipc::binder::{
+use rusnux_drv_android::binder::{
     BinderError, BinderFdObject, BinderFreezeInfo, BinderFrozenStatusInfo, BinderHandleCookie,
     BinderObjectHeader, BinderTransactionData, BinderTransactionDataSg, BinderVersion,
     BinderWriteRead, BinderfsDevice, FlatBinderObject, BC_ACQUIRE, BC_CLEAR_DEATH_NOTIFICATION,

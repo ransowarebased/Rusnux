@@ -10,7 +10,7 @@ use rusnux_arch_aarch64::psci::PsciClient;
 use rusnux_arch_aarch64::{cacheflush, sysreg};
 use rusnux_kernel_core::fdt;
 
-#[path = "../../../drivers/of/platform.rs"]
+#[path = "devtree.rs"]
 mod matching;
 
 #[cfg(feature = "board-sm6125-ginkgo")]

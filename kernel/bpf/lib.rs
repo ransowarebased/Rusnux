@@ -14,7 +14,9 @@ extern crate alloc;
 
 // Opcode and helper constants keep their uapi names, which are their docs.
 #[allow(missing_docs)]
+#[path = "../../include/uapi/linux/bpf.rs"]
 pub mod insn;
+#[path = "core.rs"]
 mod interp;
 mod map;
 mod registry;

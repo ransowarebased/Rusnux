@@ -6,11 +6,16 @@
 //! - `qce`: Qualcomm Crypto Engine (`/dev/qce`) command/descriptor structs
 //! - `tzlog`: TrustZone diagnostic log reader
 
-pub use rusnux_ipc::ioctl;
+pub use rusnux_drv_android::ioctl;
+#[path = "../../crypto/msm/qcedev.rs"]
 pub mod qce;
+#[path = "../../misc/qseecom.rs"]
 pub mod qseecom;
+#[path = "../qcom_scm.rs"]
 pub mod scm;
+#[path = "../../soc/qcom/smcinvoke.rs"]
 pub mod smcinvoke;
+#[path = "tz_log.rs"]
 pub mod tzlog;
 
 pub use qce::{

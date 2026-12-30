@@ -6,7 +6,7 @@ license.workspace = true
 description = "Clean-room no_std Qualcomm ASoC/ALSA PCM, ADSP FastRPC, APR, and codec driver crate"
 
 [dependencies]
-rusnux-ipc = { path = "../../../ipc" }
+rusnux-drv-android = { path = "../../../drivers/android" }
 
 [lib]
 path = "lib.rs"

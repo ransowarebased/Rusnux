@@ -4,15 +4,19 @@
 #[cfg(test)]
 extern crate std;
 
+#[path = "backlight/backlight.rs"]
 pub mod backlight;
-#[path = "msm/dsi.rs"]
+#[path = "../gpu/drm/msm/dsi/dsi_host.rs"]
 pub mod dsi;
+#[path = "fbdev/core/fbcon.rs"]
 pub mod fb_console;
+#[path = "../../lib/fonts/font_8x8.rs"]
 pub mod font8x8;
-#[path = "msm/mdss_sde.rs"]
+#[path = "../gpu/drm/msm/sde/sde_kms.rs"]
 pub mod mdss_sde;
 #[path = "../../lib/regio.rs"]
 pub mod regio;
+#[path = "fbdev/simplefb.rs"]
 pub mod simplefb;
 
 pub use backlight::{

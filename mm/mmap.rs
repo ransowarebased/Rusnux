@@ -7,7 +7,7 @@ use crate::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::mmu::{PageFlags, PAGE_SIZE};
 use rusnux_arch_aarch64::IrqSafeSpinLock;
-use rusnux_ipc::binder::MAX_TRACKED_PAGES;
+use rusnux_drv_android::binder::MAX_TRACKED_PAGES;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{MmapFlags, MmapProt};
 

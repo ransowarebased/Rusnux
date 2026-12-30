@@ -2,7 +2,7 @@
 //!
 //! These types are exported through the kernel runtime API.
 
-use rusnux_ipc::ashmem::{AshmemError, AshmemRuntimeTable};
+use rusnux_drv_android::ashmem::{AshmemError, AshmemRuntimeTable};
 use crate::eventfd::EventFdState;
 use crate::file::FdEntry;
 use crate::futex::FutexQueue;
@@ -23,7 +23,7 @@ use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{Rlimit, SigAltStack};
 use rusnux_net::inet::InetSocketTable;
 use rusnux_net::netlink::NetlinkSocketTable;
-use rusnux_security::seccomp::SeccompFilterStack;
+use crate::seccomp::SeccompFilterStack;
 use rusnux_security::selinux::SelinuxState;
 
 pub use crate::binder_file::binder_unregister_pid_all;
@@ -251,7 +251,7 @@ pub struct KernelSyscallRuntime {
     pub(crate) inet_meta: alloc::collections::BTreeMap<usize, crate::bpf_syscall::SockMeta>,
 }
 
-/// Maps an [`AshmemError`] from `rusnux-ipc` to a Linux [`Errno`].
+/// Maps an [`AshmemError`] from `rusnux-drv-android` to a Linux [`Errno`].
 pub(crate) fn ashmem_to_errno(err: AshmemError) -> Errno {
     match err {
         AshmemError::UnsupportedIoctl => Errno::ENOTTY,

@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-drv-ion"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Generic dma-buf/ION memory-pool allocator driver framework"
+
+[dependencies]
+rusnux-drv-android = { path = "../../../android" }
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

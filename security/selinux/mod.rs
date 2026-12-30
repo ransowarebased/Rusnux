@@ -1,5 +1,5 @@
 //! SELinux security server and userspace ABI. The kernel crate builds
-//! hooks.rs against its VFS and task types.
+//! hooks.rs and selinuxfs_vfs.rs against its VFS and task types.
 mod avc;
 #[path = "include/classmap.rs"]
 mod classmap;
@@ -7,10 +7,11 @@ mod classmap;
 mod objsec;
 #[path = "include/security.rs"]
 mod security;
-#[path = "../../tools/testing/selinux/selftest.rs"]
+#[path = "../../tools/testing/selftests/selinux/selftest.rs"]
 mod selftest;
 mod selinuxfs;
 mod ss;
+#[path = "ss/status.rs"]
 mod status;
 
 pub use avc::AvcAudit;

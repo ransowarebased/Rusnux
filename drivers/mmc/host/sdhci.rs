@@ -21,7 +21,7 @@ use crate::core::{
     mmc_ops::MmcCommand,
 };
 
-#[path = "cqhci.rs"]
+#[path = "cqhci-core.rs"]
 mod cqhci;
 #[path = "sdhci-msm.rs"]
 mod msm;

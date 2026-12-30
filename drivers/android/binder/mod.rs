@@ -7,6 +7,7 @@
 #[path = "../../../include/uapi/linux/android/binder.rs"]
 mod abi;
 pub mod allocation;
+#[path = "rust_binderfs.rs"]
 pub mod binderfs;
 pub mod context;
 pub mod debug;

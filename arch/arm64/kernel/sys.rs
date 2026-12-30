@@ -70,8 +70,8 @@ impl SyscallHandler for KernelSyscallRuntime {
 
         bpf_syscall::sys_bpf(cmd: i32, attr: usize, size: u32);
 
-        mount::sys_mount(source: usize, target: usize, fstype: usize, flags: usize, data: usize);
-        mount::sys_umount2(target: usize, flags: i32);
+        namespace::sys_mount(source: usize, target: usize, fstype: usize, flags: usize, data: usize);
+        namespace::sys_umount2(target: usize, flags: i32);
 
         nsproxy::sys_unshare(flags: usize);
         nsproxy::sys_setns(fd: i32, nstype: i32);

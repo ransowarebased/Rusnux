@@ -8,7 +8,7 @@ use rusnux_drv_display::{FbInfo, PixelFormat, WledProfile};
 use rusnux_drv_input::{
     GpioKeyDesc, GpioKeys, KeyCode, TouchDescriptor, TouchVariant, VibratorBackend, VibratorDesc,
 };
-use rusnux_drv_ipc::{IonHeapDescriptor, IonHeapProfile, IonHeapType};
+use rusnux_drv_ion::{IonHeapDescriptor, IonHeapProfile, IonHeapType};
 
 /// Redmi Note 8 (`ginkgo`) IPS LCD panel width in pixels.
 pub const GINKGO_SPLASH_WIDTH: usize = 1080;

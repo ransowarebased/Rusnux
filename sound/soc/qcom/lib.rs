@@ -5,11 +5,14 @@
 //! - `apr`: Qualcomm APR packet header codec
 //! - `codecs`: Audio codec descriptor table
 
+#[path = "../../../include/uapi/sound/asound.rs"]
 pub mod alsa;
+#[path = "../../../drivers/soc/qcom/apr.rs"]
 pub mod apr;
 pub mod codecs;
+#[path = "../../../drivers/char/adsprpc.rs"]
 pub mod fastrpc;
-pub use rusnux_ipc::ioctl;
+pub use rusnux_drv_android::ioctl;
 
 pub use alsa::{
     AlsaPcmDevice, SndPcmHwParams, SndPcmInfo, SndPcmSwParams, SndXferi, SNDRV_PCM_IOCTL_DROP,

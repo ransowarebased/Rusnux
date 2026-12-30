@@ -4,9 +4,11 @@
 pub mod evdev;
 #[path = "keyboard/gpio_keys.rs"]
 pub mod gpio_keys;
+#[path = "../iio/sensors.rs"]
 pub mod sensors;
 #[path = "touchscreen/touch.rs"]
 pub mod touch;
+#[path = "misc/qti-haptics.rs"]
 pub mod vibrator;
 
 pub use evdev::{

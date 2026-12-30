@@ -11,19 +11,20 @@ pub mod ext4;
 pub mod ext4_selftest;
 #[path = "f2fs/super.rs"]
 pub mod f2fs;
-#[path = "crypto/fscrypt.rs"]
+#[path = "crypto/crypto.rs"]
 pub mod fscrypt;
+#[path = "../tools/testing/selftests/filesystems/gpt.rs"]
 pub mod gpt;
 #[path = "../lib/crypto/modes.rs"]
 pub mod modes;
-#[path = "pstore/ramoops.rs"]
+#[path = "pstore/ram.rs"]
 pub mod ramoops;
 pub use rusnux_block::{ramdisk, BlockDevice, StorageError};
 #[path = "../lib/crypto/sha1.rs"]
 pub mod sha1;
 #[path = "../lib/crypto/sha256.rs"]
 pub mod sha256;
-#[path = "../drivers/md/dm-verity.rs"]
+#[path = "../drivers/md/dm-verity-target.rs"]
 pub mod verity;
 
 pub use ext4::{

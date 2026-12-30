@@ -23,7 +23,7 @@ use rusnux_fs::{
     ext4_selftest::selftest_ext4_phase3, selftest_ext4, selftest_fscrypt, selftest_partition_view,
     selftest_verity, GptHeader,
 };
-use rusnux_ipc::{selftest_ashmem, selftest_binder, AshmemRegion, BinderContext, BinderDomain};
+use rusnux_drv_android::{selftest_ashmem, selftest_binder, AshmemRegion, BinderContext, BinderDomain};
 use rusnux_kernel_core::elf::selftest_elf_dynamic;
 use rusnux_kernel_core::runtime::{
     selftest_runtime_android, selftest_runtime_phase2, selftest_runtime_phase3,
@@ -33,7 +33,8 @@ use rusnux_kernel_core::{log_info, log_warn};
 use rusnux_linux_compat::dispatch::dispatch_syscall;
 use rusnux_linux_compat::syscall_nr::SYS_UNAME;
 use rusnux_linux_compat::types::UtsName;
-use rusnux_security::{selftest_seccomp, selftest_selinux, selftest_selinux_phase2};
+use rusnux_kernel_core::seccomp::selftest_seccomp;
+use rusnux_security::{selftest_selinux, selftest_selinux_phase2};
 
 use super::RUNTIME;
 

@@ -79,7 +79,7 @@ use kfifo::ByteRing;
 mod uaccess;
 #[path = "../block/ioprio.rs"]
 mod ioprio;
-#[path = "../drivers/android/binder/file.rs"]
+#[path = "../drivers/android/binder/rust_binder_main.rs"]
 mod binder_file;
 #[path = "../drivers/tty/tty_io.rs"]
 mod tty_io;
@@ -112,8 +112,6 @@ mod nsproxy;
 mod cgroupfs;
 #[path = "bpf/syscall.rs"]
 mod bpf_syscall;
-#[path = "../fs/mount.rs"]
-mod mount;
 #[path = "../fs/proc/namespaces.rs"]
 mod procns;
 #[path = "../fs/open.rs"]
@@ -154,7 +152,7 @@ mod futex;
 mod groups;
 #[path = "sched/syscalls.rs"]
 mod sched;
-mod seccomp;
+pub mod seccomp;
 mod signal;
 mod sys;
 #[path = "time/hrtimer.rs"]
@@ -191,7 +189,7 @@ mod socket;
 mod af_unix;
 #[path = "../security/selinux/hooks.rs"]
 mod selinux_hooks;
-#[path = "../fs/selinuxfs.rs"]
+#[path = "../security/selinux/selinuxfs_vfs.rs"]
 mod selinuxfs;
 #[path = "../fs/proc/attr.rs"]
 mod proc_attr;
