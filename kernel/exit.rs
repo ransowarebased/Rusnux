@@ -232,7 +232,12 @@ impl RunQueue {
                         );
                         return Some(wait_status);
                     }
-                    self.quarantine_task(idx, "missing saved runtime state");
+                    self.quarantine_task(rt, false, idx, "missing saved runtime state");
+                    if let Some(vp) = vfork_parent_idx.as_mut() {
+                        if idx < *vp {
+                            *vp -= 1;
+                        }
+                    }
                     continue;
                 };
                 if vfork_parent_idx == Some(idx) {
@@ -250,7 +255,12 @@ impl RunQueue {
                 }
                 let Some(next_mem) = self.tasks[idx].memory.take() else {
                     self.tasks[idx].runtime = Some(next_rt);
-                    self.quarantine_task(idx, "missing address space");
+                    self.quarantine_task(rt, false, idx, "missing address space");
+                    if let Some(vp) = vfork_parent_idx.as_mut() {
+                        if idx < *vp {
+                            *vp -= 1;
+                        }
+                    }
                     continue;
                 };
                 self.active_mem.sync_tables();
@@ -258,7 +268,12 @@ impl RunQueue {
                     let next_pid = self.tasks[idx].pid;
                     self.tasks[idx].memory = Some(next_mem);
                     self.tasks[idx].runtime = Some(next_rt);
-                    self.quarantine_task(idx, "failed to activate address space");
+                    self.quarantine_task(rt, false, idx, "failed to activate address space");
+                    if let Some(vp) = vfork_parent_idx.as_mut() {
+                        if idx < *vp {
+                            *vp -= 1;
+                        }
+                    }
                     log_warn!(
                         "exit",
                         "TTBR0 activate failed for pid={} (err={:?})",

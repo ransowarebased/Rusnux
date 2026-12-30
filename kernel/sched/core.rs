@@ -1,6 +1,7 @@
 //! Task representation, POSIX credentials, and round-robin scheduler.
 
-use crate::runtime::{KernelSyscallRuntime, ParentState, RUNTIME};
+use crate::runtime::{exit_devices, KernelSyscallRuntime, ParentState, RUNTIME};
+use crate::itimer;
 use crate::memory::{Space, UserLayout};
 use crate::vfs::procfs;
 use crate::wait::{apply_wakeup_result, wake_hook, wake_tid_hook};
@@ -623,6 +624,19 @@ pub fn end_init() {
     READY_OTHER_COUNT.store(0, Ordering::Release);
 }
 
+fn wake_wait_child(parent: &mut UserTask, child_pid: u64) {
+    if parent.vfork_waiting || !matches!(parent.state, TaskState::Blocked | TaskState::Sleeping) {
+        return;
+    }
+    if let WaitReason::WaitChild { target_pid } = parent.wait_reason {
+        if target_pid <= 0 || target_pid as u64 == child_pid {
+            parent.state = TaskState::Ready;
+            // Preserve wait_reason so apply_wakeup_result restarts wait4().
+            let _ = SCHEDULER.lock().wake_by_id(parent.sched_id);
+        }
+    }
+}
+
 impl RunQueue {
     pub(crate) fn spare(&mut self) -> Result<Space, Errno> {
         self.spare
@@ -709,22 +723,121 @@ impl RunQueue {
         }
     }
 
-    /// Marks an unswitchable inactive task as `Zombie` so the scheduler skips it
-    /// without leaking its owned `Space`/`ParentState` or panicking mid-switch.
-    pub(crate) fn quarantine_task(&mut self, idx: usize, reason: &str) {
-        let pid = self.tasks[idx].pid;
-        let sid = self.tasks[idx].sched_id;
-        self.tasks[idx].state = TaskState::Zombie;
-        self.tasks[idx].wait_reason = WaitReason::None;
-        self.tasks[idx].wakeup_deadline_ns = None;
-        self.tasks[idx].pending_kill = false;
-        SCHEDULER.lock().fail_task(sid, -1);
+    /// Tears down an unswitchable inactive task, reclaims its owned `Space` and
+    /// `ParentState` (closing FDs and releasing namespace/device/cgroup state),
+    /// notifies its parent with a `SIGKILL` wait status, wakes waiters, and
+    /// removes the task slot so `MAX_TASKS` is not leaked.
+    ///
+    /// Pass `active_is_live = true` when `self.active_idx` refers to the running
+    /// task whose state is held in `fd_rt` (as in `switch_to_idx`), and `false`
+    /// when the active task is already exiting (as in `finish_current_task`).
+    pub(crate) fn quarantine_task(
+        &mut self,
+        fd_rt: &mut KernelSyscallRuntime,
+        active_is_live: bool,
+        idx: usize,
+        reason: &str,
+    ) {
+        const SIGKILL: i32 = 9;
+        const SIGCHLD: u32 = 17;
+
+        if idx >= self.tasks.len() || (active_is_live && idx == self.active_idx) {
+            log_error!(
+                "sched",
+                "refusing to quarantine invalid/active idx={} (active={}, len={}): {}",
+                idx,
+                self.active_idx,
+                self.tasks.len(),
+                reason
+            );
+            return;
+        }
+
+        let dead = self.tasks.remove(idx);
+        if active_is_live && idx < self.active_idx {
+            self.active_idx -= 1;
+        }
+        let wait_status = SIGKILL;
+
+        if let Some(mut saved) = dead.runtime {
+            fd_rt.swap_process_state(&mut saved);
+            let dead_ns = fd_rt.ns;
+            fd_rt.close_process_fds();
+            fd_rt.swap_process_state(&mut saved);
+            nsproxy::NS_TABLES.lock().put_proxy(dead_ns);
+        }
+
+        exit_devices(dead.pid as i32);
+        itimer::clear_itimers_on_exit(dead.pid);
+        procfs::remove_process(dead.pid);
+        SCHEDULER.lock().fail_task(dead.sched_id, wait_status);
+        CGROUPS.lock().exit(dead.pid);
+
+        // The init of a pid namespace takes its whole namespace with it.
+        let doomed = nsproxy::exit_process(dead.pid);
+        for task in self.tasks.iter_mut().filter(|t| doomed.contains(&t.pid)) {
+            task.pending_kill = true;
+            if !task.vfork_waiting
+                && matches!(task.state, TaskState::Blocked | TaskState::Sleeping)
+            {
+                task.woke_by_signal = true;
+                task.state = TaskState::Ready;
+                let _ = SCHEDULER.lock().wake_by_id(task.sched_id);
+            }
+        }
+
+        // Return a shared vfork Space to its waiting parent, otherwise pool it.
+        let mut dead_mem = dead.memory;
+        if let Some(vparent_pid) = dead.vfork_parent_pid {
+            if let Some(parent) = self.tasks.iter_mut().find(|t| t.pid == vparent_pid) {
+                if parent.vfork_waiting {
+                    if parent.memory.is_none() {
+                        parent.memory = dead_mem.take();
+                    }
+                    parent.vfork_waiting = false;
+                    parent.state = TaskState::Ready;
+                    parent.wait_reason = WaitReason::None;
+                    parent.wakeup_deadline_ns = None;
+                    let _ = SCHEDULER.lock().wake_by_id(parent.sched_id);
+                }
+            }
+        }
+        if let Some(mem) = dead_mem {
+            self.spare.push(mem);
+        }
+
+        // Record WIFSIGNALED(SIGKILL) status on parent and wake it if waiting in wait4.
+        let _ = wake_child_exit(dead.ppid, dead.pid);
+        let mut parent_found = false;
+        if active_is_live && fd_rt.pid == dead.ppid {
+            parent_found = true;
+            fd_rt.push_zombie(dead.pid, wait_status);
+            if crate::signal::catches_sigchld(&fd_rt.sighand) {
+                fd_rt.add_sig_pending(SIGCHLD);
+            }
+            wake_wait_child(&mut self.tasks[self.active_idx], dead.pid);
+        } else if let Some(parent) = self.tasks.iter_mut().find(|t| t.pid == dead.ppid) {
+            parent_found = true;
+            if let Some(parent_rt) = parent.runtime.as_mut() {
+                KernelSyscallRuntime::push_zombie_to(parent_rt, dead.pid, wait_status);
+                if crate::signal::catches_sigchld(parent_rt.sighand()) {
+                    parent_rt.set_pending_signal(SIGCHLD);
+                }
+            }
+            wake_wait_child(parent, dead.pid);
+        }
+        if !parent_found {
+            // No live parent will call wait4() for this child; release its namespace IDs now.
+            nsproxy::reap_process(dead.pid);
+        }
+
         self.update_ready_count();
         log_error!(
             "sched",
-            "quarantined pid={} (sched_id={}): {}",
-            pid,
-            sid,
+            "quarantined pid={} (sched_id={}, status={}): {}",
+            dead.pid,
+            dead.sched_id,
+            wait_status,
             reason
         );
     }
@@ -739,12 +852,12 @@ impl RunQueue {
             return true;
         }
         let Some(next_mem) = self.tasks[next].memory.take() else {
-            self.quarantine_task(next, "missing address space");
+            self.quarantine_task(rt, true, next, "missing address space");
             return false;
         };
         let Some(mut next_rt) = self.tasks[next].runtime.take() else {
             self.tasks[next].memory = Some(next_mem);
-            self.quarantine_task(next, "missing saved runtime state");
+            self.quarantine_task(rt, true, next, "missing saved runtime state");
             return false;
         };
 
@@ -757,7 +870,7 @@ impl RunQueue {
             let cur_pid = self.tasks[self.active_idx].pid;
             self.tasks[next].memory = Some(next_mem);
             self.tasks[next].runtime = Some(next_rt);
-            self.quarantine_task(next, "failed to activate address space");
+            self.quarantine_task(rt, true, next, "failed to activate address space");
             log_error!(
                 "sched",
                 "TTBR0 activate failed for pid={} (err={:?}); staying on pid={}",
@@ -903,5 +1016,55 @@ pub fn on_timer_tick(frame: &mut TrapFrame) {
     if let Some(code) = exit_root {
         // SAFETY: Both runtime and runner locks were released above, and PID 1 terminated.
         unsafe { usermode::exit_user_mode(code) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fail_task_records_signaled_status_and_clears_wait_state() {
+        const SIGKILL: i32 = 9;
+        let mut sched = Scheduler::new();
+        let id = sched.spawn("victim", 0, 0);
+        assert!(sched.block_task_with(id, WaitReason::Sleep, Some(1234)));
+        sched.fail_task(id, SIGKILL);
+
+        let task = sched.get(id).expect("task descriptor retained");
+        assert_eq!(task.state, TaskState::Zombie);
+        assert_eq!(task.exit_code, SIGKILL);
+        assert_eq!(task.exit_code & 0x7f, SIGKILL); // WIFSIGNALED / WTERMSIG == SIGKILL
+        assert_ne!(task.exit_code & 0xff, 0x7f); // not WIFSTOPPED (old -1 bug)
+        assert_eq!(task.wait_reason, WaitReason::None);
+        assert_eq!(task.wakeup_deadline_ns, None);
+        assert!(!task.need_resched);
+        assert_eq!(sched.ready_count(), 0);
+    }
+
+    #[test]
+    fn wake_wait_child_wakes_matching_waiter_and_preserves_reason() {
+        let mut matching = UserTask::new(10, 1, 999, TrapFrame::empty_user(), 0, TaskState::Blocked);
+        matching.wait_reason = WaitReason::WaitChild { target_pid: 42 };
+        wake_wait_child(&mut matching, 42);
+        assert_eq!(matching.state, TaskState::Ready);
+        assert_eq!(matching.wait_reason, WaitReason::WaitChild { target_pid: 42 });
+
+        let mut any = UserTask::new(11, 1, 998, TrapFrame::empty_user(), 0, TaskState::Blocked);
+        any.wait_reason = WaitReason::WaitChild { target_pid: -1 };
+        wake_wait_child(&mut any, 42);
+        assert_eq!(any.state, TaskState::Ready);
+        assert_eq!(any.wait_reason, WaitReason::WaitChild { target_pid: -1 });
+
+        let mut other = UserTask::new(12, 1, 997, TrapFrame::empty_user(), 0, TaskState::Blocked);
+        other.wait_reason = WaitReason::WaitChild { target_pid: 7 };
+        wake_wait_child(&mut other, 42);
+        assert_eq!(other.state, TaskState::Blocked);
+
+        let mut vfork = UserTask::new(13, 1, 996, TrapFrame::empty_user(), 0, TaskState::Blocked);
+        vfork.wait_reason = WaitReason::WaitChild { target_pid: 42 };
+        vfork.vfork_waiting = true;
+        wake_wait_child(&mut vfork, 42);
+        assert_eq!(vfork.state, TaskState::Blocked);
     }
 }
