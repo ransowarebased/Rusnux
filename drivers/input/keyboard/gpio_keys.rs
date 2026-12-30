@@ -1,6 +1,127 @@
-//! GPIO / PMIC key descriptors and debounced evdev event generator.
+//! GPIO / PMIC key descriptors, debounced evdev event generator, and
+//! DT-probed lock-free PMIC button polling over the SPMI observer.
 
+use core::sync::atomic::{AtomicU16, Ordering};
+
+use rusnux_arch_aarch64::cacheflush;
 use rusnux_drv_input::{InputEvent, InputEventQueue, InputEventType, KeyCode};
+use rusnux_kernel_core::fdt::address::Device;
+
+use crate::platform::{InitcallLevel, PlatformDriver, ProbeContext};
+use crate::spmi_pmic_arb;
+
+const PM6125_PON_PPID: u16 = 0x0008;
+const PM6125_PON_INT_RT_STS_OFF: u8 = 0x10;
+const PM6125_PON_KPDPWR_MASK: u8 = 0x01;
+const PM6125_PON_RESIN_MASK: u8 = 0x02;
+// DTBO #14 `gpio_keys/vol_up`: PM6125 (`sid=0`) GPIO5 (`ppid=0x00C4`), active-low.
+const PM6125_VOL_UP_GPIO_PPID: u16 = 0x00C4;
+const PM6125_GPIO_STATUS_OFF: u8 = 0x10;
+const PM6125_GPIO_STATUS_VAL_MASK: u8 = 0x01;
+const SPMI_BTN_POLL_ITERS: u32 = 2_000;
+const APID_UNSET: u16 = u16::MAX;
+
+static PON_PPID: AtomicU16 = AtomicU16::new(PM6125_PON_PPID);
+static VOL_UP_PPID: AtomicU16 = AtomicU16::new(PM6125_VOL_UP_GPIO_PPID);
+static PON_APID: AtomicU16 = AtomicU16::new(APID_UNSET);
+static VOL_UP_APID: AtomicU16 = AtomicU16::new(APID_UNSET);
+
+/// Probes a `qcom,qpnp-power-on` node and records its PMIC PON peripheral ID.
+///
+/// Reads `reg` directly as a PMIC child offset because SPMI PMIC buses omit `ranges`.
+pub fn dt_probe(dev: Device<'_, '_>, _ctx: &ProbeContext) -> Result<(), i32> {
+    if let Some(addr) = dev.node.u32_prop("reg") {
+        let pid = ((addr >> 8) & 0xFF) as u16;
+        let sid = dev.parent().u32_prop("reg").unwrap_or(0) as u16;
+        PON_PPID.store((sid << 8) | pid, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Platform driver descriptor for PMIC PON / GPIO keys.
+pub static PLATFORM_DRIVER: PlatformDriver = PlatformDriver {
+    name: "gpio-keys",
+    of_match_table: &["qcom,qpnp-power-on", "gpio-keys"],
+    level: InitcallLevel::Device,
+    probe: dt_probe,
+};
+
+/// Snapshot of physical button states sampled via the PMIC observer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ButtonSnapshot {
+    /// Volume Up key state (PM6125 GPIO5, active-low).
+    pub volume_up: bool,
+    /// Volume Down key state (PM6125 PON `RESIN_N`, `0x0810` bit 1).
+    pub volume_down: bool,
+    /// Power key state (PM6125 PON `KPDPWR_N`, `0x0810` bit 0).
+    pub power: bool,
+}
+
+impl ButtonSnapshot {
+    /// Returns `true` if any of `volume_up`, `volume_down`, or `power` is pressed.
+    #[inline]
+    pub const fn any_pressed(&self) -> bool {
+        self.volume_up || self.volume_down || self.power
+    }
+}
+
+/// Discovers the PMIC PON and Volume Up GPIO SPMI observer APIDs (read-only, lock-free).
+///
+/// Returns `(pon_apid, vol_up_apid)`.
+pub fn init_pmic_button_poll() -> (Option<u16>, Option<u16>) {
+    if spmi_pmic_arb::version_major().unwrap_or(0) < 5 {
+        return (None, None);
+    }
+    let pon = spmi_pmic_arb::find_apid_by_ppid(PON_PPID.load(Ordering::Acquire));
+    let vol_up = spmi_pmic_arb::find_apid_by_ppid(VOL_UP_PPID.load(Ordering::Acquire));
+    if let Some(a) = pon {
+        PON_APID.store(a, Ordering::Release);
+    }
+    if let Some(a) = vol_up {
+        VOL_UP_APID.store(a, Ordering::Release);
+    }
+    clean_button_state_for_uncached();
+    (pon, vol_up)
+}
+
+/// Cleans discovered button APID atomics to DRAM for an uncached observer CPU.
+pub fn clean_button_state_for_uncached() {
+    for apid in [&PON_APID, &VOL_UP_APID] {
+        cacheflush::clean_dcache_range(
+            core::ptr::from_ref(apid) as usize,
+            core::mem::size_of_val(apid),
+        );
+    }
+}
+
+/// Reads the current physical state of `volume_up`, `volume_down`, and `power` buttons.
+///
+/// Only the observer owner may poll. Returns `None` if no APID responded.
+pub fn read_pmic_buttons() -> Option<ButtonSnapshot> {
+    let mut snap = ButtonSnapshot::default();
+    let mut sampled = false;
+    let pon = PON_APID.load(Ordering::Acquire);
+    if pon != APID_UNSET {
+        if let Some(rt_sts) =
+            spmi_pmic_arb::observer_read_byte_lockfree(pon, PM6125_PON_INT_RT_STS_OFF, SPMI_BTN_POLL_ITERS)
+        {
+            sampled = true;
+            snap.power = (rt_sts & PM6125_PON_KPDPWR_MASK) != 0;
+            snap.volume_down = (rt_sts & PM6125_PON_RESIN_MASK) != 0;
+        }
+    }
+    let vol_up = VOL_UP_APID.load(Ordering::Acquire);
+    if vol_up != APID_UNSET {
+        if let Some(sts) =
+            spmi_pmic_arb::observer_read_byte_lockfree(vol_up, PM6125_GPIO_STATUS_OFF, SPMI_BTN_POLL_ITERS)
+        {
+            // DTBO #14 `vol_up` is active-low (`GPIO_ACTIVE_LOW = 1`).
+            sampled = true;
+            snap.volume_up = (sts & PM6125_GPIO_STATUS_VAL_MASK) == 0;
+        }
+    }
+    sampled.then_some(snap)
+}
 
 /// Hardware-agnostic source of raw key press states (TLMM GPIO, SPMI PON, virtual test stub).
 pub trait KeySource {

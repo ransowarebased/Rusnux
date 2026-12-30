@@ -77,12 +77,15 @@ version = "0.1.0"
 name = "rusnux-drivers"
 version = "0.1.0"
 dependencies = [
+ "rusnux-arch-aarch64",
  "rusnux-drv-bus",
  "rusnux-drv-console",
  "rusnux-drv-display",
  "rusnux-drv-input",
  "rusnux-drv-storage",
  "rusnux-drv-usb",
+ "rusnux-fs",
+ "rusnux-kernel-core",
 ]
 
 [[package]]

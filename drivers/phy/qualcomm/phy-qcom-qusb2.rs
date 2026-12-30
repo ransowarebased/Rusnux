@@ -19,9 +19,59 @@
 //! 9. Non-fatal bounded poll of `+0x38` (`QUSB2PHY_PLL_STATUS`) bit 5 (`0x20`) (`0x8cc660`)
 
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicU32, AtomicUsize, Ordering};
 
 use rusnux_drv_usb::UsbPhy;
+use rusnux_kernel_core::fdt::address::Device;
+
+use crate::platform::{checked_mmio, node_phandle, InitcallLevel, PlatformDriver, ProbeContext};
+
+static QUSB2_PHANDLE: AtomicU32 = AtomicU32::new(0);
+static QUSB2_BASE: AtomicUsize = AtomicUsize::new(0);
+static QUSB2_CLAMP: AtomicUsize = AtomicUsize::new(0);
+
+/// Probes a `qcom,qusb2phy` node and records its phandle, PHY window, and TCSR clamp.
+///
+/// Performs no MMIO accesses during probe.
+pub fn dt_probe(dev: Device<'_, '_>, _ctx: &ProbeContext) -> Result<(), i32> {
+    let ph = node_phandle(dev.node).ok_or(-19)?;
+    let phy = dev
+        .named_reg("qusb_phy_base", 0)
+        .and_then(|r| checked_mmio(r, 0xfc))
+        .ok_or(-19)?;
+    let clamp = dev
+        .named_reg("tcsr_clamp_dig_n_1p8", 1)
+        .and_then(|r| checked_mmio(r, 4))
+        .ok_or(-19)?;
+    QUSB2_PHANDLE.store(ph, Ordering::Release);
+    QUSB2_BASE.store(phy.base as usize, Ordering::Release);
+    QUSB2_CLAMP.store(clamp.base as usize, Ordering::Release);
+    Ok(())
+}
+
+/// Platform driver descriptor for `qcom,qusb2phy`.
+pub static PLATFORM_DRIVER: PlatformDriver = PlatformDriver {
+    name: "phy-qcom-qusb2",
+    of_match_table: &["qcom,qusb2phy"],
+    level: InitcallLevel::Device,
+    probe: dt_probe,
+};
+
+/// Returns the DT phandle of the bound QUSB2 PHY provider, if probed.
+pub fn phandle() -> Option<u32> {
+    let ph = QUSB2_PHANDLE.load(Ordering::Acquire);
+    (ph != 0).then_some(ph)
+}
+
+/// Builds a [`Qusb2PhyProfile`] from the DT-probed PHY and clamp addresses plus `bcr_reset_addr`.
+pub fn probed_profile(bcr_reset_addr: usize) -> Option<Qusb2PhyProfile> {
+    let base = QUSB2_BASE.load(Ordering::Acquire);
+    let clamp = QUSB2_CLAMP.load(Ordering::Acquire);
+    if base == 0 || clamp == 0 {
+        return None;
+    }
+    Some(Qusb2PhyProfile::sm6125(base, clamp, bcr_reset_addr))
+}
 
 /// DT-verified SM6125 (`trinket`/`ginkgo`) `qusb@1613000` init sequence:
 /// 11 `(value, offset)` pairs extracted directly from `work/stock_boot/dtb` #8.

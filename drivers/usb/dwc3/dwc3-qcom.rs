@@ -3,10 +3,176 @@
 //! Kept `Option<QscratchProfile>` on `Dwc3Profile` so non-Qualcomm platforms
 //! pass `None` and touch zero vendor-specific MMIO.
 
+use core::fmt::Write;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use rusnux_drv_usb::{Dwc3Glue, Dwc3GlueOps};
+use rusnux_arch_aarch64::{cacheflush, timer, IrqSafeSpinLock};
+use rusnux_drv_usb::{
+    DmaCacheOps, Dwc3Controller, Dwc3Diag, Dwc3Glue, Dwc3GlueOps, Dwc3Profile, UsbDeviceController,
+};
+use rusnux_kernel_core::fdt::address::Device;
+
+use crate::platform::{checked_mmio, InitcallLevel, PlatformDriver, ProbeContext};
+use crate::{gcc_sm6125, phy_qcom_qusb2, StackBuf};
+
+static USB_CORE_BASE: AtomicUsize = AtomicUsize::new(0);
+static USB_CORE_SIZE: AtomicUsize = AtomicUsize::new(0);
+static USB_WRAPPER_BASE: AtomicUsize = AtomicUsize::new(0);
+static USB_IRQ: AtomicU32 = AtomicU32::new(0);
+static USB_BOUND: AtomicBool = AtomicBool::new(false);
+
+static USB_DBG: IrqSafeSpinLock<Dwc3Controller> = IrqSafeSpinLock::new(
+    // SAFETY: The disabled profile cannot access MMIO. The controller remains
+    // in static storage when the boot CPU binds its resources before DMA.
+    unsafe { Dwc3Controller::new(Dwc3Profile::UNBOUND) },
+);
+static USB_DBG_READY: AtomicBool = AtomicBool::new(false);
+
+/// Probes a `snps,dwc3` node under a `qcom,dwc-usb3-msm` wrapper.
+///
+/// Requires the matching QUSB2 PHY provider and GCC controller to have probed first.
+/// Performs no MMIO accesses during probe.
+pub fn dt_probe(dev: Device<'_, '_>, ctx: &ProbeContext) -> Result<(), i32> {
+    if !dev.parent().is_compatible("qcom,dwc-usb3-msm") {
+        return Err(-19);
+    }
+    let phy_phandle = phy_qcom_qusb2::phandle().ok_or(-517)?;
+    if dev.node.u32_prop("usb-phy") != Some(phy_phandle) || gcc_sm6125::base().is_none() {
+        return Err(-517);
+    }
+    let wrapper = dev
+        .parent_reg(0)
+        .and_then(|r| checked_mmio(r, 0xf882c))
+        .ok_or(-19)?;
+    let core = dev.reg(0).and_then(|r| checked_mmio(r, 0xcd00)).ok_or(-19)?;
+    if core.base != wrapper.base || core.size > wrapper.size {
+        return Err(-19);
+    }
+    let irq = ctx.resolve_spi(dev, "dwc_usb3").ok_or(-19)?;
+    USB_CORE_BASE.store(core.base as usize, Ordering::Release);
+    USB_CORE_SIZE.store(core.size as usize, Ordering::Release);
+    USB_WRAPPER_BASE.store(wrapper.base as usize, Ordering::Release);
+    USB_IRQ.store(irq, Ordering::Release);
+    USB_BOUND.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Platform driver descriptor for `snps,dwc3` inside `qcom,dwc-usb3-msm`.
+pub static PLATFORM_DRIVER: PlatformDriver = PlatformDriver {
+    name: "dwc3-qcom",
+    of_match_table: &["snps,dwc3"],
+    level: InitcallLevel::Late,
+    probe: dt_probe,
+};
+
+fn usb_inv_dcache(addr: usize, len: usize) {
+    // SAFETY: `DmaCacheOps` callers only pass DMA buffer ranges whose cache
+    // lines are not concurrently written with unrelated dirty data.
+    unsafe { cacheflush::inv_dcache_range(addr, len) };
+}
+
+fn usb_soft_disconnect_delay() {
+    timer::delay_ms(50);
+}
+
+fn usb_delay_us(us: u32) {
+    timer::delay_us(u64::from(us));
+}
+
+fn log_usb_diag(ok: bool, gdsc_ok: bool, phy_ok: bool, diag: Dwc3Diag, log_sink: fn(&str)) {
+    let mut buf = StackBuf::<288>::new();
+    let status = if ok { "CDC-ACM ready" } else { "skipped" };
+    let _ = writeln!(
+        buf,
+        "[ginkgo] DWC3 {} gdsc={} phy={} stg={} hlt_to={} err={:?}\n[ginkgo] DWC3 ID=0x{:08x} GCTL=0x{:08x} DSTS=0x{:08x} DCTL=0x{:08x}\n[ginkgo] QSCRATCH GCFG=0x{:08x} HSPHY=0x{:08x}",
+        status,
+        u8::from(gdsc_ok),
+        u8::from(phy_ok),
+        diag.init_stage,
+        u8::from(diag.halt_timed_out),
+        diag.last_err,
+        diag.gsnpsid,
+        diag.gctl,
+        diag.dsts,
+        diag.dctl,
+        diag.qscratch_general_cfg,
+        diag.qscratch_hs_phy_ctrl
+    );
+    let msg = buf.as_str();
+    log_sink(msg);
+    if ok {
+        let mut usb = USB_DBG.lock();
+        let _ = usb.write_bulk_in(msg.as_bytes());
+        let _ = usb.flush_tx_dma();
+    }
+}
+
+/// Brings up the DT-probed Qualcomm DWC3 USB CDC-ACM debug console, if bound.
+pub fn init_console(log_sink: fn(&str)) -> bool {
+    if !USB_BOUND.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(bcr_addr) = gcc_sm6125::qusb2_phy_bcr_addr() else {
+        return false;
+    };
+    let Some(phy) = phy_qcom_qusb2::probed_profile(bcr_addr) else {
+        return false;
+    };
+    let gdsc_ok = gcc_sm6125::enable_usb30_gdsc();
+    gcc_sm6125::enable_usb30_clocks();
+    let profile = Dwc3Profile {
+        base: USB_CORE_BASE.load(Ordering::Acquire),
+        size: USB_CORE_SIZE.load(Ordering::Acquire),
+        spi_irq: USB_IRQ.load(Ordering::Acquire),
+        reuse_bootloader_phy: false,
+        glue: Some(QscratchProfile::sm6125_glue(
+            USB_WRAPPER_BASE.load(Ordering::Acquire) + 0xf8800,
+        )),
+        utmi_8bit: true,
+    };
+    // SAFETY: QUSB2 PHY and clamp ranges were validated by `phy_qcom_qusb2::dt_probe`
+    // and USB30 clocks were prepared above.
+    let phy_ok = unsafe { phy_qcom_qusb2::init_qusb2_phy(&phy, usb_delay_us) };
+    let (usb_ok, usb_diag) = {
+        let mut usb = USB_DBG.lock();
+        // SAFETY: First and only binding of this pinned controller with exclusive
+        // ownership of the verified core and QSCRATCH register windows.
+        unsafe { usb.bind_profile(profile) };
+        usb.set_cache_ops(DmaCacheOps {
+            clean: cacheflush::clean_dcache_range,
+            inv: usb_inv_dcache,
+            clean_inv: cacheflush::clean_inv_dcache_range,
+        });
+        usb.set_soft_disconnect_delay(Some(usb_soft_disconnect_delay));
+        let ok = usb.init_device_mode().is_ok();
+        let diag = usb.diag();
+        (ok, diag)
+    };
+    USB_DBG_READY.store(usb_ok, Ordering::Release);
+    log_usb_diag(usb_ok, gdsc_ok, phy_ok, usb_diag, log_sink);
+    usb_ok
+}
+
+/// Writes `s` to the USB Bulk IN debug endpoint when ready, pumping TX DMA.
+pub fn write_str(s: &str) {
+    if USB_DBG_READY.load(Ordering::Acquire) {
+        let mut usb = USB_DBG.lock();
+        let _ = usb.write_bulk_in(s.as_bytes());
+        let _ = usb.poll_events();
+        let _ = usb.flush_tx_dma();
+    }
+}
+
+/// Services pending DWC3 USB events and pumps queued Bulk IN log bytes to the host.
+pub fn poll_console() {
+    if !USB_DBG_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut usb = USB_DBG.lock();
+    let _ = usb.poll_events();
+    let _ = usb.flush_tx_dma();
+}
 
 const UTMI_MUX_SETTLE_SPINS: u32 = 500;
 const QSCRATCH_SETTLE_SPINS: u32 = 10_000;

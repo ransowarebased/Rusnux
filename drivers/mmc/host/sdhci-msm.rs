@@ -1,10 +1,156 @@
 //! Qualcomm SDHCI (`sdhci-msm`) register layout and host profile.
 
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+use rusnux_arch_aarch64::timer;
 use rusnux_drv_storage::{
-    SdhciProfile, SdhciVendorOps, VENDOR_REG_DLL_STATUS, VENDOR_REG_PWRCTL_STATUS,
+    SdhciHost, SdhciProfile, SdhciVendorOps, VENDOR_REG_DLL_STATUS, VENDOR_REG_PWRCTL_STATUS,
     VENDOR_REG_VENDOR_SPEC,
 };
+use rusnux_kernel_core::fdt::address::Device;
+use rusnux_kernel_core::{log_info, log_warn};
+
+use crate::gcc_sm6125;
+use crate::platform::{checked_mmio, InitcallLevel, PlatformDriver, ProbeContext};
+
+static EMMC_BOUND: AtomicBool = AtomicBool::new(false);
+static EMMC_AMBIGUOUS: AtomicBool = AtomicBool::new(false);
+static EMMC_HOST_BASE: AtomicUsize = AtomicUsize::new(0);
+static EMMC_QUEUE_BASE: AtomicUsize = AtomicUsize::new(0);
+static EMMC_IRQ: AtomicU32 = AtomicU32::new(0);
+
+/// Probes a `qcom,sdhci-msm-v5` node representing the non-removable 8-bit eMMC host.
+///
+/// Requires GCC (`qcom,gcc-*`) to have probed first so `iface`/`core` clock ownership
+/// can be verified. Performs no MMIO accesses during probe.
+pub fn dt_probe(dev: Device<'_, '_>, ctx: &ProbeContext) -> Result<(), i32> {
+    let n = dev.node;
+    if !(n.has_property("non-removable") || n.has_property("qcom,nonremovable"))
+        || n.u32_prop("bus-width")
+            .or_else(|| n.u32_prop("qcom,bus-width"))
+            != Some(8)
+    {
+        return Err(-19);
+    }
+    let gcc = gcc_sm6125::phandle().ok_or(-517)?;
+    for name in ["iface", "core"] {
+        let id = n
+            .property("clock-names")
+            .ok_or(-19)?
+            .value
+            .split(|b| *b == 0)
+            .position(|s| {
+                s == name.as_bytes() || s.strip_suffix(b"_clk") == Some(name.as_bytes())
+            })
+            .ok_or(-19)?;
+        let clock = n
+            .property("clocks")
+            .ok_or(-19)?
+            .value
+            .chunks_exact(8)
+            .nth(id)
+            .ok_or(-19)?;
+        if clock[..4] != gcc.to_be_bytes() {
+            return Err(-19);
+        }
+    }
+    let host = dev
+        .named_reg("hc_mem", 0)
+        .or_else(|| dev.named_reg("hc", 0))
+        .and_then(|r| checked_mmio(r, 0x38c))
+        .ok_or(-19)?;
+    let queue = dev
+        .named_reg("cmdq_mem", 1)
+        .or_else(|| dev.named_reg("cqhci", 1))
+        .and_then(|r| checked_mmio(r, 12))
+        .ok_or(-19)?;
+    if host.base < queue.base + queue.size && queue.base < host.base + host.size {
+        return Err(-19);
+    }
+    let irq = ctx.resolve_spi(dev, "hc_irq").ok_or(-19)?;
+    if EMMC_BOUND.swap(true, Ordering::AcqRel) {
+        EMMC_AMBIGUOUS.store(true, Ordering::Release);
+        return Err(-16);
+    }
+    EMMC_HOST_BASE.store(host.base as usize, Ordering::Release);
+    EMMC_QUEUE_BASE.store(queue.base as usize, Ordering::Release);
+    EMMC_IRQ.store(irq, Ordering::Release);
+    Ok(())
+}
+
+/// Platform driver descriptor for `qcom,sdhci-msm-v5`.
+pub static PLATFORM_DRIVER: PlatformDriver = PlatformDriver {
+    name: "sdhci-msm",
+    of_match_table: &["qcom,sdhci-msm-v5"],
+    level: InitcallLevel::Late,
+    probe: dt_probe,
+};
+
+/// Brings up the DT-probed SDCC1 eMMC host in read-only mode.
+///
+/// # Safety
+/// Call once on the boot CPU with exclusive access to the controller and its clocks.
+pub unsafe fn probe_root_device() -> Option<SdhciHost> {
+    if !EMMC_BOUND.load(Ordering::Acquire) || EMMC_AMBIGUOUS.load(Ordering::Acquire) {
+        return None;
+    }
+    gcc_sm6125::base()?;
+    gcc_sm6125::enable_sdcc1_clocks();
+    let profile = msm_v5_emmc(
+        EMMC_HOST_BASE.load(Ordering::Acquire),
+        EMMC_QUEUE_BASE.load(Ordering::Acquire),
+        EMMC_IRQ.load(Ordering::Acquire),
+    );
+    // SAFETY: Caller owns the verified SDCC1 MMIO aperture and clocks are enabled.
+    let mut host = unsafe { SdhciHost::from_profile(profile) };
+    host.set_delay_fn(timer::delay_us);
+    let probe_res = host.probe();
+    let diag = host.diag();
+    log_info!(
+        "emmc",
+        "probe={:?} ver=0x{:x} caps0=0x{:08x} pstate=0x{:08x}",
+        probe_res,
+        diag.host_ver,
+        diag.caps0,
+        diag.present_state
+    );
+    if probe_res.is_err() {
+        report_storage(&host);
+        return None;
+    }
+    Some(host)
+}
+
+/// Reports the negotiated controller state after GPT reads.
+pub fn report_scan(host: &SdhciHost) {
+    let d = host.diag();
+    log_info!("emmc", "clk=0x{:04x} hc1=0x{:02x}", d.clk_ctl, d.host_ctl1);
+}
+
+/// Records controller diagnostics when partition discovery fails.
+pub fn report_scan_failure(host: &SdhciHost) {
+    let d = host.diag();
+    log_warn!(
+        "emmc",
+        "init={} step={} br={} int=0x{:08x}",
+        d.init_stage,
+        d.last_step,
+        d.blocks_read,
+        d.int_status
+    );
+}
+
+/// Records the last read when there was no usable boot partition.
+pub fn report_storage(host: &SdhciHost) {
+    let d = host.diag();
+    log_info!(
+        "emmc",
+        "done blocks_read={} last_err={:?}",
+        d.blocks_read,
+        d.last_err
+    );
+}
 
 /// Verified `sdhci_msm_offset_mci_removed` (v5) profile extracted from SM6125 / `ginkgo`
 /// `work/stock_boot/Image` (`Documentation/re-ida-findings.md` & `@dt-re` #110).

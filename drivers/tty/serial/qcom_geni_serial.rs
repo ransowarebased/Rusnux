@@ -1,12 +1,92 @@
 //! Qualcomm QUPv3 GENI SE UART driver (`ttyMSM0` on SM6125 / `trinket`).
 //!
-//! Register offsets follow the standard Qualcomm GENI Serial Engine layout.
-//! Exact SM6125 (`ginkgo`) SE base address, clock divider, and GPIO/pinctrl setup
-//! must be cross-checked against `work/stock_boot/dtb` and IDA 9.5 analysis.
+//! Probes `compatible = "qcom,msm-geni-console"` from the device tree and owns the
+//! timeout-guarded burst console singleton.
 
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use rusnux_arch_aarch64::IrqSafeSpinLock;
 use rusnux_drv_console::{ConsoleDriver, ConsoleError};
+use rusnux_kernel_core::fdt::address::Device;
+
+use crate::platform::{checked_mmio, InitcallLevel, PlatformDriver, ProbeContext};
+
+static GENI_BASE: AtomicUsize = AtomicUsize::new(0);
+static GENI_UART: IrqSafeSpinLock<Option<QcomGeniUart>> = IrqSafeSpinLock::new(None);
+static GENI_UART_READY: AtomicBool = AtomicBool::new(false);
+
+/// Probes a `qcom,msm-geni-console` node and records its MMIO base without touching hardware.
+pub fn dt_probe(dev: Device<'_, '_>, _ctx: &ProbeContext) -> Result<(), i32> {
+    let range = dev.reg(0).and_then(|r| checked_mmio(r, 0x4000)).ok_or(-19)?;
+    GENI_BASE.store(range.base as usize, Ordering::Release);
+    Ok(())
+}
+
+/// Platform driver descriptor for `qcom,msm-geni-console`.
+pub static PLATFORM_DRIVER: PlatformDriver = PlatformDriver {
+    name: "qcom-geni-serial",
+    of_match_table: &["qcom,msm-geni-console"],
+    level: InitcallLevel::Device,
+    probe: dt_probe,
+};
+
+/// Initializes the DT-probed GENI UART console if present and responsive.
+pub fn init_console() -> bool {
+    let base = GENI_BASE.load(Ordering::Acquire);
+    let ok = if base == 0 {
+        false
+    } else {
+        // SAFETY: `dt_probe` validated the 0x4000-byte `qcom,msm-geni-console` window.
+        let mut uart = unsafe { QcomGeniUart::from_base(base) };
+        if uart.fw_revision() == u32::MAX || uart.init().is_err() {
+            false
+        } else {
+            *GENI_UART.lock() = Some(uart);
+            true
+        }
+    };
+    GENI_UART_READY.store(ok, Ordering::Release);
+    ok
+}
+
+/// Writes `s` using burst transfers and disables UART output on the first timeout.
+pub fn write_checked(s: &str) {
+    if !GENI_UART_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut guard = GENI_UART.lock();
+    let Some(uart) = guard.as_mut() else { return };
+    let mut buf = [0u8; 64];
+    let mut pos = 0usize;
+    for b in s.bytes() {
+        if b == b'\n' {
+            if pos + 2 > buf.len() {
+                if uart.write_bytes_burst(&buf[..pos]).is_err() {
+                    GENI_UART_READY.store(false, Ordering::Release);
+                    return;
+                }
+                pos = 0;
+            }
+            buf[pos] = b'\r';
+            buf[pos + 1] = b'\n';
+            pos += 2;
+        } else {
+            if pos >= buf.len() {
+                if uart.write_bytes_burst(&buf[..pos]).is_err() {
+                    GENI_UART_READY.store(false, Ordering::Release);
+                    return;
+                }
+                pos = 0;
+            }
+            buf[pos] = b;
+            pos += 1;
+        }
+    }
+    if pos > 0 && uart.write_bytes_burst(&buf[..pos]).is_err() {
+        GENI_UART_READY.store(false, Ordering::Release);
+    }
+}
 
 
 // Common GENI SE registers (TODO(re): verify on SM6125).

@@ -6,12 +6,15 @@ license.workspace = true
 description = "Hardware drivers, laid out like the Linux drivers/ tree"
 
 [dependencies]
+rusnux-arch-aarch64 = { path = "../arch/arm64" }
 rusnux-drv-bus = { path = "bus" }
 rusnux-drv-console = { path = "tty/serial" }
 rusnux-drv-display = { path = "video" }
 rusnux-drv-input = { path = "input" }
 rusnux-drv-storage = { path = "mmc" }
 rusnux-drv-usb = { path = "usb" }
+rusnux-fs = { path = "../fs" }
+rusnux-kernel-core = { path = "../kernel" }
 
 [lib]
 path = "lib.rs"

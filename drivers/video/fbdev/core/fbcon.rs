@@ -1,11 +1,102 @@
 //! Framebuffer text console using the built-in 8x8 bitmap ASCII font.
 //!
-//! Designed to print early boot logs directly onto Redmi Note 8 `cont_splash_region`
-//! before full MDSS/SDE bring-up.
+//! Renders early boot logs directly onto a linear framebuffer (e.g. `cont_splash_region`)
+//! and manages the optional global buffered console instance.
 
 use core::fmt;
 
+use rusnux_arch_aarch64::IrqSafeSpinLock;
 use rusnux_drv_display::{glyph_8x8, Color, Framebuffer, FONT_HEIGHT, FONT_WIDTH};
+
+use crate::simplefb::{clean_fb_band, paint_status_indicator, SimpleFb};
+
+const FBCON_LINE_BUF_CAP: usize = 256;
+
+/// Pairs [`FbConsole<SimpleFb>`] with a line buffer under one lock so `fmt::Write`
+/// fragments clean D-cache once per newline (or buffer full).
+struct BufferedFbCon {
+    con: FbConsole<SimpleFb>,
+    line: [u8; FBCON_LINE_BUF_CAP],
+    len: usize,
+}
+
+impl BufferedFbCon {
+    fn new(con: FbConsole<SimpleFb>) -> Self {
+        Self {
+            con,
+            line: [0u8; FBCON_LINE_BUF_CAP],
+            len: 0,
+        }
+    }
+
+    fn flush_line(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        let dirty = self.con.write_bytes_dirty(&self.line[..self.len]);
+        self.len = 0;
+        flush_dirty_fb_band(self.con.inner(), dirty);
+    }
+
+    fn push_str(&mut self, s: &str) {
+        for &b in s.as_bytes() {
+            if self.len >= FBCON_LINE_BUF_CAP {
+                self.flush_line();
+            }
+            self.line[self.len] = b;
+            self.len += 1;
+            if b == b'\n' {
+                self.flush_line();
+            }
+        }
+    }
+}
+
+static FBCON: IrqSafeSpinLock<Option<BufferedFbCon>> = IrqSafeSpinLock::new(None);
+
+#[inline]
+fn flush_dirty_fb_band(fb: &SimpleFb, dirty: DirtyBand) {
+    if dirty.is_empty() {
+        return;
+    }
+    if dirty.scrolled {
+        let h = fb.height().saturating_sub(dirty.y_start);
+        clean_fb_band(fb, dirty.y_start, h);
+    } else {
+        clean_fb_band(fb, dirty.y_start, dirty.height);
+    }
+}
+
+/// Installs the global early framebuffer console on `fb` and writes the ready banner.
+pub fn init_early(fb: SimpleFb, scale: usize, margin_x: usize, margin_y: usize, ready_msg: &[u8]) {
+    let mut fbcon =
+        FbConsole::with_style(fb, scale, margin_x, margin_y, Color::WHITE, Color::SLATE_BG);
+    fbcon.set_wrap_rows(true);
+    let dirty = fbcon.write_bytes_dirty(ready_msg);
+    flush_dirty_fb_band(fbcon.inner(), dirty);
+    *FBCON.lock() = Some(BufferedFbCon::new(fbcon));
+}
+
+/// Writes `s` into the global buffered framebuffer console (no-op if not initialized).
+pub fn write_str(s: &str) {
+    if let Some(ref mut fbcon) = *FBCON.lock() {
+        fbcon.push_str(s);
+    }
+}
+
+/// Flushes any buffered partial line in the global framebuffer console.
+pub fn flush() {
+    if let Some(ref mut fbcon) = *FBCON.lock() {
+        fbcon.flush_line();
+    }
+}
+
+/// Updates a right-aligned status indicator bar on the global framebuffer console.
+pub fn set_status_indicator(row_y: usize, color: Color) {
+    if let Some(ref mut fbcon) = *FBCON.lock() {
+        paint_status_indicator(fbcon.con.inner_mut(), row_y, color);
+    }
+}
 
 /// Vertical pixel row span modified by a [`FbConsole::write_bytes_dirty`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
