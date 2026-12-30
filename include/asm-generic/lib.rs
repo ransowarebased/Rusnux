@@ -1234,7 +1234,7 @@ pub mod mmu {
             &mut self,
             _va: usize,
             _flags: PageFlags,
-        ) -> Result<(), MmuError> {
+        ) -> Result<bool, MmuError> {
             Err(MmuError::Unsupported)
         }
 
@@ -1424,7 +1424,7 @@ pub mod exceptions {
         /// Fault address register (`FAR_EL1`).
         pub far: u64,
         /// SIMD/FP registers `q0..q31`.
-        pub q: [[u64; 2]; 32],
+        pub q: [u128; 32],
         /// Floating-point control register.
         pub fpcr: u64,
         /// Floating-point status register.
@@ -1440,7 +1440,7 @@ pub mod exceptions {
                 spsr: 0,
                 esr: 0,
                 far: 0,
-                q: [[0; 2]; 32],
+                q: [0; 32],
                 fpcr: 0,
                 fpsr: 0,
             }

@@ -5,13 +5,13 @@ use core::alloc::Layout;
 
 use rusnux_arch::timer;
 
-use crate::elf::{Elf64Image, AT_ENTRY, AT_NULL, AT_PHNUM, EM_AARCH64, ET_DYN};
-use crate::fdt::Fdt;
-use crate::mm::heap::LinkedListHeap;
-use crate::mm::pmm::FrameAllocator;
-use crate::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
-use crate::task::Scheduler;
-use crate::vfs::{DevTmpFs, Filesystem, NodeKind, ProcFs, SysFs, Vfs, VfsError};
+use rusnux_kernel_core::elf::{Elf64Image, AT_ENTRY, AT_NULL, AT_PHNUM, EM_AARCH64, ET_DYN};
+use rusnux_kernel_core::fdt::Fdt;
+use rusnux_kernel_core::mm::heap::LinkedListHeap;
+use rusnux_kernel_core::mm::pmm::FrameAllocator;
+use rusnux_kernel_core::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
+use rusnux_kernel_core::task::Scheduler;
+use rusnux_kernel_core::vfs::{DevTmpFs, Filesystem, NodeKind, ProcFs, SysFs, Vfs, VfsError};
 
 #[path = "futex/functional/futex_wait_wake.rs"]
 mod futex_wait_wake;
@@ -75,7 +75,7 @@ impl SelfTestSummary {
 /// If `dtb_ptr` is provided and points to a valid FDT, the FDT self-test
 /// validates that real device tree; otherwise it validates an embedded minimal FDT.
 pub fn run_selftests(dtb_ptr: Option<usize>) -> SelfTestSummary {
-    let _isolated = crate::init_task::isolate_subsystems();
+    let _isolated = rusnux_kernel_core::selftest::isolate_subsystems();
     let results = [
         test_heap_coalescing(),
         test_pmm_reserved(),
@@ -362,9 +362,9 @@ fn test_runtime_syscalls() -> SelfTestResult {
     };
     use rusnux_linux_compat::types::UtsName;
 
-    let mut rt = crate::runtime::KernelSyscallRuntime::new();
+    let mut rt = rusnux_kernel_core::runtime::KernelSyscallRuntime::new();
     rt.unwind_on_exit = false;
-    rt.attach_vfs(crate::runtime::init_vfs_mounts());
+    rt.attach_vfs(rusnux_kernel_core::runtime::init_vfs_mounts());
 
     if dispatch_syscall(&mut rt, SYS_GETPID, [0; 6]) != 1
         || dispatch_syscall(&mut rt, SYS_GETTID, [0; 6]) != 1
@@ -390,7 +390,7 @@ fn test_runtime_syscalls() -> SelfTestResult {
         &mut rt,
         SYS_OPENAT,
         [
-            crate::runtime::AT_FDCWD as usize,
+            rusnux_kernel_core::runtime::AT_FDCWD as usize,
             path.as_ptr() as usize,
             0,
             0,
@@ -407,7 +407,7 @@ fn test_runtime_syscalls() -> SelfTestResult {
 // A filter or `no_new_privs` set by a child is inherited by its own children
 // and never reaches its parent, across context switches and exit.
 fn test_seccomp_fork() -> SelfTestResult {
-    use crate::seccomp::{
+    use rusnux_kernel_core::seccomp::{
         SockFilter, SockFprog, BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W,
         SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO,
     };
@@ -429,7 +429,7 @@ fn test_seccomp_fork() -> SelfTestResult {
     };
     let fprog_ptr = core::ptr::from_ref(&fprog) as usize;
     // PR_SET_NO_NEW_PRIVS = 38, PR_GET_NO_NEW_PRIVS = 39, PR_SET_SECCOMP = 22.
-    let state = |rt: &mut crate::runtime::KernelSyscallRuntime| {
+    let state = |rt: &mut rusnux_kernel_core::runtime::KernelSyscallRuntime| {
         (
             rt.sys_prctl(39, 0, 0, 0, 0),
             rt.seccomp_mode(),
@@ -439,7 +439,7 @@ fn test_seccomp_fork() -> SelfTestResult {
     let clean = (Ok(0), 0, false);
     let filtered = (Ok(1), 2, true);
 
-    let mut rt = Box::new(crate::runtime::KernelSyscallRuntime::new());
+    let mut rt = Box::new(rusnux_kernel_core::runtime::KernelSyscallRuntime::new());
     rt.unwind_on_exit = false;
     // SAFETY: the user page pool is empty, so no memory is rebased or touched.
     let mut parent = unsafe { rt.fork_process(0, 0) };
@@ -471,7 +471,7 @@ fn test_seccomp_fork() -> SelfTestResult {
 }
 
 fn test_devfs_core_char_devices() -> SelfTestResult {
-    let vfs = crate::runtime::init_vfs_mounts();
+    let vfs = rusnux_kernel_core::runtime::init_vfs_mounts();
 
     // /dev/null: write succeeds, read returns EOF (0)
     let mut buf = [0xAAu8; 32];
@@ -509,7 +509,7 @@ fn test_devfs_core_char_devices() -> SelfTestResult {
         Ok(n) => n,
         Err(_) => return SelfTestResult::fail("devfs-char", "/dev/kmsg read failed"),
     };
-    let ring_total = crate::log::ring_len() as u64;
+    let ring_total = rusnux_kernel_core::log::ring_len() as u64;
     if n == 0 || vfs.read("/dev/kmsg", ring_total, &mut kbuf) != Ok(0) {
         return SelfTestResult::fail("devfs-char", "/dev/kmsg EOF mismatch");
     }
@@ -629,12 +629,12 @@ fn test_devfs_binderfs_separation() -> SelfTestResult {
     let binderfs_dev = b"/dev/binderfs/binder\0";
     let mut rl_buf = [0u8; 64];
 
-    let mut rt_sym = crate::runtime::KernelSyscallRuntime::new();
+    let mut rt_sym = rusnux_kernel_core::runtime::KernelSyscallRuntime::new();
     rt_sym.unwind_on_exit = false;
     rt_sym.attach_vfs(user_vfs);
     let expected = b"/dev/binderfs/binder";
     if rt_sym.sys_readlinkat(
-        crate::runtime::AT_FDCWD,
+        rusnux_kernel_core::runtime::AT_FDCWD,
         binder_link.as_ptr() as usize,
         rl_buf.as_mut_ptr() as usize,
         rl_buf.len(),
@@ -644,7 +644,7 @@ fn test_devfs_binderfs_separation() -> SelfTestResult {
         return SelfTestResult::fail("binderfs", "sys_readlinkat /dev/binder symlink mismatch");
     }
     if rt_sym.sys_readlinkat(
-        crate::runtime::AT_FDCWD,
+        rusnux_kernel_core::runtime::AT_FDCWD,
         binderfs_dev.as_ptr() as usize,
         rl_buf.as_mut_ptr() as usize,
         rl_buf.len(),
@@ -653,11 +653,11 @@ fn test_devfs_binderfs_separation() -> SelfTestResult {
         return SelfTestResult::fail("binderfs", "sys_readlinkat /dev/binderfs/binder != EINVAL");
     }
 
-    let mut rt_virt = crate::runtime::KernelSyscallRuntime::new();
+    let mut rt_virt = rusnux_kernel_core::runtime::KernelSyscallRuntime::new();
     rt_virt.unwind_on_exit = false;
     rt_virt.attach_vfs(ipc_vfs);
     if rt_virt.sys_readlinkat(
-        crate::runtime::AT_FDCWD,
+        rusnux_kernel_core::runtime::AT_FDCWD,
         binder_link.as_ptr() as usize,
         rl_buf.as_mut_ptr() as usize,
         rl_buf.len(),

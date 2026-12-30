@@ -9,7 +9,7 @@ use rusnux_arch::mmu::{MemAttr, PageFlags};
 use rusnux_drv_android::binder::rust_binder_main::{self as raw, BinderHost};
 use rusnux_linux_compat::errno::Errno;
 
-pub(crate) use raw::{binder_free_arena_pages, binder_lookup_instance, open_binder, with_binder_ctx};
+pub(crate) use raw::{binder_free_arena_pages, binder_lookup_instance, open_binder};
 
 /// Idempotently unregisters `pid` from every global Binder instance.
 pub fn binder_unregister_pid_all(pid: i32) {

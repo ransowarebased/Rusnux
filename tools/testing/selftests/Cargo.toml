@@ -1,16 +1,33 @@
 [package]
-name = "rusnux-watchdog-selftests"
+name = "rusnux-kernel-selftests"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
-description = "Boot-argument-triggered destructive watchdog/reset scenarios"
+description = "Boot-time kernel, syscall and watchdog self-tests"
+
+[features]
+selftests = [
+    "rusnux-kernel-core/selftests",
+    "dep:rusnux-drv-android",
+    "dep:rusnux-linux",
+    "dep:rusnux-linux-compat",
+    "dep:rusnux-net",
+    "dep:rusnux-security",
+    "dep:rusnux-uapi",
+]
 
 [dependencies]
 rusnux-arch = { path = "../../../arch" }
 rusnux-kernel-core = { path = "../../../kernel", default-features = false }
+rusnux-drv-android = { path = "../../../drivers/android", features = ["alloc"], optional = true }
+rusnux-linux = { path = "../../../include/linux", optional = true }
+rusnux-linux-compat = { path = "../../../kernel/compat", optional = true }
+rusnux-net = { path = "../../../net", optional = true }
+rusnux-security = { path = "../../../security", optional = true }
+rusnux-uapi = { path = "../../../include/uapi", optional = true }
 
 [lib]
-path = "watchdog.rs"
+path = "lib.rs"
 
 [lints]
 workspace = true

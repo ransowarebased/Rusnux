@@ -14,10 +14,10 @@ use rusnux_arch::{boot::park_cpu, timer, BootInfo};
 use rusnux_kernel_core::fdt::Fdt;
 use rusnux_kernel_core::log::{self, LogLevel};
 use rusnux_kernel_core::mm::heap::GLOBAL_HEAP;
-use rusnux_kernel_core::runtime::{self, KernelSyscallRuntime, RUNTIME};
+use rusnux_kernel_core::runtime::RUNTIME;
 use rusnux_linux_compat::errno::Errno;
 #[cfg(feature = "selftests")]
-use rusnux_kernel_core::selftest;
+use rusnux_kernel_selftests::kernel as selftest;
 use rusnux_kernel_core::{kprintln, log_info, log_warn};
 
 use rusnux_arch::{irq, psci_ctl as psci};
@@ -26,7 +26,7 @@ use rusnux_arm64_process as process;
 use rusnux_arm64_traps as traps;
 use rusnux_kernel_core::{reboot, tick, watchdog};
 use rusnux_platform as platform;
-use rusnux_watchdog_selftests as watchdog_tests;
+use rusnux_kernel_selftests::watchdog as watchdog_tests;
 
 extern "C" {
     static __heap_start: u8;
@@ -37,6 +37,7 @@ mod do_mounts;
 mod elf_files;
 mod exec;
 mod init_smoke;
+mod init_task;
 mod initramfs;
 #[cfg(feature = "selftests")]
 mod selftests;
@@ -346,11 +347,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     rusnux_kernel_core::of_kobj::publish_firmware_tree(tree.as_bytes());
 
     // Initialize VFS mounts and global syscall runtime before smoke tests / EL0.
-    {
-        let mut rt = KernelSyscallRuntime::new();
-        rt.attach_vfs(runtime::init_boot_vfs());
-        *RUNTIME.lock() = Some(rt);
-    }
+    init_task::init_task();
 
     #[cfg(feature = "selftests")]
     let summary = {

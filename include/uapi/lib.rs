@@ -29,6 +29,8 @@ pub mod linux {
     }
     #[allow(missing_docs)]
     pub mod bpf;
+    pub mod capability;
+    pub mod sched;
     pub mod fs;
     pub mod msm_kgsl;
     pub mod prctl;

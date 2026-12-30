@@ -33,7 +33,7 @@ input-drivers = ["dep:rusnux-drv-input"]
 android-compat = ["rusnux-kernel-core/android-ipc"]
 # Embedded boot-time kernel self-tests and driver smoke checks (like CONFIG_KUNIT).
 selftests = [
-    "rusnux-kernel-core/selftests",
+    "rusnux-kernel-selftests/selftests",
     "dep:rusnux-drv-display",
     "dep:rusnux-drv-usb",
     "dep:rusnux-fs-selftests",
@@ -46,7 +46,7 @@ rusnux-arm64-mm = { path = "../arch/arm64/mm" }
 rusnux-arm64-process = { path = "../arch/arm64/process" }
 rusnux-arm64-traps = { path = "../arch/arm64/traps" }
 rusnux-platform = { path = "../arch/arm64/boards" }
-rusnux-watchdog-selftests = { path = "../tools/testing/selftests" }
+rusnux-kernel-selftests = { path = "../tools/testing/selftests" }
 rusnux-kernel-core = { path = "../kernel", default-features = false, features = ["global-alloc"] }
 rusnux-fs = { path = "../fs" }
 rusnux-drv-android = { path = "../drivers/android" }

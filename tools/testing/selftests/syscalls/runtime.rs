@@ -1,16 +1,3 @@
-use super::capability::{CapUserData, CapUserHeader, LINUX_CAPABILITY_VERSION_3};
-use super::sched::{SchedParam, SCHED_FIFO, SCHED_NORMAL, SCHED_RR};
-use super::seccomp::SockFprog;
-use super::{
-    init_vfs_mounts, init_vfs_mounts_with_android_ipc, KernelSyscallRuntime, ReadOnlyFsBackend,
-    AF_UNIX, AT_EMPTY_PATH, AT_FDCWD,
-    DEFAULT_NOFILE_RLIMIT, DEFAULT_STACK_RLIMIT, DEFAULT_USER_BRK_BASE, FD_CLOEXEC,
-    F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL, MAX_SYSCALL_TRACE, O_CLOEXEC, O_NONBLOCK,
-    PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_SECCOMP, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
-    RLIMIT_NOFILE, RLIMIT_STACK, SECCOMP_GET_ACTION_AVAIL, SECCOMP_MODE_FILTER,
-    SECCOMP_MODE_STRICT, SECCOMP_SET_MODE_FILTER, SECCOMP_SET_MODE_STRICT, SEEK_CUR, SEEK_END,
-    SEEK_SET, SOCK_CLOEXEC, SOCK_STREAM, SYSCALL_TRACE_HEAD,
-};
 use alloc::boxed::Box;
 use rusnux_arch::mmu::PAGE_SIZE;
 use rusnux_drv_android::ashmem::{
@@ -25,17 +12,39 @@ use rusnux_drv_android::binder::{
     BINDER_TYPE_BINDER, BINDER_TYPE_HANDLE, BINDER_VERSION, BINDER_WRITE_READ, BR_DEAD_BINDER,
     BR_TRANSACTION, BR_TRANSACTION_COMPLETE, TF_CLEAR_BUF,
 };
+use rusnux_kernel_core::runtime::{
+    init_vfs_mounts, init_vfs_mounts_with_android_ipc, KernelSyscallRuntime, ReadOnlyFsBackend,
+    DEFAULT_NOFILE_RLIMIT, DEFAULT_STACK_RLIMIT, DEFAULT_USER_BRK_BASE, MAX_SYSCALL_TRACE,
+    RLIMIT_NOFILE, RLIMIT_STACK, SYSCALL_TRACE_HEAD,
+};
+use rusnux_kernel_core::seccomp::SockFprog;
+use rusnux_kernel_core::seccomp::{SockFilter, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO};
+use rusnux_kernel_core::selftest::{ashmem_id, ashmem_map_count, file_refs, reclaim_ashmem};
+use rusnux_linux::socket::{AF_UNIX, SOCK_CLOEXEC, SOCK_STREAM};
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{IoVec, MmapFlags, MmapProt, Rlimit, Stat as AbiStat, Timespec};
-use super::seccomp::{SockFilter, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO};
+use rusnux_uapi::asm_generic::fcntl::{
+    AT_EMPTY_PATH, AT_FDCWD, FD_CLOEXEC, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
+    O_CLOEXEC, O_NONBLOCK,
+};
+use rusnux_uapi::linux::capability::{CapUserData, CapUserHeader, LINUX_CAPABILITY_VERSION_3};
+use rusnux_uapi::linux::fs::{SEEK_CUR, SEEK_END, SEEK_SET};
+use rusnux_uapi::linux::prctl::{
+    PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_SECCOMP, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_VMA,
+};
+use rusnux_uapi::linux::sched::{SchedParam, SCHED_FIFO, SCHED_NORMAL, SCHED_RR};
+use rusnux_uapi::linux::seccomp::{
+    SECCOMP_GET_ACTION_AVAIL, SECCOMP_MODE_FILTER, SECCOMP_MODE_STRICT, SECCOMP_SET_MODE_FILTER,
+    SECCOMP_SET_MODE_STRICT,
+};
 
 /// Self-test verifying runtime syscall primitives (< 4 KiB stack):
 /// `pipe2` R/W + `EAGAIN` + `EPIPE`, `dup3`, `fcntl`, `memfd_create` + `ftruncate` + `lseek`,
 /// `socketpair` bidirectional echo, `bind`/`listen`/`connect`/`accept4`, `getrandom`,
 /// `prctl` (`PR_SET_NAME`/`PR_GET_NAME`/`PR_SET_NO_NEW_PRIVS`/`PR_SET_VMA`), and `brk`.
 pub fn selftest_runtime_android() -> bool {
-    let _isolated = crate::init_task::isolate_subsystems();
+    let _isolated = rusnux_kernel_core::selftest::isolate_subsystems();
     let mut rt = Box::new(KernelSyscallRuntime::new());
     rt.unwind_on_exit = false;
 
@@ -251,13 +260,13 @@ pub fn selftest_runtime_android() -> bool {
 pub fn selftest_runtime_phase2() -> bool {
     use rusnux_drv_android::ashmem::{ASHMEM_IS_PINNED, ASHMEM_IS_UNPINNED, ASHMEM_NOT_PURGED};
     use rusnux_drv_android::binder::{BC_ENTER_LOOPER, BINDER_CURRENT_PROTOCOL_VERSION};
+    use rusnux_kernel_core::runtime::SyscallEntry;
+    use rusnux_kernel_core::seccomp::{
+        BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, SECCOMP_RET_TRAP,
+    };
     use rusnux_linux_compat::dispatch::dispatch_syscall;
-    use crate::entry::SyscallEntry;
     use rusnux_linux_compat::syscall_nr::{
         SYS_CLOSE, SYS_EXIT, SYS_EXIT_GROUP, SYS_GETPID, SYS_OPENAT, SYS_RT_SIGRETURN,
-    };
-    use super::seccomp::{
-        BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, SECCOMP_RET_TRAP,
     };
     use rusnux_security::selinux::SELINUX_STATUS_LEN;
 
@@ -382,14 +391,21 @@ pub fn selftest_runtime_phase2() -> bool {
         let mut dev = BinderfsDevice::default();
         let dyn_name = b"mybinder";
         dev.name[..dyn_name.len()].copy_from_slice(dyn_name);
-        if rt.sys_ioctl(ctl_bfd, BINDER_CTL_ADD, core::ptr::from_mut(&mut dev) as usize) != Ok(0)
+        if rt.sys_ioctl(
+            ctl_bfd,
+            BINDER_CTL_ADD,
+            core::ptr::from_mut(&mut dev) as usize,
+        ) != Ok(0)
             || dev.major == 0
         {
             return false;
         }
         // Duplicate dynamic name and static name must both fail EEXIST.
-        if rt.sys_ioctl(ctl_bfd, BINDER_CTL_ADD, core::ptr::from_mut(&mut dev) as usize)
-            != Err(Errno::EEXIST)
+        if rt.sys_ioctl(
+            ctl_bfd,
+            BINDER_CTL_ADD,
+            core::ptr::from_mut(&mut dev) as usize,
+        ) != Err(Errno::EEXIST)
         {
             return false;
         }
@@ -419,7 +435,11 @@ pub fn selftest_runtime_phase2() -> bool {
             Ok(fd) => fd as i32,
             Err(_) => return false,
         };
-        let bfs_entries = match rt.vfs.as_ref().and_then(|v| v.readdir("/dev/binderfs").ok()) {
+        let bfs_entries = match rt
+            .vfs
+            .as_ref()
+            .and_then(|v| v.readdir("/dev/binderfs").ok())
+        {
             Some(e) => e,
             None => return false,
         };
@@ -474,11 +494,11 @@ pub fn selftest_runtime_phase2() -> bool {
         }
         LAST_BINDER_PA.store(0, Ordering::Release);
         LAST_BINDER_WRITABLE.store(1, Ordering::Release);
-        let srv_va = match rt_srv.sys_mmap(0, PAGE_SIZE, MmapProt::READ, MmapFlags::SHARED, srv_fd, 0)
-        {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
+        let srv_va =
+            match rt_srv.sys_mmap(0, PAGE_SIZE, MmapProt::READ, MmapFlags::SHARED, srv_fd, 0) {
+                Ok(v) => v,
+                Err(_) => return false,
+            };
         let srv_pa = LAST_BINDER_PA.load(Ordering::Acquire);
         if srv_pa == 0 || LAST_BINDER_WRITABLE.load(Ordering::Acquire) != 0 {
             return false;
@@ -546,9 +566,8 @@ pub fn selftest_runtime_phase2() -> bool {
         };
         let mut sender_payload = alloc::vec![0u8; fbo_sz + 1];
         // SAFETY: `fbo` is a plain-old-data `#[repr(C)]` struct copied into `sender_payload[..fbo_sz]`.
-        let fbo_bytes = unsafe {
-            core::slice::from_raw_parts(core::ptr::from_ref(&fbo).cast::<u8>(), fbo_sz)
-        };
+        let fbo_bytes =
+            unsafe { core::slice::from_raw_parts(core::ptr::from_ref(&fbo).cast::<u8>(), fbo_sz) };
         sender_payload[..fbo_sz].copy_from_slice(fbo_bytes);
         sender_payload[fbo_sz] = 0x5A;
         let sender_copy = sender_payload.clone();
@@ -636,7 +655,7 @@ pub fn selftest_runtime_phase2() -> bool {
         }
         let rx_off = (rx_txn.data_buffer - srv_va as u64) as usize;
         let mut got_payload = alloc::vec![0u8; sender_payload.len()];
-        super::mmap::copy_from_phys_page(srv_pa as u64, rx_off, &mut got_payload);
+        rusnux_kernel_core::mm::mmap::copy_from_phys_page(srv_pa as u64, rx_off, &mut got_payload);
         // Receiver copy must have translated obj_type to BINDER_TYPE_HANDLE while preserving tail byte.
         let rx_obj_type = u32::from_le_bytes([
             got_payload[0],
@@ -645,7 +664,7 @@ pub fn selftest_runtime_phase2() -> bool {
             got_payload[3],
         ]);
         let mut got_offset_bytes = [0u8; 8];
-        super::mmap::copy_from_phys_page(
+        rusnux_kernel_core::mm::mmap::copy_from_phys_page(
             srv_pa as u64,
             rx_off + aligned_off_start,
             &mut got_offset_bytes,
@@ -678,7 +697,7 @@ pub fn selftest_runtime_phase2() -> bool {
             return false;
         }
         let mut zero_check = alloc::vec![0xFFu8; sender_payload.len()];
-        super::mmap::copy_from_phys_page(srv_pa as u64, rx_off, &mut zero_check);
+        rusnux_kernel_core::mm::mmap::copy_from_phys_page(srv_pa as u64, rx_off, &mut zero_check);
         if zero_check.iter().any(|&b| b != 0) {
             return false;
         }
@@ -687,17 +706,18 @@ pub fn selftest_runtime_phase2() -> bool {
         if rt_srv.sys_munmap(srv_va, PAGE_SIZE) != Ok(0) {
             return false;
         }
-        let still_attached = super::binder_file::with_binder_ctx(0, |ctx| {
-            ctx.proc_state(10)
-                .map(|p| p.page_range.attached_page_count())
-                .unwrap_or(0)
-        });
+        let still_attached =
+            rusnux_drv_android::binder::rust_binder_main::with_binder_ctx(0, |ctx| {
+                ctx.proc_state(10)
+                    .map(|p| p.page_range.attached_page_count())
+                    .unwrap_or(0)
+            });
         if still_attached != Ok(0) {
             return false;
         }
 
         // Server exit (unregister_pid_all) delivers BR_DEAD_BINDER to client.
-        super::binder_file::binder_unregister_pid_all(10);
+        rusnux_kernel_core::runtime::binder_unregister_pid_all(10);
         let mut death_rbuf = [0u8; 32];
         let mut death_bwr = BinderWriteRead {
             write_size: 0,
@@ -730,12 +750,8 @@ pub fn selftest_runtime_phase2() -> bool {
         Ok(fd) => fd as i32,
         Err(_) => return false,
     };
-    let ashmem_id = match rt.files.lock().fds.get(afd as usize).and_then(Option::as_ref) {
-        Some(entry) => match entry.file.private::<super::ashmem_file::AshmemFile>() {
-            Some(f) => f.id,
-            None => return false,
-        },
-        None => return false,
+    let Some(ashmem_id) = ashmem_id(&rt, afd) else {
+        return false;
     };
     let mut aname = [0u8; ASHMEM_NAME_LEN];
     let src_name = b"rusnux-phase2\0";
@@ -832,7 +848,7 @@ pub fn selftest_runtime_phase2() -> bool {
             Err(_) => return false,
         };
         let pa1 = LAST_MAP_PA.load(Ordering::Acquire);
-        if pa1 == 0 || crate::file::ASHMEM.lock().get(ashmem_id).map(|e| e.map_count()) != Some(1) {
+        if pa1 == 0 || ashmem_map_count(ashmem_id) != Some(1) {
             return false;
         }
 
@@ -855,16 +871,13 @@ pub fn selftest_runtime_phase2() -> bool {
             Err(_) => return false,
         };
         let pa2 = LAST_MAP_PA.load(Ordering::Acquire);
-        if va2 == va1
-            || pa2 != pa1
-            || crate::file::ASHMEM.lock().get(ashmem_id).map(|e| e.map_count()) != Some(2)
-        {
+        if va2 == va1 || pa2 != pa1 || ashmem_map_count(ashmem_id) != Some(2) {
             return false;
         }
 
         // Bytes written via sys_write must be visible directly in the shared PA.
         let mut snap = [0u8; 9];
-        super::mmap::copy_from_phys_page(pa1 as u64, 0, &mut snap);
+        rusnux_kernel_core::mm::mmap::copy_from_phys_page(pa1 as u64, 0, &mut snap);
         if &snap != apayload {
             return false;
         }
@@ -881,9 +894,9 @@ pub fn selftest_runtime_phase2() -> bool {
         }
 
         if rt.sys_munmap(va1, PAGE_SIZE) != Ok(0)
-            || crate::file::ASHMEM.lock().get(ashmem_id).map(|e| e.map_count()) != Some(1)
+            || ashmem_map_count(ashmem_id) != Some(1)
             || rt.sys_munmap(va2, PAGE_SIZE) != Ok(0)
-            || crate::file::ASHMEM.lock().get(ashmem_id).map(|e| e.map_count()) != Some(0)
+            || ashmem_map_count(ashmem_id) != Some(0)
         {
             return false;
         }
@@ -910,8 +923,7 @@ pub fn selftest_runtime_phase2() -> bool {
             Ok(v) => v,
             Err(_) => return false,
         };
-        if rt.sys_mprotect(va_ro, PAGE_SIZE, MmapProt::READ | MmapProt::WRITE)
-            != Err(Errno::EACCES)
+        if rt.sys_mprotect(va_ro, PAGE_SIZE, MmapProt::READ | MmapProt::WRITE) != Err(Errno::EACCES)
             || rt.sys_munmap(va_ro, PAGE_SIZE) != Ok(0)
         {
             return false;
@@ -922,8 +934,7 @@ pub fn selftest_runtime_phase2() -> bool {
     // 2b. Unpin + shrinker purge frees pages, returns ASHMEM_WAS_PURGED, and reads back zeroed.
     if rt.sys_ioctl(afd, ASHMEM_UNPIN, core::ptr::from_ref(&pin) as usize)
         != Ok(ASHMEM_NOT_PURGED as usize)
-        || crate::file::ASHMEM.lock().count_reclaimable_pages() < 1
-        || crate::file::ASHMEM.lock().shrink_unpinned(1, crate::mm::pmm::pmm_free_frame) < 1
+        || !reclaim_ashmem()
         || rt.sys_ioctl(afd, ASHMEM_PIN, core::ptr::from_ref(&pin) as usize)
             != Ok(rusnux_drv_android::ashmem::ASHMEM_WAS_PURGED as usize)
     {
@@ -938,9 +949,7 @@ pub fn selftest_runtime_phase2() -> bool {
 
     // 2c. AF_UNIX socketpair + sendmsg/recvmsg SCM_RIGHTS transferring the ashmem FD.
     {
-        use rusnux_net::af_unix::{
-            CmsgHdr, MSG_CMSG_CLOEXEC, MSG_CTRUNC, SCM_RIGHTS, SOL_SOCKET,
-        };
+        use rusnux_net::af_unix::{CmsgHdr, MSG_CMSG_CLOEXEC, MSG_CTRUNC, SCM_RIGHTS, SOL_SOCKET};
 
         let scm_data = b"scm-ashmem";
         if rt.sys_lseek(afd, 0, SEEK_SET) != Ok(0)
@@ -983,11 +992,7 @@ pub fn selftest_runtime_phase2() -> bool {
         send_msg[40..48].copy_from_slice(&(send_cmsg.len() as u64).to_ne_bytes());
 
         if rt.sys_sendmsg(sv[0], send_msg.as_ptr() as usize, 0) != Ok(tag.len())
-            || rt.files.lock().fds
-                .get(afd as usize)
-                .and_then(Option::as_ref)
-                .map(|e| alloc::sync::Arc::strong_count(&e.file))
-                != Some(2)
+            || file_refs(&rt, afd) != Some(2)
         {
             return false;
         }
@@ -1021,11 +1026,7 @@ pub fn selftest_runtime_phase2() -> bool {
             || recv_fd < 3
             || recv_fd == afd
             || rt.sys_fcntl(recv_fd, F_GETFD, 0) != Ok(FD_CLOEXEC as usize)
-            || rt.files.lock().fds
-                .get(afd as usize)
-                .and_then(Option::as_ref)
-                .map(|e| alloc::sync::Arc::strong_count(&e.file))
-                != Some(2)
+            || file_refs(&rt, afd) != Some(2)
         {
             return false;
         }
@@ -1041,11 +1042,7 @@ pub fn selftest_runtime_phase2() -> bool {
 
         // Truncated control buffer sets MSG_CTRUNC and drops the unreceived FD ref cleanly.
         if rt.sys_sendmsg(sv[0], send_msg.as_ptr() as usize, 0) != Ok(tag.len())
-            || rt.files.lock().fds
-                .get(afd as usize)
-                .and_then(Option::as_ref)
-                .map(|e| alloc::sync::Arc::strong_count(&e.file))
-                != Some(3)
+            || file_refs(&rt, afd) != Some(3)
         {
             return false;
         }
@@ -1059,24 +1056,13 @@ pub fn selftest_runtime_phase2() -> bool {
         }
         let trunc_clen = u64::from_ne_bytes(trunc_msg[40..48].try_into().unwrap_or([0; 8]));
         let trunc_flags = i32::from_ne_bytes(trunc_msg[48..52].try_into().unwrap_or([0; 4]));
-        if trunc_clen != 0
-            || (trunc_flags & MSG_CTRUNC) == 0
-            || rt.files.lock().fds
-                .get(afd as usize)
-                .and_then(Option::as_ref)
-                .map(|e| alloc::sync::Arc::strong_count(&e.file))
-                != Some(2)
-        {
+        if trunc_clen != 0 || (trunc_flags & MSG_CTRUNC) == 0 || file_refs(&rt, afd) != Some(2) {
             return false;
         }
 
         // Closing original fd leaves receiver alive; closing receiver frees ashmem entry.
         let _ = rt.sys_close(afd);
-        if rt.files.lock().fds
-            .get(recv_fd as usize)
-            .and_then(Option::as_ref)
-            .map(|e| alloc::sync::Arc::strong_count(&e.file))
-            != Some(1)
+        if file_refs(&rt, recv_fd) != Some(1)
             || rt.sys_lseek(recv_fd, 0, SEEK_SET) != Ok(0)
             || rt.sys_read(recv_fd, rbuf.as_mut_ptr() as usize, scm_data.len())
                 != Ok(scm_data.len())
@@ -1085,7 +1071,7 @@ pub fn selftest_runtime_phase2() -> bool {
             return false;
         }
         let _ = rt.sys_close(recv_fd);
-        if crate::file::ASHMEM.lock().get(ashmem_id).is_some() {
+        if ashmem_map_count(ashmem_id).is_some() {
             return false;
         }
         let _ = rt.sys_close(sv[0]);
@@ -1244,9 +1230,12 @@ pub fn selftest_runtime_phase2() -> bool {
         return false;
     }
     // Strict mode permits `_exit` and `rt_sigreturn`, but not `exit_group`.
-    if rt_strict.enter_syscall(SYS_EXIT, [0; 6]) != SyscallEntry::Run
-        || rt_strict.enter_syscall(SYS_RT_SIGRETURN, [0; 6]) != SyscallEntry::Run
-        || rt_strict.enter_syscall(SYS_EXIT_GROUP, [0; 6]) != SyscallEntry::Kill(9)
+    if rusnux_kernel_core::selftest::enter_syscall(&mut rt_strict, SYS_EXIT, [0; 6])
+        != SyscallEntry::Run
+        || rusnux_kernel_core::selftest::enter_syscall(&mut rt_strict, SYS_RT_SIGRETURN, [0; 6])
+            != SyscallEntry::Run
+        || rusnux_kernel_core::selftest::enter_syscall(&mut rt_strict, SYS_EXIT_GROUP, [0; 6])
+            != SyscallEntry::Kill(9)
     {
         return false;
     }
@@ -1292,7 +1281,7 @@ pub fn selftest_runtime_phase2() -> bool {
         return false;
     }
     if dispatch_syscall(&mut *rt_deny, SYS_RT_SIGRETURN, [0; 6]) != Errno::EPERM.as_isize()
-        || rt_deny.enter_syscall(SYS_RT_SIGRETURN, [0; 6])
+        || rusnux_kernel_core::selftest::enter_syscall(&mut rt_deny, SYS_RT_SIGRETURN, [0; 6])
             != SyscallEntry::Skip(Errno::EPERM.as_isize())
     {
         return false;
@@ -1316,7 +1305,7 @@ pub fn selftest_runtime_phase2() -> bool {
 /// - `madvise`, `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`, `capget`, `getrlimit`, `prlimit64`
 /// - `umask` and `personality` via `sys_unhandled`
 pub fn selftest_runtime_phase3() -> bool {
-    let _isolated = crate::init_task::isolate_subsystems();
+    let _isolated = rusnux_kernel_core::selftest::isolate_subsystems();
     use rusnux_linux_compat::syscall_nr::{SYS_GETPID, SYS_PERSONALITY, SYS_UMASK};
     use rusnux_linux_compat::types::KernelSigAction;
 

@@ -15,10 +15,9 @@ use alloc::vec::Vec;
 use rusnux_arch::IrqSafeSpinLock;
 use rusnux_linux_compat::errno::Errno;
 
-pub(crate) use raw_memfd::MEMFDS;
 pub(crate) use raw_mmap::{
     copy_from_phys_page, copy_to_phys_page, finish_shared_map_hw, map_page_cb, map_shared_page_hw,
-    zero_phys_page, zero_phys_range, MAP_PAGE_CB,
+    zero_phys_page, zero_phys_range,
 };
 pub use raw_mmap::UserPagePool;
 

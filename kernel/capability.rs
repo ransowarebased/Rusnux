@@ -1,23 +1,7 @@
 use super::{uaccess, KernelSyscallRuntime};
 use rusnux_linux_compat::errno::Errno;
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct CapUserHeader {
-    pub(super) version: u32,
-    pub(super) pid: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct CapUserData {
-    pub(super) effective: u32,
-    pub(super) permitted: u32,
-    pub(super) inheritable: u32,
-}
-
-// Linux capability v3 constant (kept alongside `CapUserHeader`).
-pub(super) const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+use rusnux_uapi::linux::capability::*;
 
 pub(super) fn sys_capget(
     _rt: &mut KernelSyscallRuntime,

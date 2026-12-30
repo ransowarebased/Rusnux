@@ -3,17 +3,8 @@ use core::mem::size_of;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Timespec;
 
-// Linux scheduling policy constants (`sched_*`).
-pub(super) const SCHED_NORMAL: i32 = 0;
-pub(super) const SCHED_FIFO: i32 = 1;
-pub(super) const SCHED_RR: i32 = 2;
+use rusnux_uapi::linux::sched::*;
 const SCHED_MAX_POLICY: i32 = 6;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct SchedParam {
-    pub(super) sched_priority: i32,
-}
 
 const _: () = assert!(size_of::<SchedParam>() == 4);
 

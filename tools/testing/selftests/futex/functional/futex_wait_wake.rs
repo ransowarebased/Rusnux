@@ -1,6 +1,6 @@
 //! Exercise the AArch64 dispatch path with two distinct futex words.
 
-use crate::runtime::KernelSyscallRuntime;
+use rusnux_kernel_core::runtime::KernelSyscallRuntime;
 use rusnux_linux_compat::{dispatch_syscall, errno::Errno, syscall_nr::SYS_FUTEX, FutexOp};
 
 pub(super) fn run(rt: &mut KernelSyscallRuntime) -> bool {

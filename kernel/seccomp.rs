@@ -19,12 +19,16 @@ use rusnux_linux_compat::syscall_nr::{SYS_EXIT, SYS_READ, SYS_RT_SIGRETURN, SYS_
 const SECCOMP_KNOWN_FILTER_FLAGS: u32 =
     SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_LOG | SECCOMP_FILTER_FLAG_SPEC_ALLOW;
 
+/// User-provided descriptor for a classic BPF filter.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct SockFprog {
-    pub(super) len: u16,
-    pub(super) _pad: [u8; 6],
-    pub(super) filter: u64,
+pub struct SockFprog {
+    /// Number of instructions.
+    pub len: u16,
+    /// Padding for the 64-bit userspace ABI.
+    pub _pad: [u8; 6],
+    /// Userspace pointer to the instruction array.
+    pub filter: u64,
 }
 
 const _: () = assert!(size_of::<SockFprog>() == 16);

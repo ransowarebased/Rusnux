@@ -25,12 +25,12 @@ dependencies = [
  "rusnux-fs",
  "rusnux-fs-selftests",
  "rusnux-kernel-core",
+ "rusnux-kernel-selftests",
  "rusnux-linux-compat",
  "rusnux-of",
  "rusnux-platform",
  "rusnux-security",
  "rusnux-selinux-selftests",
- "rusnux-watchdog-selftests",
 ]
 
 [[package]]
@@ -415,6 +415,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-kernel-selftests"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch",
+ "rusnux-drv-android",
+ "rusnux-kernel-core",
+ "rusnux-linux",
+ "rusnux-linux-compat",
+ "rusnux-net",
+ "rusnux-security",
+ "rusnux-uapi",
+]
+
+[[package]]
 name = "rusnux-lib"
 version = "0.1.0"
 dependencies = [
@@ -538,11 +552,3 @@ dependencies = [
 [[package]]
 name = "rusnux-uapi"
 version = "0.1.0"
-
-[[package]]
-name = "rusnux-watchdog-selftests"
-version = "0.1.0"
-dependencies = [
- "rusnux-arch",
- "rusnux-kernel-core",
-]

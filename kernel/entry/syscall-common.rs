@@ -27,7 +27,7 @@ const MAX_ERRNO: u32 = 4095;
 
 /// What the entry code must do with a syscall once `seccomp` has seen it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SyscallEntry {
+pub enum SyscallEntry {
     /// Run the handler.
     Run,
     /// Do not run the handler; return this value in `x0`.

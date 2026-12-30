@@ -33,7 +33,7 @@ use rusnux_fs::{
 use rusnux_fs_selftests::{selftest_partition_view, with_ext4_test_disk};
 use rusnux_drv_android::{selftest_ashmem, selftest_binder, AshmemRegion, BinderContext, BinderDomain};
 use rusnux_kernel_core::elf::selftest_elf_dynamic;
-use rusnux_kernel_core::runtime::{
+use rusnux_kernel_selftests::syscalls::{
     selftest_runtime_android, selftest_runtime_phase2, selftest_runtime_phase3,
     selftest_selinux_hooks,
 };

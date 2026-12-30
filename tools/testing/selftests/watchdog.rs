@@ -1,4 +1,3 @@
-#![no_std]
 //! Destructive reset scenarios selected explicitly by boot parameters.
 use rusnux_arch::{irqflags, timer};
 use rusnux_kernel_core::watchdog::{heartbeat, progress, TIMEOUT_MS};

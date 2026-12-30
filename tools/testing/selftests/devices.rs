@@ -11,10 +11,10 @@ use rusnux_linux_compat::syscall_nr::{
 };
 
 use super::SelfTestResult;
-use crate::device::{device_add, device_del, Device};
-use crate::runtime::{init_vfs_mounts, KernelSyscallRuntime, AT_FDCWD};
-use crate::vfs::char_dev::mkdev;
-use crate::vfs::{NodeKind, Vfs, VfsError};
+use rusnux_kernel_core::device::{device_add, device_del, Device};
+use rusnux_kernel_core::runtime::{init_vfs_mounts, KernelSyscallRuntime, AT_FDCWD};
+use rusnux_kernel_core::vfs::char_dev::mkdev;
+use rusnux_kernel_core::vfs::{NodeKind, Vfs, VfsError};
 
 fn text(vfs: &Vfs, path: &str) -> Option<String> {
     let mut buf = [0u8; 512];

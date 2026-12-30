@@ -114,10 +114,8 @@ pub mod rng {
         Ok(buflen)
     }
 }
-#[path = "../include/linux/sched.rs"]
 pub mod runtime;
 #[cfg(feature = "selftests")]
-#[path = "../tools/testing/selftests/kernel.rs"]
 pub mod selftest;
 #[path = "sched/core.rs"]
 pub mod task;
@@ -155,13 +153,8 @@ use poll_flags::*;
 use prctl::*;
 use runtime::*;
 use seccomp_flags::*;
-use seek::*;
-use socket_flags::*;
 use stat_flags::*;
 
-
-#[path = "../init/init_task.rs"]
-mod init_task;
 use rusnux_lib::global;
 
 mod uaccess;
@@ -212,11 +205,6 @@ mod utimes;
 #[path = "fs/xattr.rs"]
 mod xattr;
 mod capability;
-#[path = "../tools/testing/selftests/syscalls/runtime.rs"]
-mod syscall_tests;
-#[cfg(feature = "selftests")]
-#[path = "../tools/testing/selftests/syscalls/selinux.rs"]
-mod selinux_tests;
 mod syscalls;
 #[path = "entry/syscall-common.rs"]
 mod entry;
@@ -251,10 +239,8 @@ pub(crate) use rusnux_security::selinux::selinuxfs_vfs as selinuxfs;
 mod security;
 mod ptrace;
 
-use rusnux_linux::socket as socket_flags;
 use rusnux_uapi::asm_generic::fcntl as fcntl_flags;
 use rusnux_uapi::asm_generic::poll as poll_flags;
-use rusnux_uapi::linux::fs as seek;
 use rusnux_uapi::linux::prctl;
 use rusnux_uapi::linux::seccomp as seccomp_flags;
 use rusnux_uapi::linux::stat as stat_flags;
