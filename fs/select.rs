@@ -31,7 +31,6 @@ pub(super) fn sys_ppoll(
     sigmask: usize,
     sigsetsize: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if nfds > 1024 {
         return Err(Errno::EINVAL);
     }
@@ -135,7 +134,6 @@ pub(super) fn sys_pselect6(
     timeout: usize,
     _sigmask: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if !(0..=1024).contains(&nfds) {
         return Err(Errno::EINVAL);
     }

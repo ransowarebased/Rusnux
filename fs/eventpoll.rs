@@ -32,7 +32,6 @@ pub(super) fn sys_epoll_create1(
     rt: &mut KernelSyscallRuntime,
     _flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let fd = rt.alloc_fd(FdKind::Epoll {
         entries: Vec::new(),
     })?;
@@ -46,7 +45,6 @@ pub(super) fn sys_epoll_ctl(
     fd: i32,
     event: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if epfd < 0 || (epfd as usize) >= rt.fds.len() {
         return Err(Errno::EBADF);
     }
@@ -107,7 +105,6 @@ pub(super) fn sys_epoll_pwait(
     sigmask: usize,
     sigsetsize: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if events == 0 || maxevents <= 0 {
         return Err(Errno::EINVAL);
     }

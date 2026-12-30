@@ -170,7 +170,6 @@ pub(super) fn sys_mount(
     flags: usize,
     data: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if rt.euid != 0 {
         return Err(Errno::EPERM);
     }
@@ -263,7 +262,6 @@ pub(super) fn sys_umount2(
     target: usize,
     flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if rt.euid != 0 {
         return Err(Errno::EPERM);
     }

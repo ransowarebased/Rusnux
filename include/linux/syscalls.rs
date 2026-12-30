@@ -50,8 +50,11 @@ pub fn write_default_utsname(out: &mut UtsName) {
 /// [`SyscallHandler::write_user_utsname`] is implemented (or returns `ENOSYS`
 /// if user memory access is not wired yet).
 pub trait SyscallHandler {
-    /// Optional hook called before executing a syscall.
-    fn on_syscall_enter(&mut self, _event: SyscallTraceEvent) {}
+    /// Optional hook called once before a syscall. `Some(ret)` refuses the
+    /// call: no handler runs and `ret` is returned to the caller.
+    fn on_syscall_enter(&mut self, _event: SyscallTraceEvent) -> Option<isize> {
+        None
+    }
 
     /// Optional hook called after executing a syscall.
     fn on_syscall_exit(&mut self, _event: SyscallTraceEvent) {}

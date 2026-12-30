@@ -166,7 +166,6 @@ impl UserPagePool {
 }
 
 pub(super) fn sys_brk(rt: &mut KernelSyscallRuntime, brk: usize) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let req = brk as u64;
     if req == 0 || req < rt.brk_base {
         return Ok(rt.brk_cur as usize);
@@ -208,7 +207,6 @@ pub(super) fn sys_mmap(
     fd: i32,
     offset: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if len == 0 {
         return Err(Errno::EINVAL);
     }
@@ -528,7 +526,6 @@ pub(super) fn sys_munmap(
     addr: usize,
     len: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if (addr & (PAGE_SIZE - 1)) != 0 || len == 0 {
         return Err(Errno::EINVAL);
     }

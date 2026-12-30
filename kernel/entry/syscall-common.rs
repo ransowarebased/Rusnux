@@ -1,8 +1,10 @@
 //! Shared entry and exit hooks for ordinary calls and EL0 frame replacement.
+//!
+//! `seccomp` is applied here, once, before any handler is chosen. Handlers
+//! never check it.
 
-use super::{KernelSyscallRuntime, SECCOMP_MODE_DISABLED};
-use rusnux_arch_aarch64::usermode;
-use rusnux_linux_compat::dispatch::SyscallTraceEvent;
+use super::{KernelSyscallRuntime, SECCOMP_MODE_DISABLED, SECCOMP_MODE_STRICT};
+use crate::log_info;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_net::netlink::NETLINK_KOBJECT_UEVENT;
 use rusnux_security::seccomp::{
@@ -10,44 +12,67 @@ use rusnux_security::seccomp::{
     SECCOMP_RET_TRACE, SECCOMP_RET_TRAP, SECCOMP_RET_USER_NOTIF,
 };
 
+const SIGKILL: u32 = 9;
+const SIGSYS: u32 = 31;
+/// Largest `errno` that `SECCOMP_RET_ERRNO` can return.
+const MAX_ERRNO: u32 = 4095;
+
+/// What the entry code must do with a syscall once `seccomp` has seen it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyscallEntry {
+    /// Run the handler.
+    Run,
+    /// Do not run the handler; return this value in `x0`.
+    Skip(isize),
+    /// Do not run the handler; the process dies with this signal.
+    Kill(u32),
+}
+
 impl KernelSyscallRuntime {
-    pub(super) fn enter_syscall(&mut self, event: SyscallTraceEvent) {
+    /// Counts the call and applies the `seccomp` verdict. Every syscall passes
+    /// through here exactly once before it is dispatched.
+    pub(crate) fn enter_syscall(&mut self, nr: usize, args: [usize; 6]) -> SyscallEntry {
         self.syscall_count = self.syscall_count.saturating_add(1);
-        self.seccomp_blocked = None;
-        if self.seccomp_mode != SECCOMP_MODE_DISABLED {
-            let verdict = self.evaluate_seccomp(event.nr, event.args);
-            match seccomp_ret_action(verdict) {
-                SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => {}
-                SECCOMP_RET_ERRNO => {
-                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
-                    let code = seccomp_ret_data(verdict) as i32;
-                    self.seccomp_blocked = Some(Errno::from_code(code).unwrap_or(Errno::EPERM));
-                }
-                SECCOMP_RET_TRAP => {
-                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
-                    self.seccomp_blocked = Some(Errno::EPERM);
-                }
-                SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF => {
-                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
-                    self.seccomp_blocked = Some(Errno::ENOSYS);
-                }
-                _ => {
-                    // Covers SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, and fail-closed errors.
-                    self.seccomp_denials = self.seccomp_denials.saturating_add(1);
-                    self.exit_status = Some(128 + 31);
-                    self.seccomp_blocked = Some(Errno::EPERM);
-                    if self.unwind_on_exit && usermode::is_user_mode_active() {
-                        // SAFETY: `is_user_mode_active()` is true, so an active
-                        // `enter_user_mode` frame exists on this CPU to unwind.
-                        unsafe { usermode::exit_user_mode(128 + 31) };
-                    }
-                }
-            }
+        if self.seccomp_mode == SECCOMP_MODE_DISABLED {
+            return SyscallEntry::Run;
         }
+        let verdict = self.evaluate_seccomp(nr, args);
+        let entry = match seccomp_ret_action(verdict) {
+            SECCOMP_RET_ALLOW => return SyscallEntry::Run,
+            SECCOMP_RET_LOG => {
+                log_info!("seccomp", "pid={} syscall={} logged", self.pid, nr);
+                return SyscallEntry::Run;
+            }
+            SECCOMP_RET_ERRNO => {
+                let errno = seccomp_ret_data(verdict).min(MAX_ERRNO);
+                SyscallEntry::Skip(-(errno as isize))
+            }
+            SECCOMP_RET_TRAP => {
+                self.force_signal(SIGSYS);
+                // The registers are rolled back: `x0` keeps the first argument.
+                SyscallEntry::Skip(args[0] as isize)
+            }
+            // No tracer or notification listener can be attached.
+            SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF => {
+                SyscallEntry::Skip(Errno::ENOSYS.as_isize())
+            }
+            // KILL_PROCESS, KILL_THREAD (processes have a single thread) and
+            // unknown actions. Strict mode kills with SIGKILL.
+            _ => {
+                let sig = if self.seccomp_mode == SECCOMP_MODE_STRICT {
+                    SIGKILL
+                } else {
+                    SIGSYS
+                };
+                self.exit_status = Some(128 + sig as i32);
+                SyscallEntry::Kill(sig)
+            }
+        };
+        self.seccomp_denials = self.seccomp_denials.saturating_add(1);
+        entry
     }
 
-    pub(super) fn leave_syscall(&mut self, _event: SyscallTraceEvent) {
-        self.seccomp_blocked = None;
+    pub(super) fn leave_syscall(&mut self) {
         self.deliver_uevents();
     }
 
@@ -57,16 +82,5 @@ impl KernelSyscallRuntime {
             self.netlink_socks
                 .broadcast(NETLINK_KOBJECT_UEVENT, 1, &msg);
         }
-    }
-
-    /// Apply normal syscall entry policy before replacing the exception frame.
-    pub fn check_process_call(&mut self, nr: usize, args: [usize; 6]) -> Result<(), Errno> {
-        self.enter_syscall(SyscallTraceEvent {
-            nr,
-            name: rusnux_linux_compat::syscall_nr::syscall_name(nr),
-            args,
-            ret: None,
-        });
-        self.seccomp_guard()
     }
 }

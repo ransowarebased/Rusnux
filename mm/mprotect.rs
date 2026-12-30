@@ -10,7 +10,6 @@ pub(super) fn sys_mprotect(
     len: usize,
     prot: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if (addr & (PAGE_SIZE - 1)) != 0 || len == 0 {
         return Err(Errno::EINVAL);
     }

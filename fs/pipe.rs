@@ -204,7 +204,6 @@ pub(super) fn sys_pipe2(
     pipefd: usize,
     flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if pipefd == 0 {
         return Err(Errno::EFAULT);
     }

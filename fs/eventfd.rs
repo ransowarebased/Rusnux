@@ -13,7 +13,6 @@ pub(super) fn sys_eventfd2(
     initval: u32,
     flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if (flags & !(EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE)) != 0 {
         return Err(Errno::EINVAL);
     }

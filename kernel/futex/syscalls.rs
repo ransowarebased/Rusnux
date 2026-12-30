@@ -30,7 +30,6 @@ pub(crate) fn sys_set_robust_list(
     head: usize,
     len: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if len != 24 {
         return Err(Errno::EINVAL);
     }
@@ -48,7 +47,6 @@ pub(crate) fn sys_futex(
     _uaddr2: usize,
     val3: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if uaddr == 0 || (uaddr & 3) != 0 {
         return Err(Errno::EINVAL);
     }

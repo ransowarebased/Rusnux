@@ -6,7 +6,6 @@ pub(super) fn sys_getcwd(
     buf: usize,
     size: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let n = rt.cwd.len();
     if size <= n {
         return Err(Errno::ERANGE);

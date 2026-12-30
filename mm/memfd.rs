@@ -103,7 +103,6 @@ pub(super) fn sys_memfd_create(
     name: usize,
     flags: u32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let _name = rt.read_cstr(name, 249)?;
     let fd_flags = if (flags & 1) != 0 { FD_CLOEXEC } else { 0 };
     let id = rt.memfds.create()?;

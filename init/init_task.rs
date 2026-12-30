@@ -117,7 +117,6 @@ impl KernelSyscallRuntime {
             no_new_privs: false,
             seccomp_mode: SECCOMP_MODE_DISABLED,
             seccomp_stack: None,
-            seccomp_blocked: None,
             fds,
             pipes: PipeTable::new(),
             memfds: MemfdTable::new(),

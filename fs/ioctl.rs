@@ -467,7 +467,6 @@ pub(super) fn sys_ioctl(
     cmd: u32,
     arg: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if fd < 0 {
         return Err(Errno::EBADF);
     }

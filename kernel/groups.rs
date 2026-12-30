@@ -8,7 +8,6 @@ pub(super) fn sys_getgroups(
     size: i32,
     list: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let n = rt.posix.groups.len();
     if size == 0 {
         return Ok(n);
@@ -35,7 +34,6 @@ pub(super) fn sys_setgroups(
     size: i32,
     list: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if rt.euid != 0 {
         return Err(Errno::EPERM);
     }

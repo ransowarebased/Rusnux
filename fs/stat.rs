@@ -58,7 +58,6 @@ pub(super) fn sys_readlinkat(
     buf: usize,
     bufsiz: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let path = rt.resolve_at(dirfd, pathname)?;
     let fd_path = path.strip_prefix("/proc/self/fd/")
         .and_then(|n| n.parse::<usize>().ok())
@@ -134,7 +133,6 @@ pub(super) fn sys_newfstatat(
     statbuf: usize,
     flags: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if statbuf == 0 {
         return Err(Errno::EFAULT);
     }
@@ -225,7 +223,6 @@ pub(super) fn sys_fstat(
     fd: i32,
     statbuf: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if statbuf == 0 || fd < 0 {
         return Err(if fd < 0 { Errno::EBADF } else { Errno::EFAULT });
     }
@@ -359,7 +356,6 @@ pub(super) fn sys_statx(
     _mask: u32,
     statxbuf: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if statxbuf == 0 {
         return Err(Errno::EFAULT);
     }

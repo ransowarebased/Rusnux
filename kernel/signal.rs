@@ -28,6 +28,7 @@ const SIGTTIN: u32 = 21;
 const SIGTTOU: u32 = 22;
 const SIGURG: u32 = 23;
 const SIGWINCH: u32 = 28;
+const SIGSYS: u32 = 31;
 const UNBLOCKABLE_MASK: u64 = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
 
 /// Decoded delivery disposition for a pending signal.
@@ -139,7 +140,12 @@ pub(crate) fn take_next_pending_sig(rt: &mut KernelSyscallRuntime) -> Option<u32
     if deliverable == 0 {
         return None;
     }
-    let bit = deliverable.trailing_zeros();
+    // Like Linux, a seccomp trap is delivered before asynchronous signals.
+    let bit = if deliverable & (1u64 << (SIGSYS - 1)) != 0 {
+        SIGSYS - 1
+    } else {
+        deliverable.trailing_zeros()
+    };
     rt.posix.sig_pending &= !(1u64 << bit);
     Some(bit + 1)
 }
@@ -179,7 +185,6 @@ pub(super) fn sys_rt_sigaction(
     oldact: usize,
     sigsetsize: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if sigsetsize != 8 && sigsetsize != 0 {
         return Err(Errno::EINVAL);
     }
@@ -208,7 +213,6 @@ pub(super) fn sys_rt_sigprocmask(
     oldset: usize,
     sigsetsize: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if sigsetsize != 8 && sigsetsize != 0 {
         return Err(Errno::EINVAL);
     }
@@ -233,7 +237,6 @@ pub(super) fn sys_sigaltstack(
     ss: usize,
     old_ss: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if old_ss != 0 {
         uaccess::write_user_val(old_ss, rt.posix.sig_altstack)?;
     }
@@ -249,7 +252,6 @@ pub(super) fn sys_rt_sigpending(
     set: usize,
     sigsetsize: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if sigsetsize != 8 {
         return Err(Errno::EINVAL);
     }
@@ -265,7 +267,6 @@ pub(super) fn sys_rt_sigsuspend(
     mask: usize,
     sigsetsize: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if sigsetsize != 8 {
         return Err(Errno::EINVAL);
     }
@@ -297,7 +298,6 @@ pub(super) fn sys_rt_sigtimedwait(
     timeout: usize,
     sigsetsize: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if sigsetsize != 8 {
         return Err(Errno::EINVAL);
     }
@@ -324,7 +324,6 @@ pub(super) fn sys_rt_sigtimedwait(
 }
 
 pub(super) fn sys_tkill(rt: &mut KernelSyscallRuntime, tid: i32, sig: i32) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if !(0..=MAX_SIG as i32).contains(&sig) {
         return Err(Errno::EINVAL);
     }
@@ -348,6 +347,17 @@ impl KernelSyscallRuntime {
         if let Some(mask) = self.take_suspend_mask() {
             self.posix.sig_mask = mask;
         }
+    }
+
+    /// Raises a signal that cannot be blocked or ignored (Linux `force_sig`):
+    /// either way the action falls back to the default.
+    pub(crate) fn force_signal(&mut self, sig: u32) {
+        let bit = 1u64 << (sig - 1);
+        if self.posix.sig_mask & bit != 0 || get_sigaction(self.pid, sig).sa_handler == SIG_IGN {
+            set_sigaction(self.pid, sig, KernelSigAction::default());
+        }
+        self.posix.sig_mask &= !bit;
+        self.posix.sig_pending |= bit;
     }
 
     /// Returns `true` if any pending signal is not masked.

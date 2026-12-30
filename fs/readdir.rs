@@ -11,7 +11,6 @@ pub(super) fn sys_getdents64(
     dirp: usize,
     count: usize,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     rt.mac_fd(fd, &["read"])?;
     let entry = rt
         .fds

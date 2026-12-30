@@ -243,12 +243,11 @@ macro_rules! log_trace {
 }
 
 pub(super) fn sys_syslog(
-    rt: &mut KernelSyscallRuntime,
+    _rt: &mut KernelSyscallRuntime,
     ty: i32,
     _bufp: usize,
     _len: i32,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     if ty == 10 {
         return Ok(LOG_RING_SIZE);
     }

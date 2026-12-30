@@ -38,7 +38,6 @@ fn xattr(
     name: usize,
     op: Operation,
 ) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
     let (path, follow, ext4) = match target {
         Target::Path(ptr, follow) => (rt.resolve_at(AT_FDCWD, ptr)?, follow, false),
         Target::Fd(fd) => match &rt
