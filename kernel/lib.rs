@@ -18,8 +18,25 @@ pub mod device;
 pub use rusnux_of::fdt;
 #[path = "../drivers/of/kobj.rs"]
 pub mod of_kobj;
-#[path = "printk/printk.rs"]
-pub mod log;
+pub use rusnux_printk::{log_debug, log_error, log_info, log_trace, log_warn};
+pub mod log {
+    pub use rusnux_printk::*;
+    use super::KernelSyscallRuntime;
+    use rusnux_linux_compat::errno::Errno;
+
+    pub(super) fn sys_syslog(
+        rt: &mut KernelSyscallRuntime,
+        ty: i32,
+        _bufp: usize,
+        _len: i32,
+    ) -> Result<usize, Errno> {
+        rt.seccomp_guard()?;
+        if ty == 10 {
+            return Ok(LOG_RING_SIZE);
+        }
+        Ok(0)
+    }
+}
 pub use rusnux_mm as mm;
 #[path = "../drivers/char/random.rs"]
 pub mod rng;

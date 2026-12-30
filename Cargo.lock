@@ -278,6 +278,7 @@ dependencies = [
  "rusnux-mm",
  "rusnux-net",
  "rusnux-of",
+ "rusnux-printk",
  "rusnux-security",
  "rusnux-uapi",
 ]
@@ -323,6 +324,14 @@ version = "0.1.0"
 [[package]]
 name = "rusnux-of"
 version = "0.1.0"
+
+[[package]]
+name = "rusnux-printk"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-linux",
+]
 
 [[package]]
 name = "rusnux-security"

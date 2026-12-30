@@ -1,10 +1,9 @@
+#![no_std]
 //! Multi-sink kernel logger with level filtering and an in-memory ring buffer
 //! suitable for `ramoops` / `dmesg` inspection.
 
-use super::KernelSyscallRuntime;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use rusnux_linux_compat::errno::Errno;
 
 use rusnux_arch_aarch64::IrqSafeSpinLock;
 
@@ -98,7 +97,7 @@ pub fn level() -> LogLevel {
     LogLevel::from_u8(LOG_LEVEL.load(Ordering::Acquire))
 }
 
-/// Controls whether records are also forwarded to [`crate::console`] when no
+/// Controls whether records are also forwarded to [`rusnux_linux::console`] when no
 /// explicit [`LogSink`] is registered.
 pub fn set_console_fallback(enabled: bool) {
     CONSOLE_FALLBACK.store(enabled, Ordering::Release);
@@ -197,7 +196,7 @@ pub fn log_fmt(lvl: LogLevel, target: &str, args: fmt::Arguments<'_>) {
 
     if !had_sink && CONSOLE_FALLBACK.load(Ordering::Acquire) {
         if let Ok(s) = core::str::from_utf8(bytes) {
-            crate::console::write_str(s);
+            rusnux_linux::console::write_str(s);
         }
     }
 }
@@ -206,7 +205,7 @@ pub fn log_fmt(lvl: LogLevel, target: &str, args: fmt::Arguments<'_>) {
 #[macro_export]
 macro_rules! log_error {
     ($target:expr, $($arg:tt)*) => {
-        $crate::log::log_fmt($crate::log::LogLevel::Error, $target, core::format_args!($($arg)*))
+        $crate::log_fmt($crate::LogLevel::Error, $target, core::format_args!($($arg)*))
     };
 }
 
@@ -214,7 +213,7 @@ macro_rules! log_error {
 #[macro_export]
 macro_rules! log_warn {
     ($target:expr, $($arg:tt)*) => {
-        $crate::log::log_fmt($crate::log::LogLevel::Warn, $target, core::format_args!($($arg)*))
+        $crate::log_fmt($crate::LogLevel::Warn, $target, core::format_args!($($arg)*))
     };
 }
 
@@ -222,7 +221,7 @@ macro_rules! log_warn {
 #[macro_export]
 macro_rules! log_info {
     ($target:expr, $($arg:tt)*) => {
-        $crate::log::log_fmt($crate::log::LogLevel::Info, $target, core::format_args!($($arg)*))
+        $crate::log_fmt($crate::LogLevel::Info, $target, core::format_args!($($arg)*))
     };
 }
 
@@ -230,7 +229,7 @@ macro_rules! log_info {
 #[macro_export]
 macro_rules! log_debug {
     ($target:expr, $($arg:tt)*) => {
-        $crate::log::log_fmt($crate::log::LogLevel::Debug, $target, core::format_args!($($arg)*))
+        $crate::log_fmt($crate::LogLevel::Debug, $target, core::format_args!($($arg)*))
     };
 }
 
@@ -238,19 +237,6 @@ macro_rules! log_debug {
 #[macro_export]
 macro_rules! log_trace {
     ($target:expr, $($arg:tt)*) => {
-        $crate::log::log_fmt($crate::log::LogLevel::Trace, $target, core::format_args!($($arg)*))
+        $crate::log_fmt($crate::LogLevel::Trace, $target, core::format_args!($($arg)*))
     };
-}
-
-pub(super) fn sys_syslog(
-    rt: &mut KernelSyscallRuntime,
-    ty: i32,
-    _bufp: usize,
-    _len: i32,
-) -> Result<usize, Errno> {
-    rt.seccomp_guard()?;
-    if ty == 10 {
-        return Ok(LOG_RING_SIZE);
-    }
-    Ok(0)
 }

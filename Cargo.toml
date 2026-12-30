@@ -37,6 +37,7 @@ members = [
     "kernel",
     "kernel/bpf",
     "kernel/cgroup",
+    "kernel/printk",
     "include/uapi",
     "include/linux",
     "arch/arm64/include/uapi",
