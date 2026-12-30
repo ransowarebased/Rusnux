@@ -12,7 +12,6 @@ use crate::{uaccess, KernelSyscallRuntime};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use rusnux_arch::mmu::PageFlags;
 use rusnux_arch::IrqSafeSpinLock;
 use rusnux_linux_compat::errno::Errno;
 
@@ -324,10 +323,6 @@ impl KernelSyscallRuntime {
         self.exit_status = None;
     }
 
-    pub(super) fn alloc_backing_page(&mut self) -> Option<usize> {
-        raw_mmap::alloc_backing_page(self)
-    }
-
     pub(super) fn generic_file_mmap(
         &mut self,
         file: &File,
@@ -335,14 +330,5 @@ impl KernelSyscallRuntime {
         vma: &mut VmArea,
     ) -> Result<(), Errno> {
         raw_mmap::generic_file_mmap(self, file, request, vma)
-    }
-
-    pub(super) fn map_new_user_pages(
-        &mut self,
-        start_va: u64,
-        end_va: u64,
-        flags: PageFlags,
-    ) -> Result<(), Errno> {
-        raw_mmap::map_new_user_pages(self, start_va, end_va, flags)
     }
 }

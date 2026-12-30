@@ -463,7 +463,9 @@ name = "rusnux-net"
 version = "0.1.0"
 dependencies = [
  "rusnux-drv-net",
+ "rusnux-lib",
  "rusnux-linux",
+ "rusnux-uapi",
 ]
 
 [[package]]

@@ -257,16 +257,9 @@ mod time;
 mod trace;
 #[path = "mm.rs"]
 mod mmap;
-#[path = "../net/socket.rs"]
+#[path = "net.rs"]
 mod socket;
-#[path = "../net/unix/af_unix.rs"]
-mod af_unix;
-#[path = "../net/netlink/af_netlink_file.rs"]
-mod af_netlink;
-#[path = "../net/ipv4/af_inet_file.rs"]
-mod af_inet;
-#[path = "../net/core/scm.rs"]
-mod scm;
+pub(crate) use socket as af_unix;
 pub(crate) use rusnux_security::selinux::hooks as selinux_hooks;
 pub(crate) use rusnux_security::selinux::selinuxfs_vfs as selinuxfs;
 mod security;

@@ -938,7 +938,7 @@ pub fn selftest_runtime_phase2() -> bool {
 
     // 2c. AF_UNIX socketpair + sendmsg/recvmsg SCM_RIGHTS transferring the ashmem FD.
     {
-        use super::af_unix::{
+        use rusnux_net::af_unix::{
             CmsgHdr, MSG_CMSG_CLOEXEC, MSG_CTRUNC, SCM_RIGHTS, SOL_SOCKET,
         };
 

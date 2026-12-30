@@ -1,25 +1,32 @@
 //! `SCM_RIGHTS`: open files passed over a socket, as in Linux `net/core/scm.c`.
-use super::af_unix::{cmsg_align, CmsgHdr, MSG_CTRUNC, SCM_MAX_FD, SCM_RIGHTS, SOL_SOCKET};
-use super::file_table::FileRef;
-use super::{uaccess, KernelSyscallRuntime, FD_CLOEXEC};
+
+use crate::af_unix::{cmsg_align, CmsgHdr, MSG_CTRUNC, SCM_MAX_FD, SCM_RIGHTS, SOL_SOCKET};
+use crate::socket::{read_user_val, NetHost};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use rusnux_linux_compat::errno::Errno;
+use rusnux_linux::fs::File;
+use rusnux_uapi::asm_generic::fcntl::FD_CLOEXEC;
+use rusnux_uapi::errno::Errno;
 
-pub(super) fn parse_scm_rights(
-    rt: &mut KernelSyscallRuntime,
+/// Parses `SCM_RIGHTS` control messages from user memory into `out_fds`.
+pub fn parse_scm_rights<C: NetHost>(
+    cx: &mut C,
     msg_control: usize,
     msg_controllen: usize,
-    out_fds: &mut Vec<FileRef>,
+    out_fds: &mut Vec<Arc<File<C>>>,
 ) -> Result<(), Errno> {
     if msg_controllen > 4096 {
         return Err(Errno::EINVAL);
     }
     let hdr_sz = size_of::<CmsgHdr>();
     let mut offset = 0usize;
-    while offset.checked_add(hdr_sz).is_some_and(|e| e <= msg_controllen) {
+    while offset
+        .checked_add(hdr_sz)
+        .is_some_and(|e| e <= msg_controllen)
+    {
         let cmsg_addr = msg_control.checked_add(offset).ok_or(Errno::EFAULT)?;
-        let cmsg: CmsgHdr = uaccess::read_user_val(cmsg_addr)?;
+        let cmsg: CmsgHdr = read_user_val(cx, cmsg_addr)?;
         if cmsg.cmsg_len < hdr_sz
             || offset
                 .checked_add(cmsg.cmsg_len)
@@ -41,8 +48,8 @@ pub(super) fn parse_scm_rights(
                 let fd_ptr = payload_addr
                     .checked_add(k * size_of::<i32>())
                     .ok_or(Errno::EFAULT)?;
-                let fd_num: i32 = uaccess::read_user_val(fd_ptr)?;
-                out_fds.push(rt.fget(fd_num)?);
+                let fd_num: i32 = read_user_val(cx, fd_ptr)?;
+                out_fds.push(cx.fget(fd_num)?);
             }
         }
         let step = cmsg_align(cmsg.cmsg_len);
@@ -57,11 +64,12 @@ pub(super) fn parse_scm_rights(
     Ok(())
 }
 
-pub(super) fn encode_scm_rights(
-    rt: &mut KernelSyscallRuntime,
+/// Installs received `SCM_RIGHTS` files and writes their descriptor numbers to user memory.
+pub fn encode_scm_rights<C: NetHost>(
+    cx: &mut C,
     msg_control: usize,
     msg_controllen: usize,
-    rx_fds: Vec<FileRef>,
+    rx_fds: Vec<Arc<File<C>>>,
     cloexec: bool,
     out_flags: &mut i32,
 ) -> Result<usize, Errno> {
@@ -72,7 +80,7 @@ pub(super) fn encode_scm_rights(
     if msg_control == 0 || msg_controllen < hdr_sz {
         *out_flags |= MSG_CTRUNC;
         for file in rx_fds {
-            rt.fput(file);
+            cx.fput(file);
         }
         return Ok(0);
     }
@@ -81,7 +89,7 @@ pub(super) fn encode_scm_rights(
     if deliver_count == 0 {
         *out_flags |= MSG_CTRUNC;
         for file in rx_fds {
-            rt.fput(file);
+            cx.fput(file);
         }
         return Ok(0);
     }
@@ -89,17 +97,17 @@ pub(super) fn encode_scm_rights(
         *out_flags |= MSG_CTRUNC;
     }
 
-    let fd_flags = if cloexec { FD_CLOEXEC } else { 0 };
+    let fd_flags = if cloexec { FD_CLOEXEC as i32 } else { 0 };
     let mut installed = Vec::with_capacity(deliver_count);
     let mut iter = rx_fds.into_iter();
     for _ in 0..deliver_count {
         let Some(file) = iter.next() else {
             break;
         };
-        match rt.fd_install(file, fd_flags) {
+        match cx.fd_install(file, fd_flags) {
             // The receiver needs access to the file it is handed.
-            Ok(fd) if rt.mac_fd(fd, &["read"]).is_err() => {
-                let _ = rt.close_fd(fd);
+            Ok(fd) if cx.mac_fd(fd, &["read"]).is_err() => {
+                let _ = cx.close_fd(fd);
                 *out_flags |= MSG_CTRUNC;
             }
             Ok(fd) => installed.push(fd),
@@ -110,7 +118,7 @@ pub(super) fn encode_scm_rights(
         }
     }
     for leftover in iter {
-        rt.fput(leftover);
+        cx.fput(leftover);
     }
     if installed.is_empty() {
         return Ok(0);
@@ -132,9 +140,9 @@ pub(super) fn encode_scm_rights(
         let off = hdr_sz + idx * size_of::<i32>();
         buf[off..off + 4].copy_from_slice(&fd.to_ne_bytes());
     }
-    if let Err(e) = uaccess::copy_to_user(msg_control, &buf) {
+    if let Err(e) = cx.copy_to_user(msg_control, &buf) {
         for fd in installed {
-            let _ = rt.close_fd(fd);
+            let _ = cx.close_fd(fd);
         }
         return Err(e);
     }
