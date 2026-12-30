@@ -225,7 +225,8 @@ impl KernelSyscallRuntime {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                uaccess::write_user_val(arg, self.posix.sid as i32)?;
+                let sid = self.signal.lock().sid as i32;
+                uaccess::write_user_val(arg, sid)?;
                 Ok(0)
             }
             TIOCSCTTY | TIOCNOTTY | TCFLSH | TCSBRK | TCXONC => Ok(0),

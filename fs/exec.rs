@@ -105,7 +105,7 @@ impl KernelSyscallRuntime {
         self.clear_child_tid = 0;
         self.robust_list_head = 0;
         self.robust_list_len = 0;
-        self.posix.sig_altstack = rusnux_linux_compat::types::SigAltStack {
+        self.sig_altstack = rusnux_linux_compat::types::SigAltStack {
             ss_flags: crate::runtime::SS_DISABLE,
             ..Default::default()
         };

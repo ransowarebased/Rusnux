@@ -9,9 +9,10 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use rusnux_arch_aarch64::IrqSafeSpinLock;
 use rusnux_linux_compat::types::{Rlimit, SigAltStack};
 
-impl PosixState {
+impl SignalStruct {
     fn new() -> Self {
         let mut rlimits = [Rlimit {
             rlim_cur: RLIM_INFINITY,
@@ -28,21 +29,19 @@ impl PosixState {
         Self {
             pgid: 1,
             sid: 1,
+            rlimits,
+            itimers: [ItimerVal::default(); 3],
+        }
+    }
+}
+
+impl PosixState {
+    fn new() -> Self {
+        Self {
             nice: 0,
             hostname: String::from(rusnux_linux_compat::DEFAULT_COMPAT_NODENAME),
             domainname: String::from(rusnux_linux_compat::DEFAULT_COMPAT_DOMAIN),
             root_dir: String::from("/"),
-            rlimits,
-            sig_mask: 0,
-            sig_pending: 0,
-            sig_suspend_saved: None,
-            sig_altstack: SigAltStack {
-                ss_sp: 0,
-                ss_flags: SS_DISABLE,
-                _pad: 0,
-                ss_size: 0,
-            },
-            itimers: [ItimerVal::default(); 3],
         }
     }
 }
@@ -118,6 +117,17 @@ impl KernelSyscallRuntime {
             fallback_pool: UserPagePool::empty(),
             cwd: String::from("/"),
             zombies: Vec::new(),
+            sig_mask: 0,
+            sig_pending: 0,
+            sig_suspend_saved: None,
+            sig_altstack: SigAltStack {
+                ss_sp: 0,
+                ss_flags: SS_DISABLE,
+                _pad: 0,
+                ss_size: 0,
+            },
+            signal: Arc::new(IrqSafeSpinLock::new(SignalStruct::new())),
+            sighand: Arc::new(IrqSafeSpinLock::new(SighandStruct::new())),
             posix: Box::new(PosixState::new()),
             ns: crate::nsproxy::NsProxy::INIT,
         }

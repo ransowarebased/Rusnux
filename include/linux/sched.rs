@@ -12,10 +12,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::mmu::PageFlags;
-use rusnux_arch_aarch64::TaskContext;
+use rusnux_arch_aarch64::{IrqSafeSpinLock, TaskContext};
 use rusnux_ipc::ashmem::AshmemError;
 use rusnux_linux_compat::errno::Errno;
-use rusnux_linux_compat::types::{Rlimit, SigAltStack};
+use rusnux_linux_compat::types::{KernelSigAction, Rlimit, SigAltStack};
 use rusnux_security::seccomp::SeccompFilterStack;
 
 pub use crate::binder_file::binder_unregister_pid_all;
@@ -123,20 +123,41 @@ pub type MapPageFn = fn(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()
 
 pub(crate) type ExecveHookFn = fn(path: &str) -> Result<i32, Errno>;
 
-pub(crate) struct PosixState {
+/// Signal handler table (Linux `struct sighand_struct`), shared on `CLONE_SIGHAND`.
+pub(crate) struct SighandStruct {
+    pub(crate) actions: Box<[KernelSigAction; 64]>,
+}
+
+impl Clone for SighandStruct {
+    fn clone(&self) -> Self {
+        Self {
+            actions: self.actions.clone(),
+        }
+    }
+}
+
+impl SighandStruct {
+    pub(crate) fn new() -> Self {
+        Self {
+            actions: Box::new([KernelSigAction::default(); 64]),
+        }
+    }
+}
+
+/// Thread-group signal and resource state (Linux `struct signal_struct`).
+#[derive(Clone)]
+pub(crate) struct SignalStruct {
     pub(crate) pgid: u64,
     pub(crate) sid: u64,
+    pub(crate) rlimits: [Rlimit; RLIM_NLIMITS],
+    pub(crate) itimers: [ItimerVal; 3],
+}
+
+pub(crate) struct PosixState {
     pub(crate) nice: i32,
     pub(crate) hostname: String,
     pub(crate) domainname: String,
     pub(crate) root_dir: String,
-    pub(crate) rlimits: [Rlimit; RLIM_NLIMITS],
-    pub(crate) sig_mask: u64,
-    pub(crate) sig_pending: u64,
-    /// Mask to restore once `rt_sigsuspend` has delivered its signal.
-    pub(crate) sig_suspend_saved: Option<u64>,
-    pub(crate) sig_altstack: SigAltStack,
-    pub(crate) itimers: [ItimerVal; 3],
 }
 
 /// Active process context + fd/epoll/futex state serving Linux AArch64 syscalls.
@@ -190,6 +211,18 @@ pub struct KernelSyscallRuntime {
     pub(crate) fallback_pool: UserPagePool,
     pub(crate) cwd: String,
     pub(crate) zombies: Vec<(u64, i32)>,
+    /// Per-thread blocked signal mask.
+    pub(crate) sig_mask: u64,
+    /// Per-thread pending signals.
+    pub(crate) sig_pending: u64,
+    /// Mask to restore once `rt_sigsuspend` has delivered its signal.
+    pub(crate) sig_suspend_saved: Option<u64>,
+    /// Per-thread alternate signal stack.
+    pub(crate) sig_altstack: SigAltStack,
+    /// Thread-group signal/rlimit/itimer state (Linux `struct signal_struct`).
+    pub(crate) signal: Arc<IrqSafeSpinLock<SignalStruct>>,
+    /// Signal handler table (Linux `struct sighand_struct`), shared on `CLONE_SIGHAND`.
+    pub(crate) sighand: Arc<IrqSafeSpinLock<SighandStruct>>,
     pub(crate) posix: Box<PosixState>,
     /// Namespaces of the active process.
     pub(crate) ns: crate::nsproxy::NsProxy,

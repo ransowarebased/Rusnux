@@ -114,7 +114,8 @@ pub(super) fn sys_getrlimit(
     if idx >= RLIM_NLIMITS {
         return Err(Errno::EINVAL);
     }
-    uaccess::write_user_val(rlim, rt.posix.rlimits[idx])?;
+    let lim = rt.signal.lock().rlimits[idx];
+    uaccess::write_user_val(rlim, lim)?;
     Ok(0)
 }
 
@@ -135,13 +136,14 @@ pub(super) fn sys_setrlimit(
     if new_lim.rlim_cur > new_lim.rlim_max {
         return Err(Errno::EINVAL);
     }
-    if new_lim.rlim_max > rt.posix.rlimits[idx].rlim_max {
+    let max_cur = rt.signal.lock().rlimits[idx].rlim_max;
+    if new_lim.rlim_max > max_cur {
         if rt.cred.euid != 0 {
             return Err(Errno::EPERM);
         }
         rt.mac_capable(CAP_SYS_RESOURCE)?;
     }
-    rt.posix.rlimits[idx] = new_lim;
+    rt.signal.lock().rlimits[idx] = new_lim;
     Ok(0)
 }
 
@@ -314,7 +316,7 @@ pub(super) fn sys_setpgid(
     if pgid < 0 {
         return Err(Errno::EINVAL);
     }
-    rt.posix.pgid = if pgid == 0 { rt.pid } else { pgid as u64 };
+    rt.signal.lock().pgid = if pgid == 0 { rt.pid } else { pgid as u64 };
     Ok(0)
 }
 
@@ -323,7 +325,7 @@ pub(super) fn sys_getpgid(rt: &mut KernelSyscallRuntime, pid: i32) -> Result<usi
     if pid != 0 && pid as u64 != rt.pid {
         return Err(Errno::ESRCH);
     }
-    Ok(rt.posix.pgid as usize)
+    Ok(rt.signal.lock().pgid as usize)
 }
 
 pub(super) fn sys_getsid(rt: &mut KernelSyscallRuntime, pid: i32) -> Result<usize, Errno> {
@@ -331,13 +333,16 @@ pub(super) fn sys_getsid(rt: &mut KernelSyscallRuntime, pid: i32) -> Result<usiz
     if pid != 0 && pid as u64 != rt.pid {
         return Err(Errno::ESRCH);
     }
-    Ok(rt.posix.sid as usize)
+    Ok(rt.signal.lock().sid as usize)
 }
 
 pub(super) fn sys_setsid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    rt.posix.pgid = rt.pid;
-    rt.posix.sid = rt.pid;
+    {
+        let mut sig = rt.signal.lock();
+        sig.pgid = rt.pid;
+        sig.sid = rt.pid;
+    }
     crate::tty_io::TTY.lock().tty_pgid = rt.pid;
     Ok(rt.pid as usize)
 }

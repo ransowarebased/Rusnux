@@ -6,13 +6,14 @@ use super::{
 use crate::global::Global;
 use crate::itimer::ItimerVal;
 use crate::mm::vmm::AddressSpace;
+use crate::runtime::{SighandStruct, SignalStruct};
 use crate::task::{RunQueue, TaskState, UserTask, WaitReason, MAX_TASKS};
 use crate::vfs::procfs;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg};
+use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg, IrqSafeSpinLock};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::SigAltStack;
 use rusnux_security::seccomp::SeccompFilterStack;
@@ -52,7 +53,8 @@ pub struct ParentState {
     sig_pending: u64,
     sig_suspend_saved: Option<u64>,
     sig_altstack: SigAltStack,
-    itimers: [ItimerVal; 3],
+    signal: Arc<IrqSafeSpinLock<SignalStruct>>,
+    sighand: Arc<IrqSafeSpinLock<SighandStruct>>,
     ns: crate::nsproxy::NsProxy,
     no_new_privs: bool,
     seccomp_mode: u32,
@@ -102,7 +104,11 @@ impl ParentState {
     /// Returns `false` if the pending signals let a blocked `read` or `wait4`
     /// restart after their handler (`SIGCHLD` with `SA_RESTART`).
     pub(crate) fn pending_signal_interrupts(&self) -> bool {
-        !crate::signal::restarts_syscall(self.pid, self.sig_pending & !self.sig_mask)
+        !crate::signal::restarts_syscall(&self.sighand, self.sig_pending & !self.sig_mask)
+    }
+
+    pub(crate) fn sighand(&self) -> &Arc<IrqSafeSpinLock<SighandStruct>> {
+        &self.sighand
     }
 }
 
@@ -197,17 +203,23 @@ impl KernelSyscallRuntime {
             zombies: core::mem::take(&mut self.zombies),
             umask: self.umask,
             exit_status: self.exit_status,
-            sig_mask: self.posix.sig_mask,
-            sig_pending: self.posix.sig_pending,
-            sig_suspend_saved: self.posix.sig_suspend_saved.take(),
-            sig_altstack: self.posix.sig_altstack,
-            itimers: self.posix.itimers,
+            sig_mask: self.sig_mask,
+            sig_pending: self.sig_pending,
+            sig_suspend_saved: self.sig_suspend_saved.take(),
+            sig_altstack: self.sig_altstack,
+            signal: Arc::clone(&self.signal),
+            sighand: Arc::clone(&self.sighand),
             ns: self.ns,
             no_new_privs: self.no_new_privs,
             seccomp_mode: self.seccomp_mode,
             // The child gets its own stack; filters it adds stay with it.
             seccomp_stack: self.seccomp_stack.clone(),
         };
+        let mut child_sig = self.signal.lock().clone();
+        child_sig.itimers = [ItimerVal::default(); 3];
+        self.signal = Arc::new(IrqSafeSpinLock::new(child_sig));
+        let child_sh = self.sighand.lock().clone();
+        self.sighand = Arc::new(IrqSafeSpinLock::new(child_sh));
         nsproxy::NS_TABLES.lock().get_proxy(self.ns);
         self.ppid = self.pid;
         self.pid = alloc_pid();
@@ -215,8 +227,7 @@ impl KernelSyscallRuntime {
         self.clear_child_tid = 0;
         self.exit_status = None;
         // Pending signals are not inherited across fork(2).
-        self.posix.sig_pending = 0;
-        self.posix.itimers = [ItimerVal::default(); 3];
+        self.sig_pending = 0;
         state
     }
 
@@ -243,14 +254,12 @@ impl KernelSyscallRuntime {
         core::mem::swap(&mut self.zombies, &mut other.zombies);
         core::mem::swap(&mut self.umask, &mut other.umask);
         core::mem::swap(&mut self.exit_status, &mut other.exit_status);
-        core::mem::swap(&mut self.posix.sig_mask, &mut other.sig_mask);
-        core::mem::swap(&mut self.posix.sig_pending, &mut other.sig_pending);
-        core::mem::swap(
-            &mut self.posix.sig_suspend_saved,
-            &mut other.sig_suspend_saved,
-        );
-        core::mem::swap(&mut self.posix.sig_altstack, &mut other.sig_altstack);
-        core::mem::swap(&mut self.posix.itimers, &mut other.itimers);
+        core::mem::swap(&mut self.sig_mask, &mut other.sig_mask);
+        core::mem::swap(&mut self.sig_pending, &mut other.sig_pending);
+        core::mem::swap(&mut self.sig_suspend_saved, &mut other.sig_suspend_saved);
+        core::mem::swap(&mut self.sig_altstack, &mut other.sig_altstack);
+        core::mem::swap(&mut self.signal, &mut other.signal);
+        core::mem::swap(&mut self.sighand, &mut other.sighand);
         core::mem::swap(&mut self.ns, &mut other.ns);
         core::mem::swap(&mut self.no_new_privs, &mut other.no_new_privs);
         core::mem::swap(&mut self.seccomp_mode, &mut other.seccomp_mode);
@@ -287,11 +296,12 @@ impl KernelSyscallRuntime {
         self.zombies = state.zombies;
         self.umask = state.umask;
         self.exit_status = state.exit_status;
-        self.posix.sig_mask = state.sig_mask;
-        self.posix.sig_pending = state.sig_pending;
-        self.posix.sig_suspend_saved = state.sig_suspend_saved;
-        self.posix.sig_altstack = state.sig_altstack;
-        self.posix.itimers = state.itimers;
+        self.sig_mask = state.sig_mask;
+        self.sig_pending = state.sig_pending;
+        self.sig_suspend_saved = state.sig_suspend_saved;
+        self.sig_altstack = state.sig_altstack;
+        self.signal = state.signal;
+        self.sighand = state.sighand;
         self.no_new_privs = state.no_new_privs;
         self.seccomp_mode = state.seccomp_mode;
         self.seccomp_stack = state.seccomp_stack;
@@ -311,19 +321,19 @@ impl KernelSyscallRuntime {
 
     /// Returns the active process's blocked signal mask.
     pub fn sig_mask(&self) -> u64 {
-        self.posix.sig_mask
+        self.sig_mask
     }
 
     /// Replaces the active process's blocked signal mask (preserving unblockable signals).
     pub fn set_sig_mask(&mut self, mask: u64) {
         let unblockable = (1u64 << 8) | (1u64 << 18);
-        self.posix.sig_mask = mask & !unblockable;
+        self.sig_mask = mask & !unblockable;
     }
 
     /// Marks signal `sig` (1..=64) pending on the active process.
     pub fn add_sig_pending(&mut self, sig: u32) {
         if (1..=64).contains(&sig) {
-            self.posix.sig_pending |= 1u64 << (sig - 1);
+            self.sig_pending |= 1u64 << (sig - 1);
         }
     }
 
@@ -355,11 +365,12 @@ impl KernelSyscallRuntime {
         self.zombies = state.zombies;
         self.zombies.push((child, status));
         self.exit_status = None;
-        self.posix.sig_mask = state.sig_mask;
-        self.posix.sig_pending = state.sig_pending;
-        self.posix.sig_suspend_saved = state.sig_suspend_saved;
-        self.posix.sig_altstack = state.sig_altstack;
-        self.posix.itimers = state.itimers;
+        self.sig_mask = state.sig_mask;
+        self.sig_pending = state.sig_pending;
+        self.sig_suspend_saved = state.sig_suspend_saved;
+        self.sig_altstack = state.sig_altstack;
+        self.signal = state.signal;
+        self.sighand = state.sighand;
         self.no_new_privs = state.no_new_privs;
         self.seccomp_mode = state.seccomp_mode;
         self.seccomp_stack = state.seccomp_stack;
@@ -433,7 +444,6 @@ impl RunQueue {
             let parent_pid = rt.ppid;
             parent_frame.x[0] = child_pid;
             let parent_ns = rt.ns.pid;
-            rt.copy_sigactions_on_fork(parent_pid, child_pid);
             procfs::fork_process(child_pid, parent_pid);
             // Cannot fail: check_new_process() already validated the flags.
             rt.enter_child(parent_pid, flags)?;
@@ -517,7 +527,6 @@ impl RunQueue {
         let mut other_state = unsafe { rt.fork_process(parent_base, child_base) };
         let child_pid = rt.pid;
         let parent_pid = rt.ppid;
-        rt.copy_sigactions_on_fork(parent_pid, child_pid);
         procfs::fork_process(child_pid, parent_pid);
         // Cannot fail: check_new_process() already validated the flags.
         rt.enter_child(parent_pid, flags)?;

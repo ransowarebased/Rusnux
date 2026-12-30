@@ -119,9 +119,9 @@ pub(super) fn sys_epoll_pwait(
         _ => return Err(Errno::EBADF),
     };
     let saved_mask = if sigmask != 0 && sigsetsize == 8 {
-        let prev = rt.posix.sig_mask;
+        let prev = rt.sig_mask;
         let next: u64 = uaccess::read_user_val(sigmask)?;
-        rt.posix.sig_mask = next;
+        rt.sig_mask = next;
         Some(prev)
     } else {
         None
@@ -182,7 +182,7 @@ pub(super) fn sys_epoll_pwait(
     }
 
     if let Some(prev) = saved_mask {
-        rt.posix.sig_mask = prev;
+        rt.sig_mask = prev;
     }
     if let Some(e) = err {
         return Err(e);
