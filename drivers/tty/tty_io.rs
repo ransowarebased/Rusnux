@@ -3,8 +3,32 @@ use super::{
     uaccess, KernelSyscallRuntime, FD_CLOEXEC, FIOCLEX, FIONBIO, FIONCLEX, FIONREAD, O_NONBLOCK,
 };
 use crate::console;
+use crate::global::Global;
 use core::mem::size_of;
 use rusnux_linux_compat::errno::Errno;
+
+/// Console/controlling TTY state shared across processes.
+pub(crate) struct TtyState {
+    pub(crate) termios: KernelTermios,
+    pub(crate) winsize: WinSize,
+    pub(crate) stdin_peek: Option<u8>,
+    pub(crate) serial_shell: bool,
+    pub(crate) tty_pgid: u64,
+}
+
+impl TtyState {
+    pub(crate) fn new() -> Self {
+        Self {
+            termios: KernelTermios::default(),
+            winsize: WinSize::default(),
+            stdin_peek: None,
+            serial_shell: false,
+            tty_pgid: 1,
+        }
+    }
+}
+
+pub(crate) static TTY: Global<TtyState> = Global::new(TtyState::new);
 
 // `ioctl` TTY / descriptor requests (Linux AArch64 ABI).
 const TCGETS: u32 = 0x5401;
@@ -95,18 +119,19 @@ const _: () = {
 
 impl KernelSyscallRuntime {
     pub(super) fn stdin_has_byte(&mut self) -> bool {
-        if self.posix.stdin_peek.is_some() {
+        let mut tty = TTY.lock();
+        if tty.stdin_peek.is_some() {
             return true;
         }
         if let Some(b) = console::read_byte() {
-            self.posix.stdin_peek = Some(b);
+            tty.stdin_peek = Some(b);
             return true;
         }
         false
     }
 
     pub(super) fn stdin_next_byte(&mut self) -> Option<u8> {
-        self.posix.stdin_peek.take().or_else(console::read_byte)
+        TTY.lock().stdin_peek.take().or_else(console::read_byte)
     }
 
     pub(super) fn fd_is_tty_in(&self, fd: i32) -> bool {
@@ -128,24 +153,26 @@ impl KernelSyscallRuntime {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                uaccess::write_user_val(arg, self.posix.termios)?;
+                let termios = TTY.lock().termios;
+                uaccess::write_user_val(arg, termios)?;
                 Ok(0)
             }
             TCSETS | TCSETSW | TCSETSF => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                self.posix.termios = uaccess::read_user_val(arg)?;
+                TTY.lock().termios = uaccess::read_user_val(arg)?;
                 Ok(0)
             }
             TCGETS2 => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
+                let base = TTY.lock().termios;
                 uaccess::write_user_val(
                     arg,
                     KernelTermios2 {
-                        base: self.posix.termios,
+                        base,
                         c_ispeed: 115_200,
                         c_ospeed: 115_200,
                     },
@@ -157,28 +184,30 @@ impl KernelSyscallRuntime {
                     return Err(Errno::EFAULT);
                 }
                 let t2: KernelTermios2 = uaccess::read_user_val(arg)?;
-                self.posix.termios = t2.base;
+                TTY.lock().termios = t2.base;
                 Ok(0)
             }
             TIOCGWINSZ => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                uaccess::write_user_val(arg, self.posix.winsize)?;
+                let winsize = TTY.lock().winsize;
+                uaccess::write_user_val(arg, winsize)?;
                 Ok(0)
             }
             TIOCSWINSZ => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                self.posix.winsize = uaccess::read_user_val(arg)?;
+                TTY.lock().winsize = uaccess::read_user_val(arg)?;
                 Ok(0)
             }
             TIOCGPGRP => {
                 if arg == 0 {
                     return Err(Errno::EFAULT);
                 }
-                uaccess::write_user_val(arg, self.posix.tty_pgid as i32)?;
+                let pgrp = TTY.lock().tty_pgid as i32;
+                uaccess::write_user_val(arg, pgrp)?;
                 Ok(0)
             }
             TIOCSPGRP => {
@@ -189,7 +218,7 @@ impl KernelSyscallRuntime {
                 if pgid < 0 {
                     return Err(Errno::EINVAL);
                 }
-                self.posix.tty_pgid = pgid as u64;
+                TTY.lock().tty_pgid = pgid as u64;
                 Ok(0)
             }
             TIOCGSID => {

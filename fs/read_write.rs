@@ -15,8 +15,8 @@ use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::IoVec;
 
-fn wake_pipe_sched(rt: &mut KernelSyscallRuntime, id: usize, write: bool) {
-    let _ = rt.scheduler.wake_matching(
+fn wake_pipe_sched(_rt: &mut KernelSyscallRuntime, id: usize, write: bool) {
+    let _ = crate::task::SCHEDULER.lock().wake_matching(
         |t| matches!(t.wait_reason, task::WaitReason::Pipe { id: wid, write: ww } if wid == id && ww == write),
     );
 }
@@ -36,7 +36,7 @@ fn maybe_block_pipe(rt: &mut KernelSyscallRuntime, fd: i32, id: usize, write: bo
         return Errno::EINTR;
     }
     let reason = task::WaitReason::Pipe { id, write };
-    let _ = rt.scheduler.block_task_with(rt.tid, reason, None);
+    let _ = crate::task::SCHEDULER.lock().block_task_with(rt.tid, reason, None);
     task::request_block(task::WaitRequest {
         reason,
         deadline_ns: None,
@@ -75,9 +75,9 @@ pub(super) fn sys_write(
         if val == u64::MAX {
             return Err(Errno::EINVAL);
         }
-        let slot = rt
-            .posix
-            .eventfds
+        let mut eventfds = crate::eventfd::EVENTFDS.lock();
+        let slot = eventfds
+            .slots
             .get_mut(*id)
             .and_then(Option::as_mut)
             .ok_or(Errno::EBADF)?;
@@ -163,7 +163,7 @@ pub(super) fn sys_write(
                 Ok(n)
             }
             FdKind::PipeWrite { id } => {
-                let n = rt.pipes.write(*id, chunk)?;
+                let n = crate::pipe::pipe_write(*id, chunk)?;
                 if n > 0 {
                     wake_pipe_sched(rt, *id, false);
                 }
@@ -177,7 +177,7 @@ pub(super) fn sys_write(
                     }) => *offset,
                     _ => return Err(Errno::EBADF),
                 };
-                let n = rt.memfds.write(*id, off, chunk)?;
+                let n = crate::memfd::MEMFDS.lock().write(*id, off, chunk)?;
                 if let Some(Some(FdEntry {
                     kind: FdKind::Memfd { offset: o, .. },
                     ..
@@ -195,25 +195,28 @@ pub(super) fn sys_write(
                     }) => *offset,
                     _ => return Err(Errno::EBADF),
                 };
-                let entry = rt.ashmem.get_mut(*id).ok_or(Errno::EBADF)?;
-                let region_size = entry.region.size();
-                if region_size == 0 || off >= region_size {
-                    return Err(Errno::EINVAL);
-                }
-                let cap = region_size.min(MAX_ASHMEM_BACKING_SIZE);
-                if off >= cap {
-                    return Err(Errno::ENOSPC);
-                }
-                let max_n = chunk.len().min(cap - off);
-                let n = entry
-                    .write_at(
-                        off,
-                        &chunk[..max_n],
-                        pmm_alloc_frame_reclaim,
-                        zero_phys_page,
-                        copy_to_phys_page,
-                    )
-                    .map_err(ashmem_to_errno)?;
+                let n = {
+                    let mut ashmem = crate::file::ASHMEM.lock();
+                    let entry = ashmem.get_mut(*id).ok_or(Errno::EBADF)?;
+                    let region_size = entry.region.size();
+                    if region_size == 0 || off >= region_size {
+                        return Err(Errno::EINVAL);
+                    }
+                    let cap = region_size.min(MAX_ASHMEM_BACKING_SIZE);
+                    if off >= cap {
+                        return Err(Errno::ENOSPC);
+                    }
+                    let max_n = chunk.len().min(cap - off);
+                    entry
+                        .write_at(
+                            off,
+                            &chunk[..max_n],
+                            pmm_alloc_frame_reclaim,
+                            zero_phys_page,
+                            copy_to_phys_page,
+                        )
+                        .map_err(ashmem_to_errno)?
+                };
                 if let Some(Some(FdEntry {
                     kind: FdKind::Ashmem { offset: o, .. },
                     ..
@@ -223,13 +226,15 @@ pub(super) fn sys_write(
                 }
                 Ok(n)
             }
-            FdKind::UnixSock { id } => rt.unix_socks.send(*id, chunk),
+            FdKind::UnixSock { id } => crate::af_unix::UNIX_SOCKS.lock().send(*id, chunk),
             _ => Err(Errno::EINVAL),
         };
         match res {
             Ok(n) => {
                 total += n;
-                if n < chunk.len() || (rt.serial_shell && matches!(kind, FdKind::Stdin)) {
+                if n < chunk.len()
+                    || (crate::tty_io::TTY.lock().serial_shell && matches!(kind, FdKind::Stdin))
+                {
                     break;
                 }
             }
@@ -271,9 +276,9 @@ pub(super) fn sys_read(
         if count < size_of::<u64>() {
             return Err(Errno::EINVAL);
         }
-        let slot = rt
-            .posix
-            .eventfds
+        let mut eventfds = crate::eventfd::EVENTFDS.lock();
+        let slot = eventfds
+            .slots
             .get_mut(*id)
             .and_then(Option::as_mut)
             .ok_or(Errno::EBADF)?;
@@ -288,6 +293,7 @@ pub(super) fn sys_read(
             slot.counter = 0;
             v
         };
+        drop(eventfds);
         uaccess::write_user_val(buf, out)?;
         return Ok(size_of::<u64>());
     }
@@ -351,13 +357,19 @@ pub(super) fn sys_read(
         };
         let res = match &kind {
             FdKind::Stdin => {
-                let icanon = (rt.posix.termios.c_lflag & ICANON) != 0;
-                let echo = (rt.posix.termios.c_lflag & ECHO) != 0;
-                let icrnl = (rt.posix.termios.c_iflag & ICRNL) != 0;
+                let (icanon, echo, icrnl, serial_shell) = {
+                    let tty = crate::tty_io::TTY.lock();
+                    (
+                        (tty.termios.c_lflag & ICANON) != 0,
+                        (tty.termios.c_lflag & ECHO) != 0,
+                        (tty.termios.c_iflag & ICRNL) != 0,
+                        tty.serial_shell,
+                    )
+                };
                 let mut n = 0usize;
                 while n < chunk.len() {
                     if let Some(b) = rt.stdin_next_byte() {
-                        if rt.serial_shell {
+                        if serial_shell {
                             if !icanon {
                                 let out = if icrnl && b == 13 { 10 } else { b };
                                 if echo {
@@ -367,9 +379,10 @@ pub(super) fn sys_read(
                                 n += 1;
                                 // Return immediately in raw/non-canonical mode once >=1 byte is read
                                 // unless more bytes are already queued in UART FIFO.
-                                if rt.posix.stdin_peek.is_none() {
+                                let mut tty = crate::tty_io::TTY.lock();
+                                if tty.stdin_peek.is_none() {
                                     if let Some(next) = console::read_byte() {
-                                        rt.posix.stdin_peek = Some(next);
+                                        tty.stdin_peek = Some(next);
                                     } else {
                                         break;
                                     }
@@ -400,16 +413,16 @@ pub(super) fn sys_read(
                                 _ => (),
                             }
                         }
-                        chunk[n] = if rt.serial_shell && icrnl && b == 13 {
+                        chunk[n] = if serial_shell && icrnl && b == 13 {
                             10
                         } else {
                             b
                         };
                         n += 1;
-                        if rt.serial_shell && (b == 10 || b == 13) {
+                        if serial_shell && (b == 10 || b == 13) {
                             break;
                         }
-                    } else if usermode::is_user_mode_active() && rt.serial_shell {
+                    } else if usermode::is_user_mode_active() && serial_shell {
                         if n > 0 && !icanon {
                             break;
                         }
@@ -440,7 +453,7 @@ pub(super) fn sys_read(
                 Ok(n)
             }
             FdKind::PipeRead { id } => {
-                let n = rt.pipes.read(*id, chunk)?;
+                let n = crate::pipe::pipe_read(*id, chunk)?;
                 if n > 0 {
                     wake_pipe_sched(rt, *id, true);
                 }
@@ -454,7 +467,7 @@ pub(super) fn sys_read(
                     }) => *offset,
                     _ => return Err(Errno::EBADF),
                 };
-                let n = rt.memfds.read(*id, off, chunk)?;
+                let n = crate::memfd::MEMFDS.lock().read(*id, off, chunk)?;
                 if let Some(Some(FdEntry {
                     kind: FdKind::Memfd { offset: o, .. },
                     ..
@@ -472,8 +485,10 @@ pub(super) fn sys_read(
                     }) => *offset,
                     _ => return Err(Errno::EBADF),
                 };
-                let entry = rt.ashmem.get(*id).ok_or(Errno::EBADF)?;
-                let n = entry
+                let n = crate::file::ASHMEM
+                    .lock()
+                    .get(*id)
+                    .ok_or(Errno::EBADF)?
                     .read_at(off, chunk, copy_from_phys_page)
                     .map_err(ashmem_to_errno)?;
                 if let Some(Some(FdEntry {
@@ -493,8 +508,11 @@ pub(super) fn sys_read(
                     }) => *offset,
                     _ => return Err(Errno::EBADF),
                 };
-                let backend = rt.ro_fs.as_mut().ok_or(Errno::ENOENT)?;
-                let n = backend.read_at(path, off, chunk)?;
+                let n = crate::ext4_file::RO_FS
+                    .lock()
+                    .as_mut()
+                    .ok_or(Errno::ENOENT)?
+                    .read_at(path, off, chunk)?;
                 if let Some(Some(FdEntry {
                     kind: FdKind::Ext4File { offset: o, .. },
                     ..
@@ -504,7 +522,7 @@ pub(super) fn sys_read(
                 }
                 Ok(n)
             }
-            FdKind::UnixSock { id } => rt.unix_socks.recv(*id, chunk),
+            FdKind::UnixSock { id } => crate::af_unix::UNIX_SOCKS.lock().recv(*id, chunk),
             _ => Err(Errno::EINVAL),
         };
         match res {
@@ -513,7 +531,9 @@ pub(super) fn sys_read(
                     uaccess::copy_to_user(buf + total, &chunk[..n])?;
                 }
                 total += n;
-                if n < chunk.len() || (rt.serial_shell && matches!(kind, FdKind::Stdin)) {
+                if n < chunk.len()
+                    || (crate::tty_io::TTY.lock().serial_shell && matches!(kind, FdKind::Stdin))
+                {
                     break;
                 }
             }
@@ -548,7 +568,7 @@ pub(super) fn sys_lseek(
     };
     match &entry.kind {
         FdKind::Memfd { id, offset: cur } => {
-            let size = rt.memfds.size(*id)? as isize;
+            let size = crate::memfd::MEMFDS.lock().size(*id)? as isize;
             let base = match whence {
                 SEEK_SET => 0,
                 SEEK_CUR => *cur as isize,
@@ -596,7 +616,7 @@ pub(super) fn sys_lseek(
         | FdKind::UnixSock { .. }
         | FdKind::Binder { .. } => Err(Errno::ESPIPE),
         FdKind::Ashmem { id, offset: cur } => {
-            let size = rt.ashmem.get(*id).ok_or(Errno::EBADF)?.region.size() as isize;
+            let size = crate::file::ASHMEM.lock().get(*id).ok_or(Errno::EBADF)?.region.size() as isize;
             let base = match whence {
                 SEEK_SET => 0,
                 SEEK_CUR => *cur as isize,
@@ -644,8 +664,8 @@ pub(super) fn sys_lseek(
                 SEEK_SET => 0isize,
                 SEEK_CUR => cur_off as isize,
                 SEEK_END => {
-                    let size = rt
-                        .ro_fs
+                    let size = crate::ext4_file::RO_FS
+                        .lock()
                         .as_mut()
                         .and_then(|fs| fs.stat_size(&file_path))
                         .ok_or(Errno::ENOENT)?;
@@ -748,11 +768,12 @@ pub(super) fn sys_pread64(
         };
         let cur_off = off_u64.checked_add(total as u64).ok_or(Errno::EINVAL)?;
         let n = match &kind {
-            FdKind::Ext4File { path, .. } => {
-                let backend = rt.ro_fs.as_mut().ok_or(Errno::ENOENT)?;
-                backend.read_at(path, cur_off, chunk)?
-            }
-            FdKind::Memfd { id, .. } => rt.memfds.read(*id, cur_off as usize, chunk)?,
+            FdKind::Ext4File { path, .. } => crate::ext4_file::RO_FS
+                .lock()
+                .as_mut()
+                .ok_or(Errno::ENOENT)?
+                .read_at(path, cur_off, chunk)?,
+            FdKind::Memfd { id, .. } => crate::memfd::MEMFDS.lock().read(*id, cur_off as usize, chunk)?,
             FdKind::VfsFile { path, .. } => {
                 let vfs = rt.vfs.as_ref().ok_or(Errno::ENOSYS)?;
                 vfs.read(path, cur_off, chunk).map_err(vfs_to_errno)?
@@ -843,7 +864,7 @@ pub(super) fn sys_pwrite64(
         let cur_off = off_u64.checked_add(total as u64).ok_or(Errno::EINVAL)?;
         let n = match &kind {
             FdKind::Ext4File { .. } => return Err(Errno::EROFS),
-            FdKind::Memfd { id, .. } => rt.memfds.write(*id, cur_off as usize, chunk)?,
+            FdKind::Memfd { id, .. } => crate::memfd::MEMFDS.lock().write(*id, cur_off as usize, chunk)?,
             FdKind::VfsFile { path, .. } => {
                 let vfs = rt.vfs.as_ref().ok_or(Errno::ENOSYS)?;
                 vfs.write(path, cur_off, chunk).map_err(vfs_to_errno)?
@@ -1084,9 +1105,9 @@ impl KernelSyscallRuntime {
                 .ok_or(Errno::ENOSYS)?
                 .read(&path, off, out)
                 .map_err(vfs_to_errno),
-            FdKind::Memfd { id, .. } => self.memfds.read(id, off as usize, out),
-            FdKind::Ext4File { path, .. } => self
-                .ro_fs
+            FdKind::Memfd { id, .. } => crate::memfd::MEMFDS.lock().read(id, off as usize, out),
+            FdKind::Ext4File { path, .. } => crate::ext4_file::RO_FS
+                .lock()
                 .as_mut()
                 .ok_or(Errno::ENOENT)?
                 .read_at(&path, off, out),
@@ -1105,13 +1126,13 @@ impl KernelSyscallRuntime {
         };
         match kind {
             FdKind::PipeRead { id } => {
-                let n = self.pipes.read(id, out)?;
+                let n = crate::pipe::pipe_read(id, out)?;
                 if n > 0 {
                     wake_pipe_sched(self, id, true);
                 }
                 Ok(n)
             }
-            FdKind::UnixSock { id } => self.unix_socks.recv(id, out),
+            FdKind::UnixSock { id } => crate::af_unix::UNIX_SOCKS.lock().recv(id, out),
             FdKind::VfsFile { path, offset } => {
                 let n = self
                     .vfs
@@ -1129,7 +1150,7 @@ impl KernelSyscallRuntime {
                 Ok(n)
             }
             FdKind::Memfd { id, offset } => {
-                let n = self.memfds.read(id, offset, out)?;
+                let n = crate::memfd::MEMFDS.lock().read(id, offset, out)?;
                 if let Some(Some(FdEntry {
                     kind: FdKind::Memfd { offset: o, .. },
                     ..
@@ -1140,8 +1161,8 @@ impl KernelSyscallRuntime {
                 Ok(n)
             }
             FdKind::Ext4File { path, offset } => {
-                let n = self
-                    .ro_fs
+                let n = crate::ext4_file::RO_FS
+                    .lock()
                     .as_mut()
                     .ok_or(Errno::ENOENT)?
                     .read_at(&path, offset, out)?;
@@ -1176,7 +1197,7 @@ impl KernelSyscallRuntime {
                 .ok_or(Errno::ENOSYS)?
                 .write(&path, off, data)
                 .map_err(vfs_to_errno),
-            FdKind::Memfd { id, .. } => self.memfds.write(id, off as usize, data),
+            FdKind::Memfd { id, .. } => crate::memfd::MEMFDS.lock().write(id, off as usize, data),
             FdKind::Ext4File { .. } => Err(Errno::EROFS),
             FdKind::PipeRead { .. } | FdKind::PipeWrite { .. } | FdKind::UnixSock { .. } => {
                 Err(Errno::ESPIPE)
@@ -1203,13 +1224,13 @@ impl KernelSyscallRuntime {
                 Ok(data.len())
             }
             FdKind::PipeWrite { id } => {
-                let n = self.pipes.write(id, data)?;
+                let n = crate::pipe::pipe_write(id, data)?;
                 if n > 0 {
                     wake_pipe_sched(self, id, false);
                 }
                 Ok(n)
             }
-            FdKind::UnixSock { id } => self.unix_socks.send(id, data),
+            FdKind::UnixSock { id } => crate::af_unix::UNIX_SOCKS.lock().send(id, data),
             FdKind::VfsFile { path, offset } => {
                 let n = self
                     .vfs
@@ -1227,7 +1248,7 @@ impl KernelSyscallRuntime {
                 Ok(n)
             }
             FdKind::Memfd { id, offset } => {
-                let n = self.memfds.write(id, offset, data)?;
+                let n = crate::memfd::MEMFDS.lock().write(id, offset, data)?;
                 if let Some(Some(FdEntry {
                     kind: FdKind::Memfd { offset: o, .. },
                     ..

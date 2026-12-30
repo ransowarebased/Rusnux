@@ -296,7 +296,8 @@ pub(super) fn sys_mmap(
         }
         let num_pages = (aligned_len as usize) / PAGE_SIZE;
         if let FdKind::Ashmem { id, .. } = &kind {
-            let entry = rt.ashmem.get_mut(*id).ok_or(Errno::EBADF)?;
+            let mut ashmem = crate::file::ASHMEM.lock();
+            let entry = ashmem.get_mut(*id).ok_or(Errno::EBADF)?;
             let region_size = entry.region.size();
             if region_size == 0 {
                 return Err(Errno::EINVAL);
@@ -417,10 +418,11 @@ pub(super) fn sys_mmap(
                     unsafe { core::slice::from_raw_parts_mut(target_pa as *mut u8, PAGE_SIZE) };
                 let copied = match &kind {
                     FdKind::Ext4File { path, .. } => {
-                        let backend = rt.ro_fs.as_mut().ok_or(Errno::ENOENT)?;
+                        let mut ro_fs = crate::ext4_file::RO_FS.lock();
+                let backend = ro_fs.as_mut().ok_or(Errno::ENOENT)?;
                         backend.read_at(path, file_off, dst)?
                     }
-                    FdKind::Memfd { id, .. } => rt.memfds.read(*id, file_off as usize, dst)?,
+                    FdKind::Memfd { id, .. } => crate::memfd::MEMFDS.lock().read(*id, file_off as usize, dst)?,
                     FdKind::VfsFile { path, .. } => {
                         let vfs = rt.vfs.as_ref().ok_or(Errno::ENOSYS)?;
                         vfs.read(path, file_off, dst).map_err(vfs_to_errno)?
@@ -554,7 +556,7 @@ pub(super) fn sys_munmap(
     rt.vmm.remove_range(start, end);
     for area in removed {
         if let Some(id) = area.ashmem_id {
-            if let Some(entry) = rt.ashmem.get_mut(id) {
+            if let Some(entry) = crate::file::ASHMEM.lock().get_mut(id) {
                 entry.dec_map();
             }
         }
@@ -617,7 +619,7 @@ impl KernelSyscallRuntime {
         if let Some(pa) = self.fallback_pool.alloc_zeroed_page() {
             return Some(pa);
         }
-        if self.serial_shell {
+        if crate::tty_io::TTY.lock().serial_shell {
             return None;
         }
         let pa = PMM.lock().alloc_frame()? as usize;

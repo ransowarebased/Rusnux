@@ -20,10 +20,10 @@ const _: () = assert!(size_of::<SchedParam>() == 4);
 pub(super) fn sys_sched_yield(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     if rt.unwind_on_exit
-        && (rt.scheduler.has_runnable_other(rt.tid)
+        && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid)
             || crate::task::has_other_runnable_task(rt.tid))
     {
-        rt.scheduler.set_need_resched(rt.tid);
+        crate::task::SCHEDULER.lock().set_need_resched(rt.tid);
     }
     Ok(0)
 }

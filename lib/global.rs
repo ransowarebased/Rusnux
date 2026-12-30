@@ -2,6 +2,38 @@
 //!
 //! Each subsystem keeps its state in one of these statics. The value is built
 //! on first use, and a boot self-test can park it and start from a fresh one.
+//!
+//! # Lock order
+//!
+//! Acquire locks strictly in this order. Never take an earlier lock while
+//! holding a later one, and copy data out or drop a subsystem guard before
+//! calling into another subsystem:
+//!
+//! 1. `RUNTIME` (`include/linux/sched.rs`) — active task context during SVC/boot.
+//! 2. `RUN_QUEUE` (`kernel/sched/core.rs`) — EL0 task list and address spaces.
+//! 3. Per-task shared structures (`Arc<IrqSafeSpinLock<...>>`):
+//!    `mm` -> `files` -> `fs` -> `signal` -> `sighand`.
+//! 4. Subsystem globals (leaf locks unless noted):
+//!    - `SCHEDULER` (`kernel/sched/core.rs`)
+//!    - `NS_TABLES` / `PIDS` (`kernel/nsproxy.rs`)
+//!    - `CGROUPS` (`kernel/cgroup/cgroupfs.rs`)
+//!    - `BPF` / `INET_META` (`kernel/bpf/syscall.rs`)
+//!    - `SELINUX` / `OBJECT_LABELS` (`security/selinux/hooks.rs`)
+//!    - `RO_FS` (`fs/ext4/file.rs`)
+//!    - `PIPES` (`fs/pipe.rs`) — drop before calling `wake_pipe_waiters`
+//!    - `MEMFDS` (`mm/memfd.rs`)
+//!    - `ASHMEM` (`fs/file.rs`)
+//!    - `EVENTFDS` (`fs/eventfd.rs`)
+//!    - `UNIX_SOCKS` (`net/unix/af_unix.rs`) — drop before dropping drained FDs
+//!    - `NETLINK_SOCKS` (`net/socket.rs`)
+//!    - `INET_SOCKS` (`net/socket.rs`) — `INET_META` -> `INET_SOCKS` -> `CGROUPS`/`BPF` during `inet_send`
+//!    - `TTY` (`drivers/tty/tty_io.rs`)
+//!    - `FUTEX_QUEUE` (`kernel/futex/core.rs`) — drop before waking tasks
+//!    - `TRACE` (`kernel/trace/trace_syscalls.rs`)
+//!    - `NEXT_PID` (`kernel/fork.rs`)
+//!    - `EXECVE_HOOK` (`fs/exec.rs`)
+//!    - `MAP_PAGE_CB` / `UNMAP_PAGE_CB` / `PROTECT_PAGE_CB` (`mm/mmap.rs`)
+//!    - `WAIT_MAILBOX` (`kernel/sched/core.rs`)
 
 use core::ops::{Deref, DerefMut};
 use rusnux_arch_aarch64::sync::IrqSafeSpinLockGuard;

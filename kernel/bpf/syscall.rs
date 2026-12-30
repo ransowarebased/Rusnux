@@ -13,12 +13,15 @@ use rusnux_linux_compat::errno::Errno;
 
 use crate::cgroupfs::{CGROUP2_SUPER_MAGIC, CGROUPS};
 use crate::file::FdKind;
+use crate::global::Global;
 use crate::namespace::vfs_to_errno;
 use crate::runtime::KernelSyscallRuntime;
 use crate::vfs::{DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
 use crate::{log_info, uaccess, FD_CLOEXEC};
 
 pub(crate) static BPF: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Registry::new());
+/// BPF metadata for `AF_INET` sockets, keyed by socket slot ID.
+pub(crate) static INET_META: Global<BTreeMap<usize, SockMeta>> = Global::new(BTreeMap::new);
 
 pub(crate) const ATTACH_INGRESS: usize = 0;
 pub(crate) const ATTACH_EGRESS: usize = 1;
@@ -138,7 +141,7 @@ impl KernelSyscallRuntime {
 
     /// Runs the egress programs of the sending socket's cgroup.
     pub(crate) fn bpf_egress(&self, sock: usize, data: &[u8]) -> Result<(), Errno> {
-        let Some(meta) = self.inet_meta.get(&sock).copied() else {
+        let Some(meta) = INET_META.lock().get(&sock).copied() else {
             return Ok(());
         };
         let mut env = self.bpf_env();
@@ -164,17 +167,17 @@ impl KernelSyscallRuntime {
             uid: self.euid,
             filter: None,
         };
-        if let Some(old) = self.inet_meta.insert(sock, meta).and_then(|m| m.filter) {
+        if let Some(old) = INET_META.lock().insert(sock, meta).and_then(|m| m.filter) {
             BPF.lock().put(ObjRef::Prog(old));
         }
     }
 
     /// Frees the BPF state of a socket slot once the socket is gone.
     pub(crate) fn release_inet_meta(&mut self, sock: usize) {
-        if self.inet_socks.is_open(sock) {
+        if crate::socket::INET_SOCKS.lock().is_open(sock) {
             return;
         }
-        if let Some(prog) = self.inet_meta.remove(&sock).and_then(|m| m.filter) {
+        if let Some(prog) = INET_META.lock().remove(&sock).and_then(|m| m.filter) {
             BPF.lock().put(ObjRef::Prog(prog));
         }
     }
@@ -200,8 +203,11 @@ impl KernelSyscallRuntime {
         } else {
             None
         };
-        let meta = self.inet_meta.entry(sock).or_default();
-        let old = core::mem::replace(&mut meta.filter, new);
+        let old = {
+            let mut metas = INET_META.lock();
+            let meta = metas.entry(sock).or_default();
+            core::mem::replace(&mut meta.filter, new)
+        };
         match old {
             Some(old) => BPF.lock().put(ObjRef::Prog(old)),
             None if !attach => return Err(Errno::ENOENT),

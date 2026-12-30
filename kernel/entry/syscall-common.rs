@@ -61,9 +61,13 @@ impl KernelSyscallRuntime {
 
     /// Broadcasts queued device events to `NETLINK_KOBJECT_UEVENT` listeners.
     fn deliver_uevents(&mut self) {
-        for msg in crate::device::take_uevents() {
-            self.netlink_socks
-                .broadcast(NETLINK_KOBJECT_UEVENT, 1, &msg);
+        let msgs = crate::device::take_uevents();
+        if msgs.is_empty() {
+            return;
+        }
+        let mut netlink = crate::socket::NETLINK_SOCKS.lock();
+        for msg in msgs {
+            netlink.broadcast(NETLINK_KOBJECT_UEVENT, 1, &msg);
         }
     }
 

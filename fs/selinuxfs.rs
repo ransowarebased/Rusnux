@@ -61,11 +61,12 @@ pub(super) fn selinuxfs_ino(rel: &str) -> u64 {
 impl KernelSyscallRuntime {
     /// `(st_mode, st_size)` of a node, `None` when it does not exist.
     pub(super) fn selinuxfs_attr(&self, rel: &str) -> Option<(u32, usize)> {
-        let directory = self.selinux.node_is_dir(rel)?;
+        let selinux = crate::selinux_hooks::SELINUX.lock();
+        let directory = selinux.node_is_dir(rel)?;
         let size = if directory {
             0
         } else {
-            self.selinux.read_node(rel).map_or(0, |data| data.len())
+            selinux.read_node(rel).map_or(0, |data| data.len())
         };
         Some((node_mode(rel, directory), size))
     }
@@ -98,7 +99,10 @@ impl KernelSyscallRuntime {
         fd_flags: i32,
         status_flags: i32,
     ) -> Result<usize, Errno> {
-        let directory = self.selinux.node_is_dir(rel).ok_or(Errno::ENOENT)?;
+        let directory = crate::selinux_hooks::SELINUX
+            .lock()
+            .node_is_dir(rel)
+            .ok_or(Errno::ENOENT)?;
         if directory && write {
             return Err(Errno::EISDIR);
         }
@@ -137,10 +141,11 @@ impl KernelSyscallRuntime {
         if selinuxfs_is_transaction(name) && !reply.is_empty() {
             return Ok(reply.to_vec());
         }
-        if self.selinux.node_is_dir(name) == Some(true) {
+        let selinux = crate::selinux_hooks::SELINUX.lock();
+        if selinux.node_is_dir(name) == Some(true) {
             return Err(Errno::EISDIR);
         }
-        self.selinux.read_node(name).map_err(selinux_to_errno)
+        selinux.read_node(name).map_err(selinux_to_errno)
     }
 
     pub(crate) fn write_selinux_node(
@@ -180,14 +185,14 @@ impl KernelSyscallRuntime {
         input.resize(count, 0);
         uaccess::copy_from_user(buf, &mut input)?;
         if !transaction {
-            let written = self
-                .selinux
+            let written = crate::selinux_hooks::SELINUX
+                .lock()
                 .write_node(name, &input)
                 .map_err(selinux_to_errno)?;
             self.selinux_status_changed();
             return Ok(written);
         }
-        let result = self.selinux.transaction(name, &input);
+        let result = crate::selinux_hooks::SELINUX.lock().transaction(name, &input);
         // Checks made by the server (`validatetrans`) may leave records.
         self.mac_audit(None);
         let result = result.map_err(selinux_to_errno)?;
@@ -204,7 +209,7 @@ impl KernelSyscallRuntime {
 
     /// Report a change of mode, policy or booleans to the log.
     fn selinux_status_changed(&mut self) {
-        let status = self.selinux.status();
+        let status = crate::selinux_hooks::SELINUX.lock().status();
         crate::log_info!(
             "selinux",
             "enforcing={} policyload={} seqno={}",

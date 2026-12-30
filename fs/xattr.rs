@@ -69,7 +69,10 @@ fn xattr(
             rt.mac_allow(old, class, &["getattr"])?;
             // With a policy every inode has a context, stored or derived.
             let context = if rt.mac_active() && old != 0 {
-                rt.selinux.sid_to_context(old).map_err(selinux_to_errno)?
+                crate::selinux_hooks::SELINUX
+                    .lock()
+                    .sid_to_context(old)
+                    .map_err(selinux_to_errno)?
             } else {
                 obj.label.clone().ok_or(Errno::ENODATA)?
             };
@@ -118,13 +121,17 @@ fn xattr(
             }
             let mut data = vec![0; size];
             uaccess::copy_from_user(ptr, &mut data)?;
-            if rt.selinux.policy_info().is_some() {
-                let new = rt.selinux.context_to_sid(&data).map_err(selinux_to_errno)?;
+            if crate::selinux_hooks::SELINUX.lock().policy_info().is_some() {
+                let new = crate::selinux_hooks::SELINUX
+                    .lock()
+                    .context_to_sid(&data)
+                    .map_err(selinux_to_errno)?;
                 let current = rt.security.sid;
                 rt.avc_check(current, old, class, &["relabelfrom"], Some(&path))?;
                 rt.avc_check(current, new, class, &["relabelto"], Some(&path))?;
-                if let Some(id) = rt.selinux.class_id(class) {
-                    rt.selinux
+                let mut selinux = crate::selinux_hooks::SELINUX.lock();
+                if let Some(id) = selinux.class_id(class) {
+                    selinux
                         .validate_transition(old, new, current, id)
                         .map_err(selinux_to_errno)?;
                 }

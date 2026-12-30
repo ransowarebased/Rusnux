@@ -222,7 +222,7 @@ pub(super) fn sys_mount(
             "tmpfs" => Box::new(TmpFs::new()),
             "bpf" => crate::bpf_syscall::BpfFs::boxed(),
             "cgroup2" => {
-                let root = rt.namespaces.cgroup_root(rt.ns.cgroup);
+                let root = crate::nsproxy::NS_TABLES.lock().cgroup_root(rt.ns.cgroup);
                 CGROUPS.lock().init();
                 Box::new(CgroupFs { root, v2: true })
             }

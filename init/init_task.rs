@@ -1,21 +1,14 @@
 //! Build the initial task, including its credentials and standard descriptors.
 
-use rusnux_ipc::ashmem::AshmemRuntimeTable;
 use crate::file::{FdEntry, FdKind};
 use crate::itimer::ItimerVal;
-use crate::memfd::MemfdTable;
 use crate::mm::vmm::AddressSpace;
 use crate::runtime::*;
-use crate::task::Scheduler;
-use crate::tty_io::{KernelTermios, WinSize};
 use crate::SECCOMP_MODE_DISABLED;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use rusnux_linux_compat::types::{Rlimit, SigAltStack};
-use rusnux_net::inet::InetSocketTable;
-use rusnux_net::netlink::NetlinkSocketTable;
-use rusnux_security::selinux::SelinuxState;
 
 impl PosixState {
     fn new() -> Self {
@@ -31,10 +24,6 @@ impl PosixState {
             rlim_cur: DEFAULT_NOFILE_RLIMIT,
             rlim_max: DEFAULT_NOFILE_RLIMIT * 4,
         };
-        let mut eventfds = Vec::with_capacity(MAX_EVENTFDS);
-        for _ in 0..MAX_EVENTFDS {
-            eventfds.push(None);
-        }
         Self {
             suid: 0,
             sgid: 0,
@@ -43,7 +32,6 @@ impl PosixState {
             groups: Vec::new(),
             pgid: 1,
             sid: 1,
-            tty_pgid: 1,
             nice: 0,
             hostname: String::from(rusnux_linux_compat::DEFAULT_COMPAT_NODENAME),
             domainname: String::from(rusnux_linux_compat::DEFAULT_COMPAT_DOMAIN),
@@ -58,11 +46,7 @@ impl PosixState {
                 _pad: 0,
                 ss_size: 0,
             },
-            termios: KernelTermios::default(),
-            winsize: WinSize::default(),
             itimers: [ItimerVal::default(); 3],
-            eventfds,
-            stdin_peek: None,
         }
     }
 }
@@ -71,11 +55,29 @@ impl PosixState {
 /// when the guard is dropped.
 pub(crate) fn isolate_subsystems() -> impl Sized {
     (
-        crate::futex::FUTEX_QUEUE.park(),
-        crate::trace::TRACE.park(),
-        crate::fork::NEXT_PID.park(),
-        crate::exec::EXECVE_HOOK.park(),
-        crate::mmap::MAP_PAGE_CB.park(),
+        (
+            crate::futex::FUTEX_QUEUE.park(),
+            crate::trace::TRACE.park(),
+            crate::fork::NEXT_PID.park(),
+            crate::exec::EXECVE_HOOK.park(),
+            crate::mmap::MAP_PAGE_CB.park(),
+            crate::task::SCHEDULER.park(),
+            crate::nsproxy::NS_TABLES.park(),
+            crate::selinux_hooks::SELINUX.park(),
+            crate::selinux_hooks::OBJECT_LABELS.park(),
+            crate::ext4_file::RO_FS.park(),
+        ),
+        (
+            crate::pipe::PIPES.park(),
+            crate::memfd::MEMFDS.park(),
+            crate::file::ASHMEM.park(),
+            crate::eventfd::EVENTFDS.park(),
+            crate::af_unix::UNIX_SOCKS.park(),
+            crate::socket::NETLINK_SOCKS.park(),
+            crate::socket::INET_SOCKS.park(),
+            crate::bpf_syscall::INET_META.park(),
+            crate::tty_io::TTY.park(),
+        ),
     )
 }
 
@@ -108,13 +110,10 @@ impl KernelSyscallRuntime {
             exit_status: None,
             unwind_on_exit: true,
             vmm: AddressSpace::new_va39(),
-            scheduler: Scheduler::new(),
             vfs: None,
-            selinux: SelinuxState::new(),
             security: rusnux_security::selinux::TaskSecurity::new(
                 crate::cred::Creds::root().selinux_sid,
             ),
-            objects: Default::default(),
             seccomp_denials: 0,
             exec_path: String::from("/init"),
             umask: 0o022,
@@ -126,21 +125,11 @@ impl KernelSyscallRuntime {
             seccomp_stack: None,
             seccomp_blocked: None,
             fds,
-            pipes: PipeTable::new(),
-            memfds: MemfdTable::new(),
-            ashmem: AshmemRuntimeTable::new(MAX_ASHMEM),
-            ro_fs: None,
-            unix_socks: UnixSocketTable::new(),
-            netlink_socks: NetlinkSocketTable::new(),
-            inet_socks: InetSocketTable::new(),
             fallback_pool: UserPagePool::empty(),
-            serial_shell: false,
             cwd: String::from("/"),
             zombies: Vec::new(),
             posix: Box::new(PosixState::new()),
             ns: crate::nsproxy::NsProxy::INIT,
-            namespaces: crate::nsproxy::NsTables::new(),
-            inet_meta: alloc::collections::BTreeMap::new(),
         }
     }
 }

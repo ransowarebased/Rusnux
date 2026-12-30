@@ -1,8 +1,14 @@
 use super::eventpoll::EpollEntry;
-use super::{KernelSyscallRuntime, FD_CLOEXEC, O_CLOEXEC};
+use super::{KernelSyscallRuntime, FD_CLOEXEC, MAX_ASHMEM, O_CLOEXEC};
+use crate::global::Global;
 use alloc::string::String;
 use alloc::vec::Vec;
+use rusnux_ipc::ashmem::AshmemRuntimeTable;
 use rusnux_linux_compat::errno::Errno;
+
+/// Global `/dev/ashmem` runtime region table.
+pub(crate) static ASHMEM: Global<AshmemRuntimeTable> =
+    Global::new(|| AshmemRuntimeTable::new(MAX_ASHMEM));
 
 #[derive(Clone, Debug)]
 pub(super) struct FdEntry {
@@ -182,30 +188,30 @@ impl KernelSyscallRuntime {
     pub(super) fn clone_fd_ref(&mut self, kind: &FdKind) -> FdKind {
         match kind {
             FdKind::PipeRead { id } => {
-                self.pipes.inc_reader(*id);
+                crate::pipe::PIPES.lock().inc_reader(*id);
                 FdKind::PipeRead { id: *id }
             }
             FdKind::PipeWrite { id } => {
-                self.pipes.inc_writer(*id);
+                crate::pipe::PIPES.lock().inc_writer(*id);
                 FdKind::PipeWrite { id: *id }
             }
             FdKind::Memfd { id, offset } => {
-                self.memfds.inc_ref(*id);
+                crate::memfd::MEMFDS.lock().inc_ref(*id);
                 FdKind::Memfd {
                     id: *id,
                     offset: *offset,
                 }
             }
             FdKind::UnixSock { id } => {
-                self.unix_socks.inc_ref(*id);
+                crate::af_unix::UNIX_SOCKS.lock().inc_ref(*id);
                 FdKind::UnixSock { id: *id }
             }
             FdKind::NetlinkSock { id } => {
-                self.netlink_socks.inc_ref(*id);
+                crate::socket::NETLINK_SOCKS.lock().inc_ref(*id);
                 FdKind::NetlinkSock { id: *id }
             }
             FdKind::InetSock { id } => {
-                self.inet_socks.inc_ref(*id);
+                crate::socket::INET_SOCKS.lock().inc_ref(*id);
                 FdKind::InetSock { id: *id }
             }
             FdKind::Binder {
@@ -219,18 +225,18 @@ impl KernelSyscallRuntime {
                 }
             }
             FdKind::Ashmem { id, offset } => {
-                self.ashmem.inc_ref(*id);
+                ASHMEM.lock().inc_ref(*id);
                 FdKind::Ashmem {
                     id: *id,
                     offset: *offset,
                 }
             }
             FdKind::EventFd { id } => {
-                self.posix.inc_eventfd(*id);
+                crate::eventfd::EVENTFDS.lock().inc_ref(*id);
                 FdKind::EventFd { id: *id }
             }
             FdKind::Namespace { kind, id } => {
-                self.namespaces.get(*kind, *id);
+                crate::nsproxy::NS_TABLES.lock().get(*kind, *id);
                 FdKind::Namespace { kind: *kind, id: *id }
             }
             FdKind::Bpf { obj } => {
@@ -246,33 +252,33 @@ impl KernelSyscallRuntime {
         while let Some(cur) = pending.pop() {
             match cur {
                 FdKind::PipeRead { id } => {
-                    self.pipes.close_reader(id);
-                    let _ = self.scheduler.wake_matching(|t| {
+                    crate::pipe::pipe_close_reader(id);
+                    let _ = crate::task::SCHEDULER.lock().wake_matching(|t| {
                         matches!(t.wait_reason, crate::task::WaitReason::Pipe { id: wid, write: true } if wid == id)
                     });
                 }
                 FdKind::PipeWrite { id } => {
-                    self.pipes.close_writer(id);
-                    let _ = self.scheduler.wake_matching(|t| {
+                    crate::pipe::pipe_close_writer(id);
+                    let _ = crate::task::SCHEDULER.lock().wake_matching(|t| {
                         matches!(t.wait_reason, crate::task::WaitReason::Pipe { id: wid, write: false } if wid == id)
                     });
                 }
-                FdKind::Memfd { id, .. } => self.memfds.close(id),
+                FdKind::Memfd { id, .. } => crate::memfd::MEMFDS.lock().close(id),
                 FdKind::UnixSock { id } => {
-                    let drained = self.unix_socks.close_take_fds(id);
+                    let drained = crate::af_unix::UNIX_SOCKS.lock().close_take_fds(id);
                     pending.extend(drained);
                 }
-                FdKind::NetlinkSock { id } => self.netlink_socks.close(id),
+                FdKind::NetlinkSock { id } => crate::socket::NETLINK_SOCKS.lock().close(id),
                 FdKind::InetSock { id } => {
-                    self.inet_socks.close(id);
+                    crate::socket::INET_SOCKS.lock().close(id);
                     self.release_inet_meta(id);
                 }
-                FdKind::Namespace { kind, id } => self.namespaces.put(kind, id),
+                FdKind::Namespace { kind, id } => crate::nsproxy::NS_TABLES.lock().put(kind, id),
                 FdKind::Bpf { obj } => crate::bpf_syscall::BPF.lock().put(obj),
                 FdKind::Ashmem { id, .. } => {
-                    let _ = self.ashmem.close_with(id, crate::mm::pmm::pmm_free_frame);
+                    let _ = ASHMEM.lock().close_with(id, crate::mm::pmm::pmm_free_frame);
                 }
-                FdKind::EventFd { id } => self.posix.close_eventfd(id),
+                FdKind::EventFd { id } => crate::eventfd::EVENTFDS.lock().close(id),
                 FdKind::Binder { instance_id, .. } => {
                     crate::binder_file::binder_dec_open_and_maybe_unregister(
                         instance_id,

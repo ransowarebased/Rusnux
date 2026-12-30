@@ -61,9 +61,9 @@ pub(super) fn sys_ppoll(
     } else {
         None
     };
-    let wait_enabled = rt.serial_shell && usermode::is_user_mode_active();
+    let wait_enabled = crate::tty_io::TTY.lock().serial_shell && usermode::is_user_mode_active();
     let other_runnable =
-        rt.scheduler.has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid);
+        crate::task::SCHEDULER.lock().has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid);
     let mut interrupted = false;
     let ready = loop {
         let mut ready = 0usize;
@@ -196,7 +196,7 @@ pub(super) fn sys_pselect6(
                 return Err(Errno::EINTR);
             }
             if rt.unwind_on_exit
-                && (rt.scheduler.has_runnable_other(rt.tid)
+                && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid)
                     || task::has_other_runnable_task(rt.tid))
             {
                 task::request_block(task::WaitRequest {
@@ -227,12 +227,16 @@ impl KernelSyscallRuntime {
         let mut rev: i16 = 0;
         match &kind {
             FdKind::Stdin => {
-                if (requested & POLLIN) != 0 && (!self.serial_shell || self.stdin_has_byte()) {
+                if (requested & POLLIN) != 0
+                    && (!crate::tty_io::TTY.lock().serial_shell || self.stdin_has_byte())
+                {
                     rev |= POLLIN;
                 }
             }
             FdKind::VfsFile { path, .. } if self.is_console_node(path) => {
-                if (requested & POLLIN) != 0 && (!self.serial_shell || self.stdin_has_byte()) {
+                if (requested & POLLIN) != 0
+                    && (!crate::tty_io::TTY.lock().serial_shell || self.stdin_has_byte())
+                {
                     rev |= POLLIN;
                 }
                 if (requested & POLLOUT) != 0 {
@@ -245,23 +249,25 @@ impl KernelSyscallRuntime {
                 }
             }
             FdKind::PipeRead { id } => {
-                if (requested & POLLIN) != 0 && self.pipes.readable(*id) {
+                let pipes = crate::pipe::PIPES.lock();
+                if (requested & POLLIN) != 0 && pipes.readable(*id) {
                     rev |= POLLIN;
                 }
-                if self.pipes.has_eof(*id) {
+                if pipes.has_eof(*id) {
                     rev |= POLLHUP;
                 }
             }
             FdKind::PipeWrite { id } => {
-                if (requested & POLLOUT) != 0 && self.pipes.writable(*id) {
+                let pipes = crate::pipe::PIPES.lock();
+                if (requested & POLLOUT) != 0 && pipes.writable(*id) {
                     rev |= POLLOUT;
                 }
-                if self.pipes.is_broken(*id) {
+                if pipes.is_broken(*id) {
                     rev |= POLLERR;
                 }
             }
             FdKind::EventFd { id } => {
-                if let Some(Some(ev)) = self.posix.eventfds.get(*id) {
+                if let Some(Some(ev)) = crate::eventfd::EVENTFDS.lock().slots.get(*id) {
                     if (requested & POLLIN) != 0 && ev.counter > 0 {
                         rev |= POLLIN;
                     }
@@ -271,7 +277,7 @@ impl KernelSyscallRuntime {
                 }
             }
             FdKind::UnixSock { id } => {
-                if let Ok((r, w, hup)) = self.unix_socks.poll_ready(*id) {
+                if let Ok((r, w, hup)) = crate::af_unix::UNIX_SOCKS.lock().poll_ready(*id) {
                     if r && (requested & POLLIN) != 0 {
                         rev |= POLLIN;
                     }
@@ -284,7 +290,7 @@ impl KernelSyscallRuntime {
                 }
             }
             FdKind::NetlinkSock { id } => {
-                if let Ok((r, w, hup)) = self.netlink_socks.poll_ready(*id) {
+                if let Ok((r, w, hup)) = crate::socket::NETLINK_SOCKS.lock().poll_ready(*id) {
                     if r && (requested & POLLIN) != 0 {
                         rev |= POLLIN;
                     }
@@ -297,7 +303,7 @@ impl KernelSyscallRuntime {
                 }
             }
             FdKind::InetSock { id } => {
-                if let Ok((r, w, hup)) = self.inet_socks.poll_ready(*id) {
+                if let Ok((r, w, hup)) = crate::socket::INET_SOCKS.lock().poll_ready(*id) {
                     if r && (requested & POLLIN) != 0 {
                         rev |= POLLIN;
                     }
@@ -340,7 +346,7 @@ impl KernelSyscallRuntime {
         let entry = self.fds.get(fd as usize).and_then(Option::as_ref)?;
         match &entry.kind {
             FdKind::Memfd { id, offset } => {
-                let sz = self.memfds.size(*id).ok()?;
+                let sz = crate::memfd::MEMFDS.lock().size(*id).ok()?;
                 Some(sz.saturating_sub(*offset))
             }
             FdKind::VfsFile { path, offset } => {
@@ -350,15 +356,15 @@ impl KernelSyscallRuntime {
             FdKind::Ext4File { path, offset } => {
                 let p = path.clone();
                 let off = *offset;
-                let sz = self.ro_fs.as_mut()?.stat_size(&p)?;
+                let sz = crate::ext4_file::RO_FS.lock().as_mut()?.stat_size(&p)?;
                 Some(sz.saturating_sub(off) as usize)
             }
-            FdKind::PipeRead { id } => Some(self.pipes.bytes_available(*id)),
-            FdKind::UnixSock { id } => self.unix_socks.bytes_available(*id).ok(),
-            FdKind::NetlinkSock { id } => self.netlink_socks.bytes_available(*id).ok(),
-            FdKind::InetSock { id } => self.inet_socks.bytes_available(*id).ok(),
+            FdKind::PipeRead { id } => Some(crate::pipe::PIPES.lock().bytes_available(*id)),
+            FdKind::UnixSock { id } => crate::af_unix::UNIX_SOCKS.lock().bytes_available(*id).ok(),
+            FdKind::NetlinkSock { id } => crate::socket::NETLINK_SOCKS.lock().bytes_available(*id).ok(),
+            FdKind::InetSock { id } => crate::socket::INET_SOCKS.lock().bytes_available(*id).ok(),
             FdKind::EventFd { id } => {
-                let _ = self.posix.eventfds.get(*id).and_then(Option::as_ref)?;
+                let _ = crate::eventfd::EVENTFDS.lock().slots.get(*id).and_then(Option::as_ref)?;
                 Some(size_of::<u64>())
             }
             _ => None,

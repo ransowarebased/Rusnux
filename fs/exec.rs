@@ -96,7 +96,7 @@ impl KernelSyscallRuntime {
                 }
             }
         }
-        self.serial_shell = true;
+        crate::tty_io::TTY.lock().serial_shell = true;
         self.set_exec_path(path);
         self.comm.fill(0);
         let name = path.rsplit('/').next().unwrap_or("").as_bytes();
@@ -287,13 +287,17 @@ pub unsafe fn prepare_init(
         rt.unwind_on_exit = true;
         memory.activate()?;
         memory.install(rt, exec_path, &loaded);
-        rt.scheduler.set_timeslice(EL0_TIMESLICE_TICKS);
-        let id = rt.scheduler.spawn(
-            exec_path,
-            loaded.image.entry as usize,
-            loaded.image.stack_top as usize,
-        );
-        let _ = rt.scheduler.pick_next();
+        let id = {
+            let mut sched = crate::task::SCHEDULER.lock();
+            sched.set_timeslice(EL0_TIMESLICE_TICKS);
+            let id = sched.spawn(
+                exec_path,
+                loaded.image.entry as usize,
+                loaded.image.stack_top as usize,
+            );
+            let _ = sched.pick_next();
+            id
+        };
         id
     };
 
@@ -339,7 +343,10 @@ impl RunQueue {
         fresh.activate()?;
         fresh.install(rt, &exe.path, &image);
         rt.security.exec(next_sid);
-        if let Some(task) = rt.scheduler.get_mut(self.tasks[self.active_idx].sched_id) {
+        if let Some(task) = crate::task::SCHEDULER
+            .lock()
+            .get_mut(self.tasks[self.active_idx].sched_id)
+        {
             task.creds.selinux_sid = next_sid;
         }
         rt.reset_sigactions_on_exec(rt.pid);
@@ -353,7 +360,7 @@ impl RunQueue {
                 parent.state = TaskState::Ready;
                 parent.wait_reason = WaitReason::None;
                 parent.wakeup_deadline_ns = None;
-                let _ = rt.scheduler.wake_by_id(parent.sched_id);
+                let _ = crate::task::SCHEDULER.lock().wake_by_id(parent.sched_id);
             } else {
                 self.spare.push(old_mem);
             }

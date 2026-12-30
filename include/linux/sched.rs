@@ -2,27 +2,20 @@
 //!
 //! These types are exported through the kernel runtime API.
 
-use rusnux_ipc::ashmem::{AshmemError, AshmemRuntimeTable};
-use crate::eventfd::EventFdState;
 use crate::file::FdEntry;
 use crate::itimer::ItimerVal;
-use crate::memfd::MemfdTable;
 use crate::mm::vmm::AddressSpace;
-use crate::task::Scheduler;
 pub use crate::task::{WaitReason, WaitRequest};
-use crate::tty_io::{KernelTermios, WinSize};
 use crate::vfs::Vfs;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::mmu::PageFlags;
 use rusnux_arch_aarch64::TaskContext;
+use rusnux_ipc::ashmem::AshmemError;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{Rlimit, SigAltStack};
-use rusnux_net::inet::InetSocketTable;
-use rusnux_net::netlink::NetlinkSocketTable;
 use rusnux_security::seccomp::SeccompFilterStack;
-use rusnux_security::selinux::SelinuxState;
 
 pub use crate::binder_file::binder_unregister_pid_all;
 pub use crate::af_unix::UnixSocketTable;
@@ -137,7 +130,6 @@ pub(crate) struct PosixState {
     pub(crate) groups: Vec<u32>,
     pub(crate) pgid: u64,
     pub(crate) sid: u64,
-    pub(crate) tty_pgid: u64,
     pub(crate) nice: i32,
     pub(crate) hostname: String,
     pub(crate) domainname: String,
@@ -148,11 +140,7 @@ pub(crate) struct PosixState {
     /// Mask to restore once `rt_sigsuspend` has delivered its signal.
     pub(crate) sig_suspend_saved: Option<u64>,
     pub(crate) sig_altstack: SigAltStack,
-    pub(crate) termios: KernelTermios,
-    pub(crate) winsize: WinSize,
     pub(crate) itimers: [ItimerVal; 3],
-    pub(crate) eventfds: Vec<Option<EventFdState>>,
-    pub(crate) stdin_peek: Option<u8>,
 }
 
 /// Active process context + fd/epoll/futex state serving Linux AArch64 syscalls.
@@ -190,16 +178,10 @@ pub struct KernelSyscallRuntime {
     pub unwind_on_exit: bool,
     /// Virtual memory area tracker for the active process.
     pub vmm: AddressSpace,
-    /// Embedded round-robin scheduler instance.
-    pub scheduler: Scheduler,
-    /// Optional mounted VFS used to resolve `openat`/`fstat`/`read`/`write`/`ioctl`.
+    /// Optional mounted VFS for the active mount namespace.
     pub vfs: Option<Vfs>,
-    /// Linux `/sys/fs/selinux` policy and enforcement state.
-    pub selinux: SelinuxState,
     /// Active task SIDs. Saved on task switch separately from the shared policy.
     pub security: rusnux_security::selinux::TaskSecurity,
-    /// SELinux labels of sockets and memfds, shared by all tasks.
-    pub(crate) objects: crate::selinux_hooks::ObjectLabels,
     /// Total number of syscalls blocked by `seccomp`.
     pub seccomp_denials: u64,
     /// Path reported by `readlinkat("/proc/self/exe", ...)`.
@@ -216,24 +198,12 @@ pub struct KernelSyscallRuntime {
         Option<Box<SeccompFilterStack<MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS>>>,
     pub(crate) seccomp_blocked: Option<Errno>,
     pub(crate) fds: Vec<Option<FdEntry>>,
-    pub(crate) pipes: PipeTable,
-    pub(crate) memfds: MemfdTable,
-    pub(crate) ashmem: AshmemRuntimeTable,
-    pub(crate) ro_fs: Option<Box<dyn ReadOnlyFsBackend + Send>>,
-    pub(crate) unix_socks: UnixSocketTable,
-    pub(crate) netlink_socks: NetlinkSocketTable,
-    pub(crate) inet_socks: InetSocketTable,
     pub(crate) fallback_pool: UserPagePool,
-    pub(crate) serial_shell: bool,
     pub(crate) cwd: String,
     pub(crate) zombies: Vec<(u64, i32)>,
     pub(crate) posix: Box<PosixState>,
     /// Namespaces of the active process.
     pub(crate) ns: crate::nsproxy::NsProxy,
-    /// Data of every other namespace.
-    pub(crate) namespaces: crate::nsproxy::NsTables,
-    /// BPF state of `AF_INET` sockets, by socket slot.
-    pub(crate) inet_meta: alloc::collections::BTreeMap<usize, crate::bpf_syscall::SockMeta>,
 }
 
 /// Maps an [`AshmemError`] from `rusnux-ipc` to a Linux [`Errno`].

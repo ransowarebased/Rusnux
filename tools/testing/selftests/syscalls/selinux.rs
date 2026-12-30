@@ -154,18 +154,18 @@ pub fn selftest_selinux_hooks() -> bool {
     }
     rt.attach_vfs(vfs);
     let blob = include_bytes!("../../selinux/policy.30");
-    if rt.selinux.load_policy(blob).is_err() || setup(&mut rt).is_err() {
+    if crate::selinux_hooks::SELINUX.lock().load_policy(blob).is_err() || setup(&mut rt).is_err() {
         return false;
     }
-    if rt.selinux.enforce_write(1).is_err() {
+    if crate::selinux_hooks::SELINUX.lock().enforce_write(1).is_err() {
         return false;
     }
     if check_directory(&mut rt) != Ok(true) || check_file(&mut rt) != Ok(true) {
         return false;
     }
     // Permissive mode records denials without refusing.
-    let denials = rt.selinux.denial_count();
-    rt.selinux.enforce_write(0).is_ok()
+    let denials = crate::selinux_hooks::SELINUX.lock().denial_count();
+    crate::selinux_hooks::SELINUX.lock().enforce_write(0).is_ok()
         && open(&mut rt, b"/tmp/se/made\0", O_RDONLY).is_ok()
-        && rt.selinux.denial_count() > denials
+        && crate::selinux_hooks::SELINUX.lock().denial_count() > denials
 }

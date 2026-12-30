@@ -133,10 +133,14 @@ pub(super) fn sys_clone(
     rt.seccomp_guard()?;
     rt.mac_self("fork")?;
     let child_pid = alloc_pid();
-    let child_sid = rt.scheduler.spawn("clone-child", 0, stack);
-    if let Some(task) = rt.scheduler.get_mut(child_sid) {
-        task.creds.selinux_sid = rt.security.sid;
-    }
+    let _child_sid = {
+        let mut sched = crate::task::SCHEDULER.lock();
+        let child_sid = sched.spawn("clone-child", 0, stack);
+        if let Some(task) = sched.get_mut(child_sid) {
+            task.creds.selinux_sid = rt.security.sid;
+        }
+        child_sid
+    };
     if ptid != 0 {
         uaccess::write_user_val(ptid, child_pid as u32)?;
     }
@@ -233,7 +237,7 @@ impl KernelSyscallRuntime {
             // The child gets its own stack; filters it adds stay with it.
             seccomp_stack: self.seccomp_stack.clone(),
         };
-        self.namespaces.get_proxy(self.ns);
+        nsproxy::NS_TABLES.lock().get_proxy(self.ns);
         self.ppid = self.pid;
         self.pid = alloc_pid();
         self.tid = self.pid;
@@ -389,7 +393,7 @@ impl KernelSyscallRuntime {
         self.seccomp_mode = state.seccomp_mode;
         self.seccomp_stack = state.seccomp_stack;
         let old = core::mem::replace(&mut self.ns, state.ns);
-        self.namespaces.put_proxy(old);
+        nsproxy::NS_TABLES.lock().put_proxy(old);
         self.switch_ns_data(old, state.ns);
         self.set_identity(state.identity);
         child
@@ -491,25 +495,29 @@ impl RunQueue {
             self.tasks[parent_idx].wait_reason = WaitReason::WaitChild {
                 target_pid: child_pid as i32,
             };
-            let _ = rt.scheduler.block_task_with(
-                parent_sid,
-                WaitReason::WaitChild {
-                    target_pid: child_pid as i32,
-                },
-                None,
-            );
+            let child_sid = {
+                let mut sched = crate::task::SCHEDULER.lock();
+                let _ = sched.block_task_with(
+                    parent_sid,
+                    WaitReason::WaitChild {
+                        target_pid: child_pid as i32,
+                    },
+                    None,
+                );
 
-            let child_sid = rt.scheduler.spawn("vfork-child", 0, frame.sp_el0 as usize);
-            if let Some(task) = rt.scheduler.get_mut(child_sid) {
-                task.creds.selinux_sid = rt.security.sid;
-            }
-            for _ in 0..self.tasks.len().saturating_add(2) {
-                match rt.scheduler.pick_next() {
-                    Some(id) if id == child_sid => break,
-                    Some(_) => continue,
-                    None => break,
+                let child_sid = sched.spawn("vfork-child", 0, frame.sp_el0 as usize);
+                if let Some(task) = sched.get_mut(child_sid) {
+                    task.creds.selinux_sid = rt.security.sid;
                 }
-            }
+                for _ in 0..self.tasks.len().saturating_add(2) {
+                    match sched.pick_next() {
+                        Some(id) if id == child_sid => break,
+                        Some(_) => continue,
+                        None => break,
+                    }
+                }
+                child_sid
+            };
 
             self.tasks.push(UserTask {
                 vfork_parent_pid: Some(parent_pid),
@@ -567,12 +575,14 @@ impl RunQueue {
             let _ = rt.write_user_pid(ptid, nsproxy::vpid(rt.ns.pid, child_pid));
         }
 
-        let child_sid = rt
-            .scheduler
-            .spawn("fork-child", 0, child_frame.sp_el0 as usize);
-        if let Some(task) = rt.scheduler.get_mut(child_sid) {
-            task.creds.selinux_sid = rt.security.sid;
-        }
+        let child_sid = {
+            let mut sched = crate::task::SCHEDULER.lock();
+            let child_sid = sched.spawn("fork-child", 0, child_frame.sp_el0 as usize);
+            if let Some(task) = sched.get_mut(child_sid) {
+                task.creds.selinux_sid = rt.security.sid;
+            }
+            child_sid
+        };
 
         self.tasks.push(UserTask {
             memory: Some(child_space),

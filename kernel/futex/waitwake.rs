@@ -28,7 +28,7 @@ pub(super) fn wait(
     }
     FUTEX_QUEUE.lock().enqueue(key, bitset, rt.tid);
     let reason = WaitReason::Futex { key, bitset };
-    let _ = rt.scheduler.block_task_with(rt.tid, reason, deadline_ns);
+    let _ = crate::task::SCHEDULER.lock().block_task_with(rt.tid, reason, deadline_ns);
     task::request_block(WaitRequest {
         reason,
         deadline_ns,
@@ -36,7 +36,7 @@ pub(super) fn wait(
     Ok(0)
 }
 
-pub(super) fn wake(rt: &mut KernelSyscallRuntime, key: u64, bitset: u32, limit: u32) -> usize {
+pub(super) fn wake(_rt: &mut KernelSyscallRuntime, key: u64, bitset: u32, limit: u32) -> usize {
     let max = limit as usize;
     if max == 0 {
         return 0;
@@ -51,7 +51,7 @@ pub(super) fn wake(rt: &mut KernelSyscallRuntime, key: u64, bitset: u32, limit: 
         *slot = Some(tid);
     }
     for tid in tids.into_iter().flatten() {
-        let _ = rt.scheduler.wake_by_id(tid);
+        let _ = crate::task::SCHEDULER.lock().wake_by_id(tid);
         let _ = task::wake_tid(tid);
         woken += 1;
     }

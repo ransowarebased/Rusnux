@@ -29,7 +29,8 @@ pub(super) fn sys_getdents64(
             *offset,
         ),
         FdKind::SelinuxNode { name, offset, .. } => (
-            rt.selinux
+            crate::selinux_hooks::SELINUX
+                .lock()
                 .list_dir(name)
                 .ok_or(Errno::ENOTDIR)?
                 .into_iter()

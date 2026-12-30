@@ -280,7 +280,7 @@ pub(super) fn sys_rt_sigsuspend(
     let deliverable = rt.posix.sig_pending & !new_mask;
     if deliverable == 0
         && el0
-        && (rt.scheduler.has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
+        && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
     {
         task::request_block(task::WaitRequest {
             reason: task::WaitReason::Sleep,
@@ -512,7 +512,7 @@ impl RunQueue {
                 self.tasks[idx].woke_by_signal = true;
                 self.tasks[idx].state = TaskState::Ready;
                 let sid = self.tasks[idx].sched_id;
-                let _ = rt.scheduler.wake_by_id(sid);
+                let _ = crate::task::SCHEDULER.lock().wake_by_id(sid);
                 self.update_ready_count();
             }
         }

@@ -160,7 +160,7 @@ impl RunQueue {
     ) {
         let mut changed = false;
         let _ = rt.check_expired_itimers(now_ns);
-        let _ = rt.scheduler.wake_expired(now_ns);
+        let _ = crate::task::SCHEDULER.lock().wake_expired(now_ns);
 
         for (idx, task) in self.tasks.iter_mut().enumerate() {
             if skip_idx == Some(idx) || task.vfork_waiting {
@@ -170,7 +170,7 @@ impl RunQueue {
                 continue;
             }
             let mut wake = false;
-            if let Some(st) = rt.scheduler.get(task.sched_id) {
+            if let Some(st) = crate::task::SCHEDULER.lock().get(task.sched_id) {
                 if st.state == TaskState::Ready {
                     wake = true;
                 }
@@ -232,7 +232,7 @@ impl RunQueue {
             }
             if wake {
                 task.state = TaskState::Ready;
-                let _ = rt.scheduler.wake_by_id(task.sched_id);
+                let _ = crate::task::SCHEDULER.lock().wake_by_id(task.sched_id);
                 changed = true;
             }
         }

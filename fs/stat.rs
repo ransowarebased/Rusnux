@@ -93,7 +93,7 @@ pub(super) fn sys_readlinkat(
         return Ok(n);
     }
     if let Some(node) = selinuxfs_rel(&path) {
-        return if rt.selinux.node_is_dir(node).is_some() {
+        return if crate::selinux_hooks::SELINUX.lock().node_is_dir(node).is_some() {
             Err(Errno::EINVAL)
         } else {
             Err(Errno::ENOENT)
@@ -119,7 +119,7 @@ pub(super) fn sys_readlinkat(
     if crate::binder_file::binder_lookup_instance(&path).is_some() {
         return Err(Errno::EINVAL);
     }
-    if let Some(ref mut backend) = rt.ro_fs {
+    if let Some(ref mut backend) = *crate::ext4_file::RO_FS.lock() {
         if backend.stat_size(&path).is_some() {
             return Err(Errno::EINVAL);
         }
@@ -207,7 +207,7 @@ pub(super) fn sys_newfstatat(
             return Ok(0);
         }
     }
-    if let Some(ref mut backend) = rt.ro_fs {
+    if let Some(ref mut backend) = *crate::ext4_file::RO_FS.lock() {
         if let Some(size) = backend.stat_size(&path) {
             st.st_ino = 8000;
             st.st_mode = 0o100_644;
@@ -262,7 +262,7 @@ pub(super) fn sys_fstat(
         FdKind::Memfd { id, .. } => {
             st.st_ino = 3000 + *id as u64;
             st.st_mode = 0o100_600; // S_IFREG | 0600
-            st.st_size = rt.memfds.size(*id)? as i64;
+            st.st_size = crate::memfd::MEMFDS.lock().size(*id)? as i64;
         }
         FdKind::UnixSock { id } => {
             st.st_ino = 4000 + *id as u64;
@@ -296,7 +296,7 @@ pub(super) fn sys_fstat(
             st.st_ino = 6000 + *id as u64;
             st.st_mode = 0o020_666; // S_IFCHR | 0666
             st.st_rdev = crate::vfs::ASHMEM_CHAR_RDEV;
-            st.st_size = rt.ashmem.get(*id).ok_or(Errno::EBADF)?.region.size() as i64;
+            st.st_size = crate::file::ASHMEM.lock().get(*id).ok_or(Errno::EBADF)?.region.size() as i64;
         }
         FdKind::ProcAttr { pid, attr, .. } => {
             st.st_ino = 0x10_0000 + *pid * 16 + *attr as u64;
@@ -310,8 +310,8 @@ pub(super) fn sys_fstat(
         }
         FdKind::Ext4File { path, .. } => {
             let file_path = path.clone();
-            let size = rt
-                .ro_fs
+            let size = crate::ext4_file::RO_FS
+                .lock()
                 .as_mut()
                 .and_then(|fs| fs.stat_size(&file_path))
                 .ok_or(Errno::ENOENT)?;
@@ -445,7 +445,7 @@ impl KernelSyscallRuntime {
             FdKind::Memfd { id, .. } => {
                 st.st_ino = 3000 + *id as u64;
                 st.st_mode = 0o100_600;
-                st.st_size = self.memfds.size(*id)? as i64;
+                st.st_size = crate::memfd::MEMFDS.lock().size(*id)? as i64;
             }
             FdKind::UnixSock { id } => {
                 st.st_ino = 4000 + *id as u64;
@@ -479,7 +479,7 @@ impl KernelSyscallRuntime {
                 st.st_ino = 6000 + *id as u64;
                 st.st_mode = 0o020_666;
                 st.st_rdev = crate::vfs::ASHMEM_CHAR_RDEV;
-                st.st_size = self.ashmem.get(*id).ok_or(Errno::EBADF)?.region.size() as i64;
+                st.st_size = crate::file::ASHMEM.lock().get(*id).ok_or(Errno::EBADF)?.region.size() as i64;
             }
             FdKind::ProcAttr { pid, attr, .. } => {
                 st.st_ino = 0x10_0000 + *pid * 16 + *attr as u64;
@@ -493,8 +493,8 @@ impl KernelSyscallRuntime {
             }
             FdKind::Ext4File { path, .. } => {
                 let file_path = path.clone();
-                let size = self
-                    .ro_fs
+                let size = crate::ext4_file::RO_FS
+                    .lock()
                     .as_mut()
                     .and_then(|fs| fs.stat_size(&file_path))
                     .ok_or(Errno::ENOENT)?;
@@ -598,7 +598,7 @@ impl KernelSyscallRuntime {
                 return Ok(st);
             }
         }
-        if let Some(ref mut backend) = self.ro_fs {
+        if let Some(ref mut backend) = *crate::ext4_file::RO_FS.lock() {
             if let Some(size) = backend.stat_size(&path) {
                 st.st_ino = 8000;
                 st.st_mode = 0o100_644;

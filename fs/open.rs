@@ -73,7 +73,7 @@ pub(super) fn sys_openat(
         return match rt.alloc_fd_from(0, FdKind::Namespace { kind, id }, fd_flags, 0) {
             Ok(fd) => Ok(fd as usize),
             Err(e) => {
-                rt.namespaces.put(kind, id);
+                crate::nsproxy::NS_TABLES.lock().put(kind, id);
                 Err(e)
             }
         };
@@ -182,7 +182,11 @@ pub(super) fn sys_openat(
         None
     };
 
-    if let Some(found) = rt.ro_fs.as_mut().map(|fs| fs.stat_size(&path).is_some()) {
+    if let Some(found) = crate::ext4_file::RO_FS
+        .lock()
+        .as_mut()
+        .map(|fs| fs.stat_size(&path).is_some())
+    {
         let is_write = write || (flags & O_CREAT) != 0;
         if found {
             if is_write {
@@ -211,11 +215,13 @@ fn open_ashmem(
     fd_flags: i32,
     status_flags: i32,
 ) -> Result<usize, Errno> {
-    let id = rt.ashmem.create().map_err(ashmem_to_errno)?;
+    let id = crate::file::ASHMEM.lock().create().map_err(ashmem_to_errno)?;
     match rt.alloc_fd_from(0, FdKind::Ashmem { id, offset: 0 }, fd_flags, status_flags) {
         Ok(fd) => Ok(fd as usize),
         Err(e) => {
-            let _ = rt.ashmem.close_with(id, crate::mm::pmm::pmm_free_frame);
+            let _ = crate::file::ASHMEM
+                .lock()
+                .close_with(id, crate::mm::pmm::pmm_free_frame);
             Err(e)
         }
     }
@@ -270,7 +276,7 @@ pub(super) fn sys_faccessat(
             return Ok(0);
         }
     }
-    if let Some(ref mut backend) = rt.ro_fs {
+    if let Some(ref mut backend) = *crate::ext4_file::RO_FS.lock() {
         if backend.stat_size(&path).is_some() {
             return Ok(0);
         }
@@ -313,9 +319,9 @@ pub(super) fn sys_fallocate(
             let end = (offset as usize)
                 .checked_add(len as usize)
                 .ok_or(Errno::EFBIG)?;
-            let cur = rt.memfds.size(id)?;
+            let cur = crate::memfd::MEMFDS.lock().size(id)?;
             if end > cur {
-                rt.memfds.truncate(id, end)?;
+                crate::memfd::MEMFDS.lock().truncate(id, end)?;
             }
             Ok(0)
         }
@@ -513,7 +519,7 @@ impl KernelSyscallRuntime {
         };
         match kind {
             FdKind::Memfd { id, .. } => {
-                self.memfds.truncate(id, length)?;
+                crate::memfd::MEMFDS.lock().truncate(id, length)?;
                 Ok(0)
             }
             FdKind::VfsFile { path, .. } => {

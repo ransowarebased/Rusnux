@@ -3,9 +3,13 @@ use super::{
     uaccess, ByteRing, KernelSyscallRuntime, FD_CLOEXEC, MAX_PIPES, O_CLOEXEC, O_NONBLOCK,
     PIPE_BUF_CAP,
 };
+use crate::global::Global;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use rusnux_linux_compat::errno::Errno;
+
+/// Global kernel pipe table. Always drop the guard before waking waiters.
+pub(crate) static PIPES: Global<PipeTable> = Global::new(PipeTable::new);
 
 struct PipeEntry {
     ring: ByteRing,
@@ -66,7 +70,8 @@ impl PipeTable {
     }
 
     /// Drops one reader reference and reclaims the slot when both counts reach zero.
-    pub fn close_reader(&mut self, id: usize) {
+    /// Returns `true` if writers should be woken after dropping any table lock.
+    fn close_reader_inner(&mut self, id: usize) -> bool {
         let mut wake_writers = false;
         let drop_slot = if let Some(Some(p)) = self.slots.get_mut(id) {
             p.readers = p.readers.saturating_sub(1);
@@ -78,13 +83,19 @@ impl PipeTable {
         if drop_slot {
             self.slots[id] = None;
         }
-        if wake_writers {
+        wake_writers
+    }
+
+    /// Drops one reader reference and reclaims the slot when both counts reach zero.
+    pub fn close_reader(&mut self, id: usize) {
+        if self.close_reader_inner(id) {
             let _ = crate::task::wake_pipe_waiters(id, true);
         }
     }
 
     /// Drops one writer reference and reclaims the slot when both counts reach zero.
-    pub fn close_writer(&mut self, id: usize) {
+    /// Returns `true` if readers should be woken after dropping any table lock.
+    fn close_writer_inner(&mut self, id: usize) -> bool {
         let mut wake_readers = false;
         let drop_slot = if let Some(Some(p)) = self.slots.get_mut(id) {
             p.writers = p.writers.saturating_sub(1);
@@ -96,13 +107,17 @@ impl PipeTable {
         if drop_slot {
             self.slots[id] = None;
         }
-        if wake_readers {
+        wake_readers
+    }
+
+    /// Drops one writer reference and reclaims the slot when both counts reach zero.
+    pub fn close_writer(&mut self, id: usize) {
+        if self.close_writer_inner(id) {
             let _ = crate::task::wake_pipe_waiters(id, false);
         }
     }
 
-    /// Reads buffered bytes from pipe `id`, returning `Ok(0)` on EOF or `EAGAIN` if empty with active writers.
-    pub fn read(&mut self, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
+    fn read_inner(&mut self, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
         let Some(Some(p)) = self.slots.get_mut(id) else {
             return Err(Errno::EBADF);
         };
@@ -118,14 +133,19 @@ impl PipeTable {
         }
         let n = p.ring.read(out);
         p.queued = p.queued.saturating_sub(n);
+        Ok(n)
+    }
+
+    /// Reads buffered bytes from pipe `id`, returning `Ok(0)` on EOF or `EAGAIN` if empty with active writers.
+    pub fn read(&mut self, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
+        let n = self.read_inner(id, out)?;
         if n > 0 {
             let _ = crate::task::wake_pipe_waiters(id, true);
         }
         Ok(n)
     }
 
-    /// Writes bytes into pipe `id`, returning `EPIPE` with no readers or `EAGAIN` when full.
-    pub fn write(&mut self, id: usize, data: &[u8]) -> Result<usize, Errno> {
+    fn write_inner(&mut self, id: usize, data: &[u8]) -> Result<usize, Errno> {
         let Some(Some(p)) = self.slots.get_mut(id) else {
             return Err(Errno::EBADF);
         };
@@ -140,6 +160,12 @@ impl PipeTable {
         }
         let n = p.ring.write(data);
         p.queued = p.queued.saturating_add(n);
+        Ok(n)
+    }
+
+    /// Writes bytes into pipe `id`, returning `EPIPE` with no readers or `EAGAIN` when full.
+    pub fn write(&mut self, id: usize, data: &[u8]) -> Result<usize, Errno> {
+        let n = self.write_inner(id, data)?;
         if n > 0 {
             let _ = crate::task::wake_pipe_waiters(id, false);
         }
@@ -199,6 +225,40 @@ impl PipeTable {
     }
 }
 
+/// Drops a read end on [`PIPES`] and wakes writers after releasing the lock.
+pub(crate) fn pipe_close_reader(id: usize) {
+    let wake = PIPES.lock().close_reader_inner(id);
+    if wake {
+        let _ = crate::task::wake_pipe_waiters(id, true);
+    }
+}
+
+/// Drops a write end on [`PIPES`] and wakes readers after releasing the lock.
+pub(crate) fn pipe_close_writer(id: usize) {
+    let wake = PIPES.lock().close_writer_inner(id);
+    if wake {
+        let _ = crate::task::wake_pipe_waiters(id, false);
+    }
+}
+
+/// Reads from pipe `id` on [`PIPES`] and wakes writers after releasing the lock.
+pub(crate) fn pipe_read(id: usize, out: &mut [u8]) -> Result<usize, Errno> {
+    let n = PIPES.lock().read_inner(id, out)?;
+    if n > 0 {
+        let _ = crate::task::wake_pipe_waiters(id, true);
+    }
+    Ok(n)
+}
+
+/// Writes to pipe `id` on [`PIPES`] and wakes readers after releasing the lock.
+pub(crate) fn pipe_write(id: usize, data: &[u8]) -> Result<usize, Errno> {
+    let n = PIPES.lock().write_inner(id, data)?;
+    if n > 0 {
+        let _ = crate::task::wake_pipe_waiters(id, false);
+    }
+    Ok(n)
+}
+
 pub(super) fn sys_pipe2(
     rt: &mut KernelSyscallRuntime,
     pipefd: usize,
@@ -218,12 +278,12 @@ pub(super) fn sys_pipe2(
         0
     };
     let status_flags = flags & O_NONBLOCK;
-    let pipe_id = rt.pipes.create()?;
+    let pipe_id = PIPES.lock().create()?;
     let rfd = match rt.alloc_fd_from(0, FdKind::PipeRead { id: pipe_id }, fd_flags, status_flags) {
         Ok(fd) => fd,
         Err(e) => {
-            rt.pipes.close_reader(pipe_id);
-            rt.pipes.close_writer(pipe_id);
+            pipe_close_reader(pipe_id);
+            pipe_close_writer(pipe_id);
             return Err(e);
         }
     };
@@ -231,8 +291,8 @@ pub(super) fn sys_pipe2(
         Ok(fd) => fd,
         Err(e) => {
             rt.fds[rfd as usize] = None;
-            rt.pipes.close_reader(pipe_id);
-            rt.pipes.close_writer(pipe_id);
+            pipe_close_reader(pipe_id);
+            pipe_close_writer(pipe_id);
             return Err(e);
         }
     };

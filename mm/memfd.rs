@@ -1,19 +1,22 @@
 use super::file::FdKind;
 use super::{KernelSyscallRuntime, FD_CLOEXEC, MAX_MEMFDS, MAX_MEMFD_SIZE};
+use crate::global::Global;
 use alloc::vec::Vec;
 use rusnux_linux_compat::errno::Errno;
+
+pub(crate) static MEMFDS: Global<MemfdTable> = Global::new(MemfdTable::new);
 
 struct MemfdEntry {
     data: Vec<u8>,
     refs: usize,
 }
 
-pub(super) struct MemfdTable {
+pub(crate) struct MemfdTable {
     slots: Vec<Option<MemfdEntry>>,
 }
 
 impl MemfdTable {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut slots = Vec::with_capacity(MAX_MEMFDS);
         for _ in 0..MAX_MEMFDS {
             slots.push(None);
@@ -21,7 +24,7 @@ impl MemfdTable {
         Self { slots }
     }
 
-    pub(super) fn create(&mut self) -> Result<usize, Errno> {
+    pub(crate) fn create(&mut self) -> Result<usize, Errno> {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(MemfdEntry {
@@ -34,13 +37,13 @@ impl MemfdTable {
         Err(Errno::EMFILE)
     }
 
-    pub(super) fn inc_ref(&mut self, id: usize) {
+    pub(crate) fn inc_ref(&mut self, id: usize) {
         if let Some(Some(m)) = self.slots.get_mut(id) {
             m.refs = m.refs.saturating_add(1);
         }
     }
 
-    pub(super) fn close(&mut self, id: usize) {
+    pub(crate) fn close(&mut self, id: usize) {
         let drop_slot = if let Some(Some(m)) = self.slots.get_mut(id) {
             m.refs = m.refs.saturating_sub(1);
             m.refs == 0
@@ -52,14 +55,14 @@ impl MemfdTable {
         }
     }
 
-    pub(super) fn size(&self, id: usize) -> Result<usize, Errno> {
+    pub(crate) fn size(&self, id: usize) -> Result<usize, Errno> {
         match self.slots.get(id) {
             Some(Some(m)) => Ok(m.data.len()),
             _ => Err(Errno::EBADF),
         }
     }
 
-    pub(super) fn truncate(&mut self, id: usize, new_len: usize) -> Result<(), Errno> {
+    pub(crate) fn truncate(&mut self, id: usize, new_len: usize) -> Result<(), Errno> {
         if new_len > MAX_MEMFD_SIZE {
             return Err(Errno::EINVAL);
         }
@@ -70,7 +73,7 @@ impl MemfdTable {
         Ok(())
     }
 
-    pub(super) fn read(&self, id: usize, offset: usize, out: &mut [u8]) -> Result<usize, Errno> {
+    pub(crate) fn read(&self, id: usize, offset: usize, out: &mut [u8]) -> Result<usize, Errno> {
         let Some(Some(m)) = self.slots.get(id) else {
             return Err(Errno::EBADF);
         };
@@ -82,7 +85,7 @@ impl MemfdTable {
         Ok(n)
     }
 
-    pub(super) fn write(&mut self, id: usize, offset: usize, data: &[u8]) -> Result<usize, Errno> {
+    pub(crate) fn write(&mut self, id: usize, offset: usize, data: &[u8]) -> Result<usize, Errno> {
         let Some(Some(m)) = self.slots.get_mut(id) else {
             return Err(Errno::EBADF);
         };
@@ -106,12 +109,12 @@ pub(super) fn sys_memfd_create(
     rt.seccomp_guard()?;
     let _name = rt.read_cstr(name, 249)?;
     let fd_flags = if (flags & 1) != 0 { FD_CLOEXEC } else { 0 };
-    let id = rt.memfds.create()?;
+    let id = MEMFDS.lock().create()?;
     rt.label_memfd(id);
     match rt.alloc_fd_from(0, FdKind::Memfd { id, offset: 0 }, fd_flags, 0) {
         Ok(fd) => Ok(fd as usize),
         Err(e) => {
-            rt.memfds.close(id);
+            MEMFDS.lock().close(id);
             Err(e)
         }
     }

@@ -107,7 +107,7 @@ pub(super) fn sys_clock_nanosleep(
             return Err(Errno::EINTR);
         }
         if rt.unwind_on_exit
-            && (rt.scheduler.has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
+            && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
         {
             task::request_block(task::WaitRequest {
                 reason: task::WaitReason::Sleep,

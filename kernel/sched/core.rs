@@ -14,6 +14,7 @@ use rusnux_arch_aarch64::IrqSafeSpinLock;
 use rusnux_arch_aarch64::TaskContext;
 
 use crate::cgroupfs::CGROUPS;
+use crate::global::Global;
 use crate::mm::vmm::AddressSpace;
 use crate::nsproxy;
 pub use crate::runtime::{Creds, Task, TaskId, TaskState};
@@ -569,6 +570,9 @@ pub(crate) struct RunQueue {
     pub(crate) charged_until_ns: u64,
 }
 
+/// Global scheduler tracking task descriptors and run queue state.
+pub(crate) static SCHEDULER: Global<Scheduler> = Global::new(Scheduler::new);
+
 pub(crate) static RUN_QUEUE: IrqSafeSpinLock<Option<RunQueue>> = IrqSafeSpinLock::new(None);
 /// Lock-free count of `Ready` tasks other than the currently executing task.
 static READY_OTHER_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -691,14 +695,15 @@ impl RunQueue {
         READY_OTHER_COUNT.store(count, Ordering::Release);
     }
 
-    pub(crate) fn sync_states_from_scheduler(&mut self, rt: &KernelSyscallRuntime) {
+    pub(crate) fn sync_states_from_scheduler(&mut self, _rt: &KernelSyscallRuntime) {
         let mut changed = false;
+        let sched = SCHEDULER.lock();
         for (idx, t) in self.tasks.iter_mut().enumerate() {
             if idx == self.active_idx || t.vfork_waiting {
                 continue;
             }
             if matches!(t.state, TaskState::Blocked | TaskState::Sleeping) {
-                if let Some(st) = rt.scheduler.get(t.sched_id) {
+                if let Some(st) = sched.get(t.sched_id) {
                     if st.state == TaskState::Ready {
                         t.state = TaskState::Ready;
                         changed = true;
@@ -706,6 +711,7 @@ impl RunQueue {
                 }
             }
         }
+        drop(sched);
         if changed {
             self.update_ready_count();
         }
@@ -814,7 +820,7 @@ impl RunQueue {
         // Keep scheduler current_id aligned with the chosen task.
         let target_sid = self.tasks[next].sched_id;
         for _ in 0..self.tasks.len().saturating_add(2) {
-            match rt.scheduler.pick_next() {
+            match SCHEDULER.lock().pick_next() {
                 Some(id) if id == target_sid => break,
                 Some(_) => continue,
                 None => break,
@@ -847,8 +853,8 @@ impl RunQueue {
         } else {
             TaskState::Blocked
         };
-        let _ = rt
-            .scheduler
+        let _ = SCHEDULER
+            .lock()
             .block_task_with(cur_sid, req.reason, req.deadline_ns);
         self.update_ready_count();
 
@@ -858,7 +864,7 @@ impl RunQueue {
             if let Some(next) = self.pick_next_ready_idx() {
                 let target_sid = self.tasks[next].sched_id;
                 for _ in 0..self.tasks.len().saturating_add(2) {
-                    match rt.scheduler.pick_next() {
+                    match SCHEDULER.lock().pick_next() {
                         Some(id) if id == target_sid => break,
                         Some(_) => continue,
                         None => break,
@@ -873,7 +879,7 @@ impl RunQueue {
                 // Current task itself woke up while no peers were ready.
                 let idx = self.active_idx;
                 self.tasks[idx].state = TaskState::Running;
-                let _ = rt.scheduler.pick_next();
+                let _ = SCHEDULER.lock().pick_next();
                 apply_wakeup_result(&mut self.tasks[idx], frame);
                 self.update_ready_count();
                 return;
@@ -903,8 +909,12 @@ pub fn on_timer_tick(frame: &mut TrapFrame) {
         };
         let now = timer::uptime_ns();
         runner.pump_wakeups(rt, now);
-        let expired = rt.scheduler.on_timer_tick();
-        if (expired || rt.scheduler.need_resched()) && runner.pick_next_ready_idx().is_some() {
+        let (expired, need_resched) = {
+            let mut sched = SCHEDULER.lock();
+            let expired = sched.on_timer_tick();
+            (expired, sched.need_resched())
+        };
+        if (expired || need_resched) && runner.pick_next_ready_idx().is_some() {
             let _ = runner.switch_next(rt, frame);
         }
         runner.enforce_cgroup(rt, frame);

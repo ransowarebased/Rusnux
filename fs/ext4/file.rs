@@ -1,6 +1,11 @@
+use crate::global::Global;
+use alloc::boxed::Box;
 use rusnux_fs::ext4::EXT4_MAX_PATH_LEN;
 use rusnux_fs::{BlockDevice, Ext4Volume, StorageError};
 use rusnux_linux_compat::errno::Errno;
+
+/// Optional read-only filesystem backend shared by all tasks.
+pub(crate) static RO_FS: Global<Option<Box<dyn ReadOnlyFsBackend + Send>>> = Global::new(|| None);
 
 /// Pluggable read-only filesystem backend for paths not owned by `/dev`, `/proc`,
 /// `/sys`, or `/sys/fs/selinux` (for example `ext4` over `RomBlockDevice` or

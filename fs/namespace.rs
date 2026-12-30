@@ -63,11 +63,11 @@ impl KernelSyscallRuntime {
     /// Attaches a pluggable read-only filesystem backend used for `O_RDONLY` paths
     /// not served by `/dev`, `/proc`, `/sys`, or `/sys/fs/selinux`.
     pub fn attach_ro_fs(&mut self, backend: Box<dyn ReadOnlyFsBackend + Send>) {
-        self.ro_fs = Some(backend);
+        *crate::ext4_file::RO_FS.lock() = Some(backend);
     }
 
     /// Detaches and returns the currently attached read-only filesystem backend, if any.
     pub fn take_ro_fs(&mut self) -> Option<Box<dyn ReadOnlyFsBackend + Send>> {
-        self.ro_fs.take()
+        crate::ext4_file::RO_FS.lock().take()
     }
 }

@@ -69,7 +69,8 @@ impl KernelSyscallRuntime {
         if sid == 0 || !self.mac_active() {
             return Ok(Vec::new());
         }
-        self.selinux
+        crate::selinux_hooks::SELINUX
+            .lock()
             .sid_to_context(sid)
             .map_err(super::selinuxfs::selinux_to_errno)
     }
@@ -139,7 +140,8 @@ impl KernelSyscallRuntime {
             if !self.mac_active() {
                 return Err(Errno::EINVAL);
             }
-            self.selinux
+            crate::selinux_hooks::SELINUX
+                .lock()
                 .context_to_sid(&data)
                 .map_err(|_| Errno::EINVAL)?
         };
@@ -167,7 +169,7 @@ impl KernelSyscallRuntime {
     /// Commit new SIDs for the running task.
     pub(super) fn set_task_security(&mut self, security: TaskSecurity) {
         self.security = security;
-        if let Some(task) = self.scheduler.current_mut() {
+        if let Some(task) = crate::task::SCHEDULER.lock().current_mut() {
             task.creds.selinux_sid = security.sid;
         }
         procfs::set_task_security(self.pid, security);

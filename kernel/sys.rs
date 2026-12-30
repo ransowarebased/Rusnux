@@ -338,7 +338,7 @@ pub(super) fn sys_setsid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> 
     rt.seccomp_guard()?;
     rt.posix.pgid = rt.pid;
     rt.posix.sid = rt.pid;
-    rt.posix.tty_pgid = rt.pid;
+    crate::tty_io::TTY.lock().tty_pgid = rt.pid;
     Ok(rt.pid as usize)
 }
 

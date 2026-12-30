@@ -773,7 +773,7 @@ pub(super) fn sys_ioctl(
                 if rt.euid != 0 {
                     return Err(Errno::EPERM);
                 }
-                Ok(rt.ashmem.purge_all_with(pmm_free_frame))
+                Ok(crate::file::ASHMEM.lock().purge_all_with(pmm_free_frame))
             }
             ASHMEM_SET_NAME => {
                 if arg == 0 {
@@ -781,7 +781,8 @@ pub(super) fn sys_ioctl(
                 }
                 let mut buf = [0u8; ASHMEM_NAME_LEN];
                 let len = uaccess::copy_cstr_bytes_from_user(arg, &mut buf)?;
-                rt.ashmem
+                crate::file::ASHMEM
+                    .lock()
                     .ioctl(id, cmd, &mut AshmemIoctlArg::Name(&buf[..len]))
                     .map(|v| v as usize)
                     .map_err(ashmem_to_errno)
@@ -791,8 +792,8 @@ pub(super) fn sys_ioctl(
                     return Err(Errno::EFAULT);
                 }
                 let mut buf = [0u8; ASHMEM_NAME_LEN];
-                let ret = rt
-                    .ashmem
+                let ret = crate::file::ASHMEM
+                    .lock()
                     .ioctl(id, cmd, &mut AshmemIoctlArg::NameOut(&mut buf))
                     .map_err(ashmem_to_errno)?;
                 uaccess::copy_to_user(arg, &buf)?;
@@ -800,25 +801,27 @@ pub(super) fn sys_ioctl(
             }
             ASHMEM_SET_SIZE => {
                 // Android passes size by value in `arg`, not as a pointer.
-                rt.ashmem
+                crate::file::ASHMEM
+                    .lock()
                     .ioctl(id, cmd, &mut AshmemIoctlArg::Size(arg))
                     .map(|v| v as usize)
                     .map_err(ashmem_to_errno)
             }
-            ASHMEM_GET_SIZE => rt
-                .ashmem
+            ASHMEM_GET_SIZE => crate::file::ASHMEM
+                .lock()
                 .ioctl(id, cmd, &mut AshmemIoctlArg::None)
                 .map(|v| v as usize)
                 .map_err(ashmem_to_errno),
             ASHMEM_SET_PROT_MASK => {
                 // Android passes protection mask by value in `arg`, not as a pointer.
-                rt.ashmem
+                crate::file::ASHMEM
+                    .lock()
                     .ioctl(id, cmd, &mut AshmemIoctlArg::ProtMask(arg))
                     .map(|v| v as usize)
                     .map_err(ashmem_to_errno)
             }
-            ASHMEM_GET_PROT_MASK => rt
-                .ashmem
+            ASHMEM_GET_PROT_MASK => crate::file::ASHMEM
+                .lock()
                 .ioctl(id, cmd, &mut AshmemIoctlArg::None)
                 .map(|v| v as usize)
                 .map_err(ashmem_to_errno),
@@ -832,7 +835,8 @@ pub(super) fn sys_ioctl(
                 } else {
                     uaccess::read_user_val::<AshmemPin>(arg)?
                 };
-                rt.ashmem
+                crate::file::ASHMEM
+                    .lock()
                     .ioctl(id, cmd, &mut AshmemIoctlArg::Pin(pin))
                     .map(|v| v as usize)
                     .map_err(ashmem_to_errno)
@@ -918,13 +922,13 @@ pub(super) fn sys_ioctl(
                 };
                 match kind_copy {
                     Some(FdKind::UnixSock { id }) => {
-                        let _ = rt.unix_socks.set_nonblock(id, nb);
+                        let _ = crate::af_unix::UNIX_SOCKS.lock().set_nonblock(id, nb);
                     }
                     Some(FdKind::NetlinkSock { id }) => {
-                        let _ = rt.netlink_socks.set_nonblock(id, nb);
+                        let _ = crate::socket::NETLINK_SOCKS.lock().set_nonblock(id, nb);
                     }
                     Some(FdKind::InetSock { id }) => {
-                        let _ = rt.inet_socks.set_nonblock(id, nb);
+                        let _ = crate::socket::INET_SOCKS.lock().set_nonblock(id, nb);
                     }
                     _ => {}
                 }

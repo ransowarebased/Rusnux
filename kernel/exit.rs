@@ -169,11 +169,11 @@ impl RunQueue {
         rt.clear_sigactions_on_exit(exiting_pid);
         rt.clear_itimers_on_exit(exiting_pid);
         procfs::remove_process(exiting_pid);
-        rt.scheduler.exit_current(wait_status);
+        crate::task::SCHEDULER.lock().exit_current(wait_status);
 
         let dead = self.tasks.remove(cur);
         CGROUPS.lock().exit(exiting_pid);
-        rt.namespaces.put_proxy(rt.ns);
+        nsproxy::NS_TABLES.lock().put_proxy(rt.ns);
         // The init of a pid namespace takes its whole namespace with it.
         let doomed = nsproxy::exit_process(exiting_pid);
         for task in self.tasks.iter_mut().filter(|t| doomed.contains(&t.pid)) {
@@ -183,7 +183,7 @@ impl RunQueue {
             {
                 task.woke_by_signal = true;
                 task.state = TaskState::Ready;
-                let _ = rt.scheduler.wake_by_id(task.sched_id);
+                let _ = crate::task::SCHEDULER.lock().wake_by_id(task.sched_id);
             }
         }
 
@@ -196,7 +196,7 @@ impl RunQueue {
                 parent.state = TaskState::Ready;
                 parent.wait_reason = WaitReason::None;
                 parent.wakeup_deadline_ns = None;
-                let _ = rt.scheduler.wake_by_id(parent.sched_id);
+                let _ = crate::task::SCHEDULER.lock().wake_by_id(parent.sched_id);
                 vfork_parent_idx = Some(pidx);
             }
         }
@@ -216,7 +216,7 @@ impl RunQueue {
                 if let WaitReason::WaitChild { target_pid } = parent.wait_reason {
                     if target_pid <= 0 || target_pid as u64 == exiting_pid {
                         parent.state = TaskState::Ready;
-                        let _ = rt.scheduler.wake_by_id(parent.sched_id);
+                        let _ = crate::task::SCHEDULER.lock().wake_by_id(parent.sched_id);
                     }
                 }
             }
@@ -277,7 +277,7 @@ impl RunQueue {
         self.active_idx = next_idx;
         let target_sid = self.tasks[next_idx].sched_id;
         for _ in 0..self.tasks.len().saturating_add(2) {
-            match rt.scheduler.pick_next() {
+            match crate::task::SCHEDULER.lock().pick_next() {
                 Some(id) if id == target_sid => break,
                 Some(_) => continue,
                 None => break,

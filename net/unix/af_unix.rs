@@ -3,6 +3,10 @@ use rusnux_linux_compat::errno::Errno;
 
 use super::file::FdKind;
 use super::{ByteRing, MAX_ACCEPT_QUEUE, MAX_UNIX_PATH, MAX_UNIX_SOCKS, UNIX_BUF_CAP};
+use crate::global::Global;
+
+/// Global `AF_UNIX` socket table. Drop the guard before dropping drained FDs.
+pub(crate) static UNIX_SOCKS: Global<UnixSocketTable> = Global::new(UnixSocketTable::new);
 
 const AF_UNIX: i32 = 1;
 const SOCK_STREAM: i32 = 1;
