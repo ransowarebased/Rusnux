@@ -63,7 +63,7 @@ impl NsKind {
         Self::Cgroup,
     ];
 
-    pub(crate) fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Mnt => "mnt",
             Self::Uts => "uts",

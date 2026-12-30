@@ -18,7 +18,6 @@ pub mod fs {
 pub use rusnux_linux::net;
 mod cred;
 pub use rusnux_fs::binfmt_elf as elf;
-use rusnux_fs::binfmt_script;
 pub use rusnux_drv_base as device;
 pub use rusnux_of::fdt;
 pub mod of_kobj {
@@ -152,7 +151,6 @@ pub use rusnux_linux_compat as compat;
 // The syscall implementations share process state inside this crate.
 // Keep the public runtime API stable for the boot and board crates.
 use fcntl_flags::*;
-use ioctls::*;
 use poll_flags::*;
 use prctl::*;
 use runtime::*;
@@ -165,7 +163,6 @@ use stat_flags::*;
 #[path = "../init/init_task.rs"]
 mod init_task;
 use rusnux_lib::global;
-use rusnux_lib::kfifo::ByteRing;
 
 mod uaccess;
 pub(crate) use rusnux_fs::ext4_file;
@@ -176,46 +173,43 @@ pub(crate) use rusnux_tty as tty_io;
 #[path = "fs.rs"]
 mod elf_load;
 use elf_load::{d_path, file_table, proc_attr, procns};
-#[path = "../fs/eventfd.rs"]
+#[path = "fs/eventfd.rs"]
 mod eventfd;
-#[path = "../fs/eventpoll.rs"]
+#[path = "fs/eventpoll.rs"]
 mod eventpoll;
-#[path = "../fs/exec.rs"]
+#[path = "fs/exec.rs"]
 mod exec;
-#[path = "../fs/fcntl.rs"]
-mod fcntl;
-#[path = "../fs/file.rs"]
+use rusnux_fs::fcntl;
+#[path = "fs/file.rs"]
 mod file;
-#[path = "../fs/vfs_file.rs"]
-mod vfs_file;
-#[path = "../fs/ioctl.rs"]
-mod ioctl;
-#[path = "../fs/namei.rs"]
+use rusnux_fs::vfs_file;
+use rusnux_fs::ioctl;
+#[path = "fs/namei.rs"]
 mod namei;
-#[path = "../fs/namespace.rs"]
+#[path = "fs/namespace.rs"]
 mod namespace;
 mod nsproxy;
 #[path = "cgroup/cgroupfs.rs"]
 mod cgroupfs;
 #[path = "bpf/syscall.rs"]
 mod bpf_syscall;
-#[path = "../fs/open.rs"]
+#[path = "fs/open.rs"]
 mod open;
-#[path = "../fs/pipe.rs"]
+#[path = "fs/pipe.rs"]
 mod pipe;
-#[path = "../fs/read_write.rs"]
+#[path = "fs/read_write.rs"]
 mod read_write;
-#[path = "../fs/readdir.rs"]
+#[path = "fs/readdir.rs"]
 mod readdir;
-#[path = "../fs/select.rs"]
+#[path = "fs/select.rs"]
 mod select;
-#[path = "../fs/stat.rs"]
+#[path = "fs/stat.rs"]
 mod stat;
-#[path = "../fs/statfs.rs"]
+#[path = "fs/statfs.rs"]
 mod statfs;
-#[path = "../fs/utimes.rs"]
+#[path = "fs/utimes.rs"]
 mod utimes;
-#[path = "../fs/xattr.rs"]
+#[path = "fs/xattr.rs"]
 mod xattr;
 mod capability;
 #[path = "../tools/testing/selftests/syscalls/runtime.rs"]
@@ -259,7 +253,6 @@ mod ptrace;
 
 use rusnux_linux::socket as socket_flags;
 use rusnux_uapi::asm_generic::fcntl as fcntl_flags;
-use rusnux_uapi::asm_generic::ioctls;
 use rusnux_uapi::asm_generic::poll as poll_flags;
 use rusnux_uapi::linux::fs as seek;
 use rusnux_uapi::linux::prctl;

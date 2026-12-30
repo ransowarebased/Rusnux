@@ -45,6 +45,7 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
 /// and returns its exit code.
 ///
 /// # Safety
+/// Install the SVC handler for this runtime before entering userspace.
 /// Same safety requirements as [`load_elf_user_image`] and [`usermode::enter_user_mode`].
 pub unsafe fn run_elf_in_el0<A: PageTableAllocator>(
     elf_bytes: &[u8],
@@ -108,7 +109,16 @@ pub(crate) mod d_path {
 pub(crate) mod procns {
     use super::*;
 
-    const NS_NAMES: [&str; 6] = ["cgroup", "ipc", "mnt", "net", "pid", "uts"];
+    // The index also determines the inode number of each namespace link.
+    const NS_NAMES: [&str; NsKind::ALL.len()] = {
+        let mut names = [""; NsKind::ALL.len()];
+        let mut i = 0;
+        while i < names.len() {
+            names[i] = NsKind::ALL[i].name();
+            i += 1;
+        }
+        names
+    };
 
     /// Kernel implementation of [`ProcNsOps`] backed by `nsproxy` and `cgroupfs`.
     pub(crate) struct KernelProcNsOps;
@@ -244,5 +254,25 @@ pub(crate) mod proc_attr {
                 status_flags,
             )
         }
+    }
+}
+
+impl rusnux_fs::vfs_file::VfsHost for KernelSyscallRuntime {
+    fn mounted_vfs(&self) -> Option<&crate::vfs::Vfs> {
+        self.vfs.as_ref()
+    }
+    fn generic_file_mmap(
+        &mut self,
+        file: &file_table::File,
+        request: &crate::fs::MmapRequest,
+        vma: &mut rusnux_mm::vmm::VmArea,
+    ) -> Result<(), Errno> {
+        KernelSyscallRuntime::generic_file_mmap(self, file, request, vma)
+    }
+    fn check_write(&mut self, fd: i32) -> Result<(), Errno> {
+        self.mac_fd(fd, &["write"])
+    }
+    fn path_security(&mut self, path: &str) -> Result<Option<(u32, &'static str)>, Errno> {
+        KernelSyscallRuntime::path_security(self, path, false)
     }
 }

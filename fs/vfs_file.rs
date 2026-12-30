@@ -1,47 +1,59 @@
 //! `file_operations` of a file opened by path on the mounted VFS.
-use super::file_table::File;
+use crate::read_write::UserIo;
+use rusnux_linux::fs::{File, FileContext, FileOperations, MmapRequest};
+use rusnux_uapi::fcntl::O_APPEND;
+pub trait VfsHost: FileContext + UserIo {
+    fn mounted_vfs(&self) -> Option<&Vfs>;
+    fn generic_file_mmap(
+        &mut self,
+        file: &File<Self>,
+        request: &MmapRequest<Self::PageFlags>,
+        vma: &mut Self::VmArea,
+    ) -> Result<(), Errno>;
+    fn check_write(&mut self, fd: i32) -> Result<(), Errno>;
+    fn path_security(&mut self, path: &str) -> Result<Option<(u32, &'static str)>, Errno>;
+}
+
 use super::namespace::vfs_to_errno;
 use super::read_write::{generic_file_llseek, read_to_user, write_from_user};
 use super::stat::fill_vfs_stat;
-use super::{KernelSyscallRuntime, O_APPEND};
-use crate::fs::{FileOperations, MmapRequest};
-use crate::mm::vmm::VmArea;
+
 use crate::vfs::{DirEntry, Vfs};
 use alloc::vec::Vec;
-use rusnux_linux_compat::errno::Errno;
-use rusnux_linux_compat::types::Stat;
+use rusnux_uapi::errno::Errno;
+use rusnux_uapi::types::Stat;
 
 /// The operations of a VFS file; its name is the file's `f_path`.
 #[derive(Clone, Copy)]
-pub(super) struct VfsFile;
+pub struct VfsFile;
 
-pub(super) fn path(file: &File) -> &str {
+pub fn path<C: VfsHost>(file: &File<C>) -> &str {
     file.f_path.as_ref().map_or("", |p| p.name.as_str())
 }
 
-fn vfs(rt: &KernelSyscallRuntime, missing: Errno) -> Result<&Vfs, Errno> {
-    rt.vfs.as_ref().ok_or(missing)
+fn vfs<C: VfsHost>(rt: &C, missing: Errno) -> Result<&Vfs, Errno> {
+    rt.mounted_vfs().ok_or(missing)
 }
 
-fn read_at(rt: &KernelSyscallRuntime, file: &File, pos: u64, out: &mut [u8]) -> Result<usize, Errno> {
+fn read_at<C: VfsHost>(rt: &C, file: &File<C>, pos: u64, out: &mut [u8]) -> Result<usize, Errno> {
     vfs(rt, Errno::ENOSYS)?
         .read(path(file), pos, out)
         .map_err(vfs_to_errno)
 }
 
-fn write_at(rt: &KernelSyscallRuntime, file: &File, pos: u64, data: &[u8]) -> Result<usize, Errno> {
+fn write_at<C: VfsHost>(rt: &C, file: &File<C>, pos: u64, data: &[u8]) -> Result<usize, Errno> {
     vfs(rt, Errno::ENOSYS)?
         .write(path(file), pos, data)
         .map_err(vfs_to_errno)
 }
 
-impl FileOperations<KernelSyscallRuntime> for VfsFile {
-    fn read(&self, file: &File, rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
-        read_to_user(buf, count, false, |chunk| self.read_iter(file, rt, chunk))
+impl<C: VfsHost> FileOperations<C> for VfsFile {
+    fn read(&self, file: &File<C>, rt: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
+        read_to_user::<C>(buf, count, false, |chunk| self.read_iter(file, rt, chunk))
     }
 
-    fn write(&self, file: &File, rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
-        write_from_user(buf, count, |chunk| {
+    fn write(&self, file: &File<C>, rt: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
+        write_from_user::<C>(buf, count, |chunk| {
             let mut pos = file.pos();
             let vfs = vfs(rt, Errno::ENOSYS)?;
             if (file.flags() & O_APPEND) != 0 {
@@ -55,27 +67,33 @@ impl FileOperations<KernelSyscallRuntime> for VfsFile {
         })
     }
 
-    fn read_iter(&self, file: &File, rt: &mut KernelSyscallRuntime, out: &mut [u8]) -> Result<usize, Errno> {
+    fn read_iter(&self, file: &File<C>, rt: &mut C, out: &mut [u8]) -> Result<usize, Errno> {
         let n = read_at(rt, file, file.pos(), out)?;
         file.advance(n);
         Ok(n)
     }
 
-    fn write_iter(&self, file: &File, rt: &mut KernelSyscallRuntime, data: &[u8]) -> Result<usize, Errno> {
+    fn write_iter(&self, file: &File<C>, rt: &mut C, data: &[u8]) -> Result<usize, Errno> {
         let n = write_at(rt, file, file.pos(), data)?;
         file.advance(n);
         Ok(n)
     }
 
-    fn pread(&self, file: &File, rt: &mut KernelSyscallRuntime, pos: u64, out: &mut [u8]) -> Result<usize, Errno> {
+    fn pread(&self, file: &File<C>, rt: &mut C, pos: u64, out: &mut [u8]) -> Result<usize, Errno> {
         read_at(rt, file, pos, out)
     }
 
-    fn pwrite(&self, file: &File, rt: &mut KernelSyscallRuntime, pos: u64, data: &[u8]) -> Result<usize, Errno> {
+    fn pwrite(&self, file: &File<C>, rt: &mut C, pos: u64, data: &[u8]) -> Result<usize, Errno> {
         write_at(rt, file, pos, data)
     }
 
-    fn llseek(&self, file: &File, rt: &mut KernelSyscallRuntime, offset: isize, whence: i32) -> Result<usize, Errno> {
+    fn llseek(
+        &self,
+        file: &File<C>,
+        rt: &mut C,
+        offset: isize,
+        whence: i32,
+    ) -> Result<usize, Errno> {
         generic_file_llseek(file, offset, whence, || {
             let st = vfs(rt, Errno::ENOENT)?
                 .stat(path(file))
@@ -84,29 +102,41 @@ impl FileOperations<KernelSyscallRuntime> for VfsFile {
         })
     }
 
-    fn iterate_shared(&self, file: &File, rt: &mut KernelSyscallRuntime) -> Result<Vec<DirEntry>, Errno> {
+    fn iterate_shared(&self, file: &File<C>, rt: &mut C) -> Result<Vec<DirEntry>, Errno> {
         vfs(rt, Errno::ENOENT)?
             .readdir(path(file))
             .map_err(vfs_to_errno)
     }
 
-    fn unlocked_ioctl(&self, file: &File, rt: &mut KernelSyscallRuntime, cmd: u32, arg: usize) -> Result<usize, Errno> {
+    fn unlocked_ioctl(
+        &self,
+        file: &File<C>,
+        rt: &mut C,
+        cmd: u32,
+        arg: usize,
+    ) -> Result<usize, Errno> {
         vfs(rt, Errno::ENOTTY)?
             .ioctl(path(file), cmd, arg)
             .map(|v| v as usize)
             .map_err(vfs_to_errno)
     }
 
-    fn bytes_available(&self, file: &File, rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-        let size = rt.vfs.as_ref().and_then(|v| v.stat(path(file)).ok());
+    fn bytes_available(&self, file: &File<C>, rt: &mut C) -> Result<usize, Errno> {
+        let size = rt.mounted_vfs().and_then(|v| v.stat(path(file)).ok());
         Ok(size.map_or(0, |st| st.size.saturating_sub(file.pos()) as usize))
     }
 
-    fn mmap(&self, file: &File, rt: &mut KernelSyscallRuntime, request: &MmapRequest, vma: &mut VmArea) -> Result<(), Errno> {
+    fn mmap(
+        &self,
+        file: &File<C>,
+        rt: &mut C,
+        request: &MmapRequest<C::PageFlags>,
+        vma: &mut C::VmArea,
+    ) -> Result<(), Errno> {
         rt.generic_file_mmap(file, request, vma)
     }
 
-    fn getattr(&self, file: &File, rt: &mut KernelSyscallRuntime, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
+    fn getattr(&self, file: &File<C>, rt: &mut C, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
         let st = vfs(rt, Errno::ENOENT)?
             .stat(path(file))
             .map_err(vfs_to_errno)?;
@@ -114,15 +144,23 @@ impl FileOperations<KernelSyscallRuntime> for VfsFile {
         Ok(())
     }
 
-    fn setsize(&self, file: &File, rt: &mut KernelSyscallRuntime, fd: i32, length: usize) -> Result<(), Errno> {
-        rt.mac_fd(fd, &["write"])?;
+    fn setsize(&self, file: &File<C>, rt: &mut C, fd: i32, length: usize) -> Result<(), Errno> {
+        rt.check_write(fd)?;
         vfs(rt, Errno::ENOSYS)?
             .truncate(path(file), length as u64)
             .map_err(vfs_to_errno)
     }
 
-    fn fallocate(&self, file: &File, rt: &mut KernelSyscallRuntime, fd: i32, mode: i32, offset: u64, len: u64) -> Result<(), Errno> {
-        rt.mac_fd(fd, &["write"])?;
+    fn fallocate(
+        &self,
+        file: &File<C>,
+        rt: &mut C,
+        fd: i32,
+        mode: i32,
+        offset: u64,
+        len: u64,
+    ) -> Result<(), Errno> {
+        rt.check_write(fd)?;
         if mode != 0 && mode != 1 {
             return Err(Errno::EOPNOTSUPP);
         }
@@ -136,11 +174,11 @@ impl FileOperations<KernelSyscallRuntime> for VfsFile {
         Ok(())
     }
 
-    fn security(&self, file: &File, rt: &mut KernelSyscallRuntime) -> Result<Option<(u32, &'static str)>, Errno> {
-        rt.path_security(path(file), false)
+    fn security(&self, file: &File<C>, rt: &mut C) -> Result<Option<(u32, &'static str)>, Errno> {
+        rt.path_security(path(file))
     }
 
-    fn is_tty_input(&self, file: &File) -> bool {
+    fn is_tty_input(&self, file: &File<C>) -> bool {
         matches!(path(file), "/dev/tty" | "/dev/console")
     }
 }

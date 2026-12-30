@@ -11,6 +11,9 @@ pub mod binfmt_script;
 pub use rusnux_lib::crypto::{aes, modes, sha1, sha256};
 pub mod d_path;
 pub mod elf_load;
+pub mod eventfd;
+pub mod eventpoll;
+pub mod exec;
 pub mod ext4;
 #[path = "ext4/file.rs"]
 pub mod ext4_file;
@@ -18,9 +21,24 @@ pub mod ext4_file;
 pub mod ext4_selftest;
 #[path = "f2fs/super.rs"]
 pub mod f2fs;
+pub mod fcntl;
+pub mod file;
 pub mod file_table;
 #[path = "crypto/crypto.rs"]
 pub mod fscrypt;
+pub mod ioctl;
+pub mod namei;
+pub mod namespace;
+pub mod open;
+pub mod pipe;
+pub mod read_write;
+pub mod readdir;
+pub mod select;
+pub mod stat;
+pub mod statfs;
+pub mod utimes;
+pub mod vfs_file;
+pub mod xattr;
 pub use rusnux_block::gpt;
 pub mod locks;
 #[path = "proc/attr.rs"]
@@ -35,14 +53,13 @@ pub mod sync;
 #[path = "vfs.rs"]
 pub mod vfs;
 pub use rusnux_block::{BlockDevice, StorageError};
-pub use rusnux_drv_brd as ramdisk;
 pub use rusnux_dm::verity;
+pub use rusnux_drv_brd as ramdisk;
 
 pub use ext4::{
-    probe_ext4_paths, BlockMapping, Ext4DirEntry, Ext4Extent, Ext4ExtentHeader,
-    Ext4ExtentIdx, Ext4GroupDesc, Ext4Inode, Ext4PathsSummary, Ext4Reader,
-    Ext4Superblock, Ext4Volume, EXT4_EXTENTS_FL, EXT4_EXTENT_MAGIC, EXT4_ROOT_INO,
-    EXT4_SUPER_MAGIC,
+    probe_ext4_paths, BlockMapping, Ext4DirEntry, Ext4Extent, Ext4ExtentHeader, Ext4ExtentIdx,
+    Ext4GroupDesc, Ext4Inode, Ext4PathsSummary, Ext4Reader, Ext4Superblock, Ext4Volume,
+    EXT4_EXTENTS_FL, EXT4_EXTENT_MAGIC, EXT4_ROOT_INO, EXT4_SUPER_MAGIC,
 };
 pub use ext4_selftest::selftest_ext4;
 pub use f2fs::{F2fsProbe, F2fsSuperblock, F2FS_FEATURE_ENCRYPT, F2FS_SUPER_MAGIC};
