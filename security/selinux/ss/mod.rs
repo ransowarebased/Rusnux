@@ -1,6 +1,7 @@
 //! Security server. Policy symbols are one-based. Role/type bitmaps are
 //! zero-based, except for the per-domain permissive map (indexed by type ID).
 mod avtab;
+mod conditional;
 mod constraint;
 mod context;
 pub(super) mod header;
@@ -135,8 +136,21 @@ pub struct Decision {
     pub permissive: bool,
 }
 
+/// One `genfscon` entry. `class == 0` applies to every class.
+struct Genfs {
+    fstype: String,
+    path: String,
+    class: u32,
+    context: Context,
+}
+
 #[derive(Default)]
 pub(super) struct Policy {
+    capabilities: Bitmap,
+    booleans: BTreeMap<u32, conditional::Boolean>,
+    conds: Vec<conditional::Cond>,
+    fs_use: Vec<(String, u32, Context)>,
+    genfs: Vec<Genfs>,
     mls: bool,
     names: Symbols,
     users: BTreeMap<u32, User>,

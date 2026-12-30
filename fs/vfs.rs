@@ -516,10 +516,14 @@ impl Vfs {
     }
 
     /// Resolve the same mount and inode as stat or lstat, including cross-mount links.
-    pub(crate) fn security_inode(&self, path: &str, follow: bool) -> Result<(&dyn Filesystem, Stat), VfsError> {
+    pub(crate) fn security_inode(
+        &self,
+        path: &str,
+        follow: bool,
+    ) -> Result<(&dyn Filesystem, Stat, String), VfsError> {
         let (mp, rel) = self.resolve_follow(path, follow)?;
         let stat = if follow { mp.fs.lookup(&rel)? } else { mp.fs.llookup(&rel)? };
-        Ok((mp.fs.as_ref(), stat))
+        Ok((mp.fs.as_ref(), stat, rel))
     }
 
     /// Looks up metadata for absolute `path`, following symbolic links.

@@ -61,6 +61,7 @@ pub(super) fn sys_clock_settime(
     if rt.euid != 0 {
         return Err(Errno::EPERM);
     }
+    rt.mac_capable(super::CAP_SYS_TIME)?;
     if clockid != CLOCK_REALTIME {
         return Err(Errno::EINVAL);
     }

@@ -7,7 +7,9 @@
 use super::{uaccess, KernelSyscallRuntime};
 use rusnux_linux_compat::dispatch::{SyscallHandler, SyscallTraceEvent};
 use rusnux_linux_compat::errno::Errno;
-use rusnux_linux_compat::syscall_nr::{SYS_FTRUNCATE, SYS_PERSONALITY, SYS_UMASK};
+use rusnux_linux_compat::syscall_nr::{
+    SYS_FTRUNCATE, SYS_PERSONALITY, SYS_PTRACE, SYS_UMASK,
+};
 use rusnux_linux_compat::types::UtsName;
 
 macro_rules! forward {
@@ -40,6 +42,7 @@ impl SyscallHandler for KernelSyscallRuntime {
             SYS_FTRUNCATE => self.sys_ftruncate(args[0] as i32, args[1] as isize),
             SYS_UMASK => self.sys_umask(args[0] as u32),
             SYS_PERSONALITY => self.sys_personality(args[0] as u64),
+            SYS_PTRACE => crate::ptrace::sys_ptrace(self, args[0], args[1] as i32),
             _ => Err(Errno::ENOSYS),
         }
     }
@@ -98,6 +101,8 @@ impl SyscallHandler for KernelSyscallRuntime {
 
         open::sys_chdir(ptr: usize);
         open::sys_chroot(ptr: usize);
+        namespace::sys_mount(_source: usize, target: usize, _fstype: usize, _flags: usize, _data: usize);
+        namespace::sys_umount2(target: usize, _flags: i32);
         open::sys_close(fd: i32);
         open::sys_faccessat(dirfd: i32, pathname: usize, _mode: i32, _flags: i32);
         open::sys_fallocate(fd: i32, mode: i32, offset: isize, len: isize);

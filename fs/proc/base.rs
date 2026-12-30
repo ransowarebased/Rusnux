@@ -10,6 +10,7 @@ use core::fmt::Write;
 use rusnux_arch_aarch64::smp::{self, CpuCluster};
 use rusnux_arch_aarch64::{timer, IrqSafeSpinLock};
 use rusnux_net::loopback::{PROC_NET_ARP, PROC_NET_DEV, PROC_NET_IF_INET6, PROC_NET_ROUTE};
+use rusnux_security::selinux::{TaskSecurity, SECINITSID_KERNEL};
 
 use super::{read_slice_at, DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
 use crate::mm::pmm::PMM;
@@ -24,7 +25,20 @@ struct Process {
     exe: String,
     auxv: Vec<u8>,
     name: String,
+    /// SELinux state, mirrored from the task for labels, `attr` reads and
+    /// checks that target it.
+    security: TaskSecurity,
 }
+
+/// Entries of `/proc/<pid>/attr`.
+pub(crate) const ATTRS: [&str; 6] = [
+    "current",
+    "prev",
+    "exec",
+    "fscreate",
+    "keycreate",
+    "sockcreate",
+];
 
 static PROCESSES: IrqSafeSpinLock<Vec<Process>> = IrqSafeSpinLock::new(Vec::new());
 
@@ -39,6 +53,24 @@ pub(crate) fn set_caller(pid: u64) {
 fn caller(list: &[Process]) -> Option<&Process> {
     let pid = CALLER.load(core::sync::atomic::Ordering::Relaxed);
     list.iter().find(|p| p.pid == pid).or_else(|| list.last())
+}
+
+pub(crate) fn set_task_security(pid: u64, security: TaskSecurity) {
+    if let Some(p) = PROCESSES.lock().iter_mut().find(|p| p.pid == pid) {
+        p.security = security;
+    }
+}
+
+/// SELinux state of a task named by a `/proc` directory (`<pid>` or `self`).
+pub(crate) fn task_security(dir: &str) -> Option<TaskSecurity> {
+    let list = PROCESSES.lock();
+    let dir = if dir == "thread-self" { "self" } else { dir };
+    process_for(&list, dir).map(|p| p.security)
+}
+
+/// Domain of a task named by a `/proc` directory.
+pub(crate) fn task_sid(dir: &str) -> Option<u32> {
+    task_security(dir).map(|security| security.sid)
 }
 
 pub(crate) fn update_maps(pid: u64, maps: String) {
@@ -56,6 +88,11 @@ pub fn publish_process(
     image: &crate::runtime::LoadedDynamicUserImage,
 ) {
     let mut list = PROCESSES.lock();
+    // A new image keeps the task's domain until `set_task_sid` says otherwise.
+    let security = list
+        .iter()
+        .find(|p| p.pid == pid)
+        .map_or(TaskSecurity::new(SECINITSID_KERNEL), |p| p.security);
     list.retain(|p| p.pid != pid);
     let name = argv
         .first()
@@ -85,6 +122,7 @@ pub fn publish_process(
             })
             .collect(),
         name,
+        security,
     });
 }
 
@@ -100,6 +138,7 @@ pub fn fork_process(pid: u64, parent: u64) {
             exe: p.exe.clone(),
             auxv: p.auxv.clone(),
             name: p.name.clone(),
+            security: p.security,
         };
         list.push(child);
     }
@@ -129,6 +168,20 @@ fn task_file(path: &str) -> Option<(Stat, String)> {
     let name = &p.name;
     let state = if pid == current.pid { 'R' } else { 'S' };
     let ino = 1000 + pid * 16;
+    // Contents come from the syscall runtime, which owns the policy.
+    if let Some(attr) = key.strip_prefix("attr/") {
+        let index = ATTRS.iter().position(|&a| a == attr)? as u64;
+        return Some((
+            Stat::new(0x10_0000 + pid * 16 + index, NodeKind::Regular, 0o666, 0, 0),
+            String::new(),
+        ));
+    }
+    if key == "attr" {
+        return Some((
+            Stat::new(0x20_0000 + pid, NodeKind::Directory, 0o555, 0, 0),
+            String::new(),
+        ));
+    }
     if let Some(fd_str) = key.strip_prefix("fd/") {
         if let Ok(fd_num @ 0..=2) = fd_str.parse::<u64>() {
             return Some((
@@ -219,7 +272,7 @@ impl ProcFs {
     pub fn new() -> Self {
         Self {
             cmdline: String::new(),
-            mounts: "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\ndevtmpfs /dev devtmpfs rw 0 0\nsysfs /sys sysfs rw 0 0\n".to_string(),
+            mounts: "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\ndevtmpfs /dev devtmpfs rw 0 0\nsysfs /sys sysfs rw 0 0\nselinuxfs /sys/fs/selinux selinuxfs rw,relatime 0 0\n".to_string(),
             self_maps: String::new(),
             version: "Rusnux 0.1.0 (aarch64-unknown-none)\n".to_string(),
         }
@@ -291,7 +344,7 @@ impl Default for ProcFs {
 }
 
 fn render_filesystems() -> String {
-    "nodev\trootfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tsysfs\n\text4\n\tf2fs\n"
+    "nodev\trootfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tselinuxfs\n\text4\n\tf2fs\n"
         .to_string()
 }
 
@@ -672,11 +725,26 @@ impl Filesystem for ProcFs {
                     })
                     .collect())
             }
+            dir if dir.ends_with("/attr")
+                && task_file(dir).is_some_and(|(st, _)| st.kind == NodeKind::Directory) =>
+            {
+                Ok(ATTRS
+                    .iter()
+                    .filter_map(|name| {
+                        let (st, _) = task_file(&format!("{dir}/{name}"))?;
+                        Some(DirEntry {
+                            ino: st.ino,
+                            kind: st.kind,
+                            name: name.to_string(),
+                        })
+                    })
+                    .collect())
+            }
             dir if task_file(dir).is_some_and(|(st, _)| st.kind == NodeKind::Directory) => {
                 let mut entries = Vec::new();
                 for key in [
                     "stat", "cmdline", "status", "comm", "maps", "smaps", "exe", "auxv", "cwd",
-                    "fd",
+                    "fd", "attr",
                 ] {
                     if let Ok(st) = self.lookup(&format!("{dir}/{key}")) {
                         entries.push(DirEntry {

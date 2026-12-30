@@ -99,7 +99,10 @@ impl KernelSyscallRuntime {
             scheduler: Scheduler::new(),
             vfs: None,
             selinux: SelinuxState::new(),
-            selinux_sid: crate::cred::Creds::root().selinux_sid,
+            security: rusnux_security::selinux::TaskSecurity::new(
+                crate::cred::Creds::root().selinux_sid,
+            ),
+            objects: Default::default(),
             syscall_count: 0,
             seccomp_denials: 0,
             cpu_count: DEFAULT_CPU_COUNT,

@@ -1,13 +1,13 @@
 use super::ashmem_to_errno;
 use super::file::{FdEntry, FdKind};
 use super::namespace::vfs_to_errno;
-use super::selinuxfs::is_known_selinux_node;
+use super::proc_attr::proc_attr_path;
+use super::selinuxfs::selinuxfs_rel;
 use super::{
     KernelSyscallRuntime, AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, FD_CLOEXEC, O_APPEND,
-    O_CLOEXEC, O_NONBLOCK, O_RDONLY, SELINUX_FS_PREFIX,
+    O_CLOEXEC, O_NONBLOCK, O_RDONLY,
 };
 use crate::vfs::{NodeKind, VfsError};
-use alloc::string::String;
 use rusnux_linux_compat::dispatch::SyscallHandler;
 use rusnux_linux_compat::errno::Errno;
 
@@ -94,21 +94,12 @@ pub(super) fn sys_openat(
         }
     }
 
-    if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
-        if !is_known_selinux_node(node) {
-            return Err(Errno::ENOENT);
-        }
-        let fd = rt.alloc_fd_from(
-            0,
-            FdKind::SelinuxNode {
-                name: String::from(node),
-                reply: alloc::vec::Vec::new(),
-                offset: 0,
-            },
-            fd_flags,
-            status_flags,
-        )?;
-        return Ok(fd as usize);
+    if let Some((dir, attr)) = proc_attr_path(&path) {
+        return rt.open_proc_attr(&path, dir, attr, read, write, fd_flags, status_flags);
+    }
+
+    if let Some(node) = selinuxfs_rel(&path) {
+        return rt.open_selinuxfs(node, read, write, fd_flags, status_flags);
     }
 
     let nofollow = (flags & O_NOFOLLOW) != 0;
@@ -217,12 +208,8 @@ pub(super) fn sys_faccessat(
     if crate::binder_file::binder_lookup_instance(&path).is_some() {
         return Ok(0);
     }
-    if let Some(node) = path.strip_prefix(SELINUX_FS_PREFIX) {
-        return if is_known_selinux_node(node) {
-            Ok(0)
-        } else {
-            Err(Errno::ENOENT)
-        };
+    if let Some(node) = selinuxfs_rel(&path) {
+        return rt.stat_selinuxfs(node).map(|_| 0);
     }
     let mut perms = [""; 3];
     let mut n = 0;
@@ -351,6 +338,7 @@ pub(super) fn sys_chroot(rt: &mut KernelSyscallRuntime, ptr: usize) -> Result<us
     if rt.euid != 0 {
         return Err(Errno::EPERM);
     }
+    rt.mac_capable(super::CAP_SYS_CHROOT)?;
     let path = rt.absolute(&rt.read_cstr(ptr, 256)?);
     let st = rt
         .vfs
@@ -442,6 +430,9 @@ pub(super) fn sys_fchown(
     };
     let uid = (owner != u32::MAX).then_some(owner);
     let gid = (group != u32::MAX).then_some(group);
+    if uid.is_some() {
+        rt.mac_capable(super::CAP_CHOWN)?;
+    }
     rt.mac_fd(fd, &["setattr"])?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     vfs.chown(&path, uid, gid).map_err(vfs_to_errno)?;
@@ -466,6 +457,9 @@ pub(super) fn sys_fchownat(
     let path = rt.resolve_at(dirfd, pathname)?;
     let uid = (owner != u32::MAX).then_some(owner);
     let gid = (group != u32::MAX).then_some(group);
+    if uid.is_some() {
+        rt.mac_capable(super::CAP_CHOWN)?;
+    }
     rt.mac_path(&path, (flags & AT_SYMLINK_NOFOLLOW) == 0, &["setattr"])?;
     let vfs = rt.vfs.as_ref().ok_or(Errno::EROFS)?;
     if (flags & AT_SYMLINK_NOFOLLOW) != 0 {

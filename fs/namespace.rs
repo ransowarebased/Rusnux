@@ -72,3 +72,36 @@ impl KernelSyscallRuntime {
         self.ro_fs.take()
     }
 }
+
+/// Mounts are fixed at boot. The permission checks still run, so a denied
+/// caller sees the policy's answer instead of `ENOSYS`.
+pub(super) fn sys_mount(
+    rt: &mut KernelSyscallRuntime,
+    _source: usize,
+    target: usize,
+    _fstype: usize,
+    _flags: usize,
+    _data: usize,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if rt.euid != 0 {
+        return Err(Errno::EPERM);
+    }
+    rt.mac_capable(super::CAP_SYS_ADMIN)?;
+    let path = rt.resolve_at(super::AT_FDCWD, target)?;
+    rt.mac_mount(&path)?;
+    Err(Errno::ENOSYS)
+}
+
+pub(super) fn sys_umount2(
+    rt: &mut KernelSyscallRuntime,
+    _target: usize,
+    _flags: i32,
+) -> Result<usize, Errno> {
+    rt.seccomp_guard()?;
+    if rt.euid != 0 {
+        return Err(Errno::EPERM);
+    }
+    rt.mac_capable(super::CAP_SYS_ADMIN)?;
+    Err(Errno::ENOSYS)
+}
