@@ -37,8 +37,14 @@ pub struct ProbeContext {
 }
 
 impl ProbeContext {
-    /// Discovers the active GIC and optional wakeup parent phandles from `tree`.
+    /// Discovers the active GIC phandle from `tree`.
     pub fn discover(tree: &Fdt<'_>) -> Self {
+        Self::discover_with_wake_compats(tree, &[])
+    }
+
+    /// Discovers the active GIC and any optional wakeup interrupt-controller parent
+    /// matching `wake_compats` (3-cell `#interrupt-cells` nodes chained to the GIC).
+    pub fn discover_with_wake_compats(tree: &Fdt<'_>, wake_compats: &[&str]) -> Self {
         let mut ctx = Self::default();
         tree.devices(|d| {
             let n = d.node;
@@ -49,7 +55,9 @@ impl ProbeContext {
                 if ctx.gic_phandle.is_none() {
                     ctx.gic_phandle = node_phandle(n);
                 }
-            } else if n.is_compatible("qcom,mpm-gic") && n.interrupt_cells() == Some(3) {
+            } else if n.interrupt_cells() == Some(3)
+                && wake_compats.iter().any(|compat| n.is_compatible(compat))
+            {
                 ctx.wake_parent = node_phandle(n).zip(n.u32_prop("interrupt-parent"));
             }
         });
@@ -66,7 +74,7 @@ impl ProbeContext {
 
 /// Platform driver descriptor matched against DT `compatible` strings.
 pub struct PlatformDriver {
-    /// Human-readable driver name (e.g. `"gcc-sm6125"`).
+    /// Human-readable driver name (e.g. `"example-clk"`).
     pub name: &'static str,
     /// DT `compatible` strings matched against each enabled device node.
     pub of_match_table: &'static [&'static str],
@@ -131,7 +139,19 @@ pub fn probe_level(
 ///
 /// Returns the total number of successful `probe` calls across all levels.
 pub fn probe_all(tree: &Fdt<'_>, drivers: &[&PlatformDriver]) -> usize {
-    let ctx = ProbeContext::discover(tree);
+    probe_all_with_wake_compats(tree, drivers, &[])
+}
+
+/// Probes all registered `drivers` against `tree` in [`INITCALL_LEVELS`] order,
+/// recognizing any wakeup interrupt-controller parents listed in `wake_compats`.
+///
+/// Returns the total number of successful `probe` calls across all levels.
+pub fn probe_all_with_wake_compats(
+    tree: &Fdt<'_>,
+    drivers: &[&PlatformDriver],
+    wake_compats: &[&str],
+) -> usize {
+    let ctx = ProbeContext::discover_with_wake_compats(tree, wake_compats);
     let mut bound = 0usize;
     for level in INITCALL_LEVELS {
         bound += probe_level(tree, drivers, level, &ctx);

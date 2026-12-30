@@ -50,6 +50,9 @@ pub const PLATFORM_DRIVERS: &[&platform::PlatformDriver] = &[
     &sdhci_msm::PLATFORM_DRIVER,
 ];
 
+/// Vendor wakeup interrupt-controller compatibles chained to the primary GIC.
+const WAKE_PARENT_COMPATIBLES: &[&str] = &["qcom,mpm-gic"];
+
 /// Probes all registered platform drivers against `tree` in initcall order.
 ///
 /// Also records any `/reserved-memory/cont_splash_region` reservation for `simplefb`.
@@ -58,7 +61,7 @@ pub fn probe_dt_drivers(tree: &Fdt<'_>) -> usize {
     tree.devices(|dev| {
         let _ = simplefb::dt_probe_reserved(dev);
     });
-    platform::probe_all(tree, PLATFORM_DRIVERS)
+    platform::probe_all_with_wake_compats(tree, PLATFORM_DRIVERS, WAKE_PARENT_COMPATIBLES)
 }
 
 /// Fixed-capacity stack formatting buffer shared by early-boot drivers (zero heap allocation).
