@@ -17,6 +17,23 @@ Generic interface definitions now live in [`Documentation/ABI/`](../../ABI/READM
 
 ---
 
+## Storage encryption and verification
+
+Read from the stock `recovery.img` ramdisk and `vbmeta.img`:
+
+- `miui.factoryreset.fstab` mounts `/data` as f2fs with
+  `fileencryption=ice,wrappedkey`. The master keys are hardware-wrapped and
+  usable only through the inline crypto engine (ICE), so software fscrypt
+  cannot read the stock `userdata`.
+- `prop.default` has `ro.product.first_api_level=28`, which implies fscrypt
+  policy version 1. `TODO(re)`: confirm the contents and names modes against
+  an on-disk encryption context.
+- `vbmeta.img` describes the `vendor` hashtree with `sha1`.
+- `TODO(re)`: SCM calls that program ICE key slots and derive the software
+  secret for file names.
+
+---
+
 ## 1. `/dev/*` Ownership, Modes, and SELinux Notes
 
 | Path | Kind | Mode | Owner:Group | Ioctl Magic | Symlink Target | Subsystem | Notes (ginkgo / MIUI V12.5.2.0) |

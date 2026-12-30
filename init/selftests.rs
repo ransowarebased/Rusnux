@@ -20,8 +20,8 @@ use rusnux_drv_storage::selftest_sdhci;
 use rusnux_drv_trustzone::{qce::QCEDEV_IOC_MAGIC, selftest_qseecom_scm};
 use rusnux_drv_usb::selftest_usb;
 use rusnux_fs::{
-    ext4_selftest::selftest_ext4_phase3, selftest_ext4, selftest_partition_view, selftest_verity,
-    GptHeader,
+    ext4_selftest::selftest_ext4_phase3, selftest_ext4, selftest_fscrypt, selftest_partition_view,
+    selftest_verity, GptHeader,
 };
 use rusnux_ipc::{selftest_ashmem, selftest_binder, AshmemRegion, BinderContext, BinderDomain};
 use rusnux_kernel_core::elf::selftest_elf_dynamic;
@@ -128,12 +128,13 @@ pub(super) fn run_driver_smoke_checks() {
     let (touch_ok, sensors_ok) = (true, true);
     log_info!(
         "drv-test-r4",
-        "touch={} binder={} power_supply={} seccomp={} verity={} sensors={} usb={}",
+        "touch={} binder={} power_supply={} seccomp={} verity={} fscrypt={} sensors={} usb={}",
         touch_ok,
         selftest_binder(),
         selftest_power_supply(),
         selftest_seccomp(),
         selftest_verity(),
+        selftest_fscrypt(),
         sensors_ok,
         selftest_usb()
     );

@@ -41,6 +41,7 @@ as a unified multiplatform image (default) or without vendor/board crates:
 | Linux syscall numbers, layouts and dispatch | [unistd.rs](../arch/arm64/include/uapi/asm/unistd.rs), [include/uapi](../include/uapi), [kernel/compat](../kernel/compat) |
 | Process state and syscall implementations | [kernel/runtime.rs](../kernel/runtime.rs), [arch/arm64/kernel/sys.rs](../arch/arm64/kernel/sys.rs), [subsystem map](#system-calls) |
 | Pipes and local sockets | [fs/pipe.rs](../fs/pipe.rs), [net/unix/af_unix.rs](../net/unix/af_unix.rs) |
+| File encryption and verified blocks | [fs/crypto](../fs/crypto), [lib/crypto](../lib/crypto), [dm-verity.rs](../drivers/md/dm-verity.rs) |
 | Block interface and GPT | [block](../block), [block/partitions/efi.rs](../block/partitions/efi.rs) |
 | MMC protocol and eMMC reads | [drivers/mmc/core](../drivers/mmc/core), [block.rs](../drivers/mmc/core/block.rs), [mmc.rs](../drivers/mmc/core/mmc.rs) |
 | SDHCI hardware and Qualcomm extensions | [sdhci.rs](../drivers/mmc/host/sdhci.rs), [sdhci-msm.rs](../drivers/mmc/host/sdhci-msm.rs) |

@@ -1,10 +1,13 @@
 //! Clean-room, `#![no_std]`, zero-external-dep read-only `dm-verity` block verifier.
 //!
-//! Verifies salted SHA-256 Merkle tree blocks on every [`BlockDevice::read_blocks`] call.
+//! Verifies salted SHA-256 or SHA-1 Merkle tree blocks on every
+//! [`BlockDevice::read_blocks`] call. Parameters come from the on-disk
+//! superblock or, as on Android (AVB), from a device-mapper table line.
 //! Rejects even a 1-bit tamper in any data block or hash block with
 //! [`StorageError::BadChecksum`] and zeroes unverified output buffers on failure.
 
 use crate::ramdisk::RamBlockDevice;
+use crate::sha1::{sha1_pair, SHA1_DIGEST_SIZE};
 use crate::sha256::{digest_eq, sha256_pair, Sha256, SHA256_DIGEST_SIZE};
 use crate::{BlockDevice, StorageError};
 
@@ -125,19 +128,44 @@ impl VeritySuperblock {
         self.algorithm_str() == "sha256"
     }
 
+    /// Digest length of the hash algorithm, or `None` if it is not supported.
+    pub fn digest_size(&self) -> Option<usize> {
+        match self.algorithm_str() {
+            "sha256" => Some(SHA256_DIGEST_SIZE),
+            "sha1" => Some(SHA1_DIGEST_SIZE),
+            _ => None,
+        }
+    }
+
     /// Return the active salt bytes (`salt[..salt_size]`).
     pub fn salt_bytes(&self) -> &[u8] {
         &self.salt[..self.salt_size as usize]
     }
 
-    /// Number of 32-byte SHA-256 digests stored per hash block.
+    /// Number of digests stored per hash block: always a power of two, so a
+    /// 4096 byte block holds 128 digests for SHA-1 too.
     pub fn hashes_per_block(&self) -> usize {
-        (self.hash_block_size as usize) / SHA256_DIGEST_SIZE
+        match self.digest_size() {
+            Some(size) if self.hash_block_size as usize >= size => {
+                1 << (self.hash_block_size as usize / size).ilog2()
+            }
+            _ => 0,
+        }
+    }
+
+    /// Byte distance between consecutive digests in a hash block. Format 1
+    /// pads each digest to fill the block; format 0 packs them.
+    fn digest_stride(&self) -> usize {
+        if self.hash_type == VERITY_HASH_TYPE_LEGACY {
+            self.digest_size().unwrap_or(0)
+        } else {
+            self.hash_block_size as usize / self.hashes_per_block().max(1)
+        }
     }
 
     /// Compute the top-down on-disk Merkle tree layout for this superblock.
     pub fn compute_layout(&self) -> Result<VerityTreeLayout, StorageError> {
-        if !self.is_sha256() {
+        if self.digest_size().is_none() {
             return Err(StorageError::UnsupportedVersion);
         }
         let hpb = self.hashes_per_block() as u64;
@@ -179,15 +207,147 @@ impl VeritySuperblock {
         })
     }
 
-    /// Compute the salted SHA-256 hash of a data or hash block per `hash_type`.
+    /// Compute the salted hash of a data or hash block per `hash_type`.
+    /// SHA-1 digests are zero-padded to 32 bytes.
     pub fn hash_block(&self, block: &[u8]) -> [u8; SHA256_DIGEST_SIZE] {
         let salt = self.salt_bytes();
-        if self.hash_type == VERITY_HASH_TYPE_SALTED {
-            sha256_pair(salt, block)
+        let (first, second) = if self.hash_type == VERITY_HASH_TYPE_SALTED {
+            (salt, block)
         } else {
-            sha256_pair(block, salt)
+            (block, salt)
+        };
+        if self.digest_size() == Some(SHA1_DIGEST_SIZE) {
+            let mut out = [0u8; SHA256_DIGEST_SIZE];
+            out[..SHA1_DIGEST_SIZE].copy_from_slice(&sha1_pair(first, second));
+            out
+        } else {
+            sha256_pair(first, second)
         }
     }
+}
+
+/// Parameters parsed from a `verity` device-mapper table line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerityTable {
+    /// Hash parameters in superblock form (the UUID is zero).
+    pub sb: VeritySuperblock,
+    /// Expected root digest, zero-padded to 32 bytes.
+    pub root_digest: [u8; SHA256_DIGEST_SIZE],
+    /// First block of the hash tree on the hash device, in hash blocks.
+    pub hash_start_block: u64,
+    /// Blocks whose expected digest is that of an all-zero block read as zeros.
+    pub ignore_zero_blocks: bool,
+}
+
+impl VerityTable {
+    /// Parses `<version> <data_dev> <hash_dev> <data_bs> <hash_bs>
+    /// <data_blocks> <hash_start> <algorithm> <root> <salt> [<n> <opts>...]`.
+    ///
+    /// The device fields are ignored; the caller supplies the devices. Forward
+    /// error correction options are accepted but no correction is attempted.
+    /// Unknown options, including `ignore_corruption`, are refused.
+    pub fn parse(line: &str) -> Result<Self, StorageError> {
+        const BAD: StorageError = StorageError::CorruptMetadata;
+        let mut args = line.split_ascii_whitespace();
+        let mut next = || args.next().ok_or(BAD);
+
+        let hash_type: u32 = next()?.parse().map_err(|_| BAD)?;
+        let _data_dev = next()?;
+        let _hash_dev = next()?;
+        let data_block_size: u32 = next()?.parse().map_err(|_| BAD)?;
+        let hash_block_size: u32 = next()?.parse().map_err(|_| BAD)?;
+        let data_blocks: u64 = next()?.parse().map_err(|_| BAD)?;
+        let hash_start_block: u64 = next()?.parse().map_err(|_| BAD)?;
+        let name = next()?.as_bytes();
+        let root_hex = next()?;
+        let salt_hex = next()?;
+
+        if hash_type != VERITY_HASH_TYPE_LEGACY && hash_type != VERITY_HASH_TYPE_SALTED {
+            return Err(StorageError::UnsupportedVersion);
+        }
+        if !valid_block_size(data_block_size)
+            || !valid_block_size(hash_block_size)
+            || (hash_block_size as usize) < SHA256_DIGEST_SIZE * 2
+        {
+            return Err(StorageError::UnsupportedVersion);
+        }
+        let mut algorithm = [0u8; 32];
+        algorithm
+            .get_mut(..name.len())
+            .ok_or(StorageError::UnsupportedVersion)?
+            .copy_from_slice(name);
+
+        let mut salt = [0u8; VERITY_MAX_SALT_SIZE];
+        let salt_size = if salt_hex == "-" {
+            0
+        } else {
+            decode_hex(salt_hex, &mut salt)?
+        };
+        let sb = VeritySuperblock {
+            version: VERITY_VERSION,
+            hash_type,
+            uuid: [0; 16],
+            algorithm,
+            data_block_size,
+            hash_block_size,
+            data_blocks,
+            salt_size: salt_size as u16,
+            salt,
+        };
+
+        let mut root_digest = [0u8; SHA256_DIGEST_SIZE];
+        let digest_size = sb.digest_size().ok_or(StorageError::UnsupportedVersion)?;
+        if decode_hex(root_hex, &mut root_digest)? != digest_size {
+            return Err(BAD);
+        }
+
+        let mut ignore_zero_blocks = false;
+        if let Some(count) = args.next() {
+            let mut left: usize = count.parse().map_err(|_| BAD)?;
+            while left > 0 {
+                let option = args.next().ok_or(BAD)?;
+                let values = match option {
+                    "ignore_zero_blocks" => {
+                        ignore_zero_blocks = true;
+                        0
+                    }
+                    "restart_on_corruption" | "panic_on_corruption" | "check_at_most_once" => 0,
+                    "use_fec_from_device" | "fec_blocks" | "fec_start" | "fec_roots" => 1,
+                    _ => return Err(StorageError::UnsupportedVersion),
+                };
+                for _ in 0..values {
+                    args.next().ok_or(BAD)?;
+                }
+                left = left.checked_sub(1 + values).ok_or(BAD)?;
+            }
+        }
+        if args.next().is_some() {
+            return Err(BAD);
+        }
+
+        Ok(Self {
+            sb,
+            root_digest,
+            hash_start_block,
+            ignore_zero_blocks,
+        })
+    }
+}
+
+fn decode_hex(text: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+    let text = text.as_bytes();
+    if text.len() % 2 != 0 || text.len() / 2 > out.len() {
+        return Err(StorageError::CorruptMetadata);
+    }
+    let nibble = |c: u8| {
+        char::from(c)
+            .to_digit(16)
+            .ok_or(StorageError::CorruptMetadata)
+    };
+    for (byte, pair) in out.iter_mut().zip(text.chunks_exact(2)) {
+        *byte = (nibble(pair[0])? << 4 | nibble(pair[1])?) as u8;
+    }
+    Ok(text.len() / 2)
 }
 
 /// Computed Merkle tree geometry (offsets are in units of `hash_block_size` from tree start).
@@ -195,7 +355,7 @@ impl VeritySuperblock {
 pub struct VerityTreeLayout {
     /// Number of active Merkle tree levels (`0` when `data_blocks <= 1`).
     pub levels: usize,
-    /// Number of SHA-256 digests packed into each hash block.
+    /// Number of digests in each hash block.
     pub hashes_per_block: usize,
     /// Number of hash blocks allocated at each tree level (level 0 = leaf hashes).
     pub level_blocks: [u64; VERITY_MAX_LEVELS],
@@ -239,6 +399,7 @@ pub struct VerityDevice<'a, D: BlockDevice + ?Sized, H: BlockDevice + ?Sized = D
     sb: VeritySuperblock,
     layout: VerityTreeLayout,
     root_digest: [u8; SHA256_DIGEST_SIZE],
+    ignore_zero_blocks: bool,
 }
 
 impl<'a, D: BlockDevice + ?Sized, H: BlockDevice + ?Sized> VerityDevice<'a, D, H> {
@@ -262,7 +423,13 @@ impl<'a, D: BlockDevice + ?Sized, H: BlockDevice + ?Sized> VerityDevice<'a, D, H
             sb,
             layout,
             root_digest,
+            ignore_zero_blocks: false,
         })
+    }
+
+    /// Enables the `ignore_zero_blocks` table option.
+    pub fn set_ignore_zero_blocks(&mut self, on: bool) {
+        self.ignore_zero_blocks = on;
     }
 
     /// Returns a reference to the parsed dm-verity superblock.
@@ -275,7 +442,7 @@ impl<'a, D: BlockDevice + ?Sized, H: BlockDevice + ?Sized> VerityDevice<'a, D, H
         &self.layout
     }
 
-    /// Returns the expected root SHA-256 digest guarding this volume.
+    /// Returns the expected root digest, zero-padded to 32 bytes.
     pub fn root_digest(&self) -> &[u8; SHA256_DIGEST_SIZE] {
         &self.root_digest
     }
@@ -337,8 +504,17 @@ impl<'a, D: BlockDevice + ?Sized, H: BlockDevice + ?Sized> VerityDevice<'a, D, H
                 return Err(StorageError::BadChecksum);
             }
 
-            let off = slot * SHA256_DIGEST_SIZE;
-            expected.copy_from_slice(&hash_buf[off..off + SHA256_DIGEST_SIZE]);
+            let off = slot * self.sb.digest_stride();
+            let size = self.sb.digest_size().ok_or(StorageError::UnsupportedVersion)?;
+            expected = [0; SHA256_DIGEST_SIZE];
+            expected[..size].copy_from_slice(&hash_buf[off..off + size]);
+        }
+
+        if self.ignore_zero_blocks {
+            out[..data_bs].fill(0);
+            if digest_eq(&self.sb.hash_block(&out[..data_bs]), &expected) {
+                return Ok(());
+            }
         }
 
         // Read and verify the target data block against the leaf expected digest.
@@ -379,6 +555,7 @@ impl<'a, D: BlockDevice + ?Sized> VerityDevice<'a, D, D> {
             sb,
             layout,
             root_digest,
+            ignore_zero_blocks: false,
         })
     }
 }
@@ -729,5 +906,127 @@ pub fn selftest_verity() -> bool {
         }
     }
 
-    true
+    selftest_verity_sha1_table()
+}
+
+/// Two-level SHA-1 tree described by an Android style table line. The root
+/// digest was computed independently with Python.
+fn selftest_verity_sha1_table() -> bool {
+    const BS: usize = 128;
+    const DATA_BLOCKS: usize = 6;
+    const SLOT: usize = 32;
+    let line = "1 253:0 253:0 128 128 6 6 sha1 \
+                a3adcbcad78a4b9410bf4c24c5351b765c4ef0c5 \
+                00112233445566778899aabbccddeeff01020304 \
+                2 restart_on_corruption ignore_zero_blocks";
+    let Ok(table) = VerityTable::parse(line) else {
+        return false;
+    };
+    let sb = table.sb;
+    if sb.hashes_per_block() != 4 || !table.ignore_zero_blocks {
+        return false;
+    }
+
+    let mut data = [0u8; DATA_BLOCKS * BS];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = (i / BS * 7 + i % BS) as u8;
+    }
+    // Root block, then the two leaf blocks.
+    let mut tree = [0u8; 3 * BS];
+    for (i, block) in data.chunks_exact(BS).enumerate() {
+        let off = BS + i * SLOT;
+        tree[off..off + SLOT].copy_from_slice(&sb.hash_block(block));
+    }
+    for i in 0..2 {
+        let digest = sb.hash_block(&tree[(1 + i) * BS..(2 + i) * BS]);
+        tree[i * SLOT..(i + 1) * SLOT].copy_from_slice(&digest);
+    }
+
+    // Damage the last block: it lives under the second leaf.
+    data[DATA_BLOCKS * BS - 1] ^= 1;
+    let (Ok(mut ddev), Ok(mut hdev)) = (
+        RamBlockDevice::new(&mut data, BS),
+        RamBlockDevice::new(&mut tree, BS),
+    ) else {
+        return false;
+    };
+    let Ok(mut vdev) = VerityDevice::new(&mut ddev, 0, &mut hdev, 0, sb, table.root_digest) else {
+        return false;
+    };
+    let mut out = [0u8; BS];
+    vdev.read_blocks(4, &mut out).is_ok()
+        && out[1] == 4 * 7 + 1
+        && vdev.read_blocks(5, &mut out) == Err(StorageError::BadChecksum)
+        && out.iter().all(|&b| b == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use std::{format, vec};
+
+    const ROOT: &str = "89636640616d2e912a4a7ecae6083f52a95825c8";
+
+    #[test]
+    fn selftest_passes() {
+        assert!(selftest_verity());
+    }
+
+    #[test]
+    fn table_rejects_bad_input() {
+        let line = |algorithm: &str, root: &str, tail: &str| {
+            format!("1 a b 4096 4096 8 8 {algorithm} {root} - {tail}")
+        };
+        assert!(VerityTable::parse(&line("sha1", ROOT, "")).is_ok());
+        assert!(VerityTable::parse(&line("sha1", ROOT, "8 use_fec_from_device a fec_blocks 9 fec_start 9 fec_roots 2")).is_ok());
+        for bad in [
+            line("md5", ROOT, ""),
+            line("sha256", ROOT, ""),
+            line("sha1", "zz", ""),
+            line("sha1", ROOT, "1 ignore_corruption"),
+            line("sha1", ROOT, "1 fec_roots 2"),
+            line("sha1", ROOT, "0 extra"),
+        ] {
+            assert!(VerityTable::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The geometry `avbtool` uses: 4096 byte blocks and 128 SHA-1 digests per
+    /// block. The root was computed independently with Python.
+    #[test]
+    fn sha1_tree_with_android_geometry() {
+        const BS: usize = 4096;
+        const DATA_BLOCKS: usize = 130;
+        let table = VerityTable::parse(&format!(
+            "1 a b 4096 4096 130 130 sha1 {ROOT} 00112233445566778899aabbccddeeff01020304"
+        ))
+        .unwrap();
+        let sb = table.sb;
+        assert_eq!(sb.hashes_per_block(), 128);
+
+        let mut data = vec![0u8; DATA_BLOCKS * BS];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i / BS * 7 + i % BS) as u8;
+        }
+        let mut tree = vec![0u8; 3 * BS];
+        for (i, block) in data.chunks_exact(BS).enumerate() {
+            tree[BS + i * 32..][..32].copy_from_slice(&sb.hash_block(block));
+        }
+        for i in 0..2 {
+            let digest = sb.hash_block(&tree[(1 + i) * BS..][..BS]);
+            tree[i * 32..][..32].copy_from_slice(&digest);
+        }
+
+        let mut ddev = RamBlockDevice::new(&mut data, BS).unwrap();
+        let mut hdev = RamBlockDevice::new(&mut tree, BS).unwrap();
+        let mut vdev =
+            VerityDevice::new(&mut ddev, 0, &mut hdev, 0, sb, table.root_digest).unwrap();
+        let mut out = vec![0u8; BS];
+        for lba in [0, 127, 128, 129] {
+            vdev.read_blocks(lba, &mut out).unwrap();
+            assert_eq!(out[1], (lba * 7 + 1) as u8);
+        }
+    }
 }
