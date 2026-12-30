@@ -1,15 +1,8 @@
 #![no_std]
-//! Generic serial console trait and UART backends.
-
-#[path = "amba-pl011.rs"]
-pub mod pl011;
-#[path = "qcom_geni_serial.rs"]
-pub mod qcom_geni;
+//! Generic serial console trait. UART drivers live in `rusnux-drivers`.
 
 use core::fmt;
 
-pub use pl011::{Pl011Uart, QEMU_VIRT_PL011_BASE};
-pub use qcom_geni::{GeniUartConfig, QcomGeniUart};
 
 /// Error codes returned by polled serial and console drivers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

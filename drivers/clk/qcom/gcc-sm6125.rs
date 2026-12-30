@@ -1,9 +1,150 @@
-//! SM6125 Global Clock Controller (GCC) traits and descriptor table skeleton.
+//! SM6125 Global Clock Controller (GCC) traits, descriptor table, and DT-probed helpers.
 
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use crate::clk::{ClockController, ClockDesc, ClockTableProfile, ResetController, ResetDesc};
-use crate::BusError;
+use rusnux_arch_aarch64::{barrier, io, timer};
+use crate::{
+    BusError, ClockController, ClockDesc, ClockTableProfile, ResetController, ResetDesc,
+};
+use rusnux_kernel_core::fdt::address::Device;
+
+use crate::platform::{checked_mmio, node_phandle, InitcallLevel, PlatformDriver, ProbeContext};
+
+/// Offset of `gcc_qusb2phy_prim_bcr` relative to the GCC base address.
+pub const GCC_QUSB2PHY_PRIM_BCR_OFFSET: usize = 0x1C000;
+
+const GCC_CBCR_CLK_ENABLE: u32 = 1 << 0;
+const GCC_USB30_PRIM_GDSC_OFFSET: usize = 0x1A004;
+const GDSC_SW_COLLAPSE: u32 = 1 << 0;
+const GDSC_PWR_ON: u32 = 1 << 31;
+
+const GCC_SDCC1_CBCR_OFFSETS: &[usize] = &[
+    0x38004, // gcc_sdcc1_apps_clk
+    0x38008, // gcc_sdcc1_ahb_clk
+    0x3800C, // gcc_sdcc1_ice_core_clk
+];
+
+const GCC_USB30_CBCR_OFFSETS: &[usize] = &[
+    0x1A010, // gcc_usb30_prim_master_clk
+    0x1A014, // gcc_usb30_prim_sleep_clk
+    0x1A018, // gcc_usb30_prim_mock_utmi_clk
+    0x1A054, // gcc_usb3_prim_phy_com_aux_clk
+    0x1A080, // gcc_sys_noc_usb3_prim_axi_clk
+    0x1A084, // gcc_cfg_noc_usb3_prim_axi_clk
+    0x1D008, // gcc_ahb2phy_usb_clk
+];
+
+static GCC_BASE: AtomicUsize = AtomicUsize::new(0);
+static GCC_PHANDLE: AtomicU32 = AtomicU32::new(0);
+
+/// Probes `qcom,gcc-trinket` or `qcom,gcc-sm6125` and records the mapped base and phandle.
+///
+/// Performs no MMIO accesses during probe.
+pub fn dt_probe(dev: Device<'_, '_>, _ctx: &ProbeContext) -> Result<(), i32> {
+    let range = dev.reg(0).and_then(|r| checked_mmio(r, 0x38010)).ok_or(-19)?;
+    GCC_BASE.store(range.base as usize, Ordering::Release);
+    if dev.node.u32_prop("#clock-cells") == Some(1) {
+        if let Some(ph) = node_phandle(dev.node) {
+            GCC_PHANDLE.store(ph, Ordering::Release);
+        }
+    }
+    Ok(())
+}
+
+/// Platform driver descriptor for the SM6125 Global Clock Controller.
+pub static PLATFORM_DRIVER: PlatformDriver = PlatformDriver {
+    name: "gcc-sm6125",
+    of_match_table: &["qcom,gcc-trinket", "qcom,gcc-sm6125"],
+    level: InitcallLevel::Core,
+    probe: dt_probe,
+};
+
+/// Returns the DT-probed GCC MMIO base address, if bound.
+pub fn base() -> Option<usize> {
+    let addr = GCC_BASE.load(Ordering::Acquire);
+    (addr != 0).then_some(addr)
+}
+
+/// Returns the DT phandle of the bound GCC clock provider, if it declared `#clock-cells = <1>`.
+pub fn phandle() -> Option<u32> {
+    let ph = GCC_PHANDLE.load(Ordering::Acquire);
+    (ph != 0).then_some(ph)
+}
+
+/// Returns the MMIO address of `gcc_qusb2phy_prim_bcr`, if GCC is bound.
+pub fn qusb2_phy_bcr_addr() -> Option<usize> {
+    base().map(|b| b + GCC_QUSB2PHY_PRIM_BCR_OFFSET)
+}
+
+/// Powers on `usb30_prim_gdsc` on the bound GCC instance.
+pub fn enable_usb30_gdsc() -> bool {
+    let Some(gcc) = base() else {
+        return false;
+    };
+    let addr = gcc + GCC_USB30_PRIM_GDSC_OFFSET;
+    // SAFETY: `dt_probe` verified the GCC MMIO window covers `0x38010` bytes,
+    // which includes `GCC_USB30_PRIM_GDSC_OFFSET` (`0x1A004`).
+    let val = unsafe { io::mmio_read32(addr) };
+    if val == 0xFFFF_FFFF {
+        return false;
+    }
+    if (val & GDSC_SW_COLLAPSE) != 0 {
+        // SAFETY: Clearing `GDSC_SW_COLLAPSE` requests power-on of `usb30_prim_gdsc`.
+        unsafe { io::mmio_write32(addr, val & !GDSC_SW_COLLAPSE) };
+        barrier::dsb_sy();
+    }
+    for _ in 0..500 {
+        // SAFETY: Polling `GDSC_PWR_ON` on the same validated GCC register.
+        let cur = unsafe { io::mmio_read32(addr) };
+        if (cur & GDSC_PWR_ON) != 0 {
+            return true;
+        }
+        timer::delay_us(10);
+    }
+    false
+}
+
+/// Enables SM6125 USB30 primary branch clocks on the bound GCC instance.
+pub fn enable_usb30_clocks() {
+    let Some(gcc) = base() else {
+        return;
+    };
+    for &off in GCC_USB30_CBCR_OFFSETS {
+        let addr = gcc + off;
+        // SAFETY: Each offset in `GCC_USB30_CBCR_OFFSETS` is a verified 32-bit
+        // aligned SM6125 GCC CBCR register within the validated GCC window.
+        let val = unsafe { io::mmio_read32(addr) };
+        if (val & GCC_CBCR_CLK_ENABLE) == 0 {
+            // SAFETY: Setting bit 0 enables the corresponding USB30 branch clock.
+            unsafe { io::mmio_write32(addr, val | GCC_CBCR_CLK_ENABLE) };
+        }
+    }
+    barrier::dsb_sy();
+    timer::delay_us(200);
+}
+
+/// Enables SM6125 `sdcc1` eMMC branch clocks (`apps`, `ahb`, `ice_core`) on the bound GCC.
+pub fn enable_sdcc1_clocks() {
+    let Some(gcc) = base() else {
+        return;
+    };
+    for &off in GCC_SDCC1_CBCR_OFFSETS {
+        let addr = gcc + off;
+        // SAFETY: Each offset in `GCC_SDCC1_CBCR_OFFSETS` is a verified 32-bit
+        // aligned SM6125 GCC CBCR register within the validated GCC window.
+        let val = unsafe { io::mmio_read32(addr) };
+        if val == 0xFFFF_FFFF {
+            continue;
+        }
+        if (val & GCC_CBCR_CLK_ENABLE) == 0 {
+            // SAFETY: Setting bit 0 enables the corresponding `sdcc1` branch clock.
+            unsafe { io::mmio_write32(addr, val | GCC_CBCR_CLK_ENABLE) };
+        }
+    }
+    barrier::dsb_sy();
+    timer::delay_us(100);
+}
 
 /// Verified SM6125 / `trinket` GCC CBCR/RCGR offsets extracted from
 /// `work/stock_boot/Image` (`Documentation/re-ida-findings.md`).

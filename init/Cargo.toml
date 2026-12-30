@@ -35,7 +35,6 @@ android-compat = ["rusnux-kernel-core/android-ipc"]
 selftests = [
     "rusnux-kernel-core/selftests",
     "dep:rusnux-drv-display",
-    "dep:rusnux-drv-bus",
     "dep:rusnux-drv-usb",
 ]
 
@@ -47,9 +46,9 @@ rusnux-drv-android = { path = "../drivers/android" }
 rusnux-security = { path = "../security" }
 rusnux-linux-compat = { path = "../include/uapi" }
 rusnux-drv-console = { path = "../drivers/tty/serial" }
+rusnux-drivers = { path = "../drivers" }
 rusnux-drv-display = { path = "../drivers/video", optional = true }
 rusnux-drv-storage = { path = "../drivers/mmc" }
-rusnux-drv-bus = { path = "../drivers", optional = true }
 rusnux-drv-input = { path = "../drivers/input", optional = true }
 rusnux-drv-trustzone = { path = "../drivers/firmware/qcom", optional = true }
 rusnux-drv-gpu = { path = "../drivers/gpu", optional = true }

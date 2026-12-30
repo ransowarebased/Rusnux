@@ -19,9 +19,59 @@
 //! 9. Non-fatal bounded poll of `+0x38` (`QUSB2PHY_PLL_STATUS`) bit 5 (`0x20`) (`0x8cc660`)
 
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicU32, AtomicUsize, Ordering};
 
-use crate::dwc3::UsbPhy;
+use rusnux_drv_usb::UsbPhy;
+use rusnux_kernel_core::fdt::address::Device;
+
+use crate::platform::{checked_mmio, node_phandle, InitcallLevel, PlatformDriver, ProbeContext};
+
+static QUSB2_PHANDLE: AtomicU32 = AtomicU32::new(0);
+static QUSB2_BASE: AtomicUsize = AtomicUsize::new(0);
+static QUSB2_CLAMP: AtomicUsize = AtomicUsize::new(0);
+
+/// Probes a `qcom,qusb2phy` node and records its phandle, PHY window, and TCSR clamp.
+///
+/// Performs no MMIO accesses during probe.
+pub fn dt_probe(dev: Device<'_, '_>, _ctx: &ProbeContext) -> Result<(), i32> {
+    let ph = node_phandle(dev.node).ok_or(-19)?;
+    let phy = dev
+        .named_reg("qusb_phy_base", 0)
+        .and_then(|r| checked_mmio(r, 0xfc))
+        .ok_or(-19)?;
+    let clamp = dev
+        .named_reg("tcsr_clamp_dig_n_1p8", 1)
+        .and_then(|r| checked_mmio(r, 4))
+        .ok_or(-19)?;
+    QUSB2_PHANDLE.store(ph, Ordering::Release);
+    QUSB2_BASE.store(phy.base as usize, Ordering::Release);
+    QUSB2_CLAMP.store(clamp.base as usize, Ordering::Release);
+    Ok(())
+}
+
+/// Platform driver descriptor for `qcom,qusb2phy`.
+pub static PLATFORM_DRIVER: PlatformDriver = PlatformDriver {
+    name: "phy-qcom-qusb2",
+    of_match_table: &["qcom,qusb2phy"],
+    level: InitcallLevel::Device,
+    probe: dt_probe,
+};
+
+/// Returns the DT phandle of the bound QUSB2 PHY provider, if probed.
+pub fn phandle() -> Option<u32> {
+    let ph = QUSB2_PHANDLE.load(Ordering::Acquire);
+    (ph != 0).then_some(ph)
+}
+
+/// Builds a [`Qusb2PhyProfile`] from the DT-probed PHY and clamp addresses plus `bcr_reset_addr`.
+pub fn probed_profile(bcr_reset_addr: usize) -> Option<Qusb2PhyProfile> {
+    let base = QUSB2_BASE.load(Ordering::Acquire);
+    let clamp = QUSB2_CLAMP.load(Ordering::Acquire);
+    if base == 0 || clamp == 0 {
+        return None;
+    }
+    Some(Qusb2PhyProfile::sm6125(base, clamp, bcr_reset_addr))
+}
 
 /// DT-verified SM6125 (`trinket`/`ginkgo`) `qusb@1613000` init sequence:
 /// 11 `(value, offset)` pairs extracted directly from `work/stock_boot/dtb` #8.
@@ -227,4 +277,24 @@ impl UsbPhy for Qusb2PhyProfile {
         // SAFETY: Forwarded from `UsbPhy::init`.
         unsafe { init_qusb2_phy(self, delay_us) }
     }
+}
+
+/// Checks the SM6125 QUSB2 profile (DTB #8 and `qusb_phy_init`). No MMIO is touched.
+pub fn selftest_qusb2_phy() -> bool {
+    let phy = Qusb2PhyProfile::sm6125(0x2000, 0x3000, 0x4000);
+    phy.base == 0x2000
+        && phy.tcsr_clamp_addr == 0x3000
+        && phy.bcr_reset_addr == 0x4000
+        && phy.powerdown_off == 0xB4
+        && phy.powerdown_enable == 0x23
+        && phy.powerdown_release == 0x22
+        && phy.utmi_ctrl_off == 0xC4
+        && phy.pll_clk_en_off == 0x04
+        && phy.pll_clk_en_bit == 0x80
+        && phy.is_cmos_clk_scheme
+        && phy.pll_status_off == 0x38
+        && phy.pll_lock_bit == 0x20
+        && phy.init_seq.len() == 11
+        && phy.init_seq[0] == (0xF8, 0x80)
+        && phy.init_seq[10] == (0x00, 0x18)
 }

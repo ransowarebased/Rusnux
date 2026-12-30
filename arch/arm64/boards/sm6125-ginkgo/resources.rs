@@ -20,8 +20,10 @@ pub(crate) struct Spmi {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Usb {
+    #[allow(dead_code)]
     pub(crate) core: MemRange,
     pub(crate) wrapper: MemRange,
+    #[allow(dead_code)]
     pub(crate) irq: u32,
     pub(crate) phy: MemRange,
     pub(crate) clamp: MemRange,

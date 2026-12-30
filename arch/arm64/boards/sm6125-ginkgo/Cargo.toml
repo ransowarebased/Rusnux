@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 rusnux-drv-storage = { path = "../../../../drivers/mmc" }
-rusnux-drv-bus = { path = "../../../../drivers" }
 rusnux-drv-trustzone = { path = "../../../../drivers/firmware/qcom" }
 rusnux-arch-aarch64 = { path = "../.." }
 rusnux-kernel-core = { path = "../../../../kernel" }
@@ -18,6 +17,7 @@ rusnux-drv-input = { path = "../../../../drivers/input" }
 rusnux-drv-ion = { path = "../../../../drivers/staging/android/ion" }
 rusnux-drv-usb = { path = "../../../../drivers/usb" }
 rusnux-fs = { path = "../../../../fs" }
+rusnux-drivers = { path = "../../../../drivers" }
 
 [lib]
 path = "lib.rs"

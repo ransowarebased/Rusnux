@@ -213,7 +213,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     let Some(mut memory) = memory::BootMemory::discover(&tree, boot.dtb_ptr, &machine) else {
         panic!("invalid boot memory map");
     };
-    platform::bind(&machine);
+    platform::bind(&machine, &tree);
     log::set_level(LogLevel::Info);
     let plat = platform::info();
     let args = tree.chosen_bootargs().unwrap_or("");

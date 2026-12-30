@@ -1,46 +1,140 @@
-//! Generic linear framebuffer driver.
+//! Generic linear framebuffer driver and early splash/banner helpers.
 
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::{Color, Framebuffer, PixelFormat};
+use rusnux_arch_aarch64::{barrier, cacheflush};
+use rusnux_drv_display::{glyph_8x8, Color, FbInfo, Framebuffer, PixelFormat, FONT_WIDTH};
+use rusnux_kernel_core::fdt::address::Device;
 
-/// Linear framebuffer backing address, geometry, stride, and pixel format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FbInfo {
-    /// Virtual base address of the mapped linear framebuffer.
-    pub base: usize,
-    /// Visible width in pixels.
-    pub width: usize,
-    /// Visible height in pixels.
-    pub height: usize,
-    /// Byte stride between consecutive scanlines.
-    pub stride_bytes: usize,
-    /// Pixel encoding format.
-    pub format: PixelFormat,
+use crate::platform::checked_mmio;
+
+/// Height in pixels of horizontal boot-progress status bars.
+pub const BANNER_BAR_HEIGHT: usize = 28;
+
+static SPLASH_BASE: AtomicUsize = AtomicUsize::new(0);
+static SPLASH_SIZE: AtomicUsize = AtomicUsize::new(0);
+static FB_MAPPED_NC: AtomicBool = AtomicBool::new(false);
+
+/// Probes a `/reserved-memory/cont_splash_region` node without accessing memory.
+pub fn dt_probe_reserved(dev: Device<'_, '_>) -> bool {
+    let n = dev.node;
+    let name = n.name.split('@').next().unwrap_or("");
+    if n.depth != 2 || dev.parent().name != "reserved-memory" || name != "cont_splash_region" {
+        return false;
+    }
+    let Some(range) = dev.reg(0).and_then(|r| checked_mmio(r, 4096)) else {
+        return false;
+    };
+    SPLASH_BASE.store(range.base as usize, Ordering::Release);
+    SPLASH_SIZE.store(range.size as usize, Ordering::Release);
+    true
 }
 
-impl FbInfo {
-    /// Creates a linear framebuffer descriptor from explicit geometry and format parameters.
-    pub const fn from_params(
-        base: usize,
-        width: usize,
-        height: usize,
-        stride_bytes: usize,
-        format: PixelFormat,
-    ) -> Self {
-        Self {
-            base,
-            width,
-            height,
-            stride_bytes,
-            format,
-        }
-    }
+/// Returns the DT-probed splash reservation `(base, size)`, if present.
+pub fn splash_region() -> Option<(usize, usize)> {
+    let base = SPLASH_BASE.load(Ordering::Acquire);
+    let size = SPLASH_SIZE.load(Ordering::Acquire);
+    (base != 0 && size != 0).then_some((base, size))
+}
 
-    /// Returns the total framebuffer footprint in bytes (`stride_bytes * height`).
-    pub const fn size_bytes(&self) -> usize {
-        self.stride_bytes * self.height
+/// Informs the framebuffer flushing helpers whether the splash region is mapped `NormalNc`.
+#[inline]
+pub fn set_fb_mapped_nc(mapped_nc: bool) {
+    FB_MAPPED_NC.store(mapped_nc, Ordering::Release);
+}
+
+/// Returns `true` if the splash region has been marked non-cacheable.
+#[inline]
+pub fn is_fb_mapped_nc() -> bool {
+    FB_MAPPED_NC.load(Ordering::Acquire)
+}
+
+/// Cleans D-cache lines covering rows `[y, y + h)` of `fb` (or issues `dsb sy` when `NormalNc`).
+#[inline]
+pub fn clean_fb_band(fb: &SimpleFb, y: usize, h: usize) {
+    let info = fb.info();
+    if info.base == 0 || y >= info.height || h == 0 {
+        return;
     }
+    if FB_MAPPED_NC.load(Ordering::Acquire) {
+        barrier::dsb_sy();
+        return;
+    }
+    let rows = h.min(info.height - y);
+    let offset = y.saturating_mul(info.stride_bytes);
+    let len = rows.saturating_mul(info.stride_bytes);
+    let max_len = info.size_bytes().saturating_sub(offset);
+    if max_len == 0 {
+        return;
+    }
+    cacheflush::clean_dcache_range(info.base + offset, len.min(max_len));
+}
+
+/// Draws an ASCII string directly onto `fb` without heap allocation.
+pub fn draw_banner_text(
+    fb: &mut SimpleFb,
+    x: usize,
+    y: usize,
+    text: &str,
+    fg: Color,
+    bg: Color,
+    scale: usize,
+) {
+    let s = scale.max(1);
+    let step = FONT_WIDTH * s;
+    let mut cx = x;
+    for b in text.bytes() {
+        if cx + step > fb.width() {
+            break;
+        }
+        let glyph = glyph_8x8(b);
+        fb.draw_glyph_8x8(cx, y, glyph, fg, bg, s);
+        cx += step;
+    }
+}
+
+/// Centers an ASCII string horizontally on `fb`.
+pub fn draw_banner_text_centered(
+    fb: &mut SimpleFb,
+    y: usize,
+    text: &str,
+    fg: Color,
+    bg: Color,
+    scale: usize,
+) {
+    let s = scale.max(1);
+    let width_px = text.len().saturating_mul(FONT_WIDTH * s);
+    let x = fb.width().saturating_sub(width_px) / 2;
+    draw_banner_text(fb, x, y, text, fg, bg, s);
+}
+
+/// Paints the stage-1 visual proof banner on `fb` and flushes it to DRAM.
+pub fn paint_boot_banner(fb: &mut SimpleFb, title: &str, subtitle: &str, detail: &str) {
+    fb.clear(Color::SLATE_BG);
+    fb.fill_rect(0, 0, fb.width(), BANNER_BAR_HEIGHT, Color::GREEN);
+    draw_banner_text_centered(fb, 112, title, Color::WHITE, Color::SLATE_BG, 4);
+    draw_banner_text_centered(fb, 172, subtitle, Color::GREEN, Color::SLATE_BG, 3);
+    draw_banner_text_centered(fb, 224, detail, Color::AMBER, Color::SLATE_BG, 2);
+    fb.fill_rect(24, 284, fb.width().saturating_sub(48), 8, Color::CYAN);
+    fb.flush();
+    clean_fb_band(fb, 0, fb.height());
+}
+
+/// Draws a full-width horizontal status bar at `row_y` and flushes only those cache lines.
+pub fn paint_status_bar(fb: &mut SimpleFb, row_y: usize, color: Color) {
+    fb.fill_rect(0, row_y, fb.width(), BANNER_BAR_HEIGHT, color);
+    fb.flush();
+    clean_fb_band(fb, row_y, BANNER_BAR_HEIGHT);
+}
+
+/// Draws a right-aligned status indicator pill inside a horizontal bar and flushes it.
+pub fn paint_status_indicator(fb: &mut SimpleFb, row_y: usize, color: Color) {
+    let ind_w = 96;
+    let ind_x = fb.width().saturating_sub(ind_w + 16);
+    fb.fill_rect(ind_x, row_y, ind_w, BANNER_BAR_HEIGHT, color);
+    fb.flush();
+    clean_fb_band(fb, row_y, BANNER_BAR_HEIGHT);
 }
 
 /// Software-rendered linear framebuffer backed by a mapped pixel buffer.

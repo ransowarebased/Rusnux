@@ -1,18 +1,92 @@
 //! ARM PrimeCell PL011 UART driver (ARM DDI 0183).
 //!
-//! Board-specific MMIO bases and reference clocks should be supplied via DT or
-//! [`Pl011Uart::with_clock_and_baud`]; fallback constants below are retained for
-//! virtual/board bring-up compatibility.
+//! Probes `compatible = "arm,pl011"` from the device tree and owns the global
+//! polled console singleton.
 
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{ConsoleDriver, ConsoleError};
+use rusnux_arch_aarch64::IrqSafeSpinLock;
+use rusnux_drv_console::{ConsoleDriver, ConsoleError};
+use rusnux_kernel_core::console;
+use rusnux_kernel_core::fdt::address::Device;
+
+use crate::platform::{checked_mmio, InitcallLevel, PlatformDriver, ProbeContext};
 
 /// Fallback board-config MMIO base address for standard virtual PL011 UART0 (QEMU `virt`).
 pub const QEMU_VIRT_PL011_BASE: usize = 0x0900_0000;
 
 /// Fallback board-config reference clock (24 MHz) for standard virtual PL011 UART0 (QEMU `virt`).
 pub const QEMU_VIRT_PL011_CLK_HZ: u32 = 24_000_000;
+
+static PL011_BOUND: AtomicBool = AtomicBool::new(false);
+static PL011_CONSOLE: IrqSafeSpinLock<Option<Pl011Uart>> = IrqSafeSpinLock::new(None);
+
+fn pl011_write_str(s: &str) {
+    if let Some(uart) = PL011_CONSOLE.lock().as_mut() {
+        uart.write_str(s);
+    }
+}
+
+fn pl011_read_byte() -> Option<u8> {
+    PL011_CONSOLE.lock().as_mut()?.read_byte()
+}
+
+/// Probes the first valid `arm,pl011` DT node and binds the global polled console.
+pub fn dt_probe(dev: Device<'_, '_>, _ctx: &ProbeContext) -> Result<(), i32> {
+    let range = dev
+        .reg(0)
+        .filter(|r| r.base.is_multiple_of(4096))
+        .and_then(|r| checked_mmio(r, 4096))
+        .ok_or(-19)?;
+    if PL011_BOUND.swap(true, Ordering::AcqRel) {
+        return Err(-16);
+    }
+    // SAFETY: `dt_probe` validated the 4 KiB-aligned `arm,pl011` MMIO window.
+    unsafe { bind_console(range.base as usize) };
+    Ok(())
+}
+
+/// Platform driver descriptor for `arm,pl011`.
+pub static PLATFORM_DRIVER: PlatformDriver = PlatformDriver {
+    name: "amba-pl011",
+    of_match_table: &["arm,pl011"],
+    level: InitcallLevel::Device,
+    probe: dt_probe,
+};
+
+/// Binds the global PL011 console to `base`, initializes it, and registers it with `console`.
+///
+/// # Safety
+/// The supplied base must be the boot CPU's mapped PL011 aperture.
+pub unsafe fn bind_console(base: usize) {
+    // SAFETY: Caller guarantees `base` is a valid, mapped PL011 MMIO aperture.
+    let mut uart = unsafe { Pl011Uart::new(base) };
+    let _ = uart.init();
+    *PL011_CONSOLE.lock() = Some(uart);
+    console::register_write_fn(pl011_write_str);
+    console::register_read_fn(pl011_read_byte);
+}
+
+/// Writes a short panic marker without waiting for the console lock or FIFO space.
+pub fn try_record_panic(message: &str) {
+    if let Some(mut guard) = PL011_CONSOLE.try_lock() {
+        let Some(uart) = guard.as_mut() else {
+            return;
+        };
+        for byte in b"[PANIC] "
+            .iter()
+            .copied()
+            .chain(message.bytes().take(128))
+            .chain(core::iter::once(b'\n'))
+        {
+            if uart.is_tx_full() {
+                break;
+            }
+            uart.write_byte(byte);
+        }
+    }
+}
 
 // PL011 register offsets (ARM DDI 0183).
 const REG_DR: usize = 0x00;

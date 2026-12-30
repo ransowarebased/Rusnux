@@ -1,9 +1,149 @@
 //! Qualcomm SPMI PMIC Arbiter v5 register layer for PM6125 / PMI632 access.
 
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::BusError;
-use super::SpmiBus;
+use rusnux_arch_aarch64::io;
+use crate::{BusError, SpmiBus};
+use rusnux_kernel_core::fdt::address::Device;
+use rusnux_kernel_core::log_info;
+
+use crate::platform::{checked_mmio, InitcallLevel, PlatformDriver, ProbeContext};
+
+static SPMI_CORE: AtomicUsize = AtomicUsize::new(0);
+static SPMI_CHNLS: AtomicUsize = AtomicUsize::new(0);
+static SPMI_OBSRVR: AtomicUsize = AtomicUsize::new(0);
+static SPMI_CNFG: AtomicUsize = AtomicUsize::new(0);
+
+/// Probes a `qcom,spmi-pmic-arb` v5 node (EE 0) and records its four MMIO windows.
+///
+/// Performs no MMIO accesses during probe.
+pub fn dt_probe(dev: Device<'_, '_>, _ctx: &ProbeContext) -> Result<(), i32> {
+    if dev.node.u32_prop("qcom,ee") != Some(0) {
+        return Err(-19);
+    }
+    let core = dev
+        .named_reg("core", 0)
+        .and_then(|r| checked_mmio(r, SM6125_SPMI_CORE_SIZE as u64))
+        .ok_or(-19)?;
+    let chnls = dev
+        .named_reg("chnls", 1)
+        .and_then(|r| checked_mmio(r, 0x200_0000))
+        .ok_or(-19)?;
+    let obsrvr = dev
+        .named_reg("obsrvr", 2)
+        .and_then(|r| checked_mmio(r, 0x10000))
+        .ok_or(-19)?;
+    let cnfg = dev
+        .named_reg("cnfg", 4)
+        .and_then(|r| checked_mmio(r, 0xf00))
+        .ok_or(-19)?;
+    SPMI_CORE.store(core.base as usize, Ordering::Release);
+    SPMI_CHNLS.store(chnls.base as usize, Ordering::Release);
+    SPMI_OBSRVR.store(obsrvr.base as usize, Ordering::Release);
+    SPMI_CNFG.store(cnfg.base as usize, Ordering::Release);
+    Ok(())
+}
+
+/// Platform driver descriptor for `qcom,spmi-pmic-arb`.
+pub static PLATFORM_DRIVER: PlatformDriver = PlatformDriver {
+    name: "spmi-pmic-arb",
+    of_match_table: &["qcom,spmi-pmic-arb"],
+    level: InitcallLevel::Subsys,
+    probe: dt_probe,
+};
+
+/// Returns the probed SPMI arbiter `core` MMIO base, if bound.
+pub fn core_base() -> Option<usize> {
+    let base = SPMI_CORE.load(Ordering::Acquire);
+    (base != 0).then_some(base)
+}
+
+/// Returns the probed SPMI arbiter major hardware version (`5` on SM6125).
+pub fn version_major() -> Option<u8> {
+    let base = core_base()?;
+    // SAFETY: `dt_probe` verified the `core` window covers `SM6125_SPMI_CORE_SIZE` bytes.
+    let ver = unsafe { io::mmio_read32(base + PMIC_ARB_CORE_VERSION) };
+    Some((ver >> 28) as u8)
+}
+
+/// Scans the v5 `core` APID map table to find the APID assigned to `ppid`.
+pub fn find_apid_by_ppid(ppid: u16) -> Option<u16> {
+    let base = core_base()?;
+    if version_major()? < 5 {
+        return None;
+    }
+    for apid in 0..SM6125_SPMI_MAX_APIDS {
+        let addr = base + SpmiArbProfile::apid_map_offset(apid as u16);
+        // SAFETY: The loop stays within `0..SM6125_SPMI_MAX_APIDS`, inside the validated `core` window.
+        let entry = unsafe { io::mmio_read32(addr) };
+        if entry == 0 {
+            continue;
+        }
+        let entry_ppid = ((entry >> APID_MAP_PPID_SHIFT) & APID_MAP_PPID_MASK) as u16;
+        if entry_ppid == ppid {
+            return Some(apid as u16);
+        }
+    }
+    None
+}
+
+/// Strictly read-only, lock-free single-byte SPMI observer `EXT_READL` (EE 0).
+#[inline]
+pub fn observer_read_byte_lockfree(apid: u16, reg_off: u8, poll_iters: u32) -> Option<u8> {
+    let obsrvr = SPMI_OBSRVR.load(Ordering::Acquire);
+    if obsrvr == 0 || usize::from(apid) >= SPMI_MAX_APIDS_LIMIT {
+        return None;
+    }
+    let base = obsrvr + (apid as usize) * 0x80;
+    let cmd = SpmiArbProfile::fmt_read_cmd(reg_off, 1);
+    // SAFETY: Each APID slot fits within the validated EE 0 observer window (>= 0x10000 bytes).
+    unsafe { io::mmio_write32(base + PMIC_ARB_CMD, cmd) };
+    for _ in 0..poll_iters {
+        // SAFETY: `base + PMIC_ARB_STATUS` is the verified status register inside the APID slot.
+        let st = unsafe { io::mmio_read32(base + PMIC_ARB_STATUS) };
+        if (st & SPMI_STATUS_DONE) != 0 {
+            if (st & (SPMI_STATUS_FAILURE | SPMI_STATUS_DENIED | SPMI_STATUS_DROPPED)) != 0 {
+                return None;
+            }
+            // SAFETY: `base + PMIC_ARB_RDATA0` is the verified read-data register inside the APID slot.
+            let word = unsafe { io::mmio_read32(base + PMIC_ARB_RDATA0) };
+            return Some((word & 0xFF) as u8);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+const SPMI_MAX_APIDS_LIMIT: usize = SM6125_SPMI_MAX_APIDS;
+
+/// Runs the strictly read-only probe on the DT-bound SPMI arbiter and logs the summary.
+///
+/// # Safety
+/// Must be called once with exclusive access to the mapped PMIC observer window.
+pub unsafe fn probe_and_log_readonly() {
+    let Some(core) = core_base() else {
+        return;
+    };
+    let chnls = SPMI_CHNLS.load(Ordering::Acquire);
+    let obsrvr = SPMI_OBSRVR.load(Ordering::Acquire);
+    let cnfg = SPMI_CNFG.load(Ordering::Acquire);
+    // SAFETY: `dt_probe` validated all four v5 windows and the caller guarantees exclusive access.
+    let spmi = unsafe { QcomSpmiArb::with_core(core, chnls, obsrvr, cnfg, 0, SpmiArbProfile::v5_qcom()) };
+    let r = spmi.probe_readonly();
+    log_info!(
+        "spmi",
+        "ver=0x{:08x} valid={} ee={} irq={} s0={:02x}/{:02x} s2={:02x}/{:02x}",
+        r.hw_version,
+        r.valid_apids,
+        r.owned_by_ee,
+        r.irq_owned_entries,
+        r.pmic_sid0.periph_type,
+        r.pmic_sid0.periph_subtype,
+        r.pmic_sid2.periph_type,
+        r.pmic_sid2.periph_subtype
+    );
+}
 
 /// Verified size of the SM6125 SPMI PMIC Arbiter `core` MMIO window (DTB #8).
 pub const SM6125_SPMI_CORE_SIZE: usize = 0x1100;

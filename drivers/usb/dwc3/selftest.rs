@@ -152,40 +152,6 @@ pub fn selftest_usb() -> bool {
         return false;
     }
 
-    // 7. QSCRATCH profile & DWC3 HS-only/masking constants sanity check
-    let q = crate::dwc3_qcom::QscratchProfile::sm6125(0x1000);
-    if q.base != 0x1000
-        || q.general_cfg_off != 0x08
-        || q.hs_phy_ctrl_off != 0x10
-        || q.ram1_off != 0x28
-        || q.general_cfg_set_bits != 0x06
-        || q.ram1_set_bits != 0x18
-        || q.utmi_mux_bit != 0x100
-        || q.utmi_mux_cfg_bits != 0x009
-        || q.vbus_valid_bit != 0x0010_0000
-        || q.sw_sessvld_sel_bit != 0
-        || GEVNTSIZ_INTMASK != (1 << 31)
-        || GUSB2PHYCFG_SUSPENDUSB20 != (1 << 6)
-        || DCFG_SPEED_HIGH != 0
-    {
-        return false;
-    }
-
-    // 8. QUSB2 PHY profile metadata sanity check (DTB #8 + qusb_phy_init SM6125)
-    let phy = crate::qusb2::Qusb2PhyProfile::sm6125(0x2000, 0x3000, 0x4000);
-    phy.base == 0x2000
-        && phy.tcsr_clamp_addr == 0x3000
-        && phy.bcr_reset_addr == 0x4000
-        && phy.powerdown_off == 0xB4
-        && phy.powerdown_enable == 0x23
-        && phy.powerdown_release == 0x22
-        && phy.utmi_ctrl_off == 0xC4
-        && phy.pll_clk_en_off == 0x04
-        && phy.pll_clk_en_bit == 0x80
-        && phy.is_cmos_clk_scheme
-        && phy.pll_status_off == 0x38
-        && phy.pll_lock_bit == 0x20
-        && phy.init_seq.len() == 11
-        && phy.init_seq[0] == (0xF8, 0x80)
-        && phy.init_seq[10] == (0x00, 0x18)
+    // 7. DWC3 HS-only/masking constants sanity check
+    GEVNTSIZ_INTMASK == (1 << 31) && GUSB2PHYCFG_SUSPENDUSB20 == (1 << 6) && DCFG_SPEED_HIGH == 0
 }

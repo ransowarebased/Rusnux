@@ -5,9 +5,8 @@
 
 use rusnux_drv_audio::{AudioCodecDesc, CodecBus};
 use rusnux_drv_display::{FbInfo, PixelFormat, WledProfile};
-use rusnux_drv_input::{
-    GpioKeyDesc, GpioKeys, KeyCode, TouchDescriptor, TouchVariant, VibratorBackend, VibratorDesc,
-};
+use rusnux_drivers::gpio_keys::{GpioKeyDesc, GpioKeys};
+use rusnux_drv_input::{KeyCode, TouchDescriptor, TouchVariant, VibratorBackend, VibratorDesc};
 use rusnux_drv_ion::{IonHeapDescriptor, IonHeapProfile, IonHeapType};
 
 /// Redmi Note 8 (`ginkgo`) IPS LCD panel width in pixels.

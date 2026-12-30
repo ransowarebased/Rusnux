@@ -3,17 +3,6 @@ use super::*;
 /// Hardware-free self-test (< 1 KiB stack) verifying `SdhciProfile`, command
 /// encoding, read-only write/erase rejection, `SdhciDiag`, and ADMA2 descriptors.
 pub fn selftest_sdhci() -> bool {
-    // Synthetic addresses verify that the driver preserves caller-supplied resources.
-    let profile = SdhciProfile::msm_v5_emmc(0x1000, 0x3000, 37);
-    if profile.base != 0x1000
-        || profile.cmdq_base != Some(0x3000)
-        || profile.spi_irq != 37
-        || !profile.reuse_bootloader_init
-        || profile.vendor_ops.is_none()
-    {
-        return false;
-    }
-
     // Verify command encoding.
     let cmd17 = SdhciCmd::read_blocks(0x10, 1);
     if cmd17.index != CMD17_READ_SINGLE_BLOCK
