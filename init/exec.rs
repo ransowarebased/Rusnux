@@ -42,7 +42,7 @@ fn update_page<T>(
         unsafe { PageTableBuilder::new(root as *mut TranslationTable, VaBits::Bits39, &mut alloc) };
     let result = change(&mut pt)?;
     barrier::dsb_ish();
-    tlbflush::tlbi_vaae1is(va);
+    tlbflush::tlb_flush_page(va);
     Ok(result)
 }
 

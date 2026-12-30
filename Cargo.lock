@@ -457,6 +457,7 @@ dependencies = [
 name = "rusnux-linux"
 version = "0.1.0"
 dependencies = [
+ "rusnux-arch",
  "rusnux-locking",
  "rusnux-uapi",
 ]

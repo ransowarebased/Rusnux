@@ -14,20 +14,20 @@ pub const DEFAULT_COMPAT_NODENAME: &str = "rusnux";
 /// `kernel::runtime::set_compat_release` (for example `"4.14.190-rusnux-0.1"`).
 pub const DEFAULT_COMPAT_RELEASE: &str = "0.1.0-rusnux";
 /// Default `utsname.version` build banner reported by [`write_default_utsname`].
-pub const DEFAULT_COMPAT_VERSION: &str = "#1 SMP PREEMPT Rusnux AArch64";
+pub const DEFAULT_COMPAT_VERSION: &str = rusnux_arch::abi::UTS_VERSION;
 /// Default `utsname.machine` architecture string reported by [`write_default_utsname`].
-pub const DEFAULT_COMPAT_MACHINE: &str = "aarch64";
+pub const DEFAULT_COMPAT_MACHINE: &str = rusnux_arch::abi::UTS_MACHINE;
 /// Default `utsname.domainname` reported by [`write_default_utsname`].
 pub const DEFAULT_COMPAT_DOMAIN: &str = "localdomain";
 
 /// Event passed to optional syscall tracing hooks.
 #[derive(Clone, Copy, Debug)]
 pub struct SyscallTraceEvent {
-    /// AArch64 syscall number (`x8`).
+    /// Architecture syscall number.
     pub nr: usize,
     /// Human-readable syscall name from `syscall_nr::syscall_name`.
     pub name: &'static str,
-    /// Raw syscall register arguments (`x0..=x5`).
+    /// Raw syscall register arguments.
     pub args: [usize; 6],
     /// Return value on exit (`None` on enter, `Some(-errno)` on failure).
     pub ret: Option<isize>,

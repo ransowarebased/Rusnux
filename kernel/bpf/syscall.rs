@@ -247,8 +247,8 @@ impl KernelSyscallRuntime {
         let file = self.fget(fd)?;
         let path = file.vfs_path().ok_or(Errno::EBADF)?;
         let vfs = self.vfs.as_ref().ok_or(Errno::EBADF)?;
-        let magic = vfs.statfs(&path).map_err(vfs_to_errno)?.fs_type;
-        let stat = vfs.stat(&path).map_err(vfs_to_errno)?;
+        let magic = vfs.statfs(path).map_err(vfs_to_errno)?.fs_type;
+        let stat = vfs.stat(path).map_err(vfs_to_errno)?;
         if magic != CGROUP2_SUPER_MAGIC || stat.kind != NodeKind::Directory {
             return Err(Errno::EBADF);
         }

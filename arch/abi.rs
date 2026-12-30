@@ -6,6 +6,12 @@ mod target {
     pub const VDSO: &[u8] = &[];
     /// ELF machine number for x86-64.
     pub const ELF_MACHINE: u16 = 62;
+    /// Default `utsname.machine` identifier for x86-64.
+    pub const UTS_MACHINE: &str = "x86_64";
+    /// Human-readable architecture label for banners.
+    pub const ARCH_NAME: &str = "x86-64";
+    /// Default `utsname.version` banner for x86-64.
+    pub const UTS_VERSION: &str = "#1 SMP PREEMPT Rusnux x86-64";
 }
 
 #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
@@ -14,9 +20,15 @@ mod target {
     pub const VDSO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vdso.so"));
     /// ELF machine number for AArch64.
     pub const ELF_MACHINE: u16 = super::EM_AARCH64 as u16;
+    /// Default `utsname.machine` identifier for AArch64.
+    pub const UTS_MACHINE: &str = "aarch64";
+    /// Human-readable architecture label for banners.
+    pub const ARCH_NAME: &str = "AArch64";
+    /// Default `utsname.version` banner for AArch64.
+    pub const UTS_VERSION: &str = "#1 SMP PREEMPT Rusnux AArch64";
 }
 
-pub use target::{ELF_MACHINE, VDSO};
+pub use target::{ARCH_NAME, ELF_MACHINE, UTS_MACHINE, UTS_VERSION, VDSO};
 /// Audit flag for 64-bit processes.
 pub const AUDIT_ARCH_64BIT: u32 = 0x8000_0000;
 /// Audit flag for little-endian processes.

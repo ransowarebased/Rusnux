@@ -13,6 +13,7 @@ default = []
 alloc = []
 
 [dependencies]
+rusnux-arch = { path = "../../arch" }
 rusnux-locking = { path = "../../kernel/locking" }
 rusnux-uapi = { path = "../uapi" }
 

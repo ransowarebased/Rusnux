@@ -21,12 +21,22 @@ use rusnux_kernel_selftests::kernel as selftest;
 use rusnux_kernel_core::{kprintln, log_info, log_warn};
 
 use rusnux_arch::{irq, psci_ctl as psci};
-use rusnux_arm64_mm::{init as memory, paging};
-use rusnux_arm64_process as process;
-use rusnux_arm64_traps as traps;
 use rusnux_kernel_core::{reboot, tick, watchdog};
 use rusnux_platform as platform;
 use rusnux_kernel_selftests::watchdog as watchdog_tests;
+
+/// ARM64 image-level early MM, process entry, and trap handlers.
+///
+/// These crates depend on `rusnux-kernel-core` (which depends on `rusnux-arch`),
+/// so they cannot be re-exported through `rusnux-arch` without introducing a
+/// dependency cycle. Keep them isolated behind this local module in the ARM64
+/// `init/` image crate.
+mod arch_entry {
+    pub(super) use rusnux_arm64_mm::{init as memory, paging};
+    pub(super) use rusnux_arm64_process as process;
+    pub(super) use rusnux_arm64_traps as traps;
+}
+use arch_entry::{memory, paging, process, traps};
 
 extern "C" {
     static __heap_start: u8;
@@ -250,7 +260,10 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
 
     let midr = MidrInfo::decode(boot.cpu_info());
     kprintln!("================================================================");
-    kprintln!("  Rusnux v0.1.0 (ARM64 no_std, zero-Linux Rust kernel)");
+    kprintln!(
+        "  Rusnux v0.1.0 ({} no_std, zero-Linux Rust kernel)",
+        rusnux_arch::abi::ARCH_NAME
+    );
     kprintln!(
         "  Board: {} | Multi-platform DT-driven architecture",
         platform::board_name()

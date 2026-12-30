@@ -100,7 +100,7 @@ pub fn finish_shared_map_hw(map_page_cb: Option<MapPageFn>, executable: bool) {
         if executable {
             rusnux_arch::cacheflush::icache_inv_all();
         }
-        rusnux_arch::tlbflush::tlbi_vmalle1is();
+        rusnux_arch::tlbflush::tlb_flush_all();
     }
 }
 
@@ -485,7 +485,7 @@ pub fn generic_file_mmap<C: MmapHost>(
             page_va
         };
         // SAFETY: `target_pa` is a freshly zeroed, unaliased 4 KiB page directly
-        // addressable in kernel identity mapping (or validated writable in EL1 tests).
+        // addressable in kernel identity mapping (or validated writable in kernel-mode tests).
         let dst = unsafe { core::slice::from_raw_parts_mut(target_pa as *mut u8, page_size) };
         let copied = file.f_op.pread(file, cx, file_off, dst)?;
         if copied < page_size {
