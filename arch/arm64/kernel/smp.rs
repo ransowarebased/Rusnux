@@ -8,7 +8,7 @@
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::psci::{PsciClient, PsciError};
-use crate::sysregs::{self, MidrInfo};
+use crate::{barrier, cacheflush, cputype, cputype::MidrInfo, sysreg};
 
 /// Maximum number of logical CPUs tracked across all clusters.
 pub const MAX_CPUS: usize = 8;
@@ -310,8 +310,8 @@ pub fn secondary_entry_addr() -> usize {
 fn clean_cache_for_secondary(addr: usize, len: usize) {
     #[cfg(target_arch = "aarch64")]
     {
-        if (sysregs::read_sctlr_el1() & sysregs::sctlr::C) != 0 {
-            sysregs::clean_dcache_range(addr, len);
+        if (sysreg::read_sctlr_el1() & sysreg::sctlr::C) != 0 {
+            cacheflush::clean_dcache_range(addr, len);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -324,8 +324,8 @@ fn clean_cache_for_secondary(addr: usize, len: usize) {
 fn clean_inv_cache_for_poll(addr: usize, len: usize) {
     #[cfg(target_arch = "aarch64")]
     {
-        if (sysregs::read_sctlr_el1() & sysregs::sctlr::C) != 0 {
-            sysregs::clean_inv_dcache_range(addr, len);
+        if (sysreg::read_sctlr_el1() & sysreg::sctlr::C) != 0 {
+            cacheflush::clean_inv_dcache_range(addr, len);
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -368,7 +368,7 @@ pub fn mark_boot_cpu_online(logical_id: usize, mpidr: u64, midr: u64) {
     cpu.set_state(CpuState::Online);
 
     #[cfg(target_arch = "aarch64")]
-    let dcache_on = (sysregs::read_sctlr_el1() & sysregs::sctlr::C) != 0;
+    let dcache_on = (sysreg::read_sctlr_el1() & sysreg::sctlr::C) != 0;
     #[cfg(not(target_arch = "aarch64"))]
     let dcache_on = true;
 
@@ -472,7 +472,7 @@ pub fn bring_up_secondaries(
         core::ptr::addr_of!(CPUS) as usize,
         core::mem::size_of_val(&CPUS),
     );
-    sysregs::dsb_sy();
+    barrier::dsb_sy();
 
     let count = target_mpidrs.len().min(MAX_CPUS);
     let poll_step_us = 100u64;
@@ -482,7 +482,7 @@ pub fn bring_up_secondaries(
         if mpidr_affinity_key(target_mpidr) == boot_aff {
             // Boot CPU is already executing here.
             if (ONLINE_CPU_MASK.load(Ordering::Acquire) & bit) == 0 {
-                let midr = sysregs::read_midr_el1();
+                let midr = cputype::read_midr_el1();
                 mark_boot_cpu_online(idx, boot_mpidr, midr);
             }
             continue;
@@ -499,7 +499,7 @@ pub fn bring_up_secondaries(
             core::ptr::addr_of!(CPUS[idx]) as usize,
             core::mem::size_of::<PerCpuData>(),
         );
-        sysregs::dsb_sy();
+        barrier::dsb_sy();
 
         if let Err(_err) = psci.cpu_on(target_mpidr, entry_pa, idx as u64) {
             CPUS[idx].set_state(CpuState::Offline);
@@ -560,13 +560,13 @@ pub fn bring_up_secondaries(
 pub extern "C" fn secondary_rust_entry(cpu_idx: usize) -> ! {
     #[cfg(target_arch = "aarch64")]
     {
-        if sysregs::current_el() == 1 {
+        if sysreg::current_el() == 1 {
             // SAFETY: Guarded by `current_el() == 1` immediately above.
-            unsafe { sysregs::enable_fp_simd_el1() };
+            unsafe { sysreg::enable_fp_simd_el1() };
         }
-        let mpidr = sysregs::read_mpidr_el1();
-        let midr = sysregs::read_midr_el1();
-        let dcache_on = (sysregs::read_sctlr_el1() & sysregs::sctlr::C) != 0;
+        let mpidr = cputype::read_mpidr_el1();
+        let midr = cputype::read_midr_el1();
+        let dcache_on = (sysreg::read_sctlr_el1() & sysreg::sctlr::C) != 0;
 
         if cpu_idx < MAX_CPUS {
             let cpu = &CPUS[cpu_idx];
@@ -577,8 +577,8 @@ pub extern "C" fn secondary_rust_entry(cpu_idx: usize) -> ! {
             sync_online_bookkeeping(cpu_idx, dcache_on);
         }
 
-        sysregs::dsb_sy();
-        sysregs::sev();
+        barrier::dsb_sy();
+        barrier::sev();
         run_secondary(cpu_idx, mpidr)
     }
 
@@ -595,12 +595,12 @@ pub extern "C" fn secondary_rust_entry(cpu_idx: usize) -> ! {
 #[no_mangle]
 pub extern "C" fn __rusnux_secondary_entry(logical_id: usize) -> ! {
     crate::exceptions::install_vectors();
-    if sysregs::current_el() == 1 {
+    if sysreg::current_el() == 1 {
         // SAFETY: Guarded by `current_el() == 1` immediately above.
-        unsafe { sysregs::enable_fp_simd_el1() };
+        unsafe { sysreg::enable_fp_simd_el1() };
     }
-    let mpidr = sysregs::read_mpidr_el1();
-    let midr = sysregs::read_midr_el1();
+    let mpidr = cputype::read_mpidr_el1();
+    let midr = cputype::read_midr_el1();
     mark_boot_cpu_online(logical_id, mpidr, midr);
 
     run_secondary(logical_id, mpidr)
@@ -613,10 +613,10 @@ fn run_secondary(logical_id: usize, mpidr: u64) -> ! {
         let entry: SecondaryEntryFn = unsafe { core::mem::transmute(ptr) };
         entry(logical_id, mpidr)
     } else {
-        sysregs::dsb_sy();
-        sysregs::sev();
+        barrier::dsb_sy();
+        barrier::sev();
         loop {
-            sysregs::wfi();
+            barrier::wfi();
         }
     }
 }
@@ -688,7 +688,6 @@ core::arch::global_asm!(
     "    msr  daifset, #0xf",
     "    cmp  x0, #8",
     "    b.hs .Lsec_park",
-
     // Set sp to dedicated 16 KiB .bss stack top (100% PC-relative).
     "    adrp x9, __RUSNUX_SECONDARY_STACKS",
     "    add  x9, x9, :lo12:__RUSNUX_SECONDARY_STACKS",
@@ -697,9 +696,7 @@ core::arch::global_asm!(
     "    add  x9, x9, x10",
     "    and  x9, x9, #~0xf",
     "    mov  sp, x9",
-
     "    mov  x19, x0",
-
     // Install VBAR from __RUSNUX_SECONDARY_VBAR if non-zero, else PC-relative exception_vectors.
     "    adrp x9, __RUSNUX_SECONDARY_VBAR",
     "    add  x9, x9, :lo12:__RUSNUX_SECONDARY_VBAR",
@@ -719,11 +716,70 @@ core::arch::global_asm!(
     "    msr  vbar_el2, x9",
     ".Lsec_vbar_done:",
     "    isb",
-
     "    mov  x0, x19",
     "    bl   secondary_rust_entry",
-
     ".Lsec_park:",
     "    wfi",
     "    b    .Lsec_park",
 );
+
+/// Only one writer per line. The primary switches to cached memory after
+/// CPU_ON. Workers stay uncached even if the primary damages its page tables.
+#[repr(align(128))]
+pub struct BootSignal(AtomicU64);
+
+impl BootSignal {
+    /// Start with an unpublished timestamp.
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// Publish a value to the uncached secondary CPUs.
+    pub fn publish(&self, value: u64) {
+        self.0.store(value, Ordering::Release);
+        if sysreg::read_sctlr_el1() & sysreg::sctlr::C != 0 {
+            cacheflush::clean_dcache_range(
+                core::ptr::from_ref(self) as usize,
+                core::mem::size_of::<Self>(),
+            );
+        } else {
+            barrier::dsb_sy();
+        }
+    }
+
+    /// Observe the peer even after the local CPU enabled its data cache.
+    pub fn sample(&self) -> u64 {
+        clean_inv_cache_for_poll(
+            core::ptr::from_ref(self) as usize,
+            core::mem::size_of::<Self>(),
+        );
+        self.load()
+    }
+
+    /// Read a signal on the local writer or an uncached secondary.
+    pub fn load(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Check that another CPU advances its timestamp within 150 ms.
+    pub fn advancing(&self) -> bool {
+        let first = self.sample();
+        let start = crate::timer::ticks();
+        let limit = crate::timer::us_to_ticks(150_000);
+        for _ in 0..1_000_000 {
+            if self.sample() > first {
+                return true;
+            }
+            if crate::timer::ticks().wrapping_sub(start) >= limit {
+                break;
+            }
+        }
+        false
+    }
+}
+
+impl Default for BootSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}

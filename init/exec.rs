@@ -51,7 +51,7 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
     let t_read_start = timer::uptime_ms();
     let files = elf_files::read_init(&mut disk, &root, candidates, || {
         // read_init calls back only after successfully reading another chunk.
-        crate::recovery::progress();
+        crate::watchdog::progress();
         platform::poll_io();
     })?;
     let read_ms = timer::uptime_ms().saturating_sub(t_read_start);
@@ -94,7 +94,7 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
     let loaded = unsafe {
         load_dynamic_elf_user_image_with_backing(&plan, &mut pt, alloc_user_page_from_pmm)
     }?;
-    crate::recovery::progress();
+    crate::watchdog::progress();
     let load_ms = timer::uptime_ms().saturating_sub(t_load_start);
 
     // Reserve a contiguous 4 MiB PMM user pool for EL0 brk/mmap syscalls.
@@ -171,12 +171,12 @@ fn finish(rc: i32, abort_reason: u8, cpacr_el1: u64) {
                 sum.first_unhandled_nr,
                 sum.head_len,
                 sum.tail_len,
-                watchdog::irq_tick_count(),
+                crate::irq::irq_tick_count(),
                 cpacr_el1
             );
             let entries = rt.trace_entries();
             for (i, e) in entries.iter().take(MAX_LOGGED_TRACE_LINES).enumerate() {
-                crate::recovery::progress();
+                crate::watchdog::progress();
                 log_info!(
                     "sc",
                     "[{}] nr={} a0=0x{:x} a1=0x{:x} r={}",

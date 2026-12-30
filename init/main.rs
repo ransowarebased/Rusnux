@@ -9,7 +9,7 @@ extern crate alloc;
 use core::panic::PanicInfo;
 
 use rusnux_arch_aarch64::exceptions;
-use rusnux_arch_aarch64::sysregs::{self, MidrInfo};
+use rusnux_arch_aarch64::{barrier, sysreg, cputype::MidrInfo};
 use rusnux_arch_aarch64::{boot::park_cpu, timer, BootInfo};
 use rusnux_kernel_core::fdt::Fdt;
 use rusnux_kernel_core::log::{self, LogLevel};
@@ -39,20 +39,28 @@ mod memory;
 mod paging;
 #[path = "../arch/arm64/kernel/process.rs"]
 mod process;
-#[path = "../arch/arm64/kernel/recovery.rs"]
-mod recovery;
+#[path = "../arch/arm64/kernel/psci.rs"]
+mod psci;
+#[path = "../arch/arm64/kernel/irq.rs"]
+mod irq;
+#[path = "../kernel/reboot.rs"]
+mod reboot;
+#[path = "../kernel/time/tick-common.rs"]
+mod tick;
+#[path = "../tools/testing/selftests/watchdog.rs"]
+mod watchdog_tests;
 #[cfg(feature = "selftests")]
 mod selftests;
 #[path = "../arch/arm64/kernel/traps.rs"]
 mod traps;
-#[path = "../arch/arm64/kernel/watchdog.rs"]
+#[path = "../kernel/watchdog.rs"]
 mod watchdog;
 
 fn run_init_process(
     fs: initramfs::RamFs,
     args: &str,
     trace: bool,
-    preempt_gic: Option<watchdog::Gic>,
+    preempt_gic: Option<rusnux_arch_aarch64::Gic>,
     timer_ppis: Option<(u32, u32)>,
 ) -> Result<i32, Errno> {
     let rdinit = boot_arg(args, "rdinit");
@@ -80,8 +88,8 @@ fn run_init_process(
     };
     let preempt_enabled = match (preempt_gic, timer_ppis) {
         (Some(gic), Some(ppis)) => {
-            watchdog::init_preempt_route(gic, ppis)
-                && watchdog::begin_el0_preempt(watchdog::DEFAULT_PREEMPT_TICK_MS)
+            irq::init_preempt_route(gic, ppis)
+                && tick::begin_el0_preempt(tick::DEFAULT_PREEMPT_TICK_MS)
         }
         _ => false,
     };
@@ -98,7 +106,7 @@ fn run_init_process(
     // SAFETY: The installed image owns the active page tables and initial stack.
     let rc = unsafe { process::enter_init(entry, stack_top, preempt_enabled) };
     if preempt_enabled {
-        watchdog::end_el0_preempt();
+        tick::end_el0_preempt();
     }
     rusnux_kernel_core::task::end_init();
     Ok(rc)
@@ -129,7 +137,7 @@ fn boot_arg<'a>(args: &'a str, key: &str) -> Option<&'a str> {
 fn kernel_init(memory: &memory::BootMemory, label: &str, args: &str) -> bool {
     // SAFETY: Only the boot CPU probes the root controller, once after IRQ setup.
     let mut device = unsafe { platform::probe_root_device() };
-    recovery::progress();
+    watchdog::progress();
     let root = device.as_mut().and_then(|disk| {
         match do_mounts::prepare_namespace(disk, label) {
             Ok(entry) => {
@@ -143,11 +151,11 @@ fn kernel_init(memory: &memory::BootMemory, label: &str, args: &str) -> bool {
             }
         }
     });
-    recovery::progress();
+    watchdog::progress();
     // SAFETY: Platform probe windows remain accessible through the identity map.
     // No other CPU or IRQ handler is using these devices at this point.
     unsafe { platform::probe_platform() };
-    recovery::progress();
+    watchdog::progress();
     if let Some(disk) = device {
         if let Some(root) = root {
             let init = boot_arg(args, "init");
@@ -178,7 +186,7 @@ fn kernel_init(memory: &memory::BootMemory, label: &str, args: &str) -> bool {
 #[no_mangle]
 pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     exceptions::register_sync_handler(traps::on_sync_exception);
-    exceptions::register_irq_handler(traps::on_irq);
+    exceptions::register_irq_handler(irq::on_irq);
     exceptions::register_fiq_handler(traps::on_fiq);
     exceptions::register_serror_handler(traps::on_serror_exception);
     exceptions::register_svc_handler(traps::on_svc);
@@ -195,13 +203,13 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         .psci_method()
         .and_then(rusnux_arch_aarch64::PsciClient::from_method_str)
     {
-        platform::set_reset_client(client);
+        psci::set_reset_client(client);
     }
     let Some(machine) = platform::discover(&tree) else {
         panic!("unsupported firmware device tree");
     };
     let psci = platform::psci_for(&machine, tree.psci_method());
-    platform::set_reset_client(psci);
+    psci::set_reset_client(psci);
     let Some(mut memory) = memory::BootMemory::discover(&tree, boot.dtb_ptr, &machine) else {
         panic!("invalid boot memory map");
     };
@@ -222,16 +230,16 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         if timer::frequency_hz() == 0 {
             panic!("unavailable architectural counter");
         }
-        let smp = recovery::start(&psci, boot.mpidr);
-        let ready = recovery::ready();
+        let smp = watchdog::start(&psci, boot.mpidr);
+        let ready = watchdog::ready();
         if plat.supervised_boot {
             if !ready {
                 panic!("no watchdog supervisor");
             }
             platform::early_init();
-            recovery::progress();
-            platform::init_console(recovery::progress);
-            recovery::progress();
+            watchdog::progress();
+            platform::init_console(watchdog::progress);
+            watchdog::progress();
         }
         log_info!(
             "smp",
@@ -247,7 +255,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
             psci.system_off();
         }
         if reset_test {
-            recovery::test_reset();
+            watchdog_tests::test_reset();
         }
     }
 
@@ -302,11 +310,11 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     if let Some(r) = initrd {
         memory.reserved.push(r);
     }
-    recovery::progress();
+    watchdog::progress();
     let (total_ram, reserved_bytes) = memory.init_pmm();
     if plat.supervised_boot {
         paging::enable_early_mmu(&memory);
-        recovery::progress();
+        watchdog::progress();
     }
     let heap_stats = GLOBAL_HEAP.stats();
     log_info!(
@@ -321,29 +329,29 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     );
 
     platform::init_irq(&machine);
-    recovery::progress();
+    watchdog::progress();
     if plat.supervised_boot {
         // SAFETY: The observer CPU waits for enable_buttons before accessing polled buses.
         unsafe { platform::init_devices() };
-        if plat.has_button_observer && !recovery::enable_buttons() {
+        if plat.has_button_observer && !reboot::enable_buttons() {
             panic!("button CPU did not respond");
         }
-        recovery::progress();
+        watchdog::progress();
         log_info!(
             "recovery",
             "buttons active, heartbeat timeout 3s, hardware backup 6s"
         );
         if let Some(seconds) = heartbeat_test {
-            recovery::test_heartbeat(seconds);
+            watchdog_tests::test_heartbeat(seconds);
         }
         if option("rusnux.wdt-test=1") {
-            recovery::test_hardware();
+            watchdog_tests::test_hardware();
         }
     }
     log_info!(
         "irq",
         "GIC initialized (SCTLR_EL1=0x{:x})",
-        sysregs::read_sctlr_el1()
+        sysreg::read_sctlr_el1()
     );
 
     // Initialize VFS mounts and global syscall runtime before smoke tests / EL0.
@@ -369,9 +377,9 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
             }
         }
 
-        recovery::progress();
+        watchdog::progress();
         selftests::run_driver_smoke_checks();
-        recovery::progress();
+        watchdog::progress();
         summary
     };
 
@@ -384,7 +392,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
                 let gic = match machine {
                     platform::Machine::Virt { dist, cpu, v3, .. } if v3 => {
                         // SAFETY: Same DT-validated windows used by platform::init_irq().
-                        Some(watchdog::Gic::V3(unsafe {
+                        Some(rusnux_arch_aarch64::Gic::V3(unsafe {
                             rusnux_arch_aarch64::GicV3::new(dist, cpu)
                         }))
                     }
@@ -402,11 +410,11 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
                         // SAFETY: Same DT-validated windows used by platform::init_irq().
                         unsafe {
                             if v3 {
-                                Some(watchdog::Gic::V3(rusnux_arch_aarch64::GicV3::new(
+                                Some(rusnux_arch_aarch64::Gic::V3(rusnux_arch_aarch64::GicV3::new(
                                     dist, cpu,
                                 )))
                             } else {
-                                Some(watchdog::Gic::V2(rusnux_arch_aarch64::GicV2::new(
+                                Some(rusnux_arch_aarch64::Gic::V2(rusnux_arch_aarch64::GicV2::new(
                                     dist, cpu,
                                 )))
                             }
@@ -473,7 +481,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
 
     if !plat.supervised_boot {
         if let Some(seconds) = heartbeat_test {
-            recovery::test_heartbeat(seconds);
+            watchdog_tests::test_heartbeat(seconds);
         }
         if option("rusnux.panic-test=1") {
             let _runtime = RUNTIME.lock();
@@ -492,21 +500,21 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         log_info!("power", "auto-reset armed: rebooting in {}s", secs);
         for rem in (1..=secs).rev() {
             kprintln!("[AUTO-RESET] rebooting in {}s (storage read-only)...", rem);
-            recovery::progress();
+            watchdog::progress();
             platform::wait_ms(1000);
         }
         platform::flush_persistent_logs();
         log_info!("power", "requesting PSCI SYSTEM_RESET now");
-        platform::emergency_reset();
+        reboot::emergency_restart();
     }
 
     log_info!("idle", "entering low-power WFI loop");
     loop {
-        sysregs::wfi();
+        barrier::wfi();
     }
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    platform::panic_reboot(info)
+    reboot::panic_reboot(info)
 }

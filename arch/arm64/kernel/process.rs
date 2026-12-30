@@ -1,11 +1,13 @@
 //! Enter the first EL0 process with timer supervision and capture a stalled frame.
 
-use crate::{paging::PmmPtAlloc, recovery, watchdog};
+use crate::{irq, paging::PmmPtAlloc, watchdog};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use rusnux_arch_aarch64::exceptions::TrapFrame;
 use rusnux_arch_aarch64::mmu::{
     PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
 };
-use rusnux_arch_aarch64::sysregs;
 use rusnux_arch_aarch64::usermode;
+use rusnux_arch_aarch64::{barrier, cacheflush, tlbflush};
 use rusnux_kernel_core::runtime::LoadedDynamicUserImage;
 use rusnux_kernel_core::{log_info, log_warn};
 
@@ -18,23 +20,23 @@ use rusnux_kernel_core::{log_info, log_warn};
 pub(super) unsafe fn probe<A: PageTableAllocator>(
     pt: &mut PageTableBuilder<'_, A>,
     alloc: fn() -> Option<usize>,
-    gic: watchdog::Gic,
+    gic: rusnux_arch_aarch64::Gic,
     ppis: (u32, u32),
 ) -> Result<(), &'static str> {
     const CODE: usize = 0x0011_0000_0000;
     const STACK: usize = CODE + PAGE_SIZE;
     const STATUS: i32 = 73;
     let info = crate::platform::info();
-    if info.has_button_observer && !recovery::guards_live() {
+    if info.has_button_observer && !watchdog::guards_live() {
         return Err("reset or button CPU stopped");
     }
-    recovery::progress();
-    let ok = watchdog::probe(gic, ppis);
+    watchdog::progress();
+    let ok = irq::probe(gic, ppis);
     log_info!(
         "recovery",
         "virtual PPI={} ticks={} verified={}",
         ppis.0,
-        watchdog::irq_tick_count(),
+        irq::irq_tick_count(),
         ok
     );
     if !ok {
@@ -53,14 +55,14 @@ pub(super) unsafe fn probe<A: PageTableAllocator>(
         core::ptr::write_bytes(stack as *mut u8, 0, PAGE_SIZE);
         core::ptr::copy_nonoverlapping(stub.as_ptr(), code as *mut u32, stub.len());
     }
-    sysregs::clean_dcache_range(code, PAGE_SIZE);
+    cacheflush::clean_dcache_range(code, PAGE_SIZE);
     pt.map_page(CODE, code, PageFlags::user_rx())
         .map_err(|_| "probe code mapping")?;
     pt.map_page(STACK, stack, PageFlags::user_rw())
         .map_err(|_| "probe stack mapping")?;
-    sysregs::dsb_ish();
-    sysregs::tlbi_vmalle1is();
-    sysregs::icache_inv_all();
+    barrier::dsb_ish();
+    tlbflush::tlbi_vmalle1is();
+    cacheflush::icache_inv_all();
     let enter = |entry: usize| {
         if !watchdog::begin_el0_watchdog(400) {
             return Err("probe timer arm failed");
@@ -86,9 +88,7 @@ pub(super) unsafe fn probe<A: PageTableAllocator>(
     }
     log_info!("recovery", "EL0 SYS_EXIT verified");
     if info.probe_el0_timeout {
-        if enter(CODE + 12)? != (-3, watchdog::ABORT_TIMER_TIMEOUT)
-            || watchdog::irq_tick_count() < 2
-        {
+        if enter(CODE + 12)? != (-3, watchdog::ABORT_TIMER_TIMEOUT) || irq::irq_tick_count() < 2 {
             return Err("EL0 timeout failed");
         }
         log_info!("recovery", "EL0 timeout verified");
@@ -102,8 +102,8 @@ pub(super) unsafe fn probe<A: PageTableAllocator>(
 pub(super) unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i32, u8, u64) {
     // No console I/O between the final timer check and eret. A slow USB
     // transfer can otherwise consume the whole first timer interval.
-    recovery::progress();
-    if !recovery::guards_live() || !watchdog::begin_el0_watchdog(5000) {
+    watchdog::progress();
+    if !watchdog::guards_live() || !watchdog::begin_el0_watchdog(5000) {
         log_warn!(
             "el0-init",
             "skipped: reset CPU, buttons or timer unavailable"
@@ -124,14 +124,14 @@ pub(super) unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i3
         }
     };
     let abort_reason = watchdog::end_el0_watchdog();
-    recovery::progress();
+    watchdog::progress();
     let cpacr_el1: u64;
     // SAFETY: Reading `cpacr_el1` at EL1 is side-effect-free.
     unsafe {
         core::arch::asm!("mrs {}, cpacr_el1", out(reg) cpacr_el1, options(nomem, nostack, preserves_flags));
     }
 
-    if let Some(td) = watchdog::take_timer_storm_diag() {
+    if let Some(td) = irq::take_timer_storm_diag() {
         log_info!(
             "irq-d",
             "id={} ctl={:x}->{:x} isp0=0x{:x} rapid={}",
@@ -155,7 +155,7 @@ pub(super) unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i3
     // Capture the stall before detaching the read-only backend.
     if abort_reason == watchdog::ABORT_TIMER_TIMEOUT || abort_reason == watchdog::ABORT_TIMER_STORM
     {
-        if let Some(snap) = watchdog::take_el0_timeout_frame() {
+        if let Some(snap) = take_el0_timeout_frame() {
             let rel =
                 if snap.elr >= loaded.interp_base && snap.elr < loaded.interp_base + 0x2000_0000 {
                     snap.elr - loaded.interp_base
@@ -194,7 +194,7 @@ pub(super) unsafe fn run(loaded: &LoadedDynamicUserImage, root_pa: usize) -> (i3
                 snap.x[7],
                 snap.fp,
                 snap.lr,
-                watchdog::irq_tick_count(),
+                irq::irq_tick_count(),
                 cpacr_el1
             );
             // Safely inspect up to 4 instruction words at `elr` via software page-table walk.
@@ -253,4 +253,60 @@ pub(super) unsafe fn enter_init(entry: u64, stack_top: u64, preempt_enabled: boo
 
     // SAFETY: The caller installed the initial EL0 context and released the locks.
     unsafe { usermode::enter_user_mode_with_spsr(entry, stack_top, 0, entry_spsr) }
+}
+
+/// Lock-free snapshot of an EL0 trap frame captured on watchdog timeout or storm abort.
+#[derive(Clone, Copy, Debug)]
+struct El0FaultSnapshot {
+    pub elr: u64,
+    pub far: u64,
+    pub esr: u64,
+    pub spsr: u64,
+    pub sp_el0: u64,
+    pub x: [u64; 9], // x0..x8
+    pub fp: u64,     // x29
+    pub lr: u64,     // x30
+}
+
+// Lock-free atomic slots for capturing the preempted EL0 TrapFrame inside `on_irq`.
+// Indices: 0=elr, 1=far, 2=esr, 3=spsr, 4=sp_el0, 5..14=x0..x8, 14=fp, 15=lr.
+static TIMEOUT_FRAME_VALID: AtomicBool = AtomicBool::new(false);
+static TIMEOUT_FRAME_REGS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+pub(super) fn save_timeout_frame(frame: &TrapFrame) {
+    TIMEOUT_FRAME_REGS[0].store(frame.elr, Ordering::Relaxed);
+    TIMEOUT_FRAME_REGS[1].store(frame.far, Ordering::Relaxed);
+    TIMEOUT_FRAME_REGS[2].store(frame.esr, Ordering::Relaxed);
+    TIMEOUT_FRAME_REGS[3].store(frame.spsr, Ordering::Relaxed);
+    TIMEOUT_FRAME_REGS[4].store(frame.sp_el0, Ordering::Relaxed);
+    for i in 0..9 {
+        TIMEOUT_FRAME_REGS[5 + i].store(frame.x[i], Ordering::Relaxed);
+    }
+    TIMEOUT_FRAME_REGS[14].store(frame.x[29], Ordering::Relaxed);
+    TIMEOUT_FRAME_REGS[15].store(frame.x[30], Ordering::Relaxed);
+    TIMEOUT_FRAME_VALID.store(true, Ordering::Release);
+}
+
+fn take_el0_timeout_frame() -> Option<El0FaultSnapshot> {
+    if !TIMEOUT_FRAME_VALID.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    let mut x = [0u64; 9];
+    for (i, slot) in x.iter_mut().enumerate() {
+        *slot = TIMEOUT_FRAME_REGS[5 + i].load(Ordering::Relaxed);
+    }
+    Some(El0FaultSnapshot {
+        elr: TIMEOUT_FRAME_REGS[0].load(Ordering::Relaxed),
+        far: TIMEOUT_FRAME_REGS[1].load(Ordering::Relaxed),
+        esr: TIMEOUT_FRAME_REGS[2].load(Ordering::Relaxed),
+        spsr: TIMEOUT_FRAME_REGS[3].load(Ordering::Relaxed),
+        sp_el0: TIMEOUT_FRAME_REGS[4].load(Ordering::Relaxed),
+        x,
+        fp: TIMEOUT_FRAME_REGS[14].load(Ordering::Relaxed),
+        lr: TIMEOUT_FRAME_REGS[15].load(Ordering::Relaxed),
+    })
+}
+
+pub(super) fn clear_timeout_frame() {
+    TIMEOUT_FRAME_VALID.store(false, Ordering::Release);
 }

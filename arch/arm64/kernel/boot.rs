@@ -18,7 +18,7 @@
 //! Required Rust hook when `boot-stub` is enabled:
 //! - `#[no_mangle] pub extern "Rust" fn kernel_entry(boot: rusnux_arch_aarch64::BootInfo) -> !`
 
-use crate::sysregs;
+use crate::{barrier, cputype, sysreg};
 
 /// Standard ARM64 `Image` magic (`"ARM\x64"` little-endian).
 pub const IMAGE_MAGIC: u32 = 0x644d_5241;
@@ -69,7 +69,7 @@ impl BootInfo {
 #[inline(always)]
 pub fn park_cpu() -> ! {
     loop {
-        sysregs::wfe();
+        barrier::wfe();
     }
 }
 
@@ -87,19 +87,19 @@ pub extern "C" fn __rusnux_boot_trampoline(
     }
 
     // Allow FP/SIMD instructions so compiler-generated code in EL1 never traps.
-    if sysregs::current_el() == 1 {
+    if sysreg::current_el() == 1 {
         // SAFETY: Guarded by `current_el() == 1` immediately above.
-        unsafe { sysregs::enable_fp_simd_el1() };
+        unsafe { sysreg::enable_fp_simd_el1() };
     }
 
-    let mpidr = sysregs::read_mpidr_el1();
-    let midr = sysregs::read_midr_el1();
+    let mpidr = cputype::read_mpidr_el1();
+    let midr = cputype::read_midr_el1();
     let boot = BootInfo {
         dtb_ptr,
         x1,
         x2,
         x3,
-        entry_el: sysregs::current_el(),
+        entry_el: sysreg::current_el(),
         mpidr,
         midr,
     };

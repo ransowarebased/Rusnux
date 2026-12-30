@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 
 use rusnux_arch_aarch64::mmu::PAGE_SIZE;
-use rusnux_arch_aarch64::{sysregs, usermode};
+use rusnux_arch_aarch64::{mmu, usermode};
 use rusnux_linux_compat::errno::Errno;
 
 /// Exclusive upper bound of the AArch64 `VA_BITS = 39` user address space
@@ -43,9 +43,9 @@ pub(super) fn validate_user_range(addr: usize, len: usize, write: bool) -> Resul
     let mut page = addr & !(PAGE_SIZE - 1);
     while page < end {
         let ok = if write {
-            sysregs::at_s1e0w_ok(page)
+            mmu::at_s1e0w_ok(page)
         } else {
-            sysregs::at_s1e0r_ok(page)
+            mmu::at_s1e0r_ok(page)
         };
         if !ok {
             return Err(Errno::EFAULT);
@@ -145,7 +145,7 @@ pub(super) fn copy_cstr_bytes_from_user(src: usize, dst: &mut [u8]) -> Result<us
             }
             let page = addr & !(PAGE_SIZE - 1);
             if last_checked_page != Some(page) {
-                if !sysregs::at_s1e0r_ok(page) {
+                if !mmu::at_s1e0r_ok(page) {
                     return Err(Errno::EFAULT);
                 }
                 last_checked_page = Some(page);
@@ -179,7 +179,7 @@ pub(super) fn copy_cstr_from_user(src: usize, max_len: usize) -> Result<String, 
             }
             let page = addr & !(PAGE_SIZE - 1);
             if last_checked_page != Some(page) {
-                if !sysregs::at_s1e0r_ok(page) {
+                if !mmu::at_s1e0r_ok(page) {
                     return Err(Errno::EFAULT);
                 }
                 last_checked_page = Some(page);

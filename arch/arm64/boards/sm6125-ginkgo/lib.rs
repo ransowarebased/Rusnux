@@ -8,6 +8,8 @@ extern crate alloc;
 pub mod boot;
 pub mod peripherals;
 pub mod resources;
+#[path = "../../../../drivers/watchdog/qcom-wdt.rs"]
+mod qcom_wdt;
 
 use alloc::boxed::Box;
 use core::sync::atomic::AtomicPtr;
@@ -20,7 +22,7 @@ use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use rusnux_arch_aarch64::gic::{GicV3, InterruptController};
 use rusnux_arch_aarch64::psci::{Conduit, PsciClient};
 use rusnux_arch_aarch64::smp::{self, CpuCluster};
-use rusnux_arch_aarch64::sysregs::{self, MidrInfo};
+use rusnux_arch_aarch64::{barrier, cacheflush, io, irqflags, sysreg, cputype::MidrInfo};
 use rusnux_arch_aarch64::timer;
 use rusnux_arch_aarch64::IrqSafeSpinLock;
 use rusnux_drv_console::{ConsoleDriver, QcomGeniUart};
@@ -79,17 +81,6 @@ fn hardware() -> &'static Resources {
 }
 
 // Register offsets, masks and PMIC peripheral IDs relative to the discovered devices.
-const WDT_CLK_HZ: u32 = 32_765;
-/// Verified SM6125 `APSS WDT` bark/bite counter width (20-bit, max ~31.99s @ 32,765 Hz).
-const WDT_MAX_TICKS: u32 = 0x000F_FFFF;
-const WDT_MAX_SECS: u32 = WDT_MAX_TICKS / WDT_CLK_HZ;
-const WDT_RST_OFF: usize = 0x04;
-const WDT_CTL_OFF: usize = 0x08;
-const WDT_STS_OFF: usize = 0x0C;
-const WDT_BARK_TIME_OFF: usize = 0x10;
-const WDT_BITE_TIME_OFF: usize = 0x14;
-const WDT_CTL_ENABLE: u32 = 1 << 0;
-const WDT_CTL_WAKEUP_ENABLE: u32 = 1 << 1;
 const GCC_SDCC1_CBCR_OFFSETS: &[usize] = &[
     0x38004, // gcc_sdcc1_apps_clk
     0x38008, // gcc_sdcc1_ahb_clk
@@ -227,7 +218,7 @@ impl ButtonSnapshot {
 pub fn init_button_poll() -> (Option<u16>, Option<u16>) {
     // First check core version >= 5 so we never scan v5 offsets on incompatible hardware.
     // SAFETY: Discovery checked the v5 core window through the final APID slot.
-    let ver = unsafe { sysregs::mmio_read32(hardware().spmi.core.base as usize) };
+    let ver = unsafe { io::mmio_read32(hardware().spmi.core.base as usize) };
     if (ver >> 28) < 5 {
         return (None, None);
     }
@@ -237,7 +228,7 @@ pub fn init_button_poll() -> (Option<u16>, Option<u16>) {
     for apid in 0..SPMI_MAX_APIDS {
         let addr = hardware().spmi.core.base as usize + SPMI_CORE_APID_MAP_OFF + apid * 4;
         // SAFETY: The loop stays within the APID table in the validated core window.
-        let entry = unsafe { sysregs::mmio_read32(addr) };
+        let entry = unsafe { io::mmio_read32(addr) };
         if entry == 0 {
             continue;
         }
@@ -272,16 +263,16 @@ fn spmi_observer_read_byte_lockfree(apid: u16, reg_off: u8) -> Option<u8> {
     // Verified `pmic_arb_fmt_cmd_v2`: EXT_READL (1 << 27) | (reg_off << 4) | (len - 1).
     let cmd = (1u32 << 27) | (u32::from(reg_off) << 4);
     // SAFETY: Each APID fits in the enabled observer window for EE 0.
-    unsafe { sysregs::mmio_write32(base, cmd) };
+    unsafe { io::mmio_write32(base, cmd) };
     for _ in 0..SPMI_BTN_POLL_ITERS {
         // SAFETY: `base + 0x08` is the verified `PMIC_ARB_STATUS` register.
-        let st = unsafe { sysregs::mmio_read32(base + 0x08) };
+        let st = unsafe { io::mmio_read32(base + 0x08) };
         if (st & 1) != 0 {
             if (st & 0x0E) != 0 {
                 return None;
             }
             // SAFETY: `base + 0x18` is the verified `PMIC_ARB_RDATA0` register.
-            let word = unsafe { sysregs::mmio_read32(base + 0x18) };
+            let word = unsafe { io::mmio_read32(base + 0x18) };
             return Some((word & 0xFF) as u8);
         }
         core::hint::spin_loop();
@@ -341,7 +332,7 @@ fn clean_fb_band(fb: &SimpleFb, y: usize, h: usize) {
     }
     if FB_MAPPED_NC.load(Ordering::Acquire) {
         // Non-cacheable writes bypass D-cache; drain write buffers for MDP/DSI scanout.
-        sysregs::dsb_sy();
+        barrier::dsb_sy();
         return;
     }
     let rows = h.min(info.height - y);
@@ -351,7 +342,7 @@ fn clean_fb_band(fb: &SimpleFb, y: usize, h: usize) {
     if max_len == 0 {
         return;
     }
-    sysregs::clean_dcache_range(info.base + offset, len.min(max_len));
+    cacheflush::clean_dcache_range(info.base + offset, len.min(max_len));
 }
 
 /// Flush only the modified row band reported by `FbConsole::write_bytes_dirty`.
@@ -374,7 +365,7 @@ fn clean_ramoops_written(base: usize, total_size: usize, prev_start: usize, len:
         return;
     }
     // Always flush the 12-byte header line so `start`/`size`/`sig` hit DRAM.
-    sysregs::clean_dcache_range(base, RamoopsHeader::SIZE.max(64));
+    cacheflush::clean_dcache_range(base, RamoopsHeader::SIZE.max(64));
     let cap = total_size.saturating_sub(RamoopsHeader::SIZE);
     if cap == 0 || len == 0 {
         return;
@@ -383,9 +374,9 @@ fn clean_ramoops_written(base: usize, total_size: usize, prev_start: usize, len:
     let written = len.min(cap);
     let off = prev_start % cap;
     let first = written.min(cap - off);
-    sysregs::clean_dcache_range(data + off, first);
+    cacheflush::clean_dcache_range(data + off, first);
     if written > first {
-        sysregs::clean_dcache_range(data, written - first);
+        cacheflush::clean_dcache_range(data, written - first);
     }
 }
 
@@ -539,7 +530,7 @@ pub fn flush_fbcon() {
 fn usb_inv_dcache(addr: usize, len: usize) {
     // SAFETY: `DmaCacheOps` callers only pass DMA buffer ranges whose cache
     // lines are not concurrently written with unrelated dirty data.
-    unsafe { sysregs::inv_dcache_range(addr, len) };
+    unsafe { cacheflush::inv_dcache_range(addr, len) };
 }
 
 fn usb_soft_disconnect_delay() {
@@ -582,18 +573,18 @@ fn enable_usb30_gdsc(gcc: usize) -> bool {
     let addr = gcc + GCC_USB30_PRIM_GDSC_OFFSET;
     // SAFETY: `GCC_BASE + GCC_USB30_PRIM_GDSC_OFFSET` is a verified 32-bit
     // aligned SM6125 GCC MMIO register mapped for EL1 device access.
-    let val = unsafe { sysregs::mmio_read32(addr) };
+    let val = unsafe { io::mmio_read32(addr) };
     if val == 0xFFFF_FFFF {
         return false;
     }
     if (val & GDSC_SW_COLLAPSE) != 0 {
         // SAFETY: Clearing `GDSC_SW_COLLAPSE` requests power-on of `usb30_prim_gdsc`.
-        unsafe { sysregs::mmio_write32(addr, val & !GDSC_SW_COLLAPSE) };
-        sysregs::dsb_sy();
+        unsafe { io::mmio_write32(addr, val & !GDSC_SW_COLLAPSE) };
+        barrier::dsb_sy();
     }
     for _ in 0..500 {
         // SAFETY: Polling `GDSC_PWR_ON` on the same valid GCC MMIO register.
-        let cur = unsafe { sysregs::mmio_read32(addr) };
+        let cur = unsafe { io::mmio_read32(addr) };
         if (cur & GDSC_PWR_ON) != 0 {
             return true;
         }
@@ -607,13 +598,13 @@ fn enable_usb30_gcc_clocks(gcc: usize) {
         let addr = gcc + off;
         // SAFETY: Each offset in `GCC_USB30_CBCR_OFFSETS` is a verified 32-bit
         // aligned SM6125 GCC CBCR register relative to `GCC_BASE`.
-        let val = unsafe { sysregs::mmio_read32(addr) };
+        let val = unsafe { io::mmio_read32(addr) };
         if (val & GCC_CBCR_CLK_ENABLE) == 0 {
             // SAFETY: Setting bit 0 enables the corresponding USB30 branch clock.
-            unsafe { sysregs::mmio_write32(addr, val | GCC_CBCR_CLK_ENABLE) };
+            unsafe { io::mmio_write32(addr, val | GCC_CBCR_CLK_ENABLE) };
         }
     }
-    sysregs::dsb_sy();
+    barrier::dsb_sy();
     timer::delay_us(200);
 }
 
@@ -764,9 +755,9 @@ pub fn init_console(progress: fn()) {
             // ownership of the verified core and QSCRATCH register windows.
             unsafe { usb.bind_profile(profile) };
             usb.set_cache_ops(DmaCacheOps {
-                clean: sysregs::clean_dcache_range,
+                clean: cacheflush::clean_dcache_range,
                 inv: usb_inv_dcache,
-                clean_inv: sysregs::clean_inv_dcache_range,
+                clean_inv: cacheflush::clean_inv_dcache_range,
             });
             usb.set_soft_disconnect_delay(Some(usb_soft_disconnect_delay));
             let ok = usb.init_device_mode().is_ok();
@@ -795,9 +786,15 @@ pub fn flush_persistent_logs() {
     flush_fbcon();
     if let Some(ref mut ramoops) = *RAMOOPS.lock() {
         ramoops.flush();
-        sysregs::clean_dcache_range(ramoops.base(), RamoopsHeader::SIZE.max(64));
+        cacheflush::clean_dcache_range(ramoops.base(), RamoopsHeader::SIZE.max(64));
     }
     poll_usb_console();
+}
+
+fn watchdog() -> Option<qcom_wdt::QcomWdt> {
+    let window = hardware().watchdog?;
+    // SAFETY: bind() installed the validated DT watchdog window for this boot.
+    Some(unsafe { qcom_wdt::QcomWdt::new(window.base as usize) })
 }
 
 /// Arms the verified SM6125 `APSS WDT` (`qcom,msm-watchdog`) hardware watchdog.
@@ -807,68 +804,27 @@ pub fn flush_persistent_logs() {
 /// Successful readback only confirms the programmed values. Whether BITE
 /// resets this board under the shipping firmware needs a separate test.
 pub fn arm_hw_watchdog(bark_secs: u32, bite_secs: u32) {
-    let Some(wdt) = hardware().watchdog else {
-        return;
-    };
-    let base = wdt.base as usize;
-    let max_bark_secs = WDT_MAX_SECS.saturating_sub(1);
-    let clamped_bark = bark_secs.min(max_bark_secs);
-    let clamped_bite = bite_secs
-        .min(WDT_MAX_SECS)
-        .max(clamped_bark.saturating_add(1));
-    let bark_ticks = clamped_bark
-        .saturating_mul(WDT_CLK_HZ)
-        .clamp(1, WDT_MAX_TICKS.saturating_sub(WDT_CLK_HZ));
-    let bite_ticks = clamped_bite
-        .saturating_mul(WDT_CLK_HZ)
-        .clamp(bark_ticks.saturating_add(WDT_CLK_HZ), WDT_MAX_TICKS);
-    // SAFETY: `WDT_BASE` and register offsets (`0x04..=0x14`) are verified directly
-    // from `stock_boot/dtb` #8 (`qcom,msm-watchdog`) and `stock_boot/Image`
-    // (`msm_watchdog_probe @ 0x53b114..0x53b230`, `wdog_disable @ 0x53b800`).
-    unsafe {
-        sysregs::mmio_write32(base + WDT_CTL_OFF, 0);
-        sysregs::dsb_sy();
-        sysregs::mmio_write32(base + WDT_BARK_TIME_OFF, bark_ticks);
-        sysregs::mmio_write32(base + WDT_BITE_TIME_OFF, bite_ticks);
-        sysregs::mmio_write32(base + WDT_CTL_OFF, WDT_CTL_ENABLE | WDT_CTL_WAKEUP_ENABLE);
-        sysregs::mmio_write32(base + WDT_RST_OFF, 1);
-        sysregs::dsb_sy();
+    if let Some(wdt) = watchdog() {
+        wdt.arm(bark_secs, bite_secs);
     }
 }
 
 /// Pets (reloads) the SM6125 `APSS WDT` hardware watchdog counter.
 pub fn pet_hw_watchdog() {
-    let Some(wdt) = hardware().watchdog else {
-        return;
-    };
-    // SAFETY: `WDT_BASE + WDT_RST_OFF` is the verified watchdog reset/pet register.
-    unsafe {
-        sysregs::mmio_write32(wdt.base as usize + WDT_RST_OFF, 1);
-        sysregs::dsb_sy();
+    if let Some(wdt) = watchdog() {
+        wdt.pet();
     }
 }
 
 /// Reads `(ctl, sts, bark_ticks, bite_ticks)` from `APSS WDT`.
 pub fn read_hw_watchdog() -> (u32, u32, u32, u32) {
-    let Some(wdt) = hardware().watchdog else {
-        return (0, 0, 0, 0);
-    };
-    let base = wdt.base as usize;
-    // SAFETY: Verified read-only accesses to `qcom,msm-watchdog` MMIO registers.
-    unsafe {
-        (
-            sysregs::mmio_read32(base + WDT_CTL_OFF),
-            sysregs::mmio_read32(base + WDT_STS_OFF),
-            sysregs::mmio_read32(base + WDT_BARK_TIME_OFF),
-            sysregs::mmio_read32(base + WDT_BITE_TIME_OFF),
-        )
-    }
+    watchdog().map_or((0, 0, 0, 0), |wdt| wdt.read())
 }
 
 /// Best-effort panic marker. Skip the ring on uncached secondaries, early
 /// boot and contention. It is mapped NormalNc after the boot MMU handoff.
 pub fn try_record_panic(message: &str) {
-    if sysregs::read_sctlr_el1() & sysregs::sctlr::M == 0 || !FB_MAPPED_NC.load(Ordering::Acquire) {
+    if sysreg::read_sctlr_el1() & sysreg::sctlr::M == 0 || !FB_MAPPED_NC.load(Ordering::Acquire) {
         return;
     }
     if let Some(mut guard) = RAMOOPS.try_lock() {
@@ -880,7 +836,7 @@ pub fn try_record_panic(message: &str) {
                 "fatal kernel error"
             });
             ring.write_str("\n");
-            sysregs::dsb_sy();
+            barrier::dsb_sy();
         }
     }
 }
@@ -890,26 +846,19 @@ pub fn try_record_panic(message: &str) {
 pub fn emergency_reset() -> ! {
     // Never acquire a console, USB or ramoops lock on a reset path. The
     // interrupted CPU may own any of them and never release it.
-    sysregs::disable_all_exceptions();
+    irqflags::disable_all_exceptions();
     let psci = PsciClient::new(Conduit::Smc);
-    let _ = rusnux_arch_aarch64::psci::smc_call(
+    let _ = rusnux_arch_aarch64::smccc::smc_call(
         rusnux_arch_aarch64::psci::fid::PSCI_SYSTEM_RESET,
         [0; 6],
     );
     if let Some(hold) = hardware().pshold {
         // SAFETY: The enabled PS_HOLD window contains the reset register.
-        unsafe { sysregs::mmio_write32(hold.base as usize, 0) };
-        sysregs::dsb_sy();
+        unsafe { io::mmio_write32(hold.base as usize, 0) };
+        barrier::dsb_sy();
     }
-    if let Some(wdt) = hardware().watchdog {
-        // SAFETY: `WDT_BASE + WDT_BITE_TIME_OFF` / `WDT_RST_OFF` trigger hardware SoC reset.
-        unsafe {
-            sysregs::mmio_write32(wdt.base as usize + WDT_BITE_TIME_OFF, 1);
-            sysregs::dsb_sy();
-            sysregs::mmio_write32(wdt.base as usize + WDT_CTL_OFF, WDT_CTL_ENABLE);
-            sysregs::mmio_write32(wdt.base as usize + WDT_RST_OFF, 1);
-            sysregs::dsb_sy();
-        }
+    if let Some(wdt) = watchdog() {
+        wdt.restart();
     }
     psci.system_reset()
 }
@@ -942,16 +891,16 @@ fn enable_sdcc1_clocks(gcc: usize) {
         let addr = gcc + off;
         // SAFETY: Each offset in `GCC_SDCC1_CBCR_OFFSETS` is a verified 32-bit
         // aligned SM6125 GCC CBCR register relative to `GCC_BASE`.
-        let val = unsafe { sysregs::mmio_read32(addr) };
+        let val = unsafe { io::mmio_read32(addr) };
         if val == 0xFFFF_FFFF {
             continue;
         }
         if (val & GCC_CBCR_CLK_ENABLE) == 0 {
             // SAFETY: Setting bit 0 enables the corresponding `sdcc1` branch clock.
-            unsafe { sysregs::mmio_write32(addr, val | GCC_CBCR_CLK_ENABLE) };
+            unsafe { io::mmio_write32(addr, val | GCC_CBCR_CLK_ENABLE) };
         }
     }
-    sysregs::dsb_sy();
+    barrier::dsb_sy();
     timer::delay_us(100);
 }
 

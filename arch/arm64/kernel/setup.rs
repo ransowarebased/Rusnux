@@ -6,8 +6,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use rusnux_arch_aarch64::gic::{GicV2, GicV3, InterruptController};
-use rusnux_arch_aarch64::psci::{Conduit, PsciClient};
-use rusnux_arch_aarch64::sysregs;
+use rusnux_arch_aarch64::psci::PsciClient;
+use rusnux_arch_aarch64::{cacheflush, sysreg};
 use rusnux_kernel_core::fdt;
 
 #[path = "../../../drivers/of/platform.rs"]
@@ -56,17 +56,11 @@ const KIND_BOARD: u8 = 2;
 static PLATFORM_KIND: AtomicU8 = AtomicU8::new(KIND_NONE);
 static VIRT_READY: AtomicBool = AtomicBool::new(false);
 
-// Keep the firmware conduit available even if discovery fails before
-// board MMIO has been validated. Never guess a conduit for an unknown DT.
-static RESET_CONDUIT: AtomicU8 = AtomicU8::new(0);
-const SMC: u8 = 1;
-const HVC: u8 = 2;
-
 #[inline]
-fn clean_for_secondary<T>(val: &T) {
+pub(super) fn clean_for_secondary<T>(val: &T) {
     #[cfg(target_arch = "aarch64")]
-    if (sysregs::read_sctlr_el1() & sysregs::sctlr::C) != 0 {
-        sysregs::clean_dcache_range(core::ptr::from_ref(val) as usize, core::mem::size_of::<T>());
+    if (sysreg::read_sctlr_el1() & sysreg::sctlr::C) != 0 {
+        cacheflush::clean_dcache_range(core::ptr::from_ref(val) as usize, core::mem::size_of::<T>());
     }
     #[cfg(not(target_arch = "aarch64"))]
     let _ = val;
@@ -108,7 +102,7 @@ pub(super) fn psci_for(machine: &Machine, method: Option<&str>) -> PsciClient {
             {
                 method
                     .and_then(PsciClient::from_method_str)
-                    .unwrap_or_else(|| PsciClient::new(Conduit::Hvc))
+                    .unwrap_or_else(|| PsciClient::new(rusnux_arch_aarch64::Conduit::Hvc))
             }
         }
         matching::Machine::Board(_) => {
@@ -120,7 +114,7 @@ pub(super) fn psci_for(machine: &Machine, method: Option<&str>) -> PsciClient {
             {
                 method
                     .and_then(PsciClient::from_method_str)
-                    .unwrap_or_else(|| PsciClient::new(Conduit::Smc))
+                    .unwrap_or_else(|| PsciClient::new(rusnux_arch_aarch64::Conduit::Smc))
             }
         }
     }
@@ -394,13 +388,13 @@ pub(super) fn timer_ppis() -> Option<(u32, u32)> {
     }
 }
 
-/// Returns the board's interrupt controller handle as a version-neutral [`crate::watchdog::Gic`].
-pub(super) fn irq_controller() -> Option<crate::watchdog::Gic> {
+/// Returns the board's interrupt controller handle as a version-neutral [`rusnux_arch_aarch64::Gic`].
+pub(super) fn irq_controller() -> Option<rusnux_arch_aarch64::Gic> {
     match platform_kind() {
         KIND_BOARD => {
             #[cfg(feature = "board-sm6125-ginkgo")]
             {
-                Some(crate::watchdog::Gic::V3(phone::interrupt_controller()))
+                Some(rusnux_arch_aarch64::Gic::V3(phone::interrupt_controller()))
             }
             #[cfg(not(feature = "board-sm6125-ginkgo"))]
             {
@@ -410,7 +404,7 @@ pub(super) fn irq_controller() -> Option<crate::watchdog::Gic> {
         KIND_VIRT => {
             #[cfg(feature = "mach-qemu-virt")]
             {
-                Some(crate::watchdog::Gic::V2(virt::interrupt_controller()))
+                Some(rusnux_arch_aarch64::Gic::V2(virt::interrupt_controller()))
             }
             #[cfg(not(feature = "mach-qemu-virt"))]
             {
@@ -551,8 +545,8 @@ pub(super) fn flush_persistent_logs() {
     }
 }
 
-/// Triggers an immediate lock-free emergency reset.
-pub(super) fn emergency_reset() -> ! {
+/// Invoke a board-specific emergency reset when available.
+pub(super) fn try_emergency_reset() {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         phone::emergency_reset();
@@ -561,12 +555,6 @@ pub(super) fn emergency_reset() -> ! {
     if platform_kind() == KIND_VIRT {
         virt::emergency_reset();
     }
-    let conduit = match RESET_CONDUIT.load(Ordering::Acquire) {
-        SMC => Conduit::Smc,
-        HVC => Conduit::Hvc,
-        _ => rusnux_arch_aarch64::boot::park_cpu(),
-    };
-    PsciClient::new(conduit).system_reset()
 }
 
 /// Probes the platform's root block device, if supported.
@@ -632,23 +620,8 @@ pub(super) unsafe fn probe_platform() {
     }
 }
 
-/// Records the firmware PSCI conduit for emergency reset paths.
-pub(super) fn set_reset_client(psci: PsciClient) {
-    let conduit = match psci.conduit() {
-        Conduit::Smc => SMC,
-        Conduit::Hvc => HVC,
-    };
-    RESET_CONDUIT.store(conduit, Ordering::Release);
-    clean_for_secondary(&RESET_CONDUIT);
-}
-
-/// Terminal panic handler that attempts lock-free recording before resetting.
-#[cold]
-pub(super) fn panic_reboot(info: &core::panic::PanicInfo<'_>) -> ! {
-    sysregs::disable_all_exceptions();
-    // Never invoke a panic payload's Display implementation or block on
-    // the console. Only static messages are usable in arbitrary fault context.
-    let message = info.message().as_str().unwrap_or("fatal kernel error");
+/// Record the panic without waiting on a console lock. Some boards reset here.
+pub(super) fn try_record_panic(message: &str) {
     if platform_kind() == KIND_BOARD {
         #[cfg(feature = "board-sm6125-ginkgo")]
         {
@@ -656,16 +629,10 @@ pub(super) fn panic_reboot(info: &core::panic::PanicInfo<'_>) -> ! {
             phone::emergency_reset();
         }
     }
-    let conduit = match RESET_CONDUIT.load(Ordering::Acquire) {
-        SMC => Conduit::Smc,
-        HVC => Conduit::Hvc,
-        _ => rusnux_arch_aarch64::boot::park_cpu(),
-    };
     #[cfg(feature = "mach-qemu-virt")]
     if VIRT_READY.load(Ordering::Acquire) {
         virt::try_record_panic(message);
     }
     #[cfg(not(feature = "mach-qemu-virt"))]
     let _ = message;
-    PsciClient::new(conduit).system_reset()
 }

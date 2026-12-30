@@ -6,7 +6,7 @@ use crate::task::{RunQueue, TaskState, WaitReason, RUN_QUEUE};
 use crate::vfs::procfs;
 use crate::wait::apply_wakeup_result;
 use rusnux_arch_aarch64::usermode;
-use rusnux_arch_aarch64::{exceptions::TrapFrame, sysregs, timer};
+use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg, timer};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::syscall_nr::SYS_WAIT4;
 
@@ -246,7 +246,7 @@ impl RunQueue {
             .activate()
             .expect("activate next task TTBR0");
         // SAFETY: Restore the next task's saved TLS pointer.
-        unsafe { sysregs::write_tpidr_el0(self.tasks[next_idx].tls) };
+        unsafe { sysreg::write_tpidr_el0(self.tasks[next_idx].tls) };
         *frame = self.tasks[next_idx].frame;
         self.tasks[next_idx].state = TaskState::Running;
         self.active_idx = next_idx;

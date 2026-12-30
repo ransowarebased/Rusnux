@@ -1,6 +1,6 @@
 //! ARM64 EL0 signal frames and rt_sigreturn.
 use crate::runtime::KernelSyscallRuntime;
-use rusnux_arch_aarch64::{exceptions::TrapFrame, mmu::PAGE_SIZE, sysregs};
+use rusnux_arch_aarch64::{exceptions::TrapFrame, mmu::PAGE_SIZE, mmu, sysreg};
 use rusnux_linux_compat::errno::Errno;
 const SIGFRAME_MAGIC: u64 = 0x5255_534E_5853_4947;
 const USER_VA_LIMIT: usize = 1usize << 39;
@@ -26,7 +26,7 @@ fn write_user_sigframe(sp: u64, sf: &SigFrame) -> bool {
     }
     let mut page = addr & !(PAGE_SIZE - 1);
     while page < end {
-        if !sysregs::at_s1e0w_ok(page) {
+        if !mmu::at_s1e0w_ok(page) {
             return false;
         }
         match page.checked_add(PAGE_SIZE) {
@@ -48,7 +48,7 @@ fn read_user_sigframe(sp: u64) -> Result<SigFrame, Errno> {
     }
     let mut page = addr & !(PAGE_SIZE - 1);
     while page < end {
-        if !sysregs::at_s1e0r_ok(page) {
+        if !mmu::at_s1e0r_ok(page) {
             return Err(Errno::EFAULT);
         }
         match page.checked_add(PAGE_SIZE) {
@@ -76,7 +76,7 @@ pub(crate) fn setup_rt_frame(
     let sf = SigFrame {
         magic: SIGFRAME_MAGIC,
         frame: *frame,
-        tls: sysregs::read_tpidr_el0(),
+        tls: sysreg::read_tpidr_el0(),
         prev_mask,
     };
     if !write_user_sigframe(new_sp, &sf) {
@@ -103,7 +103,7 @@ pub(crate) fn rt_sigreturn(
     }
     *frame = sf.frame;
     // SAFETY: Restore the task's TLS pointer saved prior to signal delivery.
-    unsafe { sysregs::write_tpidr_el0(sf.tls) };
+    unsafe { sysreg::write_tpidr_el0(sf.tls) };
     rt.set_sig_mask(sf.prev_mask);
 
     Ok(frame.x[0] as isize)

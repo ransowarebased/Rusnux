@@ -5,7 +5,7 @@ use rusnux_arch_aarch64::mmu::{
     self, build_tcr_el1, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits,
     BLOCK_2M, MAIR_DEFAULT, PAGE_SIZE,
 };
-use rusnux_arch_aarch64::sysregs;
+use rusnux_arch_aarch64::{barrier, sysreg, tlbflush};
 use rusnux_kernel_core::mm::pmm::{PhysRegion, PMM};
 use rusnux_kernel_core::{log_info, log_warn};
 
@@ -88,8 +88,8 @@ impl Tables {
     pub(super) fn activate(&self, phase: &str) -> Result<(), &'static str> {
         if mmu::is_mmu_enabled() {
             // Publish newly installed user mappings on the already live kernel root.
-            sysregs::dsb_ish();
-            sysregs::tlbi_vmalle1is();
+            barrier::dsb_ish();
+            tlbflush::tlbi_vmalle1is();
             return Ok(());
         }
         let tcr = build_tcr_el1(VaBits::Bits39, 40);
@@ -106,7 +106,7 @@ impl Tables {
             self.root_pa,
             self.wb_blocks,
             self.nc_blocks,
-            sysregs::read_sctlr_el1()
+            sysreg::read_sctlr_el1()
         );
         Ok(())
     }

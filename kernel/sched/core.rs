@@ -7,10 +7,10 @@ use crate::wait::{apply_wakeup_result, wake_hook, wake_tid_hook};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rusnux_arch_aarch64::{exceptions::TrapFrame, sysregs, timer, usermode};
+use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg, timer, usermode};
 use rusnux_linux_compat::errno::Errno;
 
-use rusnux_arch_aarch64::sync::IrqSafeSpinLock;
+use rusnux_arch_aarch64::IrqSafeSpinLock;
 use rusnux_arch_aarch64::TaskContext;
 
 use crate::mm::vmm::AddressSpace;
@@ -735,7 +735,7 @@ impl RunQueue {
         // Save outgoing task's TrapFrame, TLS, Space, and runtime state.
         self.active_mem.sync_tables();
         self.tasks[prev].frame = *frame;
-        self.tasks[prev].tls = sysregs::read_tpidr_el0();
+        self.tasks[prev].tls = sysreg::read_tpidr_el0();
         let prev_mem = core::mem::replace(&mut self.active_mem, next_mem);
         if !self.tasks[prev].vfork_waiting {
             self.tasks[prev].memory = Some(prev_mem);
@@ -751,7 +751,7 @@ impl RunQueue {
             .activate()
             .expect("activate incoming task TTBR0");
         // SAFETY: Restore the incoming task's saved TLS pointer alongside its address space.
-        unsafe { sysregs::write_tpidr_el0(self.tasks[next].tls) };
+        unsafe { sysreg::write_tpidr_el0(self.tasks[next].tls) };
         *frame = self.tasks[next].frame;
         self.tasks[next].state = TaskState::Running;
         self.active_idx = next;

@@ -7,7 +7,7 @@ use crate::task::{RunQueue, TaskState, UserTask, WaitReason, MAX_TASKS};
 use crate::vfs::procfs;
 use alloc::string::String;
 use alloc::vec::Vec;
-use rusnux_arch_aarch64::{exceptions::TrapFrame, sysregs};
+use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::SigAltStack;
 
@@ -308,7 +308,7 @@ impl RunQueue {
         rt: &mut KernelSyscallRuntime,
         frame: &mut TrapFrame,
     ) -> Result<isize, Errno> {
-        let args = frame.svc_args();
+            let args = frame.svc_args();
         if self.tasks.len() >= MAX_TASKS {
             return Err(Errno::EAGAIN);
         }
@@ -341,7 +341,7 @@ impl RunQueue {
         if is_vfork {
             let parent_idx = self.active_idx;
             let mut parent_frame = *frame;
-            let parent_tls = sysregs::read_tpidr_el0();
+            let parent_tls = sysreg::read_tpidr_el0();
             let base = self.active_mem.base;
             // SAFETY: vfork shares the active Space with the parent until execve or _exit.
             let parent_state = unsafe { rt.fork_process(base, base) };
@@ -361,7 +361,7 @@ impl RunQueue {
             }
             if (flags & CLONE_SETTLS) != 0 {
                 // SAFETY: Child explicitly requested a new TLS base.
-                unsafe { sysregs::write_tpidr_el0(tls as u64) };
+                unsafe { sysreg::write_tpidr_el0(tls as u64) };
             }
             if stack != 0 {
                 frame.sp_el0 = stack as u64;
@@ -402,7 +402,7 @@ impl RunQueue {
                     parent_pid,
                     child_sid,
                     *frame,
-                    sysregs::read_tpidr_el0(),
+                    sysreg::read_tpidr_el0(),
                     TaskState::Running,
                 )
             });
@@ -434,7 +434,7 @@ impl RunQueue {
         let child_tls = if (flags & CLONE_SETTLS) != 0 {
             tls as u64
         } else {
-            sysregs::read_tpidr_el0()
+            sysreg::read_tpidr_el0()
         };
         let mut child_frame = *frame;
         if stack != 0 {

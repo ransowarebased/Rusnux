@@ -8,10 +8,6 @@ use rusnux_linux_compat::dispatch::dispatch_syscall;
 
 use crate::{platform, watchdog};
 
-pub(super) fn on_irq(frame: &mut TrapFrame, src: ExceptionSource) {
-    watchdog::on_irq(frame, src);
-}
-
 pub(super) fn on_sync_exception(frame: &mut TrapFrame, src: ExceptionSource) {
     // An EL1 fault can interrupt a console or runtime lock holder. Never
     // attempt to log through it or unwind the interrupted kernel frame.
@@ -106,7 +102,11 @@ pub(super) fn on_svc(frame: &mut TrapFrame) -> isize {
     };
 
     if let Some(idx) = sc_idx {
-        watchdog::after_syscall(idx);
+        // A completed syscall counts as progress. Timer IRQs alone never do.
+        watchdog::progress();
+        if (idx & 0x0f) == 0 {
+            platform::poll_console();
+        }
     }
 
     ret

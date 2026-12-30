@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 use rusnux_arch_aarch64::mmu::{
     PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits,
 };
-use rusnux_arch_aarch64::sysregs;
+use rusnux_arch_aarch64::{barrier, tlbflush};
 pub(super) use rusnux_kernel_core::ROOT_PT_PA;
 use rusnux_kernel_core::fdt::{Fdt, MemRange, ReservedMemRange};
 use rusnux_kernel_core::mm::pmm::{PhysRegion, PMM};
@@ -141,7 +141,7 @@ pub(super) fn map_user_page_cb<A: PageTableAllocator + Default>(
         PageTableBuilder::new(root_pa as *mut TranslationTable, VaBits::Bits39, &mut alloc)
     };
     pt.map_user_page(va, pa, flags).map_err(|_| ())?;
-    sysregs::dsb_ish();
-    sysregs::tlbi_vmalle1is();
+    barrier::dsb_ish();
+    tlbflush::tlbi_vmalle1is();
     Ok(())
 }

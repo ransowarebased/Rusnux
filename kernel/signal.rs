@@ -4,7 +4,7 @@ use crate::task::{RunQueue, TaskState};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::exceptions::TrapFrame;
-use rusnux_arch_aarch64::sync::IrqSafeSpinLock;
+use rusnux_arch_aarch64::IrqSafeSpinLock;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::{KernelSigAction, SigAltStack, Timespec};
 

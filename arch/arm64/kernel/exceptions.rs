@@ -251,14 +251,14 @@ pub fn install_vectors() {
         static exception_vectors: u8;
     }
     let addr = core::ptr::addr_of!(exception_vectors) as usize;
-    if crate::sysregs::current_el() == 2 {
+    if crate::sysreg::current_el() == 2 {
         // SAFETY: `exception_vectors` is aligned to 2048 bytes in `.text.vectors`,
         // and we confirmed execution is currently at EL2.
-        unsafe { crate::sysregs::write_vbar_el2(addr) };
+        unsafe { crate::sysreg::write_vbar_el2(addr) };
     } else {
         // SAFETY: `exception_vectors` is aligned to 2048 bytes in `.text.vectors`;
         // assumes execution is at EL1 (not EL0/EL3).
-        unsafe { crate::sysregs::write_vbar_el1(addr) };
+        unsafe { crate::sysreg::write_vbar_el1(addr) };
     }
 }
 

@@ -1,14 +1,14 @@
 //! Boot an EL0 ELF64 image loaded from initramfs using statically allocated backing pages.
 
 use crate::memory::{map_user_page_cb, ROOT_PT_PA};
-use crate::{platform, watchdog};
+use crate::platform;
 use core::sync::atomic::Ordering;
 
 use rusnux_arch_aarch64::mmu::{
     self, build_tcr_el1, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits,
     MAIR_DEFAULT, PAGE_SIZE,
 };
-use rusnux_arch_aarch64::{sysregs, usermode, IrqSafeSpinLock};
+use rusnux_arch_aarch64::{sysreg, usermode, IrqSafeSpinLock};
 use rusnux_kernel_core::runtime::{self, DEFAULT_USER_STACK_PAGES, DEFAULT_USER_STACK_TOP};
 use rusnux_kernel_core::{log_info, log_warn};
 
@@ -84,7 +84,7 @@ fn alloc_user_backing_page() -> Option<usize> {
     Some(ptr as usize)
 }
 
-pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<watchdog::Gic>) -> bool {
+pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch_aarch64::Gic>) -> bool {
     let mut alloc = StaticPtAlloc;
     let Some(root_ptr) = alloc.alloc_table() else {
         log_warn!("el0", "failed to allocate root page table");
@@ -146,7 +146,7 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<watchdog::Gic>) -
     log_info!(
         "mmu",
         "EL1 MMU ENABLED (SCTLR_EL1=0x{:x} TTBR0=0x{:x} entry=0x{:x} sp=0x{:x})",
-        sysregs::read_sctlr_el1(),
+        sysreg::read_sctlr_el1(),
         root_pa,
         loaded.entry,
         loaded.stack_top

@@ -2,7 +2,7 @@
 
 use super::hardware;
 pub use super::poll_usb_console as poll_console;
-use rusnux_arch_aarch64::{psci, timer};
+use rusnux_arch_aarch64::{smccc, timer};
 use rusnux_drv_bus::{QcomSpmiArb, SpmiArbProfile};
 use rusnux_drv_storage::{SdhciHost, SdhciProfile};
 use rusnux_drv_trustzone::qseecom::probe_qseecom_region;
@@ -107,7 +107,7 @@ pub unsafe fn init_devices() {
     );
     // The observer CPU runs without a data cache.
     for apid in [&super::PON_APID, &super::VOL_UP_APID] {
-        rusnux_arch_aarch64::sysregs::clean_dcache_range(
+        rusnux_arch_aarch64::cacheflush::clean_dcache_range(
             core::ptr::from_ref(apid) as usize,
             core::mem::size_of_val(apid),
         );
@@ -250,7 +250,7 @@ struct GinkgoSmc;
 
 impl SmcFn for GinkgoSmc {
     fn invoke(&self, call: SmcCall) -> SmcResult {
-        let r = psci::smc_call(
+        let r = smccc::smc_call(
             u64::from(call.fn_id),
             [
                 u64::from(call.arg_info),

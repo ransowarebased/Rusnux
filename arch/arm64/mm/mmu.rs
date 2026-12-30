@@ -4,7 +4,9 @@
 //! tables. Does NOT enable the MMU automatically during early boot — platforms
 //! explicitly invoke [`enable_mmu_el1`].
 
-use crate::sysregs;
+use core::arch::asm;
+use crate::irqflags::{disable_all_exceptions, restore_daif};
+use crate::{barrier, cacheflush, sysreg, tlbflush};
 
 /// 4 KiB translation granule.
 pub const PAGE_SIZE: usize = 4096;
@@ -318,7 +320,7 @@ impl VaBits {
 /// Builds a `TCR_EL1` value for 4 KiB granule, Inner-Shareable WB table walks.
 pub const fn build_tcr_el1(va_bits: VaBits, pa_bits: u8) -> u64 {
     let tsz = va_bits.tsz();
-    let ips = sysregs::ips_from_pa_bits(pa_bits);
+    let ips = sysreg::ips_from_pa_bits(pa_bits);
     // T0SZ, IRGN0=WBWA, ORGN0=WBWA, SH0=IS, TG0=4K (0b00 in bits [15:14]).
     let ttbr0 = tsz | (0b01 << 8) | (0b01 << 10) | (0b11 << 12);
     // T1SZ, IRGN1=WBWA, ORGN1=WBWA, SH1=IS, TG1=4K (0b10)
@@ -759,23 +761,23 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
 /// The caller must ensure the currently executing PC, stack, and active MMIO
 /// regions are validly mapped (typically identity-mapped in `ttbr0_pa`).
 pub unsafe fn enable_mmu(ttbr0_pa: usize, ttbr1_pa: usize, tcr: u64, mair: u64) {
-    sysregs::dsb_sy();
+    barrier::dsb_sy();
     // SAFETY: The caller provides the EL1 translation regime and valid page tables.
     unsafe {
-        sysregs::write_mair_el1(mair);
-        sysregs::write_tcr_el1(tcr);
-        sysregs::write_ttbr0_el1(ttbr0_pa as u64);
-        sysregs::write_ttbr1_el1(ttbr1_pa as u64);
+        sysreg::write_mair_el1(mair);
+        sysreg::write_tcr_el1(tcr);
+        sysreg::write_ttbr0_el1(ttbr0_pa as u64);
+        sysreg::write_ttbr1_el1(ttbr1_pa as u64);
     }
-    sysregs::isb();
-    sysregs::tlbi_vmalle1();
+    barrier::isb();
+    tlbflush::tlbi_vmalle1();
 
-    let mut sctlr = sysregs::read_sctlr_el1();
-    sctlr |= sysregs::sctlr::M | sysregs::sctlr::C | sysregs::sctlr::I;
+    let mut sctlr = sysreg::read_sctlr_el1();
+    sctlr |= sysreg::sctlr::M | sysreg::sctlr::C | sysreg::sctlr::I;
     // SAFETY: The caller provides the EL1 translation regime and valid page tables.
-    unsafe { sysregs::write_sctlr_el1(sctlr) };
-    sysregs::dsb_sy();
-    sysregs::isb();
+    unsafe { sysreg::write_sctlr_el1(sctlr) };
+    barrier::dsb_sy();
+    barrier::isb();
 }
 
 /// Enables the EL1 MMU using a single unified `TTBR0_EL1` table (setting
@@ -785,34 +787,76 @@ pub unsafe fn enable_mmu(ttbr0_pa: usize, ttbr1_pa: usize, tcr: u64, mair: u64) 
 /// The caller must ensure `ttbr0_pa` identity-maps all executing kernel text,
 /// data, stack, and active MMIO peripherals before calling.
 pub unsafe fn enable_mmu_el1(ttbr0_pa: usize, tcr: u64, mair: u64) -> bool {
-    if sysregs::current_el() != 1 {
+    if sysreg::current_el() != 1 {
         return false;
     }
-    sysregs::dsb_sy();
-    sysregs::icache_inv_all();
+    barrier::dsb_sy();
+    cacheflush::icache_inv_all();
     // SAFETY: The caller provides the EL1 translation regime and valid page tables.
     unsafe {
-        sysregs::write_mair_el1(mair);
-        sysregs::write_tcr_el1(tcr);
-        sysregs::write_ttbr0_el1(ttbr0_pa as u64);
-        sysregs::write_ttbr1_el1(0);
+        sysreg::write_mair_el1(mair);
+        sysreg::write_tcr_el1(tcr);
+        sysreg::write_ttbr0_el1(ttbr0_pa as u64);
+        sysreg::write_ttbr1_el1(0);
     }
-    sysregs::isb();
-    sysregs::tlbi_vmalle1();
+    barrier::isb();
+    tlbflush::tlbi_vmalle1();
 
-    let mut sctlr = sysregs::read_sctlr_el1();
+    let mut sctlr = sysreg::read_sctlr_el1();
     // Ensure WXN is clear when using early RWX mappings, enable M/C/I.
-    sctlr &= !sysregs::sctlr::WXN;
-    sctlr |= sysregs::sctlr::M | sysregs::sctlr::C | sysregs::sctlr::I;
+    sctlr &= !sysreg::sctlr::WXN;
+    sctlr |= sysreg::sctlr::M | sysreg::sctlr::C | sysreg::sctlr::I;
     // SAFETY: The caller provides the EL1 translation regime and valid page tables.
-    unsafe { sysregs::write_sctlr_el1(sctlr) };
-    sysregs::dsb_sy();
-    sysregs::isb();
+    unsafe { sysreg::write_sctlr_el1(sctlr) };
+    barrier::dsb_sy();
+    barrier::isb();
     true
 }
 
 /// Returns `true` if the EL1 MMU (`SCTLR_EL1.M`) is currently enabled.
 #[inline]
 pub fn is_mmu_enabled() -> bool {
-    (sysregs::read_sctlr_el1() & sysregs::sctlr::M) != 0
+    (sysreg::read_sctlr_el1() & sysreg::sctlr::M) != 0
+}
+
+/// Checks via Stage-1 EL0 read translation (`AT S1E0R`) whether `va` is mapped
+/// readable from EL0 under the active `TTBR0_EL1` / `TCR_EL1` regime.
+///
+/// Masks `DAIF` around the instruction and `PAR_EL1` read so an asynchronous
+/// exception cannot clobber `PAR_EL1` mid-check. Assumes execution at EL1 or higher.
+#[inline]
+pub fn at_s1e0r_ok(va: usize) -> bool {
+    let prev = disable_all_exceptions();
+    let par: u64;
+    // SAFETY: `AT S1E0R` performs a hardware address-translation lookup without
+    // faulting on unmapped `va` (recording fault status in `PAR_EL1.F`). Assumes
+    // caller executes at EL1 or higher; `DAIF` is masked until `PAR_EL1` is read.
+    unsafe {
+        asm!("at s1e0r, {}", in(reg) va as u64, options(nostack, preserves_flags));
+        barrier::isb();
+        asm!("mrs {}, par_el1", out(reg) par, options(nomem, nostack, preserves_flags));
+    }
+    restore_daif(prev);
+    (par & 1) == 0
+}
+
+/// Checks via Stage-1 EL0 write translation (`AT S1E0W`) whether `va` is mapped
+/// writable from EL0 under the active `TTBR0_EL1` / `TCR_EL1` regime.
+///
+/// Masks `DAIF` around the instruction and `PAR_EL1` read so an asynchronous
+/// exception cannot clobber `PAR_EL1` mid-check. Assumes execution at EL1 or higher.
+#[inline]
+pub fn at_s1e0w_ok(va: usize) -> bool {
+    let prev = disable_all_exceptions();
+    let par: u64;
+    // SAFETY: `AT S1E0W` performs a hardware address-translation lookup without
+    // faulting on unmapped `va` (recording fault status in `PAR_EL1.F`). Assumes
+    // caller executes at EL1 or higher; `DAIF` is masked until `PAR_EL1` is read.
+    unsafe {
+        asm!("at s1e0w, {}", in(reg) va as u64, options(nostack, preserves_flags));
+        barrier::isb();
+        asm!("mrs {}, par_el1", out(reg) par, options(nomem, nostack, preserves_flags));
+    }
+    restore_daif(prev);
+    (par & 1) == 0
 }

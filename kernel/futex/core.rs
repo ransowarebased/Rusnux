@@ -3,7 +3,7 @@
 
 use crate::runtime::{KernelSyscallRuntime, MAX_FUTEX_WAITERS};
 use crate::task::TaskId;
-use rusnux_arch_aarch64::{sysregs, usermode};
+use rusnux_arch_aarch64::{barrier, irqflags, usermode};
 use rusnux_linux_compat::types::FutexOp;
 
 #[path = "syscalls.rs"]
@@ -81,17 +81,17 @@ fn translate_user_pa(va: usize) -> Option<u64> {
     if !usermode::is_user_mode_active() {
         return None;
     }
-    let prev = sysregs::disable_all_exceptions();
+    let prev = irqflags::disable_all_exceptions();
     let par: u64;
     // SAFETY: `AT S1E0R` performs a hardware address-translation lookup without
     // faulting on unmapped `va` (recording fault status in `PAR_EL1.F`). `DAIF`
     // is masked until `PAR_EL1` is read so no exception can clobber it.
     unsafe {
         core::arch::asm!("at s1e0r, {}", in(reg) va as u64, options(nostack, preserves_flags));
-        sysregs::isb();
+        barrier::isb();
         core::arch::asm!("mrs {}, par_el1", out(reg) par, options(nomem, nostack, preserves_flags));
     }
-    sysregs::restore_daif(prev);
+    irqflags::restore_daif(prev);
     if (par & 1) == 0 {
         Some((par & 0x0000_FFFF_FFFF_F000) | ((va as u64) & 0x0FFF))
     } else {

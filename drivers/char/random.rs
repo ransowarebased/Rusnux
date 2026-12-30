@@ -6,7 +6,7 @@
 
 use super::{uaccess, KernelSyscallRuntime};
 use rusnux_linux_compat::errno::Errno;
-use rusnux_arch_aarch64::{sysregs, timer, IrqSafeSpinLock};
+use rusnux_arch_aarch64::{cputype, timer, IrqSafeSpinLock};
 
 /// RFC 8439 "expand 32-byte k" sigma constants.
 const CHACHA_CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
@@ -126,7 +126,7 @@ impl ChaCha20Rng {
     /// Mixes hardware entropy (`timer::ticks()`, `MIDR_EL1`) into the state.
     fn mix_hw_entropy(&mut self) {
         let ticks = timer::ticks();
-        let midr = sysregs::read_midr_el1();
+        let midr = cputype::read_midr_el1();
         self.key[0] ^= ticks as u32;
         self.key[1] ^= (ticks >> 32) as u32;
         self.key[2] ^= midr as u32;

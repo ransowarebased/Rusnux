@@ -25,8 +25,12 @@ as a unified multiplatform image (default) or without vendor/board crates:
 | Boot sequence, root discovery and first process | [init/main.rs](../init/main.rs), [init/do_mounts.rs](../init/do_mounts.rs), [init/exec.rs](../init/exec.rs) |
 | Block root and PID 1 | [init/do_mounts.rs](../init/do_mounts.rs), [init/main.rs](../init/main.rs), [init/exec.rs](../init/exec.rs) |
 | Initial executable, ELF parsing and loading | [init/elf_files.rs](../init/elf_files.rs), [fs/binfmt_elf.rs](../fs/binfmt_elf.rs), [fs/elf_load.rs](../fs/elf_load.rs) |
-| ARM64 exception handling and EL0 supervision | [traps.rs](../arch/arm64/kernel/traps.rs), [watchdog.rs](../arch/arm64/kernel/watchdog.rs), [process.rs](../arch/arm64/kernel/process.rs) |
-| AArch64 CPU, exceptions, translation tables | [arch/arm64/kernel](../arch/arm64/kernel), [arch/arm64/mm](../arch/arm64/mm) |
+| ARM64 system registers, CPU identification, barriers, cache and I/O | [sysreg.rs](../arch/arm64/include/asm/sysreg.rs), [include/asm](../arch/arm64/include/asm), [mm/mmu.rs](../arch/arm64/mm/mmu.rs) |
+| ARM64 exceptions, IRQ dispatch and EL0 state | [traps.rs](../arch/arm64/kernel/traps.rs), [irq.rs](../arch/arm64/kernel/irq.rs), [process.rs](../arch/arm64/kernel/process.rs) |
+| Interrupt controllers, ARM timer and preemption | [GICv2 and GICv3](../drivers/irqchip), [arm_arch_timer.rs](../drivers/clocksource/arm_arch_timer.rs), [tick-common.rs](../kernel/time/tick-common.rs) |
+| SMP and synchronization | [smp.rs](../arch/arm64/kernel/smp.rs), [spinlock.rs](../kernel/locking/spinlock.rs), [once.rs](../lib/once.rs) |
+| Firmware calls and ARM64 reset setup | [smccc-call.rs](../arch/arm64/kernel/smccc-call.rs), [PSCI driver](../drivers/firmware/psci/psci.rs), [psci.rs](../arch/arm64/kernel/psci.rs) |
+| EL0 supervision, emergency restart and recovery tests | [kernel/watchdog.rs](../kernel/watchdog.rs), [kernel/reboot.rs](../kernel/reboot.rs), [qcom-wdt.rs](../drivers/watchdog/qcom-wdt.rs), [watchdog tests](../tools/testing/selftests/watchdog.rs) |
 | Device Tree and ARM64 setup | [drivers/of/platform.rs](../drivers/of/platform.rs), [setup.rs](../arch/arm64/kernel/setup.rs), [board code](../arch/arm64/boards), [vmlinux.lds](../arch/arm64/kernel/vmlinux.lds) |
 | Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/exec.rs](../fs/exec.rs), [user.rs](../arch/arm64/mm/user.rs) |
 | EL0 scheduling and waits | [kernel/sched/core.rs](../kernel/sched/core.rs), [kernel/sched/wait.rs](../kernel/sched/wait.rs) |

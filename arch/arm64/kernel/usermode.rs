@@ -11,7 +11,7 @@
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use crate::sysregs;
+use crate::{barrier, irqflags, sysreg, tlbflush};
 
 /// Default `SPSR_EL1` for entering EL0t (64-bit user mode) with interrupts masked
 /// (`DAIF = 0b1111`) for deterministic bring-up.
@@ -73,18 +73,18 @@ pub fn last_exit_code() -> i32 {
 /// executing EL1 code/stack reachable (or `TTBR1_EL1` must map the kernel).
 pub unsafe fn set_user_ttbr0(pa: u64, asid: u16) {
     let val = (u64::from(asid) << 48) | (pa & 0x0000_FFFF_FFFF_F000);
-    sysregs::dsb_ish();
+    barrier::dsb_ish();
     // SAFETY: The caller supplies a valid, aligned translation table.
-    unsafe { sysregs::write_ttbr0_el1(val) };
-    sysregs::isb();
+    unsafe { sysreg::write_ttbr0_el1(val) };
+    barrier::isb();
     if asid == 0 {
-        sysregs::tlbi_vmalle1is();
+        tlbflush::tlbi_vmalle1is();
     } else {
         let arg = u64::from(asid) << 48;
         // SAFETY: The caller runs at EL1 with permission to invalidate this ASID.
         unsafe { asm!("tlbi aside1is, {}", in(reg) arg, options(nostack, preserves_flags)) };
-        sysregs::dsb_ish();
-        sysregs::isb();
+        barrier::dsb_ish();
+        barrier::isb();
     }
 }
 
@@ -97,8 +97,8 @@ pub unsafe fn set_user_ttbr0(pa: u64, asid: u16) {
 /// Must be called from EL1 with valid EL0-accessible mappings covering `entry`
 /// (executable) and the stack below `user_sp` (read/write, 16-byte aligned).
 pub unsafe fn enter_user_mode_with_spsr(entry: u64, user_sp: u64, arg0: u64, spsr: u64) -> i32 {
-    debug_assert_eq!(sysregs::current_el(), 1, "enter_user_mode requires EL1");
-    let prev_daif = sysregs::read_daif();
+    debug_assert_eq!(sysreg::current_el(), 1, "enter_user_mode requires EL1");
+    let prev_daif = irqflags::read_daif();
     // SAFETY: The EL0 transition owns the shared return slot until control returns.
     unsafe {
         core::ptr::addr_of_mut!(__RUSNUX_USER_RETURN_STATE)
@@ -115,7 +115,7 @@ pub unsafe fn enter_user_mode_with_spsr(entry: u64, user_sp: u64, arg0: u64, sps
     LAST_EXIT_CODE.store(code, Ordering::Release);
     // SAFETY: The saved return state is still valid after the assembly transition.
     let saved_daif = unsafe { core::ptr::addr_of!(__RUSNUX_USER_RETURN_STATE).as_ref().unwrap().daif };
-    sysregs::restore_daif(saved_daif);
+    irqflags::restore_daif(saved_daif);
     code
 }
 
