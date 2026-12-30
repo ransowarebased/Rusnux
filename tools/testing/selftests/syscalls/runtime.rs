@@ -725,9 +725,9 @@ pub fn selftest_runtime_phase2() -> bool {
         Err(_) => return false,
     };
     let ashmem_id = match rt.fds.get(afd as usize).and_then(Option::as_ref) {
-        Some(entry) => match entry.kind {
-            super::file::FdKind::Ashmem { id, .. } => id,
-            _ => return false,
+        Some(entry) => match entry.file.private::<super::ashmem_file::AshmemFile>() {
+            Some(f) => f.id,
+            None => return false,
         },
         None => return false,
     };
@@ -977,7 +977,12 @@ pub fn selftest_runtime_phase2() -> bool {
         send_msg[40..48].copy_from_slice(&(send_cmsg.len() as u64).to_ne_bytes());
 
         if rt.sys_sendmsg(sv[0], send_msg.as_ptr() as usize, 0) != Ok(tag.len())
-            || rt.ashmem.get(ashmem_id).map(|e| e.refs()) != Some(2)
+            || rt
+                .fds
+                .get(afd as usize)
+                .and_then(Option::as_ref)
+                .map(|e| alloc::sync::Arc::strong_count(&e.file))
+                != Some(2)
         {
             return false;
         }
@@ -1011,7 +1016,12 @@ pub fn selftest_runtime_phase2() -> bool {
             || recv_fd < 3
             || recv_fd == afd
             || rt.sys_fcntl(recv_fd, F_GETFD, 0) != Ok(FD_CLOEXEC as usize)
-            || rt.ashmem.get(ashmem_id).map(|e| e.refs()) != Some(2)
+            || rt
+                .fds
+                .get(afd as usize)
+                .and_then(Option::as_ref)
+                .map(|e| alloc::sync::Arc::strong_count(&e.file))
+                != Some(2)
         {
             return false;
         }
@@ -1027,7 +1037,12 @@ pub fn selftest_runtime_phase2() -> bool {
 
         // Truncated control buffer sets MSG_CTRUNC and drops the unreceived FD ref cleanly.
         if rt.sys_sendmsg(sv[0], send_msg.as_ptr() as usize, 0) != Ok(tag.len())
-            || rt.ashmem.get(ashmem_id).map(|e| e.refs()) != Some(3)
+            || rt
+                .fds
+                .get(afd as usize)
+                .and_then(Option::as_ref)
+                .map(|e| alloc::sync::Arc::strong_count(&e.file))
+                != Some(3)
         {
             return false;
         }
@@ -1043,14 +1058,24 @@ pub fn selftest_runtime_phase2() -> bool {
         let trunc_flags = i32::from_ne_bytes(trunc_msg[48..52].try_into().unwrap_or([0; 4]));
         if trunc_clen != 0
             || (trunc_flags & MSG_CTRUNC) == 0
-            || rt.ashmem.get(ashmem_id).map(|e| e.refs()) != Some(2)
+            || rt
+                .fds
+                .get(afd as usize)
+                .and_then(Option::as_ref)
+                .map(|e| alloc::sync::Arc::strong_count(&e.file))
+                != Some(2)
         {
             return false;
         }
 
         // Closing original fd leaves receiver alive; closing receiver frees ashmem entry.
         let _ = rt.sys_close(afd);
-        if rt.ashmem.get(ashmem_id).map(|e| e.refs()) != Some(1)
+        if rt
+            .fds
+            .get(recv_fd as usize)
+            .and_then(Option::as_ref)
+            .map(|e| alloc::sync::Arc::strong_count(&e.file))
+            != Some(1)
             || rt.sys_lseek(recv_fd, 0, SEEK_SET) != Ok(0)
             || rt.sys_read(recv_fd, rbuf.as_mut_ptr() as usize, scm_data.len())
                 != Ok(scm_data.len())

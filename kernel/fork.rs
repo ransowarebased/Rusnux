@@ -169,9 +169,6 @@ impl KernelSyscallRuntime {
     /// current user pool must be contained in the first and copied to the second.
     pub unsafe fn fork_process(&mut self, src: usize, dst: usize) -> ParentState {
         let fds = self.fds.clone();
-        for fd in fds.iter().flatten() {
-            self.clone_fd_ref(&fd.kind);
-        }
         let pool = &self.fallback_pool;
         let child_pool = UserPagePool {
             start_pa: dst + (pool.start_pa - src),
@@ -265,7 +262,7 @@ impl KernelSyscallRuntime {
     pub fn close_process_fds(&mut self) {
         let fds = core::mem::take(&mut self.fds);
         for fd in fds.into_iter().flatten() {
-            self.drop_fd_kind(fd.kind);
+            self.fput(fd.file);
         }
     }
 
@@ -334,7 +331,7 @@ impl KernelSyscallRuntime {
             .into_iter()
             .flatten()
         {
-            self.drop_fd_kind(fd.kind);
+            self.fput(fd.file);
         }
         self.pid = state.pid;
         self.tid = state.tid;

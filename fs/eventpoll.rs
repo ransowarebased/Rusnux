@@ -1,10 +1,12 @@
-use super::file::{FdEntry, FdKind};
+use super::file_table::{alloc_file, File};
 use super::{signal, task, uaccess, KernelSyscallRuntime, MAX_EPOLL_EVENTS, POLLERR, POLLHUP};
+use crate::arch::IrqSafeSpinLock;
+use crate::fs::FileOperations;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use rusnux_arch_aarch64::timer;
 use rusnux_linux_compat::errno::Errno;
-use rusnux_linux_compat::types::EpollEvent;
+use rusnux_linux_compat::types::{EpollEvent, Stat};
 
 const EPOLL_CTL_ADD: i32 = 1;
 const EPOLL_CTL_DEL: i32 = 2;
@@ -22,10 +24,27 @@ const _: () = {
 };
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct EpollEntry {
-    pub(super) fd: i32,
-    pub(super) events: u32,
-    pub(super) data: u64,
+struct EpollEntry {
+    fd: i32,
+    events: u32,
+    data: u64,
+}
+
+/// An epoll instance: the descriptors it watches.
+struct EventPoll {
+    entries: IrqSafeSpinLock<Vec<EpollEntry>>,
+}
+
+impl FileOperations<KernelSyscallRuntime> for EventPoll {
+    fn poll(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _requested: i16) -> i16 {
+        0
+    }
+
+    fn getattr(&self, _file: &File, _rt: &mut KernelSyscallRuntime, fd: i32, stat: &mut Stat) -> Result<(), Errno> {
+        stat.st_ino = 1000 + fd as u64;
+        stat.st_mode = 0o010_600;
+        Ok(())
+    }
 }
 
 pub(super) fn sys_epoll_create1(
@@ -33,10 +52,11 @@ pub(super) fn sys_epoll_create1(
     _flags: i32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    let fd = rt.alloc_fd(FdKind::Epoll {
-        entries: Vec::new(),
-    })?;
-    Ok(fd as usize)
+    let epoll = EventPoll {
+        entries: IrqSafeSpinLock::new(Vec::new()),
+    };
+    rt.fd_install(alloc_file(epoll, None, 0), 0)
+        .map(|fd| fd as usize)
 }
 
 pub(super) fn sys_epoll_ctl(
@@ -50,13 +70,13 @@ pub(super) fn sys_epoll_ctl(
     if epfd < 0 || (epfd as usize) >= rt.fds.len() {
         return Err(Errno::EBADF);
     }
-    let Some(FdEntry {
-        kind: FdKind::Epoll { entries },
-        ..
-    }) = rt.fds[epfd as usize].as_mut()
+    let Some(epoll) = rt.fds[epfd as usize]
+        .as_ref()
+        .and_then(|e| e.file.private::<EventPoll>())
     else {
         return Err(Errno::EINVAL);
     };
+    let mut entries = epoll.entries.lock();
     match op {
         EPOLL_CTL_ADD => {
             if event == 0 {
@@ -111,12 +131,8 @@ pub(super) fn sys_epoll_pwait(
     if events == 0 || maxevents <= 0 {
         return Err(Errno::EINVAL);
     }
-    let snapshot: Vec<EpollEntry> = match rt.fds.get(epfd as usize).and_then(|s| s.as_ref()) {
-        Some(FdEntry {
-            kind: FdKind::Epoll { entries },
-            ..
-        }) => entries.clone(),
-        _ => return Err(Errno::EBADF),
+    let Some(snapshot) = rt.epoll_entries(epfd) else {
+        return Err(Errno::EBADF);
     };
     let saved_mask = if sigmask != 0 && sigsetsize == 8 {
         let prev = rt.posix.sig_mask;
@@ -191,16 +207,18 @@ pub(super) fn sys_epoll_pwait(
 }
 
 impl KernelSyscallRuntime {
+    /// Copy of what `epfd` watches, if it is an epoll instance.
+    fn epoll_entries(&self, epfd: i32) -> Option<Vec<EpollEntry>> {
+        let epoll = self.fdget(epfd).ok()?.file.private::<EventPoll>()?;
+        let entries = epoll.entries.lock().clone();
+        Some(entries)
+    }
+
     /// Returns `true` if any descriptor registered in epoll instance `epfd` is currently ready.
     pub fn epoll_has_ready(&mut self, epfd: i32) -> bool {
-        let Some(FdEntry {
-            kind: FdKind::Epoll { entries },
-            ..
-        }) = self.fds.get(epfd as usize).and_then(|s| s.as_ref())
-        else {
+        let Some(snapshot) = self.epoll_entries(epfd) else {
             return false;
         };
-        let snapshot = entries.clone();
         for entry in snapshot {
             let req = (entry.events & (EPOLLIN | EPOLLPRI | EPOLLOUT)) as i16;
             let rev = self.fd_poll_events(entry.fd, req);

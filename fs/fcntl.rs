@@ -45,31 +45,15 @@ pub(super) fn sys_fcntl(
     }
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
-            let Some(Some(old_entry)) = rt.fds.get(fd as usize) else {
-                return Err(Errno::EBADF);
-            };
-            let old_kind = old_entry.kind.clone();
-            let status_flags = old_entry.status_flags;
+            let file = rt.fget(fd)?;
             let fd_flags = if cmd == F_DUPFD_CLOEXEC {
                 FD_CLOEXEC
             } else {
                 0
             };
-            let new_kind = rt.clone_fd_ref(&old_kind);
-            match rt.alloc_fd_from(arg, new_kind.clone(), fd_flags, status_flags) {
-                Ok(newfd) => Ok(newfd as usize),
-                Err(e) => {
-                    rt.drop_fd_kind(new_kind);
-                    Err(e)
-                }
-            }
+            rt.fd_install_from(arg, file, fd_flags).map(|fd| fd as usize)
         }
-        F_GETFD => {
-            let Some(Some(entry)) = rt.fds.get(fd as usize) else {
-                return Err(Errno::EBADF);
-            };
-            Ok(entry.fd_flags as usize)
-        }
+        F_GETFD => Ok(rt.fdget(fd)?.fd_flags as usize),
         F_SETFD => {
             let Some(Some(entry)) = rt.fds.get_mut(fd as usize) else {
                 return Err(Errno::EBADF);
@@ -77,17 +61,11 @@ pub(super) fn sys_fcntl(
             entry.fd_flags = (arg as i32) & FD_CLOEXEC;
             Ok(0)
         }
-        F_GETFL => {
-            let Some(Some(entry)) = rt.fds.get(fd as usize) else {
-                return Err(Errno::EBADF);
-            };
-            Ok(entry.status_flags as usize)
-        }
+        F_GETFL => Ok(rt.fdget(fd)?.file.flags() as usize),
         F_SETFL => {
-            let Some(Some(entry)) = rt.fds.get_mut(fd as usize) else {
-                return Err(Errno::EBADF);
-            };
-            entry.status_flags = (arg as i32) & (O_NONBLOCK | O_APPEND);
+            rt.fdget(fd)?
+                .file
+                .set_flags((arg as i32) & (O_NONBLOCK | O_APPEND));
             Ok(0)
         }
         F_GETLK | F_OFD_GETLK => {

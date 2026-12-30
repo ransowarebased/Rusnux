@@ -1,11 +1,15 @@
-use super::file::FdKind;
+use super::file_table::{alloc_file, File, FileRef};
+use super::read_write::{generic_file_llseek, read_to_user, write_from_user};
+use super::selinux_hooks::MEMFD_OBJECT;
 use super::{KernelSyscallRuntime, FD_CLOEXEC, MAX_MEMFDS, MAX_MEMFD_SIZE};
+use crate::fs::{FileOperations, MmapRequest};
+use crate::mm::vmm::VmArea;
 use alloc::vec::Vec;
 use rusnux_linux_compat::errno::Errno;
+use rusnux_linux_compat::types::Stat;
 
 struct MemfdEntry {
     data: Vec<u8>,
-    refs: usize,
 }
 
 pub(super) struct MemfdTable {
@@ -24,31 +28,16 @@ impl MemfdTable {
     pub(super) fn create(&mut self) -> Result<usize, Errno> {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.is_none() {
-                *slot = Some(MemfdEntry {
-                    data: Vec::new(),
-                    refs: 1,
-                });
+                *slot = Some(MemfdEntry { data: Vec::new() });
                 return Ok(i);
             }
         }
         Err(Errno::EMFILE)
     }
 
-    pub(super) fn inc_ref(&mut self, id: usize) {
-        if let Some(Some(m)) = self.slots.get_mut(id) {
-            m.refs = m.refs.saturating_add(1);
-        }
-    }
-
     pub(super) fn close(&mut self, id: usize) {
-        let drop_slot = if let Some(Some(m)) = self.slots.get_mut(id) {
-            m.refs = m.refs.saturating_sub(1);
-            m.refs == 0
-        } else {
-            false
-        };
-        if drop_slot {
-            self.slots[id] = None;
+        if let Some(slot) = self.slots.get_mut(id) {
+            *slot = None;
         }
     }
 
@@ -108,11 +97,82 @@ pub(super) fn sys_memfd_create(
     let fd_flags = if (flags & 1) != 0 { FD_CLOEXEC } else { 0 };
     let id = rt.memfds.create()?;
     rt.label_memfd(id);
-    match rt.alloc_fd_from(0, FdKind::Memfd { id, offset: 0 }, fd_flags, 0) {
-        Ok(fd) => Ok(fd as usize),
-        Err(e) => {
-            rt.memfds.close(id);
-            Err(e)
+    let file = alloc_file(MemfdFile(id), None, 0);
+    rt.fd_install(file, fd_flags).map(|fd| fd as usize)
+}
+
+/// The open file of memfd `0`.
+struct MemfdFile(usize);
+
+impl FileOperations<KernelSyscallRuntime> for MemfdFile {
+    fn read(&self, file: &File, rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
+        read_to_user(buf, count, false, |chunk| self.read_iter(file, rt, chunk))
+    }
+
+    fn write(&self, file: &File, rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
+        write_from_user(buf, count, |chunk| self.write_iter(file, rt, chunk))
+    }
+
+    fn read_iter(&self, file: &File, rt: &mut KernelSyscallRuntime, out: &mut [u8]) -> Result<usize, Errno> {
+        let n = rt.memfds.read(self.0, file.pos() as usize, out)?;
+        file.advance(n);
+        Ok(n)
+    }
+
+    fn write_iter(&self, file: &File, rt: &mut KernelSyscallRuntime, data: &[u8]) -> Result<usize, Errno> {
+        let n = rt.memfds.write(self.0, file.pos() as usize, data)?;
+        file.advance(n);
+        Ok(n)
+    }
+
+    fn pread(&self, _file: &File, rt: &mut KernelSyscallRuntime, pos: u64, out: &mut [u8]) -> Result<usize, Errno> {
+        rt.memfds.read(self.0, pos as usize, out)
+    }
+
+    fn pwrite(&self, _file: &File, rt: &mut KernelSyscallRuntime, pos: u64, data: &[u8]) -> Result<usize, Errno> {
+        rt.memfds.write(self.0, pos as usize, data)
+    }
+
+    fn llseek(&self, file: &File, rt: &mut KernelSyscallRuntime, offset: isize, whence: i32) -> Result<usize, Errno> {
+        generic_file_llseek(file, offset, whence, || Ok(rt.memfds.size(self.0)? as isize))
+    }
+
+    fn bytes_available(&self, file: &File, rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
+        let size = rt.memfds.size(self.0).unwrap_or(0);
+        Ok(size.saturating_sub(file.pos() as usize))
+    }
+
+    fn mmap(&self, file: &File, rt: &mut KernelSyscallRuntime, request: &MmapRequest, vma: &mut VmArea) -> Result<(), Errno> {
+        rt.generic_file_mmap(file, request, vma)
+    }
+
+    fn getattr(&self, _file: &File, rt: &mut KernelSyscallRuntime, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
+        stat.st_ino = 3000 + self.0 as u64;
+        stat.st_mode = 0o100_600; // S_IFREG | 0600
+        stat.st_size = rt.memfds.size(self.0)? as i64;
+        Ok(())
+    }
+
+    fn setsize(&self, _file: &File, rt: &mut KernelSyscallRuntime, _fd: i32, length: usize) -> Result<(), Errno> {
+        rt.memfds.truncate(self.0, length)
+    }
+
+    fn fallocate(&self, _file: &File, rt: &mut KernelSyscallRuntime, _fd: i32, _mode: i32, offset: u64, len: u64) -> Result<(), Errno> {
+        let end = (offset as usize)
+            .checked_add(len as usize)
+            .ok_or(Errno::EFBIG)?;
+        if end > rt.memfds.size(self.0)? {
+            rt.memfds.truncate(self.0, end)?;
         }
+        Ok(())
+    }
+
+    fn security(&self, _file: &File, rt: &mut KernelSyscallRuntime) -> Result<Option<(u32, &'static str)>, Errno> {
+        let object = rt.object_security((MEMFD_OBJECT, self.0));
+        Ok(Some((object.sid, object.class)))
+    }
+
+    fn release(&self, _file: &File, rt: &mut KernelSyscallRuntime, _put: &mut Vec<FileRef>) {
+        rt.memfds.close(self.0);
     }
 }

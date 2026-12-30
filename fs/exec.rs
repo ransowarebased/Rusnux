@@ -90,7 +90,7 @@ impl KernelSyscallRuntime {
                 .is_some_and(|fd| fd.fd_flags & FD_CLOEXEC != 0)
             {
                 if let Some(entry) = self.fds[i].take() {
-                    self.drop_fd_kind(entry.kind);
+                    self.fput(entry.file);
                 }
             }
         }

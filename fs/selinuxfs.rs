@@ -1,9 +1,14 @@
 //! `/sys/fs/selinux` as seen by syscalls. The node tree and its contents live
 //! in the security server; this file adds DAC, MAC and user memory.
-use super::file::{FdEntry, FdKind};
+use super::file_table::{alloc_file, File};
+use super::read_write::generic_file_llseek;
 use super::{uaccess, KernelSyscallRuntime, SELINUX_FS_PATH};
+use crate::arch::IrqSafeSpinLock;
+use crate::fs::FileOperations;
+use crate::vfs::{DirEntry, NodeKind};
 use alloc::{format, string::String, vec::Vec};
 use rusnux_linux_compat::errno::Errno;
+use rusnux_linux_compat::types::{Stat, StatFs};
 use rusnux_security::selinux::{
     selinuxfs_is_transaction, selinuxfs_write_permission, SelinuxError, MAX_POLICY_BYTES,
     SECINITSID_SECURITY, SELINUX_MAX_CONTEXT_LEN,
@@ -111,17 +116,12 @@ impl KernelSyscallRuntime {
             }
         }
         self.mac_selinuxfs(rel, directory, &perms[..n])?;
-        let fd = self.alloc_fd_from(
-            0,
-            FdKind::SelinuxNode {
-                name: String::from(rel),
-                reply: Vec::new(),
-                offset: 0,
-            },
-            fd_flags,
-            status_flags,
-        )?;
-        Ok(fd as usize)
+        let node = SelinuxNode {
+            name: String::from(rel),
+            reply: IrqSafeSpinLock::new(Vec::new()),
+        };
+        let file = alloc_file(node, None, status_flags);
+        self.fd_install(file, fd_flags).map(|fd| fd as usize)
     }
 
     /// `stat(2)` of a node path: search permission plus `getattr`.
@@ -143,13 +143,14 @@ impl KernelSyscallRuntime {
         self.selinux.read_node(name).map_err(selinux_to_errno)
     }
 
-    pub(crate) fn write_selinux_node(
+    fn write_selinux_node(
         &mut self,
-        fd: i32,
-        name: &str,
+        file: &File,
+        node: &SelinuxNode,
         buf: usize,
         count: usize,
     ) -> Result<usize, Errno> {
+        let name = node.name.as_str();
         if name == "null" {
             uaccess::validate_user_range(buf, count, false)?;
             return Ok(count);
@@ -191,14 +192,8 @@ impl KernelSyscallRuntime {
         // Checks made by the server (`validatetrans`) may leave records.
         self.mac_audit(None);
         let result = result.map_err(selinux_to_errno)?;
-        if let Some(Some(FdEntry {
-            kind: FdKind::SelinuxNode { reply, offset, .. },
-            ..
-        })) = self.fds.get_mut(fd as usize)
-        {
-            *reply = result;
-            *offset = 0;
-        }
+        *node.reply.lock() = result;
+        file.set_pos(0);
         Ok(count)
     }
 
@@ -212,5 +207,96 @@ impl KernelSyscallRuntime {
             status.policyload,
             status.sequence
         );
+    }
+}
+
+/// An open selinuxfs node.
+struct SelinuxNode {
+    /// Path below the mount point.
+    name: String,
+    /// Reply of the last transaction written to it.
+    reply: IrqSafeSpinLock<Vec<u8>>,
+}
+
+impl SelinuxNode {
+    fn contents(&self, rt: &KernelSyscallRuntime) -> Result<Vec<u8>, Errno> {
+        let reply = self.reply.lock().clone();
+        rt.selinuxfs_contents(&self.name, &reply)
+    }
+}
+
+impl FileOperations<KernelSyscallRuntime> for SelinuxNode {
+    fn read(&self, file: &File, rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
+        if count == 0 {
+            return Ok(0);
+        }
+        uaccess::validate_user_range(buf, count, true)?;
+        let data = self.contents(rt)?;
+        let pos = file.pos() as usize;
+        if pos >= data.len() {
+            return Ok(0);
+        }
+        let n = count.min(data.len() - pos);
+        uaccess::copy_to_user(buf, &data[pos..pos + n])?;
+        file.advance(n);
+        Ok(n)
+    }
+
+    fn write(&self, file: &File, rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
+        rt.write_selinux_node(file, self, buf, count)
+    }
+
+    fn llseek(&self, file: &File, rt: &mut KernelSyscallRuntime, offset: isize, whence: i32) -> Result<usize, Errno> {
+        let size = self.contents(rt).map_or(0, |data| data.len()) as isize;
+        generic_file_llseek(file, offset, whence, || Ok(size))
+    }
+
+    /// Directory positions of a node share its byte offset.
+    fn iterate_shared(&self, _file: &File, rt: &mut KernelSyscallRuntime) -> Result<Vec<DirEntry>, Errno> {
+        Ok(rt
+            .selinux
+            .list_dir(&self.name)
+            .ok_or(Errno::ENOTDIR)?
+            .into_iter()
+            .map(|(child, directory)| DirEntry {
+                ino: selinuxfs_ino(&child),
+                kind: if directory {
+                    NodeKind::Directory
+                } else {
+                    NodeKind::Regular
+                },
+                name: child,
+            })
+            .collect())
+    }
+
+    fn getattr(&self, _file: &File, rt: &mut KernelSyscallRuntime, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
+        let (mode, size) = rt.selinuxfs_attr(&self.name).ok_or(Errno::ENOENT)?;
+        stat.st_ino = selinuxfs_ino(&self.name);
+        stat.st_mode = mode;
+        stat.st_size = size as i64;
+        Ok(())
+    }
+
+    fn super_statfs(&self) -> Option<StatFs> {
+        Some(selinuxfs_statfs())
+    }
+}
+
+/// `statfs(2)` of the mount.
+pub(super) fn selinuxfs_statfs() -> StatFs {
+    StatFs {
+        f_type: SELINUXFS_MAGIC,
+        f_bsize: 4096,
+        f_blocks: 0,
+        f_bfree: 0,
+        f_bavail: 0,
+        f_files: 0,
+        f_ffree: 0,
+        f_fsid: [0, 0],
+        f_namelen: 255,
+        f_frsize: 4096,
+        f_flags: 0,
+        f_spare: [0; 4],
     }
 }

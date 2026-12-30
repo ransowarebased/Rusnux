@@ -2,7 +2,6 @@
 //! resolved inode. A missing label uses the policy's initial unlabeled SID.
 //! Every hook is a no-op until a policy has been loaded.
 use crate::{
-    file::FdKind,
     namespace::vfs_to_errno,
     selinuxfs::selinux_to_errno,
     vfs::{NodeKind, VfsError},
@@ -36,17 +35,6 @@ pub(crate) struct ObjectSecurity {
 }
 
 pub(crate) type ObjectLabels = BTreeMap<(u8, usize), ObjectSecurity>;
-
-/// Key of the label slot behind a descriptor kind.
-pub(crate) fn object_key(kind: &FdKind) -> Option<(u8, usize)> {
-    Some(match *kind {
-        FdKind::UnixSock { id } => (UNIX_OBJECT, id),
-        FdKind::NetlinkSock { id } => (NETLINK_OBJECT, id),
-        FdKind::InetSock { id } => (INET_OBJECT, id),
-        FdKind::Memfd { id, .. } => (MEMFD_OBJECT, id),
-        _ => return None,
-    })
-}
 
 pub(crate) fn class(kind: NodeKind) -> &'static str {
     match kind {
@@ -317,26 +305,16 @@ impl KernelSyscallRuntime {
         if !self.mac_active() {
             return Ok(None);
         }
-        let entry = self
-            .fds
-            .get(fd as usize)
-            .and_then(Option::as_ref)
-            .ok_or(Errno::EBADF)?;
-        let (path, ext4) = match &entry.kind {
-            FdKind::VfsFile { path, .. } => (path.clone(), false),
-            FdKind::Ext4File { path, .. } => (path.clone(), true),
-            FdKind::Ashmem { .. } => (String::from("/dev/ashmem"), false),
-            FdKind::Binder { .. } => (String::from("/dev/binderfs/binder"), false),
-            kind @ (FdKind::Memfd { .. }
-            | FdKind::UnixSock { .. }
-            | FdKind::NetlinkSock { .. }
-            | FdKind::InetSock { .. }) => {
-                let object = object_key(kind).map(|key| self.object_security(key));
-                return Ok(object.map(|o| (o.sid, o.class)));
-            }
-            _ => return Ok(None),
-        };
-        let obj = self.security_object(&path, true, ext4)?;
+        self.with_file(fd, |rt, file| file.f_op.security(file, rt))
+    }
+
+    /// SID and class of the inode at `path`.
+    pub(crate) fn path_security(
+        &mut self,
+        path: &str,
+        ext4: bool,
+    ) -> Result<Option<(u32, &'static str)>, Errno> {
+        let obj = self.security_object(path, true, ext4)?;
         Ok(Some((self.inode_sid(&obj), class(obj.kind))))
     }
 
@@ -538,16 +516,13 @@ impl KernelSyscallRuntime {
         })
     }
 
-    /// A permission of the socket's own class. Descriptors that are not
-    /// sockets pass, their caller reports `ENOTSOCK`.
-    pub(crate) fn mac_socket(&mut self, kind: &FdKind, perm: &str) -> Result<(), Errno> {
-        match object_key(kind) {
-            Some(key) if self.mac_active() && key.0 != MEMFD_OBJECT => {
-                let object = self.object_security(key);
-                self.mac_allow(object.sid, object.class, &[perm])
-            }
-            _ => Ok(()),
+    /// A permission of the socket's own class.
+    pub(crate) fn mac_socket(&mut self, key: (u8, usize), perm: &str) -> Result<(), Errno> {
+        if !self.mac_active() {
+            return Ok(());
         }
+        let object = self.object_security(key);
+        self.mac_allow(object.sid, object.class, &[perm])
     }
 
     /// Netlink requests also need the permission of their message type.
@@ -640,7 +615,7 @@ impl KernelSyscallRuntime {
             .get(fd as usize)
             .and_then(Option::as_ref)
             .ok_or(Errno::EBADF)?;
-        Ok(match entry.status_flags & 3 {
+        Ok(match entry.file.flags() & 3 {
             0 => &["read"],
             1 => &["write"],
             _ => &["read", "write"],

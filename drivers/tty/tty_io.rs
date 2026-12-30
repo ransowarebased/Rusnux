@@ -1,10 +1,16 @@
-use super::file::FdKind;
-use super::{
-    uaccess, KernelSyscallRuntime, FD_CLOEXEC, FIOCLEX, FIONBIO, FIONCLEX, FIONREAD, O_NONBLOCK,
-};
+use super::file_table::File;
+use super::read_write::{read_to_user, write_from_user};
+use super::vfs_file::VfsFile;
+use super::{uaccess, KernelSyscallRuntime, ECHO, ICANON, ICRNL};
 use crate::console;
+use crate::fs::{FileOperations, MmapRequest, POLLIN, POLLOUT};
+use crate::mm::vmm::VmArea;
+use crate::vfs::{char_dev::mkdev, DirEntry, NodeKind};
+use alloc::vec::Vec;
 use core::mem::size_of;
+use rusnux_arch_aarch64::usermode;
 use rusnux_linux_compat::errno::Errno;
+use rusnux_linux_compat::types::Stat;
 
 // `ioctl` TTY / descriptor requests (Linux AArch64 ABI).
 const TCGETS: u32 = 0x5401;
@@ -94,6 +100,17 @@ const _: () = {
 };
 
 impl KernelSyscallRuntime {
+    /// Whether `path` names `/dev/tty` or `/dev/console`, under any name.
+    pub(super) fn is_console_node(&self, path: &str) -> bool {
+        self.vfs
+            .as_ref()
+            .and_then(|vfs| vfs.stat(path).ok())
+            .is_some_and(|st| {
+                st.kind == NodeKind::CharDevice
+                    && (st.rdev == mkdev(5, 0) || st.rdev == mkdev(5, 1))
+            })
+    }
+
     pub(super) fn stdin_has_byte(&mut self) -> bool {
         if self.posix.stdin_peek.is_some() {
             return true;
@@ -109,20 +126,7 @@ impl KernelSyscallRuntime {
         self.posix.stdin_peek.take().or_else(console::read_byte)
     }
 
-    pub(super) fn fd_is_tty_in(&self, fd: i32) -> bool {
-        match self
-            .fds
-            .get(fd as usize)
-            .and_then(Option::as_ref)
-            .map(|e| &e.kind)
-        {
-            Some(FdKind::Stdin) => true,
-            Some(FdKind::VfsFile { path, .. }) => path == "/dev/tty" || path == "/dev/console",
-            _ => false,
-        }
-    }
-
-    pub(super) fn tty_ioctl(&mut self, fd: i32, cmd: u32, arg: usize) -> Result<usize, Errno> {
+    pub(super) fn tty_ioctl(&mut self, cmd: u32, arg: usize) -> Result<usize, Errno> {
         match cmd {
             TCGETS => {
                 if arg == 0 {
@@ -200,41 +204,251 @@ impl KernelSyscallRuntime {
                 Ok(0)
             }
             TIOCSCTTY | TIOCNOTTY | TCFLSH | TCSBRK | TCXONC => Ok(0),
-            FIOCLEX => {
-                if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
-                    entry.fd_flags |= FD_CLOEXEC;
-                }
-                Ok(0)
-            }
-            FIONCLEX => {
-                if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
-                    entry.fd_flags &= !FD_CLOEXEC;
-                }
-                Ok(0)
-            }
-            FIONBIO => {
-                if arg == 0 {
-                    return Err(Errno::EFAULT);
-                }
-                let on: i32 = uaccess::read_user_val(arg)?;
-                if let Some(Some(entry)) = self.fds.get_mut(fd as usize) {
-                    if on != 0 {
-                        entry.status_flags |= O_NONBLOCK;
-                    } else {
-                        entry.status_flags &= !O_NONBLOCK;
-                    }
-                }
-                Ok(0)
-            }
-            FIONREAD => {
-                if arg == 0 {
-                    return Err(Errno::EFAULT);
-                }
-                let avail = i32::from(self.stdin_has_byte());
-                uaccess::write_user_val(arg, avail)?;
-                Ok(0)
-            }
             _ => Err(Errno::ENOTTY),
         }
+    }
+}
+
+impl KernelSyscallRuntime {
+    /// Line discipline of `read(2)`: fill `chunk` with console input.
+    fn tty_read(&mut self, chunk: &mut [u8]) -> usize {
+        let icanon = (self.posix.termios.c_lflag & ICANON) != 0;
+        let echo = (self.posix.termios.c_lflag & ECHO) != 0;
+        let icrnl = (self.posix.termios.c_iflag & ICRNL) != 0;
+        let mut n = 0usize;
+        while n < chunk.len() {
+            if let Some(b) = self.stdin_next_byte() {
+                if self.serial_shell {
+                    if !icanon {
+                        let out = if icrnl && b == 13 { 10 } else { b };
+                        if echo {
+                            console::write_byte(out);
+                        }
+                        chunk[n] = out;
+                        n += 1;
+                        // Return immediately in raw/non-canonical mode once >=1 byte is read
+                        // unless more bytes are already queued in UART FIFO.
+                        if self.posix.stdin_peek.is_none() {
+                            if let Some(next) = console::read_byte() {
+                                self.posix.stdin_peek = Some(next);
+                            } else {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    match b {
+                        4 => break,
+                        8 | 127 => {
+                            if n > 0 {
+                                n -= 1;
+                                if echo {
+                                    console::write_str("\x08 \x08");
+                                }
+                            }
+                            continue;
+                        }
+                        13 | 10 => {
+                            if echo {
+                                console::write_str("\n");
+                            }
+                        }
+                        32..=126 => {
+                            if echo {
+                                console::write_byte(b);
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                chunk[n] = if self.serial_shell && icrnl && b == 13 {
+                    10
+                } else {
+                    b
+                };
+                n += 1;
+                if self.serial_shell && (b == 10 || b == 13) {
+                    break;
+                }
+            } else if usermode::is_user_mode_active() && self.serial_shell {
+                if n > 0 && !icanon {
+                    break;
+                }
+                core::hint::spin_loop();
+            } else {
+                break;
+            }
+        }
+        n
+    }
+
+    fn tty_input_ready(&mut self) -> bool {
+        !self.serial_shell || self.stdin_has_byte()
+    }
+
+    /// `stat` of standard input and output: the console node.
+    fn tty_stat(&self, fd: i32, stat: &mut Stat) {
+        if let Some(vst) = self.vfs.as_ref().and_then(|v| v.stat("/dev/console").ok()) {
+            stat.st_ino = vst.ino;
+            stat.st_mode = 0o020_000 | (vst.mode & 0o7777);
+            stat.st_rdev = vst.rdev;
+        } else {
+            stat.st_ino = (fd + 1) as u64;
+            stat.st_mode = 0o020_666; // S_IFCHR | 0666
+            stat.st_rdev = 0x0501; // /dev/console (5, 1)
+        }
+    }
+}
+
+fn console_write(data: &[u8]) -> usize {
+    if let Ok(s) = core::str::from_utf8(data) {
+        console::write_str(s);
+    } else {
+        for &b in data {
+            console::write_byte(b);
+        }
+    }
+    data.len()
+}
+
+/// Standard input of the first process.
+pub(super) struct TtyInput;
+/// Standard output and error of the first process.
+pub(super) struct TtyOutput;
+/// `/dev/console` or `/dev/tty` opened by path: a VFS file for data and
+/// metadata, a terminal for polling and `ioctl`.
+pub(super) struct ConsoleFile;
+
+impl FileOperations<KernelSyscallRuntime> for TtyInput {
+    fn read(&self, _file: &File, rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
+        // The serial console returns what one read gathered.
+        let one_shot = rt.serial_shell;
+        read_to_user(buf, count, one_shot, |chunk| Ok(rt.tty_read(chunk)))
+    }
+
+    fn poll(&self, _file: &File, rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
+        if (requested & POLLIN) != 0 && rt.tty_input_ready() {
+            POLLIN
+        } else {
+            0
+        }
+    }
+
+    fn unlocked_ioctl(&self, _file: &File, rt: &mut KernelSyscallRuntime, cmd: u32, arg: usize) -> Result<usize, Errno> {
+        rt.tty_ioctl(cmd, arg)
+    }
+
+    fn bytes_available(&self, _file: &File, rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
+        Ok(usize::from(rt.stdin_has_byte()))
+    }
+
+    fn getattr(&self, _file: &File, rt: &mut KernelSyscallRuntime, fd: i32, stat: &mut Stat) -> Result<(), Errno> {
+        rt.tty_stat(fd, stat);
+        Ok(())
+    }
+
+    fn is_tty_input(&self, _file: &File) -> bool {
+        true
+    }
+}
+
+impl FileOperations<KernelSyscallRuntime> for TtyOutput {
+    fn write(&self, _file: &File, _rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
+        write_from_user(buf, count, |chunk| Ok(console_write(chunk)))
+    }
+
+    fn write_iter(&self, _file: &File, _rt: &mut KernelSyscallRuntime, data: &[u8]) -> Result<usize, Errno> {
+        Ok(console_write(data))
+    }
+
+    fn poll(&self, _file: &File, _rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
+        requested & POLLOUT
+    }
+
+    fn unlocked_ioctl(&self, _file: &File, rt: &mut KernelSyscallRuntime, cmd: u32, arg: usize) -> Result<usize, Errno> {
+        rt.tty_ioctl(cmd, arg)
+    }
+
+    fn bytes_available(&self, _file: &File, rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
+        Ok(usize::from(rt.stdin_has_byte()))
+    }
+
+    fn getattr(&self, _file: &File, rt: &mut KernelSyscallRuntime, fd: i32, stat: &mut Stat) -> Result<(), Errno> {
+        rt.tty_stat(fd, stat);
+        Ok(())
+    }
+}
+
+impl FileOperations<KernelSyscallRuntime> for ConsoleFile {
+    fn read(&self, file: &File, rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
+        VfsFile.read(file, rt, buf, count)
+    }
+
+    fn write(&self, file: &File, rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
+        VfsFile.write(file, rt, buf, count)
+    }
+
+    fn read_iter(&self, file: &File, rt: &mut KernelSyscallRuntime, out: &mut [u8]) -> Result<usize, Errno> {
+        VfsFile.read_iter(file, rt, out)
+    }
+
+    fn write_iter(&self, file: &File, rt: &mut KernelSyscallRuntime, data: &[u8]) -> Result<usize, Errno> {
+        VfsFile.write_iter(file, rt, data)
+    }
+
+    fn pread(&self, file: &File, rt: &mut KernelSyscallRuntime, pos: u64, out: &mut [u8]) -> Result<usize, Errno> {
+        VfsFile.pread(file, rt, pos, out)
+    }
+
+    fn pwrite(&self, file: &File, rt: &mut KernelSyscallRuntime, pos: u64, data: &[u8]) -> Result<usize, Errno> {
+        VfsFile.pwrite(file, rt, pos, data)
+    }
+
+    fn llseek(&self, file: &File, rt: &mut KernelSyscallRuntime, offset: isize, whence: i32) -> Result<usize, Errno> {
+        VfsFile.llseek(file, rt, offset, whence)
+    }
+
+    fn iterate_shared(&self, file: &File, rt: &mut KernelSyscallRuntime) -> Result<Vec<DirEntry>, Errno> {
+        VfsFile.iterate_shared(file, rt)
+    }
+
+    fn poll(&self, _file: &File, rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
+        let mut events = requested & POLLOUT;
+        if (requested & POLLIN) != 0 && rt.tty_input_ready() {
+            events |= POLLIN;
+        }
+        events
+    }
+
+    fn unlocked_ioctl(&self, _file: &File, rt: &mut KernelSyscallRuntime, cmd: u32, arg: usize) -> Result<usize, Errno> {
+        rt.tty_ioctl(cmd, arg)
+    }
+
+    fn bytes_available(&self, _file: &File, rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
+        Ok(usize::from(rt.stdin_has_byte()))
+    }
+
+    fn mmap(&self, file: &File, rt: &mut KernelSyscallRuntime, request: &MmapRequest, vma: &mut VmArea) -> Result<(), Errno> {
+        VfsFile.mmap(file, rt, request, vma)
+    }
+
+    fn getattr(&self, file: &File, rt: &mut KernelSyscallRuntime, fd: i32, stat: &mut Stat) -> Result<(), Errno> {
+        VfsFile.getattr(file, rt, fd, stat)
+    }
+
+    fn setsize(&self, file: &File, rt: &mut KernelSyscallRuntime, fd: i32, length: usize) -> Result<(), Errno> {
+        VfsFile.setsize(file, rt, fd, length)
+    }
+
+    fn fallocate(&self, file: &File, rt: &mut KernelSyscallRuntime, fd: i32, mode: i32, offset: u64, len: u64) -> Result<(), Errno> {
+        VfsFile.fallocate(file, rt, fd, mode, offset, len)
+    }
+
+    fn security(&self, file: &File, rt: &mut KernelSyscallRuntime) -> Result<Option<(u32, &'static str)>, Errno> {
+        VfsFile.security(file, rt)
+    }
+
+    fn is_tty_input(&self, file: &File) -> bool {
+        VfsFile.is_tty_input(file)
     }
 }
