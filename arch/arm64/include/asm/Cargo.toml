@@ -1,0 +1,12 @@
+[package]
+name = "rusnux-asm"
+version = "0.1.0"
+edition = "2021"
+description = "AArch64 system registers, barriers, cache and I/O accessors (Linux arch/arm64/include/asm)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

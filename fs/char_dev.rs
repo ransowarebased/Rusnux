@@ -11,6 +11,30 @@ use rusnux_arch_aarch64::IrqSafeSpinLock;
 
 use super::{FileOps, VfsError};
 
+/// A character node known at build time.
+#[derive(Clone, Copy, Debug)]
+pub struct CharNode {
+    /// Kernel device name (`sysfs` directory name).
+    pub name: &'static str,
+    /// Path of the node relative to `/dev`.
+    pub devname: &'static str,
+    /// Class directory under `/sys/class`.
+    pub class: &'static str,
+    /// Major number.
+    pub major: u32,
+    /// Minor number.
+    pub minor: u32,
+    /// Default node permissions.
+    pub mode: u32,
+}
+
+impl CharNode {
+    /// Encoded `dev_t`.
+    pub const fn rdev(&self) -> u64 {
+        mkdev(self.major, self.minor)
+    }
+}
+
 static CHRDEVS: IrqSafeSpinLock<BTreeMap<u64, Arc<dyn FileOps>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 

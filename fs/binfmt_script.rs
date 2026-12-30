@@ -1,7 +1,7 @@
 //! Decode the interpreter and optional argument of a #! script.
 use alloc::string::String;
-use rusnux_linux_compat::errno::Errno;
-pub(crate) fn parse_shebang(bytes: &[u8]) -> Result<Option<(String, Option<String>)>, Errno> {
+use rusnux_uapi::errno::Errno;
+pub fn parse_shebang(bytes: &[u8]) -> Result<Option<(String, Option<String>)>, Errno> {
     if !bytes.starts_with(b"#!") {
         return Ok(None);
     }

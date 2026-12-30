@@ -1,0 +1,16 @@
+[package]
+name = "rusnux-linux-compat"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room AArch64 Linux syscall ABI compatibility layer for rusnux"
+license = "MPL-2.0"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rusnux-arch-aarch64 = { path = "../../arch/arm64", default-features = false }
+rusnux-uapi = { path = "../../include/uapi" }
+
+[lints]
+workspace = true

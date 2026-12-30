@@ -4,8 +4,6 @@
 //! counter (`timer::ticks()`), `MIDR_EL1`, and a non-zero fallback constant so
 //! output is never all-zeros even before external seeding.
 
-use super::{uaccess, KernelSyscallRuntime};
-use rusnux_linux_compat::errno::Errno;
 use rusnux_arch_aarch64::{cputype, timer, IrqSafeSpinLock};
 
 /// RFC 8439 "expand 32-byte k" sigma constants.
@@ -243,7 +241,7 @@ pub fn seed_global_rng(extra_seed: &[u8]) {
 
 /// Convenience helper extracting `/chosen/rng-seed` and `/chosen/kaslr-seed`
 /// from a live FDT and mixing them into the global CSPRNG.
-pub fn seed_global_rng_from_fdt(fdt: &crate::fdt::Fdt<'_>) {
+pub fn seed_global_rng_from_fdt(fdt: &rusnux_of::fdt::Fdt<'_>) {
     if let Some(chosen) = fdt.find_node("/chosen") {
         if let Some(prop) = chosen.property("rng-seed") {
             seed_global_rng(prop.value);
@@ -260,29 +258,4 @@ pub fn seed_global_rng_from_fdt(fdt: &crate::fdt::Fdt<'_>) {
 /// Fills `out` with bytes from the global ChaCha20 CSPRNG.
 pub fn fill_random(out: &mut [u8]) {
     GLOBAL_RNG.lock().fill_bytes(out);
-}
-
-
-pub(super) fn sys_getrandom(
-    _rt: &mut KernelSyscallRuntime,
-    buf: usize,
-    buflen: usize,
-    _flags: u32,
-) -> Result<usize, Errno> {
-    if buf == 0 && buflen > 0 {
-        return Err(Errno::EFAULT);
-    }
-    if buflen == 0 {
-        return Ok(0);
-    }
-    uaccess::validate_user_range(buf, buflen, true)?;
-    let mut chunk = [0u8; 256];
-    let mut total = 0usize;
-    while total < buflen {
-        let take = (buflen - total).min(chunk.len());
-        fill_random(&mut chunk[..take]);
-        uaccess::copy_to_user(buf + total, &chunk[..take])?;
-        total += take;
-    }
-    Ok(buflen)
 }

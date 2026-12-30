@@ -12,8 +12,7 @@ pub mod dsi;
 pub mod font8x8;
 #[path = "../gpu/drm/msm/sde/sde_kms.rs"]
 pub mod mdss_sde;
-#[path = "../../lib/regio.rs"]
-pub mod regio;
+pub use rusnux_lib::regio;
 
 pub use backlight::{
     selftest_backlight, Backlight, BacklightBackend, BacklightBackendKind, WledProfile,

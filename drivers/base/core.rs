@@ -13,39 +13,15 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rusnux_arch_aarch64::{smp, IrqSafeSpinLock};
 
-use crate::vfs::char_dev::mkdev;
-use crate::vfs::devtmpfs::DevTmpFs;
-use crate::vfs::{sysfs, NodeKind, VfsError};
+use crate::devtmpfs::DevTmpFs;
+use rusnux_fs::vfs::char_dev::mkdev;
+pub use rusnux_fs::vfs::char_dev::CharNode;
+use rusnux_fs::vfs::{sysfs, NodeKind, VfsError};
 
-#[path = "../char/mem.rs"]
-pub mod mem;
+pub use rusnux_char::mem;
 
 /// Uevents kept while waiting for delivery; older ones are dropped.
 const MAX_PENDING_UEVENTS: usize = 64;
-
-/// A character node known at build time.
-#[derive(Clone, Copy, Debug)]
-pub struct CharNode {
-    /// Kernel device name (`sysfs` directory name).
-    pub name: &'static str,
-    /// Path of the node relative to `/dev`.
-    pub devname: &'static str,
-    /// Class directory under `/sys/class`.
-    pub class: &'static str,
-    /// Major number.
-    pub major: u32,
-    /// Minor number.
-    pub minor: u32,
-    /// Default node permissions.
-    pub mode: u32,
-}
-
-impl CharNode {
-    /// Encoded `dev_t`.
-    pub const fn rdev(&self) -> u64 {
-        mkdev(self.major, self.minor)
-    }
-}
 
 /// How a device is grouped in `sysfs`.
 #[derive(Clone, Copy, Debug)]
@@ -158,7 +134,7 @@ fn kobject_uevent(devpath: &str, device: &Device, action: &str) {
 }
 
 /// Takes the queued uevent messages for broadcast.
-pub(crate) fn take_uevents() -> VecDeque<Vec<u8>> {
+pub fn take_uevents() -> VecDeque<Vec<u8>> {
     if !UEVENTS_PENDING.swap(false, Ordering::AcqRel) {
         return VecDeque::new();
     }
@@ -276,7 +252,7 @@ fn add_char_nodes(nodes: &[CharNode]) {
         let device =
             Device::virtual_device(n.class, n.name).with_node(n.devname, n.major, n.minor, n.mode);
         if let Err(e) = device_add(device) {
-            crate::log_warn!("driver", "{}: {:?}", n.name, e);
+            rusnux_printk::log_warn!("driver", "{}: {:?}", n.name, e);
         }
     }
 }
@@ -313,7 +289,7 @@ fn cpu_range() -> Vec<u8> {
 }
 
 /// Adds the `cpuN` devices of processors brought online since the last call.
-pub(crate) fn sync_cpus() {
+pub fn sync_cpus() {
     let online = cpu_count();
     let published = CPUS_PUBLISHED.load(Ordering::Acquire);
     if published >= online || CPUS_PUBLISHED.swap(online, Ordering::AcqRel) >= online {
@@ -378,9 +354,10 @@ pub fn driver_init() {
     if DONE.swap(true, Ordering::AcqRel) {
         return;
     }
+    sysfs::register_device_hooks(driver_init, sync_cpus);
     mem::register_drivers();
     if let Err(e) = add_skeleton() {
-        crate::log_warn!("sysfs", "skeleton: {:?}", e);
+        rusnux_printk::log_warn!("sysfs", "skeleton: {:?}", e);
     }
     add_char_nodes(mem::CORE_CHAR_NODES);
     add_loopback();

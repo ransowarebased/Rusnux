@@ -1,0 +1,16 @@
+[package]
+name = "rusnux-lib"
+version = "0.1.0"
+edition = "2021"
+description = "Dependency-free kernel library routines (Linux lib/)"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[features]
+# Exposes the fake register file to other crates' host tests.
+testing = []
+
+[lints]
+workspace = true

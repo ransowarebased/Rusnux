@@ -1,0 +1,18 @@
+[package]
+name = "rusnux-drv-iommu"
+version = "0.1.0"
+edition = "2021"
+description = "ARM SMMU v2 and LPAE page tables (Linux drivers/iommu)"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rusnux-lib = { path = "../../lib" }
+
+[dev-dependencies]
+rusnux-lib = { path = "../../lib", features = ["testing"] }
+
+[lints]
+workspace = true

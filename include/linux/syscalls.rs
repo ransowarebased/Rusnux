@@ -1,7 +1,7 @@
 //! Linux syscall interface with default `uname` and trace hooks.
 
-use crate::errno::Errno;
-use crate::types::UtsName;
+use rusnux_uapi::errno::Errno;
+use rusnux_uapi::types::UtsName;
 
 /// Default `utsname.sysname` reported by [`write_default_utsname`].
 pub const DEFAULT_COMPAT_SYSNAME: &str = "Rusnux";
@@ -25,7 +25,7 @@ pub const DEFAULT_COMPAT_DOMAIN: &str = "localdomain";
 pub struct SyscallTraceEvent {
     /// AArch64 syscall number (`x8`).
     pub nr: usize,
-    /// Human-readable syscall name from [`crate::syscall_nr::syscall_name`].
+    /// Human-readable syscall name from `syscall_nr::syscall_name`.
     pub name: &'static str,
     /// Raw syscall register arguments (`x0..=x5`).
     pub args: [usize; 6],
@@ -43,7 +43,7 @@ pub fn write_default_utsname(out: &mut UtsName) {
     UtsName::copy_field(&mut out.domainname, DEFAULT_COMPAT_DOMAIN);
 }
 
-/// Kernel backend trait invoked by [`crate::dispatch::dispatch_syscall`].
+/// Kernel backend trait invoked by `dispatch_syscall`.
 ///
 /// Every syscall defaults to `Err(Errno::ENOSYS)` except `uname`, which fills
 /// `UtsName` with the `Rusnux` identity string when `buf_ptr != 0` and

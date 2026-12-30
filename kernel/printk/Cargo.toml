@@ -1,0 +1,16 @@
+[package]
+name = "rusnux-printk"
+version = "0.1.0"
+edition = "2021"
+description = "Multi-sink kernel logger and ring buffer (Linux kernel/printk)"
+license.workspace = true
+
+[lib]
+path = "printk.rs"
+
+[dependencies]
+rusnux-arch-aarch64 = { path = "../../arch/arm64", default-features = false }
+rusnux-linux = { path = "../../include/linux" }
+
+[lints]
+workspace = true

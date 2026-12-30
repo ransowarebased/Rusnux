@@ -1,0 +1,19 @@
+[package]
+name = "rusnux-char"
+version = "0.1.0"
+edition = "2021"
+description = "Generic character devices and CSPRNG (Linux drivers/char)"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rusnux-arch-aarch64 = { path = "../../arch/arm64", default-features = false }
+rusnux-fs = { path = "../../fs" }
+rusnux-linux = { path = "../../include/linux" }
+rusnux-of = { path = "../of" }
+rusnux-printk = { path = "../../kernel/printk" }
+
+[lints]
+workspace = true

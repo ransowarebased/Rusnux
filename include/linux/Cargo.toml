@@ -1,0 +1,18 @@
+[package]
+name = "rusnux-linux"
+version = "0.1.0"
+edition = "2021"
+description = "Shared kernel types and operation traits (Linux include/linux)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rusnux-uapi = { path = "../uapi" }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+rusnux-locking = { path = "../../kernel/locking" }
+
+[lints]
+workspace = true

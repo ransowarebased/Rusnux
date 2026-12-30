@@ -14,6 +14,7 @@ rusnux-drv-storage = { path = "mmc" }
 rusnux-drv-usb = { path = "usb" }
 rusnux-fs = { path = "../fs" }
 rusnux-kernel-core = { path = "../kernel" }
+rusnux-linux = { path = "../include/linux" }
 
 [lib]
 path = "lib.rs"

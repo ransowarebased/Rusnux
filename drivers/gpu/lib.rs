@@ -13,8 +13,6 @@ extern crate std;
 pub mod a6xx;
 #[path = "msm/kgsl_gmu.rs"]
 pub mod gmu;
-#[path = "../iommu/io-pgtable-arm.rs"]
-pub mod io_pgtable;
 #[path = "../../include/uapi/linux/msm_kgsl.rs"]
 pub mod kgsl;
 #[path = "msm/kgsl.rs"]
@@ -23,14 +21,12 @@ pub mod kgsl_device;
 pub mod pm4;
 #[path = "msm/kgsl_pwrctrl.rs"]
 pub mod power;
-#[path = "../../lib/regio.rs"]
-pub mod regio;
+pub use rusnux_lib::regio;
 #[path = "msm/adreno_ringbuffer.rs"]
 pub mod ringbuffer;
-#[path = "../iommu/arm-smmu.rs"]
-pub mod smmu;
 
 pub use rusnux_drv_android::ioctl;
+pub use rusnux_drv_iommu::{io_pgtable, smmu};
 
 pub use gmu::{GmuError, GmuMode, GmuState, GmuStateMachine};
 pub use kgsl::{

@@ -1,14 +1,12 @@
 [package]
-name = "rusnux-linux-compat"
+name = "rusnux-uapi"
 version = "0.1.0"
 edition = "2021"
+description = "Linux user-space ABI types and constants (Linux include/uapi)"
 license = "MPL-2.0"
-description = "Clean-room AArch64 Linux syscall ABI compatibility layer for rusnux"
 
 [lib]
 path = "lib.rs"
-
-[dependencies]
 
 [lints]
 workspace = true

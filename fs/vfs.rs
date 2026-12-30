@@ -2,10 +2,6 @@
 //! virtual filesystems (`devtmpfs`, `procfs`, `sysfs`, `tmpfs`).
 
 pub mod char_dev;
-#[path = "../drivers/base/devtmpfs.rs"]
-pub mod devtmpfs;
-#[path = "proc/base.rs"]
-pub mod procfs;
 #[path = "sysfs/dir.rs"]
 pub mod sysfs;
 #[path = "../mm/shmem.rs"]
@@ -17,8 +13,6 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-pub use devtmpfs::DevTmpFs;
-pub use procfs::ProcFs;
 pub use sysfs::SysFs;
 pub use tmpfs::TmpFs;
 
@@ -404,7 +398,7 @@ impl Vfs {
     /// Mounts `fs` on top of whatever is at `mount_path`, as `mount(2)` does.
     /// `sysfs` and `devtmpfs` have a single instance each, so mounting one
     /// twice on the same point is `AlreadyExists`.
-    pub(crate) fn mount_over(
+    pub fn mount_over(
         &mut self,
         mount_path: &str,
         fs: Box<dyn Filesystem>,
@@ -423,7 +417,7 @@ impl Vfs {
     }
 
     /// Stacks a bind mount at `mount_path`, whatever is already there.
-    pub(crate) fn mount_bind(&mut self, mount_path: &str, fs: Box<dyn Filesystem>) {
+    pub fn mount_bind(&mut self, mount_path: &str, fs: Box<dyn Filesystem>) {
         self.mounts.push(MountPoint {
             path: normalize_mount_path(mount_path),
             fs: Arc::from(fs),
@@ -475,7 +469,7 @@ impl Vfs {
         Ok(())
     }
 
-    pub(crate) fn static_executable(&self, path: &str) -> Option<&'static [u8]> {
+    pub fn static_executable(&self, path: &str) -> Option<&'static [u8]> {
         let (mount, rel) = self.resolve_mount(path).ok()?;
         mount.fs.static_executable(rel)
     }
@@ -601,7 +595,7 @@ impl Vfs {
     }
 
     /// Resolve the same mount and inode as stat or lstat, including cross-mount links.
-    pub(crate) fn security_inode(
+    pub fn security_inode(
         &self,
         path: &str,
         follow: bool,
@@ -935,7 +929,7 @@ fn join_abs(base: &str, rel: &str) -> String {
 }
 
 /// Helper copying a slice starting at `offset` into `dst`.
-pub(crate) fn read_slice_at(src: &[u8], offset: u64, dst: &mut [u8]) -> usize {
+pub fn read_slice_at(src: &[u8], offset: u64, dst: &mut [u8]) -> usize {
     let off = offset as usize;
     if off >= src.len() {
         return 0;

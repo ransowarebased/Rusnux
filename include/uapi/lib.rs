@@ -1,29 +1,33 @@
-//! Clean-room AArch64 Linux syscall ABI compatibility layer.
-//!
-//! This crate is `#![no_std]` and has zero external crate dependencies. It
-//! defines standard AArch64 Linux (`asm-generic` / `arm64`) errno values,
-//! syscall numbers, `#[repr(C)]` ABI structures, ioctl encoding/decoding
-//! helpers, and a trait-based syscall dispatcher with default `uname` and trace
-//! hooks.
-
 #![no_std]
+//! Linux user-space ABI (`include/uapi`): errno values, `#[repr(C)]`
+//! structures, ioctl encoding and flag constants. System call numbers come
+//! from the architecture and are re-exported as [`syscall_nr`].
 
-#[path = "../../arch/arm64/kernel/syscall.rs"]
-pub mod dispatch;
-#[path = "../linux/syscalls.rs"]
-mod syscalls;
+/// Constants shared by every architecture using `asm-generic`.
+pub mod asm_generic {
+    #[path = "../asm-generic/fcntl.rs"]
+    pub mod fcntl;
+    #[path = "../asm-generic/ioctls.rs"]
+    pub mod ioctls;
+    #[path = "../asm-generic/poll.rs"]
+    pub mod poll;
+    #[path = "../asm-generic/termbits.rs"]
+    pub mod termbits;
+}
 #[path = "asm-generic/errno.rs"]
 pub mod errno;
 #[path = "asm-generic/unistd.rs"]
 pub mod syscall_nr;
+/// Constants from `include/uapi/linux`.
+pub mod linux {
+    pub mod fs;
+    pub mod prctl;
+    pub mod seccomp;
+    pub mod stat;
+}
 #[path = "linux/types.rs"]
 pub mod types;
 
-pub use dispatch::{
-    dispatch_syscall, write_default_utsname, SyscallHandler, SyscallTraceEvent,
-    DEFAULT_COMPAT_DOMAIN, DEFAULT_COMPAT_MACHINE, DEFAULT_COMPAT_NODENAME, DEFAULT_COMPAT_RELEASE,
-    DEFAULT_COMPAT_SYSNAME, DEFAULT_COMPAT_VERSION,
-};
 pub use errno::Errno;
 pub use syscall_nr::syscall_name;
 pub use types::{

@@ -5,6 +5,10 @@
 //!   registers (`icc_sre_el1`, `icc_pmr_el1`, `icc_igrpen1_el1`,
 //!   `icc_iar1_el1`, `icc_eoir1_el1`, `icc_sgi1r_el1`).
 
+#![no_std]
+
+use rusnux_asm::{barrier, cputype, io, smp};
+
 #[path = "irq-gic.rs"]
 mod v2;
 #[path = "irq-gic-v3.rs"]

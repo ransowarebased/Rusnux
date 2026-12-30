@@ -2,7 +2,7 @@
 //! builder for loading static and dynamic AArch64 userspace executables.
 
 use alloc::vec::Vec;
-use rusnux_linux_compat::types::AuxvType;
+use rusnux_uapi::types::AuxvType;
 
 /// Four-byte ELF identification magic (`\x7fELF`).
 pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
