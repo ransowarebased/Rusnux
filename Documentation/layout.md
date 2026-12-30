@@ -37,7 +37,7 @@ as a unified multiplatform image (default) or without vendor/board crates:
 [rusnux.rs](../rusnux.rs) is the integration crate root. It registers task-bound
 modules from each subsystem and exports the [kernel API](../kernel/lib.rs).
 Signal frames live in `arch/*/kernel/signal.rs`, selected by [rusnux.rs](../rusnux.rs),
-and private address spaces in [mm/memory.rs](../mm/memory.rs). [Memory](../mm/runtime.rs) and [network](../net/runtime.rs) implement
+and private address spaces in [kernel/adapters/memory.rs](../kernel/adapters/memory.rs). [Memory](../kernel/adapters/mm.rs) and [network](../kernel/adapters/net.rs) adapters implement
 the services that their syscall handlers need from the calling task.
 
 | Directory | Contents |
@@ -50,7 +50,7 @@ the services that their syscall handlers need from the calling task.
 | `fs/` | VFS and syscall handlers, `proc/`, `sysfs/`, `ext4/`, `f2fs/`, `isofs/`, `squashfs/`, `overlayfs/`, `crypto/`, `pstore/` |
 | `include/` | `linux/` (kernel-internal interfaces), `uapi/` (userspace ABI) |
 | `init/` | entry point, root discovery, initramfs, first process |
-| `kernel/` | `sched/`, `time/`, `futex/`, `locking/`, `printk/`, `trace/`, `entry/`, `bpf/`, `cgroup/` and core services (fork, exit, signal, sys, seccomp, nsproxy) |
+| `kernel/` | `sched/`, `time/`, `futex/`, `locking/`, `printk/`, `trace/`, `entry/`, `bpf/`, `cgroup/`, `adapters/`, `fs_runtime/` and core services (fork, exit, signal, sys, seccomp, nsproxy) |
 | `lib/` | `crypto/`, `fonts/`, `kfifo`, `once`, `regio` |
 | `mm/` | page allocator, heap (`slob`), VMA tracker, `shmem` (tmpfs), memory syscalls |
 | `net/` | `core/` (skbuff, rtnetlink), `ipv4/`, `netlink/`, `unix/`, `socket` |
@@ -69,23 +69,23 @@ the services that their syscall handlers need from the calling task.
 | Initial executable, ELF parsing and loading | [init/elf_files.rs](../init/elf_files.rs), [fs/binfmt_elf.rs](../fs/binfmt_elf.rs), [fs/elf_load.rs](../fs/elf_load.rs) |
 | ARM64 system registers, CPU identification, barriers, cache and I/O | [sysreg.rs](../arch/arm64/include/asm/sysreg.rs), [include/asm](../arch/arm64/include/asm), [mm/mmu.rs](../arch/arm64/mm/mmu.rs) |
 | ARM64 vectors, exceptions, IRQ dispatch and EL0 state | [entry.rs](../arch/arm64/kernel/entry.rs), [traps.rs](../arch/arm64/kernel/traps.rs), [irq.rs](../arch/arm64/kernel/irq.rs), [process.rs](../arch/arm64/kernel/process.rs), [processor.rs](../arch/arm64/include/asm/processor.rs) |
-| Interrupt controllers, ARM timer and preemption | [GICv2 and GICv3](../drivers/irqchip), [arm_arch_timer.rs](../drivers/clocksource/arm_arch_timer.rs), [tick-common.rs](../kernel/time/tick-common.rs) |
+| Interrupt controllers, ARM timer and preemption | [GICv2 and GICv3](../drivers/irqchip), [arm_arch_timer.rs](../drivers/clocksource/arm_arch_timer.rs), [tick_common.rs](../kernel/time/tick_common.rs) |
 | SMP and synchronization | [smp.rs](../arch/arm64/kernel/smp.rs), [spinlock.rs](../kernel/locking/spinlock.rs), [once.rs](../lib/once.rs) |
 | Firmware calls and ARM64 reset setup | [smccc-call.rs](../arch/arm64/kernel/smccc-call.rs), [PSCI driver](../drivers/firmware/psci.rs), [psci.rs](../arch/arm64/kernel/psci.rs) |
-| EL0 supervision, emergency restart and recovery tests | [kernel/watchdog.rs](../kernel/watchdog.rs), [kernel/reboot.rs](../kernel/reboot.rs), [qcom-wdt.rs](../drivers/watchdog/qcom-wdt.rs), [watchdog tests](../tools/testing/selftests/watchdog.rs) |
+| EL0 supervision, emergency restart and recovery tests | [kernel/watchdog.rs](../kernel/watchdog.rs), [kernel/reboot.rs](../kernel/reboot.rs), [qcom_wdt.rs](../drivers/watchdog/qcom_wdt.rs), [watchdog tests](../tools/testing/selftests/watchdog.rs) |
 | SELinux policy server, AVC and selinuxfs | [security/selinux](../security/selinux), policy parsing in [ss](../security/selinux/ss) |
 | SELinux task and inode hooks, xattrs and tests | [hooks.rs](../security/selinux/hooks.rs), [xattr.rs](../fs/xattr.rs), [selinuxfs_vfs.rs](../security/selinux/selinuxfs_vfs.rs), [policy and unit tests](../tools/testing/selftests/selinux), [syscall tests](../tools/testing/selftests/syscalls/selinux.rs), [EL0 enforcement proof](../tools/testing/run-selinux.ps1) |
 | Device Tree and ARM64 setup | [devtree.rs](../arch/arm64/kernel/devtree.rs), [setup.rs](../arch/arm64/kernel/setup.rs), [board code](../arch/arm64/boards), [vmlinux.lds](../arch/arm64/kernel/vmlinux.lds) |
-| Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/exec.rs](../fs/exec.rs), [mm/memory.rs](../mm/memory.rs) |
+| Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/exec.rs](../fs/exec.rs), [kernel/adapters/memory.rs](../kernel/adapters/memory.rs) |
 | Tasks, scheduling and waits | [kernel/sched/core.rs](../kernel/sched/core.rs), [kernel/sched/wait.rs](../kernel/sched/wait.rs), [kernel/cred.rs](../kernel/cred.rs), [kernel/printk](../kernel/printk) |
 | Page allocation, heap, process address spaces | [mm](../mm) |
-| Linux syscall numbers, layouts and dispatch | [unistd.rs](../include/uapi/asm-generic/unistd.rs), [include/uapi](../include/uapi), [include/linux/syscalls.rs](../include/linux/syscalls.rs) |
+| Linux syscall numbers, layouts and dispatch | [unistd.rs](../include/uapi/asm_generic/unistd.rs), [include/uapi](../include/uapi), [include/linux/syscalls.rs](../include/linux/syscalls.rs) |
 | Process state and syscall implementations | [kernel/runtime.rs](../kernel/runtime.rs), [include/linux/sched.rs](../include/linux/sched.rs), [kernel/syscalls.rs](../kernel/syscalls.rs), [subsystem map](#system-calls) |
 | Pipes and local sockets | [fs/pipe.rs](../fs/pipe.rs), [net/unix/af_unix.rs](../net/unix/af_unix.rs) |
-| File encryption and verified blocks | [fs/crypto](../fs/crypto), [lib/crypto](../lib/crypto), [dm-verity-target.rs](../drivers/md/dm-verity-target.rs) |
+| File encryption and verified blocks | [fs/crypto](../fs/crypto), [lib/crypto](../lib/crypto), [dm_verity_target.rs](../drivers/md/dm_verity_target.rs) |
 | Block interface and GPT | [block](../block), [block/partitions/efi.rs](../block/partitions/efi.rs) |
 | MMC protocol and eMMC reads | [drivers/mmc/core](../drivers/mmc/core), [block.rs](../drivers/mmc/core/block.rs), [mmc.rs](../drivers/mmc/core/mmc.rs) |
-| SDHCI hardware and Qualcomm extensions | [sdhci.rs](../drivers/mmc/host/sdhci.rs), [sdhci-msm.rs](../drivers/mmc/host/sdhci-msm.rs) |
+| SDHCI hardware and Qualcomm extensions | [sdhci.rs](../drivers/mmc/host/sdhci.rs), [sdhci_msm.rs](../drivers/mmc/host/sdhci_msm.rs) |
 | Filesystems, pstore and virtual nodes | [fs/vfs.rs](../fs/vfs.rs), [fs/namespace.rs](../fs/namespace.rs), [mm/shmem.rs](../mm/shmem.rs), [fs/pstore/ram.rs](../fs/pstore/ram.rs), [fs/proc](../fs/proc), [fs/sysfs](../fs/sysfs), [fs/ext4](../fs/ext4), [fs/f2fs](../fs/f2fs) |
 | Driver model, devtmpfs, character devices and uevents | [drivers/base](../drivers/base), [fs/char_dev.rs](../fs/char_dev.rs), [drivers/char/mem.rs](../drivers/char/mem.rs), [drivers/of/kobj.rs](../drivers/of/kobj.rs) |
 | Android IPC and buffer sharing | [drivers/android](../drivers/android), [drivers/android/binder](../drivers/android/binder), [ashmem](../drivers/android/ashmem.rs), [ION](../drivers/dma-buf/ion) |
@@ -114,7 +114,7 @@ to the syscall handler and transfer helpers in [fs/read_write.rs](../fs/read_wri
 | Identity, resource limits, groups, capabilities | [kernel/sys.rs](../kernel/sys.rs), [groups.rs](../kernel/groups.rs), [capability.rs](../kernel/capability.rs) |
 | Process creation, image replacement, exit and wait | [kernel/fork.rs](../kernel/fork.rs), [fs/exec.rs](../fs/exec.rs), [kernel/exit.rs](../kernel/exit.rs) |
 | Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), signal frames ([ARM64](../arch/arm64/kernel/signal.rs), [x86-64](../arch/x86/kernel/signal.rs)), [futex](../kernel/futex/) |
-| Clocks, sleep and interval timers | [posix-timers.rs](../kernel/time/posix-timers.rs), [hrtimer.rs](../kernel/time/hrtimer.rs), [itimer.rs](../kernel/time/itimer.rs) |
+| Clocks, sleep and interval timers | [posix_timers.rs](../kernel/time/posix_timers.rs), [hrtimer.rs](../kernel/time/hrtimer.rs), [itimer.rs](../kernel/time/itimer.rs) |
 | Syscall filters and tracing | [kernel/seccomp.rs](../kernel/seccomp.rs), [kernel/trace/trace_syscalls.rs](../kernel/trace/trace_syscalls.rs) |
 | Namespaces, cgroups and BPF | [nsproxy.rs](../kernel/nsproxy.rs), [kernel/cgroup](../kernel/cgroup), [kernel/bpf](../kernel/bpf) |
 | Descriptors, paths, open and close | [fs/file.rs](../fs/file.rs), [namei.rs](../fs/namei.rs), [open.rs](../fs/open.rs) |
@@ -123,7 +123,7 @@ to the syscall handler and transfer helpers in [fs/read_write.rs](../fs/read_wri
 | Polling and notifications | [fs/select.rs](../fs/select.rs), [eventpoll.rs](../fs/eventpoll.rs), [eventfd.rs](../fs/eventfd.rs) |
 | Mappings, protection and anonymous files | [mm/mmap.rs](../mm/mmap.rs), [mprotect.rs](../mm/mprotect.rs), [memfd.rs](../mm/memfd.rs) |
 | Socket operations and UNIX endpoints | [net/socket.rs](../net/socket.rs), [net/unix/af_unix.rs](../net/unix/af_unix.rs) |
-| User pointer validation and copy helpers | [lib/usercopy.rs](../lib/usercopy.rs) |
+| User pointer validation and copy helpers | [lib/usercopy.rs](../lib/usercopy.rs), [kernel/adapters/uaccess.rs](../kernel/adapters/uaccess.rs) |
 
 Linux's [ARM64 mmap entry](https://github.com/torvalds/linux/blob/v4.14/arch/arm64/kernel/sys.c#L28)
 converts a byte offset before calling the generic memory code. Rusnux keeps
@@ -188,7 +188,7 @@ via `SdhciProfile::msm_v5_emmc`. Reads still use polling and PIO.
 
 For an initramfs boot, `run_init_process` in [init/main.rs](../init/main.rs)
 starts `rdinit=` or the first available init candidate as PID 1. The [scheduler](../kernel/sched/core.rs)
-tracks up to 16 EL0 tasks on the boot CPU. A private [address space](../mm/memory.rs)
+tracks up to 16 EL0 tasks on the boot CPU. A private [address space](../kernel/adapters/memory.rs)
 uses a 16 MiB arena with its own translation tables. A `vfork` child borrows
 the parent's address space until exec or exit. [execve](../fs/exec.rs)
 uses the VFS to borrow immutable executable bytes or read the file, resolves
@@ -275,7 +275,7 @@ Qualcomm hardware watchdog driver.
   [CharDriver](../include/linux/char_dev.rs). Waits and mapped regions use
   a driver major and an instance ID. The driver sets the mapping permission
   ceiling and the memory manager enforces it. Binder-specific access checks
-  go through the security hooks in [drivers/android/binder/security.rs](../drivers/android/binder/security.rs).
+  go through the `BinderSecurity` hooks implemented in `mod binder_security` inside [rusnux.rs](../rusnux.rs).
 
   The shared Binder wire format lives under
   [include/uapi/linux/android](../include/uapi/linux/android). For Android
@@ -394,7 +394,7 @@ file that only exists because Rust needs a module or crate root.
 | `arch/arm64/kernel/devtree.rs` | `arch/arm/kernel/devtree.c` | arm64 does machine matching in `setup.c`; kept apart because `tools/testing/check-dtb.rs` compiles it alone. |
 | `arch/arm64/kernel/usermode.rs` | `entry.S` (`ret_to_user`) | First entry to EL0. |
 | `arch/arm64/mm/paging.rs` | `arch/arm64/mm/mmu.c` (`paging_init`) | `mmu.rs` belongs to the HAL crate, this to the kernel image. |
-| `mm/memory.rs` | `mm/memory.c` | Compiled into `rusnux-kernel-core`: private user address spaces over a fixed arena. |
+| `kernel/adapters/memory.rs` | `mm/memory.c` | Compiled into `rusnux-kernel-core`: private user address spaces over a fixed arena. |
 | `arch/*/include/asm/{mmu_context,pgalloc}.rs` | `include/asm/{mmu_context,pgalloc}.h` | Compiled into the HAL crates; arm64 keeps `pgd_alloc` in `mm/pgd.rs`, x86 in `mm/pgtable.rs`. |
 | `lib/global.rs` | none | Resettable global container (`Global<T>`) with documented lock order for boot self-test isolation. |
 | `lib/regio.rs` | none (closest: `drivers/base/regmap/`) | MMIO access trait shared by the GPU and display crates. |
@@ -403,10 +403,10 @@ file that only exists because Rust needs a module or crate root.
 | `drivers/android/binder/{ring,debug,selftest}.rs`, `node/ref_table.rs` | none | Fixed-capacity rings, state dumps and tests of the Rusnux engine. |
 | `drivers/iio/sensors.rs` | `drivers/iio/{accel,light,proximity}/` | One generic file for three sensor classes. |
 | `drivers/input/touchscreen/touch.rs` | `drivers/input/touchscreen/<chip>.c` | Generic event assembly, no chip driver yet. |
-| `drivers/input/misc/qti-haptics.rs` | downstream `drivers/input/misc/qti-haptics.c` | Holds the generic vibrator trait and a software device. |
+| `drivers/input/misc/qti_haptics.rs` | downstream `drivers/input/misc/qti-haptics.c` | Holds the generic vibrator trait and a software device. |
 | `drivers/mmc/core/mmc_test.rs` | `drivers/mmc/core/mmc_test.c` | Host unit tests with a simulated controller, not a card test driver. |
-| `drivers/mmc/host/sdhci-selftest.rs` | none | In-kernel selftest. |
-| `drivers/mmc/host/cqhci-core.rs` | `drivers/mmc/host/cqhci-core.c` | Mainline name; v4.14 has `cqhci.c`. |
+| `drivers/mmc/host/sdhci_selftest.rs` | none | In-kernel selftest. |
+| `drivers/mmc/host/cqhci_core.rs` | `drivers/mmc/host/cqhci-core.c` | Mainline name; v4.14 has `cqhci.c`. |
 | `drivers/usb/dwc3/{regs,trb}.rs` | `drivers/usb/dwc3/core.h` | `core.h` would collide with `core.rs`. |
 | `drivers/usb/dwc3/selftest.rs` | none | In-kernel selftest. |
 | `drivers/video/fbdev/core/fbcon.rs` | `drivers/video/fbdev/core/fbcon.c` | Mainline path; v4.14 has `drivers/video/console/fbcon.c`. |
@@ -420,7 +420,7 @@ file that only exists because Rust needs a module or crate root.
 | `security/selinux/ss/header.rs` | `security/selinux/ss/policydb.c` | Binary policy header. |
 | `mm/slob.rs` | `mm/slob.c` | Coalescing first-fit heap; closest Linux allocator. |
 | `kernel/bpf/{registry,map,tests}.rs` | `kernel/bpf/{syscall,hashtab,arraymap}.c` | Object registry, both map types, host tests. |
-| `kernel/cgroup/{cgroup,cgroupfs}.rs` | `kernel/cgroup/cgroup.c` | `cgroup.rs` is a dependency-free crate, `cgroupfs.rs` its VFS half. |
+| `kernel/cgroup/cgroup.rs`, `kernel/adapters/cgroupfs.rs` | `kernel/cgroup/cgroup.c` | `cgroup.rs` is a dependency-free crate, `kernel/adapters/cgroupfs.rs` its VFS half. |
 | `lib/crypto/modes.rs` | `crypto/{xts,cts}.c` | See below. |
 | `init/{elf_files,exec,init_smoke,selftests}.rs` | `init/main.c` | Parts of boot kept apart; `init_smoke` and `selftests` are tests. |
 | `sound/soc/qcom/codecs.rs` | `sound/soc/codecs/` | Codec identification table for the Qualcomm card only. |
@@ -458,7 +458,7 @@ within their owning directory trees.
   `net/core/filter.c` / `kernel/bpf/core.c`; constants ->
   `include/uapi/linux/{seccomp,filter,audit}.h`.
 - `kernel/nsproxy.rs`: -> `kernel/{pid_namespace,utsname}.c`.
-- `kernel/bpf/syscall.rs`: bpffs -> `kernel/bpf/inode.c`; `map.rs` ->
+- `kernel/adapters/bpf_syscall.rs`: bpffs -> `kernel/bpf/inode.c`; `map.rs` ->
   `kernel/bpf/{hashtab,arraymap}.c`.
 - `kernel/cgroup/cgroup.rs`: controllers -> `kernel/cgroup/{pids,freezer}.c`,
   `kernel/sched/cpuacct.c`.
@@ -476,12 +476,12 @@ within their owning directory trees.
   `include/uapi/linux/dma-buf.h`.
 - `include/uapi/linux/types.rs`: `utsname`, `time`, `stat`, `mman`, `futex` and
   others -> their own headers; its `ioc` helpers duplicate
-  `include/uapi/asm-generic/ioctl.rs`.
+  `include/uapi/asm_generic/ioctl.rs`.
 - `include/uapi/linux/msm_kgsl.rs`: `AdrenoProfile` -> `drivers/gpu/msm/adreno_device.c`;
   `KgslMmioDesc` -> device tree.
 - `include/uapi/sound/asound.rs`: `AlsaPcmDevice` trait -> `include/sound/`, `sound/core/`.
 - `drivers/input/evdev.rs`: event ABI -> `include/uapi/linux/input.h`;
-  `qti-haptics.rs` vibrator trait -> `include/linux/input.h` (force feedback).
+  `qti_haptics.rs` vibrator trait -> `include/linux/input.h` (force feedback).
 - `drivers/usb/gadget/function/f_acm.rs`: descriptors ->
   `include/uapi/linux/usb/{ch9,cdc}.h`.
 
@@ -508,7 +508,7 @@ within their owning directory trees.
   `QcomPmicRtc` -> `rtc-pm8xxx.c`.
 - `drivers/rpmsg/qcom_glink_native.rs`: SMD framing -> `qcom_smd.c`.
 - `drivers/usb/dwc3/core.rs`: gadget controller -> `dwc3/gadget.c`.
-- `drivers/md/dm-verity-target.rs`: superblock parsing and selftest.
+- `drivers/md/dm_verity_target.rs`: superblock parsing and selftest.
 - `drivers/net/loopback.rs`: `SIOCGIF*` ioctls -> `net/core/dev_ioctl.c`.
 
 ### net

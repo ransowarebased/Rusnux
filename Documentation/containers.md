@@ -4,8 +4,8 @@
 | --- | --- |
 | Namespaces, `unshare`, `setns` | `kernel/nsproxy.rs`, `fs/proc/namespaces.rs` |
 | `mount`, `umount2` | `fs/namespace.rs` |
-| cgroup hierarchy / filesystem | `kernel/cgroup/` (`lib.rs` / `cgroupfs.rs`) |
-| BPF verifier, maps, interpreter / syscall | `kernel/bpf/` (`lib.rs` / `syscall.rs`) |
+| cgroup hierarchy / filesystem | `kernel/cgroup/` (`lib.rs`), `kernel/adapters/cgroupfs.rs` |
+| BPF verifier, maps, interpreter / syscall | `kernel/bpf/` (`lib.rs`), `kernel/adapters/bpf_syscall.rs` |
 
 Tests:
 
