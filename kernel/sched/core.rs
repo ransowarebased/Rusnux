@@ -15,6 +15,7 @@ use rusnux_linux_compat::errno::Errno;
 
 use crate::cgroupfs::CGROUPS;
 use crate::global::Global;
+use crate::log_error;
 use crate::mm::vmm::AddressSpace;
 use crate::nsproxy;
 pub use crate::runtime::{Creds, Task, TaskId, TaskState};
@@ -447,6 +448,22 @@ impl Scheduler {
         }
     }
 
+    /// Marks task `id` as `Zombie` with `exit_code` and removes it from the run queue.
+    pub fn fail_task(&mut self, id: TaskId, exit_code: i32) {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.exit_code = exit_code;
+            t.state = TaskState::Zombie;
+            t.wait_reason = WaitReason::None;
+            t.wakeup_deadline_ns = None;
+            t.need_resched = false;
+        }
+        self.run_queue.retain(|&q| q != id);
+        if self.current_id == Some(id) {
+            self.current_id = None;
+            self.need_resched = true;
+        }
+    }
+
     /// Selects the next task and returns raw `(old_ctx, new_ctx)` pointers
     /// suitable for [`rusnux_arch::context::switch_context`].
     /// Returns `None` if no switch is needed or possible.
@@ -692,23 +709,71 @@ impl RunQueue {
         }
     }
 
-    fn switch_to_idx(&mut self, rt: &mut KernelSyscallRuntime, frame: &mut TrapFrame, next: usize) {
+    /// Marks an unswitchable inactive task as `Zombie` so the scheduler skips it
+    /// without leaking its owned `Space`/`ParentState` or panicking mid-switch.
+    pub(crate) fn quarantine_task(&mut self, idx: usize, reason: &str) {
+        let pid = self.tasks[idx].pid;
+        let sid = self.tasks[idx].sched_id;
+        self.tasks[idx].state = TaskState::Zombie;
+        self.tasks[idx].wait_reason = WaitReason::None;
+        self.tasks[idx].wakeup_deadline_ns = None;
+        self.tasks[idx].pending_kill = false;
+        SCHEDULER.lock().fail_task(sid, -1);
+        self.update_ready_count();
+        log_error!(
+            "sched",
+            "quarantined pid={} (sched_id={}): {}",
+            pid,
+            sid,
+            reason
+        );
+    }
+
+    fn switch_to_idx(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+        next: usize,
+    ) -> bool {
         if next == self.active_idx {
-            return;
+            return true;
         }
+        let Some(next_mem) = self.tasks[next].memory.take() else {
+            self.quarantine_task(next, "missing address space");
+            return false;
+        };
+        let Some(mut next_rt) = self.tasks[next].runtime.take() else {
+            self.tasks[next].memory = Some(next_mem);
+            self.quarantine_task(next, "missing saved runtime state");
+            return false;
+        };
+
+        // Sync outgoing task's page-table count and activate the incoming root
+        // before mutating outgoing state so an activation failure leaves `prev`
+        // (active_mem, rt, TLS, TrapFrame, and SCHEDULER current_id) intact.
+        self.active_mem.sync_tables();
+        if let Err(err) = next_mem.activate() {
+            let next_pid = self.tasks[next].pid;
+            let cur_pid = self.tasks[self.active_idx].pid;
+            self.tasks[next].memory = Some(next_mem);
+            self.tasks[next].runtime = Some(next_rt);
+            self.quarantine_task(next, "failed to activate address space");
+            log_error!(
+                "sched",
+                "TTBR0 activate failed for pid={} (err={:?}); staying on pid={}",
+                next_pid,
+                err,
+                cur_pid
+            );
+            return false;
+        }
+
+        // Address space switch succeeded; save outgoing task and commit transition.
         self.charge_current();
         let prev = self.active_idx;
-        let next_mem = self.tasks[next]
-            .memory
-            .take()
-            .expect("runnable task must own a Space");
-        let mut next_rt = self.tasks[next]
-            .runtime
-            .take()
-            .expect("inactive task must own a ParentState");
-
-        // Save outgoing task's TrapFrame, TLS, Space, and runtime state.
-        self.active_mem.sync_tables();
+        if self.tasks[prev].state == TaskState::Running {
+            self.tasks[prev].state = TaskState::Ready;
+        }
         self.tasks[prev].frame = *frame;
         self.tasks[prev].tls = processor::get_user_tls();
         let prev_mem = core::mem::replace(&mut self.active_mem, next_mem);
@@ -721,30 +786,12 @@ impl RunQueue {
         rt.swap_process_state(&mut next_rt);
         self.tasks[prev].runtime = Some(next_rt);
 
-        // Activate incoming task's Space, TLS, and TrapFrame.
-        self.active_mem
-            .activate()
-            .expect("activate incoming task address space");
         // SAFETY: Restore the incoming task's saved TLS pointer alongside its address space.
         unsafe { processor::set_user_tls(self.tasks[next].tls) };
         *frame = self.tasks[next].frame;
         self.tasks[next].state = TaskState::Running;
         self.active_idx = next;
 
-        if self.tasks[next].wait_reason != WaitReason::None {
-            apply_wakeup_result(&mut self.tasks[next], frame);
-        }
-        self.update_ready_count();
-    }
-
-    fn switch_next(&mut self, rt: &mut KernelSyscallRuntime, frame: &mut TrapFrame) -> bool {
-        let Some(next) = self.pick_next_ready_idx() else {
-            return false;
-        };
-        let prev = self.active_idx;
-        if self.tasks[prev].state == TaskState::Running {
-            self.tasks[prev].state = TaskState::Ready;
-        }
         // Keep scheduler current_id aligned with the chosen task.
         let target_sid = self.tasks[next].sched_id;
         for _ in 0..self.tasks.len().saturating_add(2) {
@@ -754,8 +801,21 @@ impl RunQueue {
                 None => break,
             }
         }
-        self.switch_to_idx(rt, frame, next);
+
+        if self.tasks[next].wait_reason != WaitReason::None {
+            apply_wakeup_result(&mut self.tasks[next], frame);
+        }
+        self.update_ready_count();
         true
+    }
+
+    fn switch_next(&mut self, rt: &mut KernelSyscallRuntime, frame: &mut TrapFrame) -> bool {
+        while let Some(next) = self.pick_next_ready_idx() {
+            if self.switch_to_idx(rt, frame, next) {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn wait_and_switch(
@@ -788,16 +848,10 @@ impl RunQueue {
             let now = timer::uptime_ns();
             self.pump_wakeups(rt, now);
             if let Some(next) = self.pick_next_ready_idx() {
-                let target_sid = self.tasks[next].sched_id;
-                for _ in 0..self.tasks.len().saturating_add(2) {
-                    match SCHEDULER.lock().pick_next() {
-                        Some(id) if id == target_sid => break,
-                        Some(_) => continue,
-                        None => break,
-                    }
+                if self.switch_to_idx(rt, frame, next) {
+                    return;
                 }
-                self.switch_to_idx(rt, frame, next);
-                return;
+                continue;
             }
             if self.tasks[self.active_idx].state == TaskState::Ready
                 && self.cgroup_runnable(self.active_idx)

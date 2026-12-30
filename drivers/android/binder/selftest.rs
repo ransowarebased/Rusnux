@@ -21,20 +21,34 @@ use super::error::BinderError;
 use super::range_alloc::RangeAlloc;
 use super::thread::{BinderThread, LooperState, TxnStackEntry};
 
+struct MockFramePool {
+    frames: [[u8; PAGE_SIZE]; 2],
+}
+
+impl MockFramePool {
+    const fn zeroed() -> Self {
+        Self {
+            frames: [[0u8; PAGE_SIZE]; 2],
+        }
+    }
+}
+
 struct TestBinderPair {
     lock: core::sync::atomic::AtomicBool,
     primary: core::cell::UnsafeCell<BinderContext>,
     secondary: core::cell::UnsafeCell<BinderContext>,
+    mock_pool: core::cell::UnsafeCell<MockFramePool>,
 }
 
-// SAFETY: access to `primary` and `secondary` is serialized by `lock` (`compare_exchange` with
-// `Acquire` ordering on entry and `Release` store on `TestPairGuard::drop`).
+// SAFETY: access to `primary`, `secondary`, and `mock_pool` is serialized by `lock`
+// (`compare_exchange` with `Acquire` ordering on entry and `Release` store on `TestPairGuard::drop`).
 unsafe impl Sync for TestBinderPair {}
 
 static TEST_BINDER_PAIR: TestBinderPair = TestBinderPair {
     lock: core::sync::atomic::AtomicBool::new(false),
     primary: core::cell::UnsafeCell::new(BinderContext::new(BinderDomain::Binder)),
     secondary: core::cell::UnsafeCell::new(BinderContext::new(BinderDomain::HwBinder)),
+    mock_pool: core::cell::UnsafeCell::new(MockFramePool::zeroed()),
 };
 
 struct TestPairGuard;
@@ -106,7 +120,10 @@ pub fn selftest_binder() -> bool {
     if !test_freeze_and_sg(ctx) {
         return false;
     }
-    if !test_arena_pmm_copy_and_lifecycle(ctx) {
+    // SAFETY: See above; disjoint field from `primary` and `secondary`.
+    let mock_pool = unsafe { &mut *TEST_BINDER_PAIR.mock_pool.get() };
+
+    if !test_arena_pmm_copy_and_lifecycle(ctx, mock_pool) {
         return false;
     }
     if !test_binderfs_table() {
@@ -702,15 +719,7 @@ fn test_freeze_and_sg(ctx: &mut BinderContext) -> bool {
         .is_some_and(|p| p.active_allocation_count() == 1)
 }
 
-struct MockFramePool {
-    frames: [[u8; PAGE_SIZE]; 2],
-}
-
-static mut MOCK_POOL: MockFramePool = MockFramePool {
-    frames: [[0u8; PAGE_SIZE]; 2],
-};
-
-fn test_arena_pmm_copy_and_lifecycle(ctx: &mut BinderContext) -> bool {
+fn test_arena_pmm_copy_and_lifecycle(ctx: &mut BinderContext, mock_pool: &mut MockFramePool) -> bool {
     const PID_OWNER: i32 = 80;
     const PID_SUB: i32 = 81;
     const PA0: u64 = 0x1000_0000;
@@ -762,29 +771,18 @@ fn test_arena_pmm_copy_and_lifecycle(ctx: &mut BinderContext) -> bool {
     }
 
     // Reset mock backing frames.
-    // SAFETY: `selftest_binder` holds `TEST_BINDER_PAIR.lock` exclusively for this entire test.
-    unsafe {
-        let pool = &mut *core::ptr::addr_of_mut!(MOCK_POOL);
-        pool.frames[0].fill(0);
-        pool.frames[1].fill(0);
-    }
+    mock_pool.frames[0].fill(0);
+    mock_pool.frames[1].fill(0);
+    let pool = core::cell::RefCell::new(mock_pool);
 
     let pa_to_idx = |pa: u64| -> usize { usize::from(pa != PA0) };
     let write_mock_pa = |pa: u64, off: usize, src: &[u8]| {
         let idx = pa_to_idx(pa);
-        // SAFETY: Serialized by `TEST_BINDER_PAIR.lock`; non-overlapping callback execution.
-        unsafe {
-            let pool = &mut *core::ptr::addr_of_mut!(MOCK_POOL);
-            pool.frames[idx][off..off + src.len()].copy_from_slice(src);
-        }
+        pool.borrow_mut().frames[idx][off..off + src.len()].copy_from_slice(src);
     };
     let read_mock_pa = |pa: u64, off: usize, dst: &mut [u8]| {
         let idx = pa_to_idx(pa);
-        // SAFETY: Serialized by `TEST_BINDER_PAIR.lock`; non-overlapping callback execution.
-        unsafe {
-            let pool = &*core::ptr::addr_of!(MOCK_POOL);
-            dst.copy_from_slice(&pool.frames[idx][off..off + dst.len()]);
-        }
+        dst.copy_from_slice(&pool.borrow().frames[idx][off..off + dst.len()]);
     };
 
     // 3. Scattered 4 KiB PMM page write_bytes / read_bytes crossing page boundary.
@@ -879,9 +877,8 @@ fn test_arena_pmm_copy_and_lifecycle(ctx: &mut BinderContext) -> bool {
         return false;
     }
     // Receiver's PMM copy MUST contain a translated BINDER_TYPE_HANDLE.
-    // SAFETY: Serialized by `TEST_BINDER_PAIR.lock`.
-    let (rx_obj, tail_ok) = unsafe {
-        let pool = &*core::ptr::addr_of!(MOCK_POOL);
+    let (rx_obj, tail_ok) = {
+        let pool = pool.borrow();
         (
             read_unaligned_le::<FlatBinderObject>(&pool.frames[0][alloc.offset..alloc.offset + 24]),
             &pool.frames[0][alloc.offset + 24..alloc.offset + 29] == b"HELLO",
@@ -897,21 +894,13 @@ fn test_arena_pmm_copy_and_lifecycle(ctx: &mut BinderContext) -> bool {
     let mut freed_len = 0usize;
     let Ok(freed_alloc) = ctx.free_proc_buffer_with_zero(PID_SUB, alloc.user_ptr, |pa, off, len| {
         let idx = pa_to_idx(pa);
-        // SAFETY: Serialized by `TEST_BINDER_PAIR.lock`.
-        unsafe {
-            let pool = &mut *core::ptr::addr_of_mut!(MOCK_POOL);
-            pool.frames[idx][off..off + len].fill(0);
-        }
+        pool.borrow_mut().frames[idx][off..off + len].fill(0);
     }) else {
         return false;
     };
-    // SAFETY: Serialized by `TEST_BINDER_PAIR.lock`.
-    let zeroed_ok = unsafe {
-        let pool = &*core::ptr::addr_of!(MOCK_POOL);
-        pool.frames[0][alloc.offset..alloc.offset + alloc.size]
-            .iter()
-            .all(|&b| b == 0)
-    };
+    let zeroed_ok = pool.borrow().frames[0][alloc.offset..alloc.offset + alloc.size]
+        .iter()
+        .all(|&b| b == 0);
     if !freed_alloc.clear_on_free || !zeroed_ok {
         return false;
     }

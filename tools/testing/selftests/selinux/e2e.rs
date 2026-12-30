@@ -874,8 +874,30 @@ fn probe(harness: isize) {
 
 // --- the harness ------------------------------------------------------------
 
+struct PolicyBlob {
+    taken: core::sync::atomic::AtomicBool,
+    bytes: core::cell::UnsafeCell<[u8; 2 * 1024 * 1024]>,
+}
+
+// SAFETY: `take()` hands out `&'static mut [u8]` at most once via atomic `swap`.
+unsafe impl Sync for PolicyBlob {}
+
+impl PolicyBlob {
+    fn take(&self) -> Option<&'static mut [u8]> {
+        if self.taken.swap(true, core::sync::atomic::Ordering::AcqRel) {
+            return None;
+        }
+        // SAFETY: `taken` flipped from `false` to `true` atomically, guaranteeing
+        // exclusive mutable access for the remainder of the process lifetime.
+        Some(unsafe { &mut *self.bytes.get() })
+    }
+}
+
 /// Room for a device policy (`--stock`).
-static mut BLOB: [u8; 2 * 1024 * 1024] = [0; 2 * 1024 * 1024];
+static BLOB: PolicyBlob = PolicyBlob {
+    taken: core::sync::atomic::AtomicBool::new(false),
+    bytes: core::cell::UnsafeCell::new([0; 2 * 1024 * 1024]),
+};
 
 fn copy(from: &[u8], to: &[u8]) {
     let source = open(from, O_RDONLY);
@@ -1024,8 +1046,10 @@ fn service() -> (isize, isize) {
 
 fn harness() {
     out(b"E2E START\n");
-    // SAFETY: the harness is single-threaded and uses the buffer once.
-    let blob = unsafe { &mut *core::ptr::addr_of_mut!(BLOB) };
+    let Some(blob) = BLOB.take() else {
+        out(b"E2E SETUP FAILED: policy blob already taken\n");
+        exit(1);
+    };
     let fd = open(b"/policy\0", O_RDONLY);
     let size = read(fd, blob);
     close(fd);

@@ -211,10 +211,29 @@ impl SecondaryStack {
     }
 }
 
+/// `Sync` wrapper for the `.bss` secondary CPU boot stacks symbol.
+///
+/// Each secondary CPU exclusively uses its own disjoint slot `cpu_idx`
+/// (`0..MAX_CPUS`) after PSCI `CPU_ON` passes `cpu_idx` in `x0`.
+#[repr(transparent)]
+pub struct SecondaryStacks(core::cell::UnsafeCell<[SecondaryStack; MAX_CPUS]>);
+
+// SAFETY: Each slot `cpu_idx` is owned exclusively by that secondary CPU;
+// the symbol address is immutable and stored in `.bss`.
+unsafe impl Sync for SecondaryStacks {}
+
+impl SecondaryStacks {
+    /// Returns the base address of the secondary boot stack array.
+    #[inline]
+    pub fn as_ptr(&self) -> *const SecondaryStack {
+        self.0.get() as *const SecondaryStack
+    }
+}
+
 /// Dedicated 16 KiB per-CPU boot stacks stored strictly in `.bss` (zero `Image` bloat).
 #[no_mangle]
-pub static mut __RUSNUX_SECONDARY_STACKS: [SecondaryStack; MAX_CPUS] =
-    [SecondaryStack::zeroed(); MAX_CPUS];
+pub static __RUSNUX_SECONDARY_STACKS: SecondaryStacks =
+    SecondaryStacks(core::cell::UnsafeCell::new([SecondaryStack::zeroed(); MAX_CPUS]));
 
 /// Optional exception vector table base installed by secondary CPUs.
 /// If `0`, `secondary_entry` falls back to PC-relative `exception_vectors`.
@@ -274,7 +293,7 @@ pub fn secondary_stack_base(cpu_idx: usize) -> Option<usize> {
     if cpu_idx >= MAX_CPUS {
         return None;
     }
-    let base = core::ptr::addr_of!(__RUSNUX_SECONDARY_STACKS) as usize;
+    let base = __RUSNUX_SECONDARY_STACKS.as_ptr() as usize;
     Some(base + cpu_idx * SECONDARY_STACK_SIZE)
 }
 

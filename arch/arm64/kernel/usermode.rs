@@ -44,8 +44,19 @@ impl KernelReturnState {
     }
 }
 
+/// Single-CPU EL1 return-state slot shared with the assembly trampolines.
+///
+/// Only the CPU executing the active EL0 transition accesses this slot while
+/// `USER_ACTIVE` guards against re-entry.
+#[repr(transparent)]
+struct UserReturnSlot(core::cell::UnsafeCell<KernelReturnState>);
+
+// SAFETY: Guarded by the single active EL0 transition tracked by `USER_ACTIVE`.
+unsafe impl Sync for UserReturnSlot {}
+
 #[no_mangle]
-static mut __RUSNUX_USER_RETURN_STATE: KernelReturnState = KernelReturnState::zeroed();
+static __RUSNUX_USER_RETURN_STATE: UserReturnSlot =
+    UserReturnSlot(core::cell::UnsafeCell::new(KernelReturnState::zeroed()));
 static USER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 
@@ -100,12 +111,7 @@ pub unsafe fn enter_user_mode_with_spsr(entry: u64, user_sp: u64, arg0: u64, sps
     debug_assert_eq!(sysreg::current_el(), 1, "enter_user_mode requires EL1");
     let prev_daif = irqflags::read_daif();
     // SAFETY: The EL0 transition owns the shared return slot until control returns.
-    unsafe {
-        core::ptr::addr_of_mut!(__RUSNUX_USER_RETURN_STATE)
-            .as_mut()
-            .unwrap()
-            .daif = prev_daif;
-    }
+    unsafe { (*__RUSNUX_USER_RETURN_STATE.0.get()).daif = prev_daif };
     USER_ACTIVE.store(true, Ordering::Release);
 
     // SAFETY: The caller establishes the required EL1 and user mapping state.
@@ -114,7 +120,7 @@ pub unsafe fn enter_user_mode_with_spsr(entry: u64, user_sp: u64, arg0: u64, sps
     USER_ACTIVE.store(false, Ordering::Release);
     LAST_EXIT_CODE.store(code, Ordering::Release);
     // SAFETY: The saved return state is still valid after the assembly transition.
-    let saved_daif = unsafe { core::ptr::addr_of!(__RUSNUX_USER_RETURN_STATE).as_ref().unwrap().daif };
+    let saved_daif = unsafe { (*__RUSNUX_USER_RETURN_STATE.0.get()).daif };
     irqflags::restore_daif(saved_daif);
     code
 }

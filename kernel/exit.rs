@@ -216,13 +216,66 @@ impl RunQueue {
         }
 
         // Pick next runnable task (waiting briefly for deadlines if all peers are blocked).
-        let next_idx = loop {
-            if let Some(idx) = self.tasks.iter().enumerate().position(|(i, t)| {
+        let (next_idx, next_mem_opt, next_rt) = loop {
+            let candidate = self.tasks.iter().enumerate().position(|(i, t)| {
                 t.state == TaskState::Ready
                     && (t.memory.is_some() || vfork_parent_idx == Some(i))
                     && CGROUPS.lock().runnable(t.pid, timer::uptime_ns())
-            }) {
-                break idx;
+            });
+            if let Some(idx) = candidate {
+                let Some(next_rt) = self.tasks[idx].runtime.take() else {
+                    if vfork_parent_idx == Some(idx) {
+                        log_warn!(
+                            "exit",
+                            "vfork parent pid={} missing saved runtime; unwinding to EL1",
+                            self.tasks[idx].pid
+                        );
+                        return Some(wait_status);
+                    }
+                    self.quarantine_task(idx, "missing saved runtime state");
+                    continue;
+                };
+                if vfork_parent_idx == Some(idx) {
+                    if let Err(err) = self.active_mem.activate() {
+                        self.tasks[idx].runtime = Some(next_rt);
+                        log_warn!(
+                            "exit",
+                            "TTBR0 activate failed for vfork parent pid={} (err={:?}); unwinding to EL1",
+                            self.tasks[idx].pid,
+                            err
+                        );
+                        return Some(wait_status);
+                    }
+                    break (idx, None, next_rt);
+                }
+                let Some(next_mem) = self.tasks[idx].memory.take() else {
+                    self.tasks[idx].runtime = Some(next_rt);
+                    self.quarantine_task(idx, "missing address space");
+                    continue;
+                };
+                self.active_mem.sync_tables();
+                if let Err(err) = next_mem.activate() {
+                    let next_pid = self.tasks[idx].pid;
+                    self.tasks[idx].memory = Some(next_mem);
+                    self.tasks[idx].runtime = Some(next_rt);
+                    self.quarantine_task(idx, "failed to activate address space");
+                    log_warn!(
+                        "exit",
+                        "TTBR0 activate failed for pid={} (err={:?})",
+                        next_pid,
+                        err
+                    );
+                    continue;
+                }
+                break (idx, Some(next_mem), next_rt);
+            }
+            if !self.tasks.iter().any(|t| t.state != TaskState::Zombie) {
+                log_warn!(
+                    "exit",
+                    "no non-zombie task remains after pid={} exit; unwinding to EL1",
+                    exiting_pid
+                );
+                return Some(wait_status);
             }
             self.pump_wakeups_inner(rt, timer::uptime_ns(), None);
             if self.tasks.iter().enumerate().any(|(i, t)| {
@@ -240,12 +293,7 @@ impl RunQueue {
             timer::delay_us(wait_us);
         };
 
-        if vfork_parent_idx != Some(next_idx) {
-            self.active_mem.sync_tables();
-            let next_mem = self.tasks[next_idx]
-                .memory
-                .take()
-                .expect("selected next task has Space");
+        if let Some(next_mem) = next_mem_opt {
             let old_active = core::mem::replace(&mut self.active_mem, next_mem);
             if let Some(vp_idx) = vfork_parent_idx {
                 self.tasks[vp_idx].memory = Some(old_active);
@@ -253,16 +301,9 @@ impl RunQueue {
                 self.spare.push(old_active);
             }
         }
-        let next_rt = self.tasks[next_idx]
-            .runtime
-            .take()
-            .expect("selected next task has ParentState");
 
         rt.restore_process_state(next_rt);
         rt.exit_status = None;
-        self.active_mem
-            .activate()
-            .expect("activate next task address space");
         // SAFETY: Restore the next task's saved TLS pointer.
         unsafe { processor::set_user_tls(self.tasks[next_idx].tls) };
         *frame = self.tasks[next_idx].frame;
