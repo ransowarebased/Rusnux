@@ -11,10 +11,8 @@ pub use rusnux_drv_android::ioctl;
 pub mod qce;
 #[path = "../../misc/qseecom.rs"]
 pub mod qseecom;
-#[path = "../qcom_scm.rs"]
-pub mod scm;
-#[path = "../../soc/qcom/smcinvoke.rs"]
-pub mod smcinvoke;
+pub use rusnux_drv_modem::smcinvoke;
+pub use rusnux_drv_psci::qcom_scm as scm;
 #[path = "tz_log.rs"]
 pub mod tzlog;
 

@@ -4,10 +4,12 @@
 //! - `qmi_encdec`: `QMUX` / `QMI` header encoder & decoder
 //! - `rpmsg/qcom_glink_native`: `GlinkChannel` and `SmdPacketHeader`
 
+pub mod apr;
 #[path = "peripheral-loader.rs"]
 pub mod pil;
 #[path = "qmi_encdec.rs"]
 pub mod qmi;
+pub mod smcinvoke;
 #[path = "../../rpmsg/qcom_glink_native.rs"]
 pub mod transport;
 

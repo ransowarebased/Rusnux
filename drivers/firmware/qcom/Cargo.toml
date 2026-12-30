@@ -7,6 +7,8 @@ description = "Clean-room no_std Qualcomm TrustZone firmware drivers (SCM, QSEEC
 
 [dependencies]
 rusnux-drv-android = { path = "../../android" }
+rusnux-drv-modem = { path = "../../soc/qcom" }
+rusnux-drv-psci = { path = "..", features = ["qcom"] }
 
 [lib]
 path = "lib.rs"

@@ -103,6 +103,7 @@ dependencies = [
  "rusnux-linux",
  "rusnux-of",
  "rusnux-printk",
+ "rusnux-uapi",
 ]
 
 [[package]]
@@ -139,7 +140,9 @@ dependencies = [
 name = "rusnux-drv-audio"
 version = "0.1.0"
 dependencies = [
+ "rusnux-char",
  "rusnux-drv-android",
+ "rusnux-drv-modem",
  "rusnux-uapi",
 ]
 
@@ -234,6 +237,8 @@ name = "rusnux-drv-trustzone"
 version = "0.1.0"
 dependencies = [
  "rusnux-drv-android",
+ "rusnux-drv-modem",
+ "rusnux-drv-psci",
 ]
 
 [[package]]

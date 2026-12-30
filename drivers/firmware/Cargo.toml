@@ -8,6 +8,10 @@ license = "MIT OR Apache-2.0"
 [lib]
 path = "psci.rs"
 
+[features]
+default = []
+qcom = []
+
 [dependencies]
 rusnux-asm = { path = "../../arch/arm64/include/asm" }
 rusnux-arm-smccc = { path = "../../arch/arm64/kernel" }

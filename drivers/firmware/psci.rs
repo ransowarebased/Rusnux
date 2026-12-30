@@ -3,6 +3,9 @@
 pub use rusnux_arm_smccc::{hvc_call, smc_call, smccc_call, Conduit, SmcccResult};
 use rusnux_asm::barrier::park_cpu;
 
+#[cfg(feature = "qcom")]
+pub mod qcom_scm;
+
 /// Standard PSCI function IDs (SMC32 / SMC64).
 pub mod fid {
     /// `PSCI_VERSION` (SMC32): query implemented PSCI major/minor version.

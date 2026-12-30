@@ -6,7 +6,9 @@ license.workspace = true
 description = "Clean-room no_std Qualcomm ASoC/ALSA PCM, ADSP FastRPC, APR, and codec driver crate"
 
 [dependencies]
+rusnux-char = { path = "../../../drivers/char", features = ["qcom"] }
 rusnux-drv-android = { path = "../../../drivers/android" }
+rusnux-drv-modem = { path = "../../../drivers/soc/qcom" }
 rusnux-uapi = { path = "../../../include/uapi" }
 
 [lib]

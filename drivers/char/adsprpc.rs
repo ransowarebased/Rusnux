@@ -1,6 +1,6 @@
 //! Qualcomm ADSP/CDSP FastRPC (`/dev/adsprpc-smd`, `/dev/adsprpc-smd-secure`) ABI & handle table.
 
-use rusnux_drv_android::ioctl::{iow, iowr};
+use rusnux_uapi::asm_generic::ioctl::{iow, iowr};
 
 /// Base physical address of the CDSP reserved-memory region (`cdsp_regions@53500000`).
 pub const CDSP_REGION_BASE: u64 = 0x5350_0000;

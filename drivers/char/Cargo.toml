@@ -8,12 +8,17 @@ license.workspace = true
 [lib]
 path = "lib.rs"
 
+[features]
+default = []
+qcom = ["dep:rusnux-uapi"]
+
 [dependencies]
 rusnux-arch-aarch64 = { path = "../../arch/arm64", default-features = false }
 rusnux-fs = { path = "../../fs" }
 rusnux-linux = { path = "../../include/linux" }
 rusnux-of = { path = "../of" }
 rusnux-printk = { path = "../../kernel/printk" }
+rusnux-uapi = { path = "../../include/uapi", optional = true }
 
 [lints]
 workspace = true
