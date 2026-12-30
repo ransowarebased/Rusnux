@@ -1,22 +1,27 @@
+use crate::scm;
+use crate::socket::{
+    accept_flags, install_socket, read_user_val, socket_ioctl, write_user_val, NetHost,
+    SocketLabel, UNIX_OBJECT,
+};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use rusnux_linux_compat::errno::Errno;
+use rusnux_lib::kfifo::ByteRing;
+use rusnux_linux::fs::{File, FileOperations, POLLIN, POLLOUT};
+use rusnux_linux::net::{MsgHdr, ProtoOps, RecvMsg};
+use rusnux_uapi::asm_generic::poll::POLLHUP;
+use rusnux_uapi::errno::Errno;
+use rusnux_uapi::types::Stat;
 
-use super::file_table::{File, FileRef};
-use super::read_write::{read_to_user, write_from_user};
-use super::selinux_hooks::{ObjectSecurity, UNIX_OBJECT};
-use super::socket::{accept_flags, install_socket};
-use super::{scm, uaccess, KernelSyscallRuntime};
-use crate::fs::{FileOperations, POLLIN, POLLOUT};
-use crate::global::Global;
-use crate::net::{MsgHdr, ProtoOps, RecvMsg};
-use rusnux_linux_compat::types::Stat;
-use super::{
-    ByteRing, MAX_ACCEPT_QUEUE, MAX_UNIX_PATH, MAX_UNIX_SOCKS, POLLHUP, UNIX_BUF_CAP,
-};
-
-/// Global `AF_UNIX` socket table. Drop the guard before dropping drained FDs.
-pub(crate) static UNIX_SOCKS: Global<UnixSocketTable> = Global::new(UnixSocketTable::new);
+/// Maximum number of concurrent `AF_UNIX` sockets.
+pub const MAX_UNIX_SOCKS: usize = 16;
+/// Stream ring buffer capacity per `AF_UNIX` socket.
+pub const UNIX_BUF_CAP: usize = 256;
+/// Maximum `sun_path` length in bytes.
+pub const MAX_UNIX_PATH: usize = 108;
+/// Maximum queued pending connections on a listening `AF_UNIX` socket.
+pub const MAX_ACCEPT_QUEUE: usize = 4;
+const INIT_NET_NS: u32 = 4_026_531_992;
 
 const AF_UNIX: i32 = 1;
 const SOCK_STREAM: i32 = 1;
@@ -32,30 +37,33 @@ const MSG_DONTWAIT: i32 = 0x40;
 const MSG_NOSIGNAL: i32 = 0x4000;
 
 /// Control message truncation flag returned in `msghdr::msg_flags`.
-pub(crate) const MSG_CTRUNC: i32 = 0x08;
+pub const MSG_CTRUNC: i32 = 0x08;
 /// Mark file descriptors received via `SCM_RIGHTS` as `FD_CLOEXEC`.
-pub(crate) const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
+pub const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
 
 /// Socket-level option / control-message level (`SOL_SOCKET`).
-pub(crate) const SOL_SOCKET: i32 = 1;
+pub const SOL_SOCKET: i32 = 1;
 /// Ancillary control message type carrying file descriptors (`SCM_RIGHTS`).
-pub(crate) const SCM_RIGHTS: i32 = 1;
+pub const SCM_RIGHTS: i32 = 1;
 /// Maximum number of file descriptors accepted in a single `SCM_RIGHTS` message.
-pub(crate) const SCM_MAX_FD: usize = 16;
+pub const SCM_MAX_FD: usize = 16;
 /// Byte alignment for AArch64 `struct cmsghdr` records.
-pub(crate) const CMSG_ALIGN: usize = 8;
+pub const CMSG_ALIGN: usize = 8;
 
 /// ABI-exact AArch64 `struct cmsghdr` (16 bytes, 8-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CmsgHdr {
-    pub(crate) cmsg_len: usize,
-    pub(crate) cmsg_level: i32,
-    pub(crate) cmsg_type: i32,
+pub struct CmsgHdr {
+    /// Total length of the control message including header.
+    pub cmsg_len: usize,
+    /// Originating protocol level (`SOL_SOCKET`).
+    pub cmsg_level: i32,
+    /// Protocol-specific type (`SCM_RIGHTS`).
+    pub cmsg_type: i32,
 }
 
 /// Rounds a control-message length up to [`CMSG_ALIGN`] bytes.
-pub(crate) const fn cmsg_align(len: usize) -> usize {
+pub const fn cmsg_align(len: usize) -> usize {
     len.saturating_add(CMSG_ALIGN - 1) & !(CMSG_ALIGN - 1)
 }
 
@@ -74,15 +82,15 @@ const MAX_DGRAM_QUEUE: usize = 8;
 const MAX_UNIX_DGRAM: usize = 4096;
 
 /// Return tuple of [`UnixSocketTable::recvfrom_with_fds`]: `(bytes, peer_path, fds)`.
-pub(crate) type UnixRecvWithFds = Result<(usize, Option<Vec<u8>>, Vec<FileRef>), Errno>;
+pub type UnixRecvWithFds<F> = Result<(usize, Option<Vec<u8>>, Vec<F>), Errno>;
 
-struct UnixDgram {
+struct UnixDgram<F> {
     src: Option<Vec<u8>>,
     data: Vec<u8>,
-    fds: Vec<FileRef>,
+    fds: Vec<F>,
 }
 
-enum UnixSockState {
+enum UnixSockState<F> {
     Unbound,
     Bound {
         path: Vec<u8>,
@@ -95,17 +103,17 @@ enum UnixSockState {
         peer: Option<usize>,
         rx: ByteRing,
         rx_len: usize,
-        rx_fds: Vec<Vec<FileRef>>,
+        rx_fds: Vec<Vec<F>>,
     },
     Dgram {
         path: Option<Vec<u8>>,
         peer_slot: Option<usize>,
         peer_path: Option<Vec<u8>>,
-        queue: Vec<UnixDgram>,
+        queue: Vec<UnixDgram<F>>,
     },
 }
 
-struct UnixSockEntry {
+struct UnixSockEntry<F> {
     sock_type: i32,
     local_path: Option<Vec<u8>>,
     peer_path: Option<Vec<u8>>,
@@ -118,30 +126,30 @@ struct UnixSockEntry {
     rcvbuf: u32,
     sndbuf: u32,
     so_error: i32,
-    state: UnixSockState,
+    state: UnixSockState<F>,
     netns: u32,
 }
 
 /// Bounded in-kernel `AF_UNIX` socket table supporting `SOCK_STREAM` and `SOCK_DGRAM`.
-pub struct UnixSocketTable {
-    slots: Vec<Option<UnixSockEntry>>,
+pub struct UnixSocketTable<F> {
+    slots: Vec<Option<UnixSockEntry<F>>>,
     /// Network namespace of the active process; scopes abstract names.
-    pub(crate) netns: u32,
+    pub netns: u32,
 }
 
 // Filesystem socket names are shared by all network namespaces, abstract
 // names (leading NUL) are not.
-fn visible(entry: &UnixSockEntry, netns: u32, path: &[u8]) -> bool {
+fn visible<F>(entry: &UnixSockEntry<F>, netns: u32, path: &[u8]) -> bool {
     path.first() != Some(&0) || entry.netns == netns
 }
 
-impl Default for UnixSocketTable {
+impl<F> Default for UnixSocketTable<F> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl UnixSocketTable {
+impl<F> UnixSocketTable<F> {
     /// Allocates an empty socket table with capacity for `MAX_UNIX_SOCKS` sockets.
     pub fn new() -> Self {
         let mut slots = Vec::with_capacity(MAX_UNIX_SOCKS);
@@ -150,11 +158,11 @@ impl UnixSocketTable {
         }
         Self {
             slots,
-            netns: crate::nsproxy::INIT_NET_NS,
+            netns: INIT_NET_NS,
         }
     }
 
-    fn alloc_slot(&mut self, sock_type: i32, state: UnixSockState) -> Result<usize, Errno> {
+    fn alloc_slot(&mut self, sock_type: i32, state: UnixSockState<F>) -> Result<usize, Errno> {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(UnixSockEntry {
@@ -297,7 +305,7 @@ impl UnixSocketTable {
 
     /// [`Self::close`], returning the unreceived ancillary files for the
     /// caller to release.
-    pub(crate) fn close_take_fds(&mut self, id: usize) -> Vec<FileRef> {
+    pub fn close_take_fds(&mut self, id: usize) -> Vec<F> {
         let mut drained = Vec::new();
         let mut work = alloc::vec![id];
         while let Some(cur_id) = work.pop() {
@@ -596,12 +604,12 @@ impl UnixSocketTable {
     ///
     /// `fds` is only drained when the message is successfully enqueued; on error the caller
     /// retains ownership and must drop the duplicated references.
-    pub(crate) fn send_flags_with_fds(
+    pub fn send_flags_with_fds(
         &mut self,
         id: usize,
         data: &[u8],
         flags: i32,
-        fds: &mut Vec<FileRef>,
+        fds: &mut Vec<F>,
     ) -> Result<usize, Errno> {
         let _ = (flags & (MSG_NOSIGNAL | MSG_DONTWAIT)) != 0;
         if fds.len() > SCM_MAX_FD {
@@ -672,13 +680,13 @@ impl UnixSocketTable {
     ///
     /// `fds` is only drained when the message is successfully enqueued; on error the caller
     /// retains ownership and must drop the duplicated references.
-    pub(crate) fn sendto_with_fds(
+    pub fn sendto_with_fds(
         &mut self,
         id: usize,
         data: &[u8],
         dest: Option<&[u8]>,
         flags: i32,
-        fds: &mut Vec<FileRef>,
+        fds: &mut Vec<F>,
     ) -> Result<usize, Errno> {
         if fds.len() > SCM_MAX_FD {
             return Err(Errno::EINVAL);
@@ -785,7 +793,7 @@ impl UnixSocketTable {
         id: usize,
         out: &mut [u8],
         flags: i32,
-    ) -> UnixRecvWithFds {
+    ) -> UnixRecvWithFds<F> {
         let peek = (flags & MSG_PEEK) != 0;
         let trunc = (flags & MSG_TRUNC) != 0;
         let _ = (flags & MSG_DONTWAIT) != 0;
@@ -1056,166 +1064,179 @@ impl UnixSocketTable {
     }
 }
 
-impl KernelSyscallRuntime {
-    fn write_sockaddr_un(
-        &self,
-        addr: usize,
-        addrlen: usize,
-        path: Option<&[u8]>,
-    ) -> Result<(), Errno> {
-        let cur_len: u32 = uaccess::read_user_val(addrlen)?;
-        let mut raw = [0u8; 110];
-        raw[0..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
-        let total = if let Some(p) = path {
-            let n = p.len().min(MAX_UNIX_PATH);
-            raw[2..2 + n].copy_from_slice(&p[..n]);
-            if !p.is_empty() && p[0] != 0 && n < MAX_UNIX_PATH {
-                2 + n + 1
-            } else {
-                2 + n
-            }
+fn write_sockaddr_un<C: NetHost>(
+    cx: &C,
+    addr: usize,
+    addrlen: usize,
+    path: Option<&[u8]>,
+) -> Result<(), Errno> {
+    let cur_len: u32 = read_user_val(cx, addrlen)?;
+    let mut raw = [0u8; 110];
+    raw[0..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
+    let total = if let Some(p) = path {
+        let n = p.len().min(MAX_UNIX_PATH);
+        raw[2..2 + n].copy_from_slice(&p[..n]);
+        if !p.is_empty() && p[0] != 0 && n < MAX_UNIX_PATH {
+            2 + n + 1
         } else {
-            2
-        };
-        let copy_n = (cur_len as usize).min(total);
-        uaccess::copy_to_user(addr, &raw[..copy_n])?;
-        uaccess::write_user_val(addrlen, total as u32)?;
-        Ok(())
-    }
+            2 + n
+        }
+    } else {
+        2
+    };
+    let copy_n = (cur_len as usize).min(total);
+    cx.copy_to_user(addr, &raw[..copy_n])?;
+    write_user_val(cx, addrlen, total as u32)?;
+    Ok(())
+}
 
-    fn read_sockaddr_un_path(
-        &self,
-        addr: usize,
-        addrlen: u32,
-    ) -> Result<Vec<u8>, Errno> {
-        if addr == 0 || (addrlen as usize) < 3 {
+fn read_sockaddr_un_path<C: NetHost>(cx: &C, addr: usize, addrlen: u32) -> Result<Vec<u8>, Errno> {
+    if addr == 0 || (addrlen as usize) < 3 {
+        return Err(Errno::EINVAL);
+    }
+    let max_path = ((addrlen as usize) - 2).min(MAX_UNIX_PATH);
+    let family: u16 = read_user_val(cx, addr)?;
+    if i32::from(family) != AF_UNIX {
+        return Err(Errno::EAFNOSUPPORT);
+    }
+    let path_addr = addr.checked_add(2).ok_or(Errno::EFAULT)?;
+    let mut raw = alloc::vec![0u8; max_path];
+    cx.copy_from_user(path_addr, &mut raw)?;
+    if raw[0] == 0 {
+        // Abstract namespace socket.
+        Ok(raw)
+    } else {
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        if end == 0 {
             return Err(Errno::EINVAL);
         }
-        let max_path = ((addrlen as usize) - 2).min(MAX_UNIX_PATH);
-        let family: u16 = uaccess::read_user_val(addr)?;
-        if i32::from(family) != AF_UNIX {
-            return Err(Errno::EAFNOSUPPORT);
-        }
-        let path_addr = addr.checked_add(2).ok_or(Errno::EFAULT)?;
-        let mut raw = alloc::vec![0u8; max_path];
-        uaccess::copy_from_user(path_addr, &mut raw)?;
-        if raw[0] == 0 {
-            // Abstract namespace socket.
-            Ok(raw)
-        } else {
-            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            if end == 0 {
-                return Err(Errno::EINVAL);
-            }
-            raw.truncate(end);
-            Ok(raw)
-        }
-    }
-
-    /// `unix_dgram_socket { sendto }` toward the receiving socket.
-    fn mac_unix_sendto(&mut self, id: usize, dest: Option<&[u8]>) -> Result<(), Errno> {
-        if !self.mac_active() {
-            return Ok(());
-        }
-        let source = self.object_security((UNIX_OBJECT, id));
-        if source.class != "unix_dgram_socket" {
-            return Ok(());
-        }
-        let slot = match dest {
-            Some(path) => crate::af_unix::UNIX_SOCKS.lock().find_bound(path),
-            None => crate::af_unix::UNIX_SOCKS.lock().peer_slot(id),
-        };
-        let Some(slot) = slot else { return Ok(()) };
-        let target = self.object_security((UNIX_OBJECT, slot));
-        self.mac_allow(target.sid, source.class, &["sendto"])
-    }
-
-    /// `read` of a socket: files that came with the data are closed.
-    fn unix_read(&mut self, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
-        let (n, _, files) = crate::af_unix::UNIX_SOCKS.lock().recvfrom_with_fds(id, out, 0)?;
-        for file in files {
-            self.fput(file);
-        }
-        Ok(n)
+        raw.truncate(end);
+        Ok(raw)
     }
 }
 
+/// `unix_dgram_socket { sendto }` toward the receiving socket.
+fn mac_unix_sendto<C: NetHost>(cx: &mut C, id: usize, dest: Option<&[u8]>) -> Result<(), Errno> {
+    if !cx.mac_active() {
+        return Ok(());
+    }
+    let source = cx.get_object_label((UNIX_OBJECT, id));
+    if source.class != "unix_dgram_socket" {
+        return Ok(());
+    }
+    let slot = match dest {
+        Some(path) => cx.unix_socks().lock().find_bound(path),
+        None => cx.unix_socks().lock().peer_slot(id),
+    };
+    let Some(slot) = slot else { return Ok(()) };
+    let target = cx.get_object_label((UNIX_OBJECT, slot));
+    cx.mac_allow(target.sid, source.class, &["sendto"])
+}
+
+/// `read` of a socket: files that came with the data are closed.
+fn unix_read<C: NetHost>(cx: &mut C, id: usize, out: &mut [u8]) -> Result<usize, Errno> {
+    let (n, _, files) = cx.unix_socks().lock().recvfrom_with_fds(id, out, 0)?;
+    for file in files {
+        cx.fput(file);
+    }
+    Ok(n)
+}
+
 /// The socket in slot `0` of the `AF_UNIX` table.
-pub(super) struct UnixSocket(usize);
+pub struct UnixSocket(usize);
 
 impl UnixSocket {
     /// A new socket labelled `label`.
-    pub(super) fn create(
-        _rt: &mut KernelSyscallRuntime,
+    pub fn create<C: NetHost>(
+        cx: &mut C,
         sock_type: i32,
-        label: ObjectSecurity,
+        label: SocketLabel,
         nonblock: bool,
     ) -> Result<Self, Errno> {
-        let id = crate::af_unix::UNIX_SOCKS.lock().create_with_type(sock_type)?;
-        crate::selinux_hooks::OBJECT_LABELS.lock().insert((UNIX_OBJECT, id), label);
+        let id = cx.unix_socks().lock().create_with_type(sock_type)?;
+        cx.set_object_label((UNIX_OBJECT, id), label);
         if nonblock {
-            let _ = crate::af_unix::UNIX_SOCKS.lock().set_nonblock(id, true);
+            let _ = cx.unix_socks().lock().set_nonblock(id, true);
         }
         Ok(Self(id))
     }
 
     /// Two connected sockets, for `socketpair(2)`.
-    pub(super) fn pair(
-        _rt: &mut KernelSyscallRuntime,
+    pub fn pair<C: NetHost>(
+        cx: &mut C,
         sock_type: i32,
-        label: ObjectSecurity,
+        label: SocketLabel,
         nonblock: bool,
     ) -> Result<(Self, Self), Errno> {
-        let (a, b) = crate::af_unix::UNIX_SOCKS.lock().create_pair_with_type(sock_type)?;
+        let (a, b) = cx.unix_socks().lock().create_pair_with_type(sock_type)?;
         for id in [a, b] {
-            crate::selinux_hooks::OBJECT_LABELS.lock().insert(
+            cx.set_object_label(
                 (UNIX_OBJECT, id),
-                ObjectSecurity {
+                SocketLabel {
                     peer: label.sid,
                     ..label
                 },
             );
         }
         if nonblock {
-            let _ = crate::af_unix::UNIX_SOCKS.lock().set_nonblock(a, true);
-            let _ = crate::af_unix::UNIX_SOCKS.lock().set_nonblock(b, true);
+            let _ = cx.unix_socks().lock().set_nonblock(a, true);
+            let _ = cx.unix_socks().lock().set_nonblock(b, true);
         }
         Ok((Self(a), Self(b)))
     }
 }
 
-impl FileOperations<KernelSyscallRuntime> for UnixSocket {
-    fn read(&self, _file: &File, rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
-        read_to_user(buf, count, false, |chunk| rt.unix_read(self.0, chunk))
+impl<C: NetHost> FileOperations<C> for UnixSocket {
+    fn read(&self, _file: &File<C>, cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
+        cx.read_to_user(buf, count, |cx, chunk| unix_read(cx, self.0, chunk))
     }
 
-    fn write(&self, _file: &File, _rt: &mut KernelSyscallRuntime, buf: usize, count: usize) -> Result<usize, Errno> {
-        write_from_user(buf, count, |chunk| crate::af_unix::UNIX_SOCKS.lock().send(self.0, chunk))
+    fn write(&self, _file: &File<C>, cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
+        let id = self.0;
+        cx.write_from_user(buf, count, |cx, chunk| cx.unix_socks().lock().send(id, chunk))
     }
 
-    fn read_iter(&self, _file: &File, rt: &mut KernelSyscallRuntime, out: &mut [u8]) -> Result<usize, Errno> {
-        rt.unix_read(self.0, out)
+    fn read_iter(&self, _file: &File<C>, cx: &mut C, out: &mut [u8]) -> Result<usize, Errno> {
+        unix_read(cx, self.0, out)
     }
 
-    fn write_iter(&self, _file: &File, _rt: &mut KernelSyscallRuntime, data: &[u8]) -> Result<usize, Errno> {
-        crate::af_unix::UNIX_SOCKS.lock().send(self.0, data)
+    fn write_iter(&self, _file: &File<C>, cx: &mut C, data: &[u8]) -> Result<usize, Errno> {
+        cx.unix_socks().lock().send(self.0, data)
     }
 
-    fn pread(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _pos: u64, _out: &mut [u8]) -> Result<usize, Errno> {
+    fn pread(
+        &self,
+        _file: &File<C>,
+        _cx: &mut C,
+        _pos: u64,
+        _out: &mut [u8],
+    ) -> Result<usize, Errno> {
         Err(Errno::ESPIPE)
     }
 
-    fn pwrite(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _pos: u64, _data: &[u8]) -> Result<usize, Errno> {
+    fn pwrite(
+        &self,
+        _file: &File<C>,
+        _cx: &mut C,
+        _pos: u64,
+        _data: &[u8],
+    ) -> Result<usize, Errno> {
         Err(Errno::ESPIPE)
     }
 
-    fn llseek(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _offset: isize, _whence: i32) -> Result<usize, Errno> {
+    fn llseek(
+        &self,
+        _file: &File<C>,
+        _cx: &mut C,
+        _offset: isize,
+        _whence: i32,
+    ) -> Result<usize, Errno> {
         Err(Errno::ESPIPE)
     }
 
-    fn poll(&self, _file: &File, _rt: &mut KernelSyscallRuntime, requested: i16) -> i16 {
+    fn poll(&self, _file: &File<C>, cx: &mut C, requested: i16) -> i16 {
         let mut events = 0;
-        if let Ok((r, w, hup)) = crate::af_unix::UNIX_SOCKS.lock().poll_ready(self.0) {
+        if let Ok((r, w, hup)) = cx.unix_socks().lock().poll_ready(self.0) {
             if r && (requested & POLLIN) != 0 {
                 events |= POLLIN;
             }
@@ -1229,80 +1250,92 @@ impl FileOperations<KernelSyscallRuntime> for UnixSocket {
         events
     }
 
-    fn unlocked_ioctl(&self, _file: &File, rt: &mut KernelSyscallRuntime, cmd: u32, arg: usize) -> Result<usize, Errno> {
-        rt.socket_ioctl(cmd, arg)
+    fn unlocked_ioctl(
+        &self,
+        _file: &File<C>,
+        cx: &mut C,
+        cmd: u32,
+        arg: usize,
+    ) -> Result<usize, Errno> {
+        socket_ioctl(cx, cmd, arg)
     }
 
-    fn bytes_available(&self, _file: &File, _rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-        Ok(crate::af_unix::UNIX_SOCKS.lock().bytes_available(self.0).unwrap_or(0))
+    fn bytes_available(&self, _file: &File<C>, cx: &mut C) -> Result<usize, Errno> {
+        Ok(cx.unix_socks().lock().bytes_available(self.0).unwrap_or(0))
     }
 
-    fn fionbio(&self, _file: &File, _rt: &mut KernelSyscallRuntime, nonblock: bool) {
-        let _ = crate::af_unix::UNIX_SOCKS.lock().set_nonblock(self.0, nonblock);
+    fn fionbio(&self, _file: &File<C>, cx: &mut C, nonblock: bool) {
+        let _ = cx.unix_socks().lock().set_nonblock(self.0, nonblock);
     }
 
-    fn getattr(&self, _file: &File, _rt: &mut KernelSyscallRuntime, _fd: i32, stat: &mut Stat) -> Result<(), Errno> {
+    fn getattr(
+        &self,
+        _file: &File<C>,
+        _cx: &mut C,
+        _fd: i32,
+        stat: &mut Stat,
+    ) -> Result<(), Errno> {
         stat.st_ino = 4000 + self.0 as u64;
         stat.st_mode = 0o140_777; // S_IFSOCK | 0777
         Ok(())
     }
 
-    fn security(&self, _file: &File, rt: &mut KernelSyscallRuntime) -> Result<Option<(u32, &'static str)>, Errno> {
-        let object = rt.object_security(self.object_key());
+    fn security(&self, _file: &File<C>, cx: &mut C) -> Result<Option<(u32, &'static str)>, Errno> {
+        let object = cx.get_object_label((UNIX_OBJECT, self.0));
         Ok(Some((object.sid, object.class)))
     }
 
-    fn socket(&self) -> Option<&dyn ProtoOps<KernelSyscallRuntime>> {
+    fn socket(&self) -> Option<&dyn ProtoOps<C>> {
         Some(self)
     }
 
-    fn release(&self, _file: &File, _rt: &mut KernelSyscallRuntime, put: &mut Vec<FileRef>) {
-        put.extend(crate::af_unix::UNIX_SOCKS.lock().close_take_fds(self.0));
+    fn release(&self, _file: &File<C>, cx: &mut C, put: &mut Vec<Arc<File<C>>>) {
+        put.extend(cx.unix_socks().lock().close_take_fds(self.0));
     }
 }
 
-impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
+impl<C: NetHost> ProtoOps<C> for UnixSocket {
     fn object_key(&self) -> (u8, usize) {
         (UNIX_OBJECT, self.0)
     }
 
-    fn bind(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: u32) -> Result<usize, Errno> {
-        let path = rt.read_sockaddr_un_path(addr, addrlen)?;
-        crate::af_unix::UNIX_SOCKS.lock().bind(self.0, &path)?;
+    fn bind(&self, cx: &mut C, addr: usize, addrlen: u32) -> Result<usize, Errno> {
+        let path = read_sockaddr_un_path(cx, addr, addrlen)?;
+        cx.unix_socks().lock().bind(self.0, &path)?;
         Ok(0)
     }
 
-    fn listen(&self, _rt: &mut KernelSyscallRuntime, backlog: i32) -> Result<usize, Errno> {
-        crate::af_unix::UNIX_SOCKS.lock().listen(self.0, backlog)?;
+    fn listen(&self, cx: &mut C, backlog: i32) -> Result<usize, Errno> {
+        cx.unix_socks().lock().listen(self.0, backlog)?;
         Ok(0)
     }
 
-    fn connect(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: u32) -> Result<usize, Errno> {
+    fn connect(&self, cx: &mut C, addr: usize, addrlen: u32) -> Result<usize, Errno> {
         let id = self.0;
-        let path = rt.read_sockaddr_un_path(addr, addrlen)?;
-        let client = rt.object_security((UNIX_OBJECT, id));
-        let target = crate::af_unix::UNIX_SOCKS.lock().find_bound(&path);
-        let server = target.map(|slot| rt.object_security((UNIX_OBJECT, slot)));
+        let path = read_sockaddr_un_path(cx, addr, addrlen)?;
+        let client = cx.get_object_label((UNIX_OBJECT, id));
+        let target = cx.unix_socks().lock().find_bound(&path);
+        let server = target.map(|slot| cx.get_object_label((UNIX_OBJECT, slot)));
         let stream = client.class == "unix_stream_socket";
         if let Some(server) = server {
-            if stream && rt.mac_active() {
-                rt.mac_allow(server.sid, client.class, &["connectto"])?;
+            if stream && cx.mac_active() {
+                cx.mac_allow(server.sid, client.class, &["connectto"])?;
             }
         }
-        crate::af_unix::UNIX_SOCKS.lock().connect(id, &path)?;
+        cx.unix_socks().lock().connect(id, &path)?;
         if let Some(server) = server {
-            crate::selinux_hooks::OBJECT_LABELS.lock().insert(
+            cx.set_object_label(
                 (UNIX_OBJECT, id),
-                ObjectSecurity {
+                SocketLabel {
                     peer: server.sid,
                     ..client
                 },
             );
             // The server end of a stream takes the listener's label.
-            if let Some(slot) = crate::af_unix::UNIX_SOCKS.lock().peer_slot(id).filter(|_| stream) {
-                crate::selinux_hooks::OBJECT_LABELS.lock().insert(
+            if let Some(slot) = cx.unix_socks().lock().peer_slot(id).filter(|_| stream) {
+                cx.set_object_label(
                     (UNIX_OBJECT, slot),
-                    ObjectSecurity {
+                    SocketLabel {
                         peer: client.sid,
                         ..server
                     },
@@ -1312,21 +1345,21 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
         Ok(0)
     }
 
-    fn accept(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: usize, flags: i32) -> Result<usize, Errno> {
+    fn accept(&self, cx: &mut C, addr: usize, addrlen: usize, flags: i32) -> Result<usize, Errno> {
         let (fd_flags, status_flags) = accept_flags(flags);
-        let (conn_id, peer) = crate::af_unix::UNIX_SOCKS.lock().accept_with_peer(self.0)?;
+        let (conn_id, peer) = cx.unix_socks().lock().accept_with_peer(self.0)?;
         if status_flags != 0 {
-            let _ = crate::af_unix::UNIX_SOCKS.lock().set_nonblock(conn_id, true);
+            let _ = cx.unix_socks().lock().set_nonblock(conn_id, true);
         }
         if addr != 0 && addrlen != 0 {
-            let _ = rt.write_sockaddr_un(addr, addrlen, peer.as_deref());
+            let _ = write_sockaddr_un(cx, addr, addrlen, peer.as_deref());
         }
-        install_socket(rt, UnixSocket(conn_id), fd_flags, status_flags)
+        install_socket(cx, UnixSocket(conn_id), fd_flags, status_flags)
     }
 
     fn sendto(
         &self,
-        rt: &mut KernelSyscallRuntime,
+        cx: &mut C,
         buf: usize,
         len: usize,
         flags: i32,
@@ -1334,27 +1367,29 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
         addrlen: u32,
     ) -> Result<usize, Errno> {
         let id = self.0;
-        rt.mac_socket(self.object_key(), "write")?;
+        cx.mac_socket((UNIX_OBJECT, self.0), "write")?;
         let dest = if dest_addr != 0 && addrlen >= 3 {
-            Some(rt.read_sockaddr_un_path(dest_addr, addrlen)?)
+            Some(read_sockaddr_un_path(cx, dest_addr, addrlen)?)
         } else {
             None
         };
-        rt.mac_unix_sendto(id, dest.as_deref())?;
+        mac_unix_sendto(cx, id, dest.as_deref())?;
         if len == 0 {
-            return crate::af_unix::UNIX_SOCKS.lock().sendto(id, &[], dest.as_deref(), flags);
+            return cx.unix_socks().lock().sendto(id, &[], dest.as_deref(), flags);
         }
-        uaccess::validate_user_range(buf, len, false)?;
+        cx.validate_user_range(buf, len, false)?;
         let mut data = alloc::vec![0u8; len.min(4096)];
         if len <= 4096 {
-            uaccess::copy_from_user(buf, &mut data)?;
-            return crate::af_unix::UNIX_SOCKS.lock().sendto(id, &data, dest.as_deref(), flags);
+            cx.copy_from_user(buf, &mut data)?;
+            return cx.unix_socks().lock().sendto(id, &data, dest.as_deref(), flags);
         }
         let mut total = 0usize;
         while total < len {
             let take = (len - total).min(data.len());
-            uaccess::copy_from_user(buf + total, &mut data[..take])?;
-            match crate::af_unix::UNIX_SOCKS.lock()
+            cx.copy_from_user(buf + total, &mut data[..take])?;
+            match cx
+                .unix_socks()
+                .lock()
                 .sendto(id, &data[..take], dest.as_deref(), flags)
             {
                 Ok(n) => {
@@ -1371,7 +1406,7 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
 
     fn recvfrom(
         &self,
-        rt: &mut KernelSyscallRuntime,
+        cx: &mut C,
         buf: usize,
         len: usize,
         flags: i32,
@@ -1379,92 +1414,98 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
         addrlen: usize,
     ) -> Result<usize, Errno> {
         if len > 0 {
-            uaccess::validate_user_range(buf, len, true)?;
+            cx.validate_user_range(buf, len, true)?;
         }
         let mut tmp = alloc::vec![0u8; len.min(4096)];
         // Files sent along need `recvmsg`; here they are closed.
-        let (n, peer, files) = crate::af_unix::UNIX_SOCKS.lock().recvfrom_with_fds(self.0, &mut tmp, flags)?;
+        let (n, peer, files) = cx
+            .unix_socks()
+            .lock()
+            .recvfrom_with_fds(self.0, &mut tmp, flags)?;
         for file in files {
-            rt.fput(file);
+            cx.fput(file);
         }
         if n > 0 && len > 0 {
-            uaccess::copy_to_user(buf, &tmp[..n.min(len)])?;
+            cx.copy_to_user(buf, &tmp[..n.min(len)])?;
         }
         if src_addr != 0 && addrlen != 0 {
-            let _ = rt.write_sockaddr_un(src_addr, addrlen, peer.as_deref());
+            let _ = write_sockaddr_un(cx, src_addr, addrlen, peer.as_deref());
         }
         Ok(n)
     }
 
-    fn shutdown(&self, _rt: &mut KernelSyscallRuntime, how: i32) -> Result<usize, Errno> {
-        crate::af_unix::UNIX_SOCKS.lock().shutdown(self.0, how)?;
+    fn shutdown(&self, cx: &mut C, how: i32) -> Result<usize, Errno> {
+        cx.unix_socks().lock().shutdown(self.0, how)?;
         Ok(0)
     }
 
-    fn getsockname(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: usize) -> Result<usize, Errno> {
-        let path = crate::af_unix::UNIX_SOCKS.lock().getsockname(self.0)?;
-        rt.write_sockaddr_un(addr, addrlen, path.as_deref())?;
+    fn getsockname(&self, cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
+        let path = cx.unix_socks().lock().getsockname(self.0)?;
+        write_sockaddr_un(cx, addr, addrlen, path.as_deref())?;
         Ok(0)
     }
 
-    fn getpeername(&self, rt: &mut KernelSyscallRuntime, addr: usize, addrlen: usize) -> Result<usize, Errno> {
-        let peer = crate::af_unix::UNIX_SOCKS.lock().getpeername(self.0)?;
-        rt.write_sockaddr_un(addr, addrlen, peer.as_deref())?;
+    fn getpeername(&self, cx: &mut C, addr: usize, addrlen: usize) -> Result<usize, Errno> {
+        let peer = cx.unix_socks().lock().getpeername(self.0)?;
+        write_sockaddr_un(cx, addr, addrlen, peer.as_deref())?;
         Ok(0)
     }
 
-    fn setsockopt(&self, _rt: &mut KernelSyscallRuntime, level: i32, optname: i32, value: &[u8]) -> Result<usize, Errno> {
-        crate::af_unix::UNIX_SOCKS.lock().setsockopt(self.0, level, optname, value)?;
+    fn setsockopt(&self, cx: &mut C, level: i32, optname: i32, value: &[u8]) -> Result<usize, Errno> {
+        cx.unix_socks()
+            .lock()
+            .setsockopt(self.0, level, optname, value)?;
         Ok(0)
     }
 
-    fn getsockopt(&self, _rt: &mut KernelSyscallRuntime, level: i32, optname: i32, out: &mut [u8]) -> Result<usize, Errno> {
-        crate::af_unix::UNIX_SOCKS.lock().getsockopt(self.0, level, optname, out)
+    fn getsockopt(&self, cx: &mut C, level: i32, optname: i32, out: &mut [u8]) -> Result<usize, Errno> {
+        cx.unix_socks()
+            .lock()
+            .getsockopt(self.0, level, optname, out)
     }
 
     /// `SO_PEERSEC`: the context of the connected peer, NUL included.
     fn peer_context(
         &self,
-        rt: &mut KernelSyscallRuntime,
+        cx: &mut C,
         optval: usize,
         optlen: usize,
         capacity: usize,
     ) -> Result<usize, Errno> {
-        if !rt.mac_active() || crate::af_unix::UNIX_SOCKS.lock().peer_slot(self.0).is_none() {
+        if !cx.mac_active() || cx.unix_socks().lock().peer_slot(self.0).is_none() {
             return Err(Errno::EOPNOTSUPP);
         }
-        let peer = rt.object_security((UNIX_OBJECT, self.0)).peer;
-        let context = crate::selinux_hooks::SELINUX.lock()
-            .sid_to_context(peer)
-            .map_err(super::selinuxfs::selinux_to_errno)?;
-        uaccess::write_user_val(optlen, context.len() as u32)?;
+        let peer = cx.get_object_label((UNIX_OBJECT, self.0)).peer;
+        let context = cx.sid_to_context(peer)?;
+        write_user_val(cx, optlen, context.len() as u32)?;
         if context.len() > capacity {
             return Err(Errno::ERANGE);
         }
-        uaccess::copy_to_user(optval, &context)?;
+        cx.copy_to_user(optval, &context)?;
         Ok(0)
     }
 
-    fn sendmsg(&self, rt: &mut KernelSyscallRuntime, msg: &MsgHdr, data: &[u8], flags: i32) -> Result<usize, Errno> {
+    fn sendmsg(&self, cx: &mut C, msg: &MsgHdr, data: &[u8], flags: i32) -> Result<usize, Errno> {
         let id = self.0;
-        rt.mac_socket(self.object_key(), "write")?;
+        cx.mac_socket((UNIX_OBJECT, self.0), "write")?;
         let mut files = Vec::new();
         let result = (|| {
             if msg.control != 0 && msg.controllen >= size_of::<CmsgHdr>() {
-                scm::parse_scm_rights(rt, msg.control, msg.controllen, &mut files)?;
+                scm::parse_scm_rights(cx, msg.control, msg.controllen, &mut files)?;
             }
             let dest = if msg.name != 0 && msg.namelen >= 3 {
-                Some(rt.read_sockaddr_un_path(msg.name, msg.namelen)?)
+                Some(read_sockaddr_un_path(cx, msg.name, msg.namelen)?)
             } else {
                 None
             };
-            rt.mac_unix_sendto(id, dest.as_deref())?;
-            crate::af_unix::UNIX_SOCKS.lock()
+            mac_unix_sendto(cx, id, dest.as_deref())?;
+            cx.unix_socks()
+                .lock()
                 .sendto_with_fds(id, data, dest.as_deref(), flags, &mut files)
         })();
         // Whatever was not queued is released.
         for file in files {
-            rt.fput(file);
+            cx.fput(file);
         }
         result
     }
@@ -1475,7 +1516,7 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
 
     fn recvmsg(
         &self,
-        rt: &mut KernelSyscallRuntime,
+        cx: &mut C,
         msg: &MsgHdr,
         iov_base: usize,
         iov_len: usize,
@@ -1488,13 +1529,16 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
             flags: 0,
         };
         let mut tmp = alloc::vec![0u8; iov_len.min(8192)];
-        let (n, peer, files) = crate::af_unix::UNIX_SOCKS.lock().recvfrom_with_fds(self.0, &mut tmp, flags)?;
+        let (n, peer, files) = cx
+            .unix_socks()
+            .lock()
+            .recvfrom_with_fds(self.0, &mut tmp, flags)?;
         received.len = n;
         let copy_n = n.min(tmp.len());
         if copy_n > 0 {
-            if let Err(e) = uaccess::copy_to_user(iov_base, &tmp[..copy_n]) {
+            if let Err(e) = cx.copy_to_user(iov_base, &tmp[..copy_n]) {
                 for file in files {
-                    rt.fput(file);
+                    cx.fput(file);
                 }
                 return Err(e);
             }
@@ -1502,7 +1546,7 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
         if !files.is_empty() {
             let cloexec = (flags & MSG_CMSG_CLOEXEC) != 0;
             received.controllen = scm::encode_scm_rights(
-                rt,
+                cx,
                 msg.control,
                 msg.controllen,
                 files,
@@ -1525,7 +1569,7 @@ impl ProtoOps<KernelSyscallRuntime> for UnixSocket {
                 2
             };
             let w = (msg.namelen as usize).min(total);
-            uaccess::copy_to_user(msg.name, &raw[..w])?;
+            cx.copy_to_user(msg.name, &raw[..w])?;
             received.namelen = total as u32;
         }
         Ok(received)

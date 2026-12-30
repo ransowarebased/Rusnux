@@ -18,7 +18,7 @@ use rusnux_linux_compat::types::{KernelSigAction, Rlimit, SigAltStack};
 use crate::seccomp::SeccompFilterStack;
 
 pub use crate::binder_file::binder_unregister_pid_all;
-pub use crate::af_unix::UnixSocketTable;
+pub use rusnux_net::af_unix::UnixSocketTable;
 pub use crate::elf_load::{
     load_dynamic_elf_user_image_with_backing, load_elf_user_image,
     load_elf_user_image_with_backing, run_elf_in_el0, DynamicLoadPlan, LoadedDynamicUserImage,
@@ -112,8 +112,6 @@ pub const MAX_MEMFD_SIZE: usize = 64 * 1024;
 pub const MAX_UNIX_SOCKS: usize = 16;
 /// Per-socket receive ring buffer capacity in bytes for `AF_UNIX` stream sockets.
 pub const UNIX_BUF_CAP: usize = 256;
-pub(crate) const MAX_UNIX_PATH: usize = 108;
-pub(crate) const MAX_ACCEPT_QUEUE: usize = 4;
 
 /// Callback invoked when `brk`/`mmap` needs to map a newly allocated 4 KiB page
 /// into the active user page table.

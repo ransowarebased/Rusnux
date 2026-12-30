@@ -29,9 +29,6 @@ pub(crate) const ATTACH_INGRESS: usize = 0;
 pub(crate) const ATTACH_EGRESS: usize = 1;
 pub(crate) const ATTACH_SOCK_CREATE: usize = 2;
 
-pub(crate) const SO_ATTACH_BPF: i32 = 50;
-pub(crate) const SO_DETACH_FILTER: i32 = 27;
-pub(crate) const SO_COOKIE: i32 = 57;
 
 /// BPF-relevant facts about one `AF_INET` socket.
 #[derive(Clone, Copy, Debug, Default)]

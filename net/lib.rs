@@ -4,17 +4,28 @@
 //! - `loopback`: minimal `lo` (`127.0.0.1/8`, `::1/128`) interface & `SIOCGIF*` handlers
 //! - `netlink`: `AF_NETLINK` message header/attribute codec & `NETLINK_ROUTE` table
 //! - `inet`: loopback-only `AF_INET` / `AF_INET6` `SOCK_STREAM` / `SOCK_DGRAM` table
-//!
-//! Note: `net/unix/af_unix.rs` is compiled directly into `rusnux-kernel-core`
-//! to share `ByteRing` and `Errno`.
 
 extern crate alloc;
 
+#[cfg(target_arch = "aarch64")]
+#[path = "ipv4/af_inet_file.rs"]
+pub mod af_inet;
+#[cfg(target_arch = "aarch64")]
+#[path = "netlink/af_netlink_file.rs"]
+pub mod af_netlink;
+#[cfg(target_arch = "aarch64")]
+#[path = "unix/af_unix.rs"]
+pub mod af_unix;
 #[path = "ipv4/af_inet.rs"]
 pub mod inet;
 pub use rusnux_drv_net::loopback;
 #[path = "core/rtnetlink.rs"]
 pub mod rtnetlink;
+#[cfg(target_arch = "aarch64")]
+#[path = "core/scm.rs"]
+pub mod scm;
+#[cfg(target_arch = "aarch64")]
+pub mod socket;
 #[path = "core/skbuff.rs"]
 pub mod netbuf;
 #[path = "netlink/af_netlink.rs"]
