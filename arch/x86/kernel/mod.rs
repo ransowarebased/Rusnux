@@ -1,22 +1,27 @@
-//! Preemptive x86-64 processes and Linux syscall subset for trusted RAM images.
+//! Preemptive x86-64 processes and Linux syscall subset for trusted guests.
 mod abi;
-pub mod console;
+pub(crate) mod console;
 mod io;
 mod sched;
+#[cfg(feature = "disk-root")]
+mod setup;
 mod signal;
-pub use abi::Clock;
+#[cfg(feature = "disk-root")]
+mod syscall;
+pub(crate) use abi::Clock;
 use entry::Context;
-use io::{FDS, Io, LIB, NONE};
-pub use sched::run;
+use io::{Io, FDS, LIB, NONE};
+pub(crate) use sched::run;
 const NULL: u8 = 254;
 const BLOCK: isize = -4096;
 mod elf;
 use crate::{
     entry, halt, hex,
-    mm::{BASE, END, PAGE, Space},
+    mm::{Space, BASE, END, PAGE},
     serial,
 };
 
+#[cfg(not(feature = "disk-root"))]
 include!(env!("RUSNUX_X86_FIXTURES"));
 
 const HEAP: usize = BASE + 0x800000;
@@ -37,11 +42,17 @@ struct State {
     group: usize,
     zombie: Option<usize>,
     blocked: bool,
+    poll_until: u64,
     signals: signal::Signals,
     reg: abi::Registration,
     brk: usize,
     next: usize,
+    #[cfg(not(feature = "disk-root"))]
     offset: Option<usize>,
+    #[cfg(feature = "disk-root")]
+    cwd: syscall::Cwd,
+    #[cfg(feature = "disk-root")]
+    umask: u32,
     calls: usize,
 }
 impl State {
@@ -58,11 +69,17 @@ impl State {
             group: 1,
             zombie: None,
             blocked: false,
+            poll_until: 0,
             signals: signal::Signals::new(),
             reg: Default::default(),
             brk: HEAP,
             next: POOL,
+            #[cfg(not(feature = "disk-root"))]
             offset: None,
+            #[cfg(feature = "disk-root")]
+            cwd: syscall::Cwd::root(),
+            #[cfg(feature = "disk-root")]
+            umask: 0o022,
             calls: 0,
         }
     }
@@ -93,15 +110,15 @@ impl Task {
         }
         Err(-7)
     }
-    // Copy both vectors before replacing their address space. Only immutable
-    // executables registered by the test image may be selected.
-    fn exec(&mut self, path: usize, argv: usize, envp: usize) -> Result<(), isize> {
-        let mut name = [0; 256];
+    // Copy argv and envp while the caller still owns its address space.
+    fn exec(&mut self, _io: &mut Io, path: usize, argv: usize, envp: usize) -> Result<(), isize> {
+        let mut name = [0; 4096];
         let path = self.string(path, &mut name)?;
+        #[cfg(not(feature = "disk-root"))]
         let exe = PROGRAMS.iter().find(|(p, _)| *p == path).ok_or(-2isize)?.1;
-        let mut buf = [[0; 256]; 32];
+        let mut buf = [[0; elf::ARG_LEN]; elf::ARG_COUNT];
         let mut slots = buf.iter_mut();
-        let mut strings = [""; 32];
+        let mut strings = [""; elf::ARG_COUNT];
         let mut count = 0;
         let mut argc = 0;
         for mut vector in [argv, envp] {
@@ -126,7 +143,19 @@ impl Task {
         if argc == 0 {
             return Err(-22);
         }
+        #[cfg(feature = "disk-root")]
+        let (ip, sp) = {
+            let path = self.absolute(&_io.files, syscall::AT_FDCWD, path)?;
+            _io.files
+                .prepare(&path, &strings[..argc], &strings[argc..count])?
+        };
         self.state.reg.release(&mut self.vm, self.state.pid);
+        #[cfg(feature = "disk-root")]
+        {
+            core::mem::swap(&mut self.vm, &mut _io.files.spare);
+            self.vm.activate();
+        }
+        #[cfg(not(feature = "disk-root"))]
         self.vm.reset();
         self.brk = HEAP;
         self.next = POOL;
@@ -138,6 +167,7 @@ impl Task {
                 let _ = self.close(fd);
             }
         }
+        #[cfg(not(feature = "disk-root"))]
         let (ip, sp) = elf::prepare(
             &mut self.vm,
             exe,
@@ -163,9 +193,40 @@ impl Task {
         clock: &Clock,
         [nr, a, b, c, d, e, f]: [usize; 7],
     ) -> Result<usize, isize> {
+        #[cfg(feature = "disk-root")]
+        if let Some(result) = self.file_call(&mut io.files, clock, [nr, a, b, c, d, e, f])? {
+            return Ok(result);
+        }
         let fault = -14isize;
         match nr {
             3 => self.close(a),
+            7 => self.poll_fds(io, clock, a, b, c as i32),
+            #[cfg(feature = "disk-root")]
+            96 => clock.gettimeofday(&mut self.vm, a, b),
+            #[cfg(feature = "disk-root")]
+            52 if self.fd(a) == NONE => Err(-9),
+            #[cfg(feature = "disk-root")]
+            52 => Err(-88),
+            #[cfg(feature = "disk-root")]
+            41 => Err(-97), // No socket family is registered on this target yet.
+            #[cfg(feature = "disk-root")]
+            157 if a == 23 && b <= 40 => Ok(0), // execve grants no file capabilities.
+            #[cfg(feature = "disk-root")]
+            157 => Err(-22),
+            #[cfg(feature = "disk-root")]
+            302 if (a == 0 || a == self.pid) && matches!(b, 4 | 6 | 7) && c == 0 => {
+                let limit = match b {
+                    4 => 0,
+                    6 => crate::mm::SLOTS,
+                    _ => FDS,
+                };
+                if d != 0 {
+                    let limits = self.vm.user(d, 16, true).ok_or(-14isize)?;
+                    limits[..8].copy_from_slice(&limit.to_le_bytes());
+                    limits[8..].copy_from_slice(&limit.to_le_bytes());
+                }
+                Ok(0)
+            }
             130 => self.state.signals.suspend(&mut self.vm, a, b),
             13 => self.state.signals.action(&mut self.vm, a, b, c, d),
             14 => self.state.signals.mask(&mut self.vm, a, b, c, d),
@@ -223,6 +284,7 @@ impl Task {
             111 => Ok(self.group),
             121 if a == 0 || a == self.pid => Ok(self.group),
             102 | 104 | 107 | 108 => Ok(0),
+            #[cfg(not(feature = "disk-root"))]
             79 => {
                 if b < 2 {
                     return Err(-34);
@@ -289,6 +351,7 @@ impl Task {
                 self.fs = b;
                 Ok(0)
             }
+            #[cfg(not(feature = "disk-root"))]
             257 | 2 => {
                 let path = if nr == 257 { b } else { a };
                 let mut buf = [0; 256];
@@ -330,6 +393,7 @@ impl Task {
                 }
                 Ok(fd)
             }
+            #[cfg(not(feature = "disk-root"))]
             0 | 17 if self.fd(a) == LIB => {
                 let pos = self.state.offset.as_mut().ok_or(-9isize)?;
                 let at = if nr == 17 { d } else { *pos };
@@ -349,6 +413,7 @@ impl Task {
             // sendfile requires an input backed by a regular file.
             40 if self.fd(b) == NONE || self.fd(a) == NONE => Err(-9),
             40 if self.fd(b) != LIB => Err(-22),
+            #[cfg(not(feature = "disk-root"))]
             4 | 6 | 262 if nr != 262 || self.vm.user(b, 1, false).ok_or(fault)?[0] != 0 => {
                 let mut buf = [0; 256];
                 let name = self.string(if nr == 262 { b } else { a }, &mut buf)?;
@@ -385,6 +450,7 @@ impl Task {
                 stat[8..16].copy_from_slice(&(a + 1).to_le_bytes());
                 stat[16..24].copy_from_slice(&1u64.to_le_bytes());
                 let mode: u32 = match obj {
+                    #[cfg(not(feature = "disk-root"))]
                     LIB => {
                         stat[48..56].copy_from_slice(&LIBC.len().to_le_bytes());
                         0o100444
@@ -403,8 +469,21 @@ impl Task {
                 let addr = if fixed { a } else { self.next };
                 let end = addr.checked_add(len).ok_or(-12isize)?;
                 if addr < POOL || addr % PAGE != 0 || end > TOP || len == 0 || c & 6 == 6 {
+                    #[cfg(feature = "disk-root")]
+                    {
+                        serial(b"mmap rejected ");
+                        for v in [a, b, c, d, e, f, addr, end, TOP] {
+                            hex(v)
+                        }
+                        serial(b"errno -12\r\n");
+                    }
                     return Err(-12);
                 }
+                #[cfg(feature = "disk-root")]
+                if d & 32 == 0 {
+                    io.files.check_map(self.fd(e), f, d)?;
+                }
+                #[cfg(not(feature = "disk-root"))]
                 if d & 32 == 0
                     && (self.fd(e) != LIB
                         || self.offset.is_none()
@@ -414,8 +493,15 @@ impl Task {
                     return Err(-9);
                 }
                 self.vm.map(addr, len, c).ok_or(-22isize)?;
+                #[cfg(feature = "disk-root")]
+                let obj = self.fd(e);
                 let dst = self.vm.bytes(addr, len).ok_or(fault)?;
                 dst.fill(0);
+                #[cfg(feature = "disk-root")]
+                if d & 32 == 0 {
+                    io.files.read(obj, dst, Some(f))?;
+                }
+                #[cfg(not(feature = "disk-root"))]
                 if d & 32 == 0 {
                     let n = len.min(LIBC.len() - f);
                     dst[..n].copy_from_slice(&LIBC[f..f + n]);
@@ -432,17 +518,31 @@ impl Task {
                     .ok_or(-22isize)?;
                 Ok(0)
             }
+            #[cfg(not(feature = "disk-root"))]
             21 => {
                 let mut buf = [0; 256];
                 let path = self.string(a, &mut buf)?;
                 if PROGRAMS.iter().any(|(p, _)| *p == path) {
-                    if b & 2 != 0 { Err(-13) } else { Ok(0) }
+                    if b & 2 != 0 {
+                        Err(-13)
+                    } else {
+                        Ok(0)
+                    }
                 } else {
                     Err(-2)
                 }
             }
 
             16 => Err(-25),
+            #[cfg(feature = "disk-root")]
+            202 if b & !128 == 1 => {
+                // No other task shares this mm. A private wake has no waiters.
+                if a & 3 != 0 {
+                    return Err(-22);
+                }
+                self.vm.get::<4>(a)?;
+                Ok(0)
+            }
             302 if b == 3 && c == 0 && d != 0 => {
                 self.vm
                     .user(d, 16, true)
@@ -453,6 +553,13 @@ impl Task {
             _ => {
                 serial(b"ENOSYS ");
                 hex(nr);
+                #[cfg(feature = "disk-root")]
+                {
+                    for arg in [a, b, c, d, e, f] {
+                        hex(arg)
+                    }
+                    serial(b"errno -38\r\n");
+                }
                 Err(-38)
             }
         }

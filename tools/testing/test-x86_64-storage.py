@@ -1,0 +1,393 @@
+"""Boot a fresh x86-64 disk-root guest and exercise the original ISO in place."""
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+OUT = ROOT / "out/x86_64/storage"
+ISO = Path(r"N:\VMs\TrixiePup64-Wayland-2606-260701.iso")
+QEMU = Path(r"D:\Programacao\qemu")
+VMWARE = Path(r"C:\Program Files\VMware\VMware Workstation")
+DIGEST = "55b9f0dabd79863d6bb34b4234a57461fbc21968d70958f5e920bc98ad555080"
+SHELL = "a6f559e00b69a4aa4d8cb607be18d9386c5aee55c509e2c075549dcf00e00fc7"
+PROMPT = b"rusnux# "
+
+
+def digest(path):
+    with path.open("rb") as fp:
+        return hashlib.file_digest(fp, "sha256").hexdigest()
+
+
+def provision(path):
+    with path.open("xb") as fp:
+        fp.write(b"RUSNUX-SAVE-v1\0\0")
+        fp.truncate(32 << 20)
+
+
+def convert(qemu, src, dst):
+    if dst.exists():
+        raise FileExistsError(dst)
+    sp.run([qemu / "qemu-img.exe", "convert", "-f", "raw", "-O", "vmdk", "-o",
+            "subformat=monolithicSparse,adapter_type=ide", src, dst], cwd=OUT, check=True)
+
+
+def create_vm(directory, iso, qemu):
+    """Only create new disks. Never operate on an existing VM directory."""
+    directory = directory.resolve()
+    iso = iso.resolve(strict=True)
+    if any(ch in str(iso) + directory.name for ch in '"|\r\n'):
+        raise ValueError("Invalid VMX path")
+    directory.mkdir(parents=True, exist_ok=False)
+    vmx = directory / (directory.name + ".vmx")
+    convert(qemu, "fat:ro:esp", directory / "boot.vmdk")
+    with tempfile.TemporaryDirectory(dir=OUT) as folder:
+        save = Path(folder) / "save.raw"
+        provision(save)
+        convert(qemu, save, directory / "save.vmdk")
+    config = {
+        ".encoding": "UTF-8", "config.version": "8", "virtualHW.version": "21",
+        "displayName": directory.name, "guestOS": "other-64",
+        "firmware": "efi", "uefi.secureBoot.enabled": "FALSE",
+        "bios.bootOrder": "hdd,cdrom", "numvcpus": "1", "memsize": "1024",
+        "pciBridge0.present": "TRUE", "hpet0.present": "TRUE",
+        "floppy0.present": "FALSE", "ethernet0.present": "FALSE",
+        "usb.present": "FALSE", "mks.enable3d": "FALSE",
+        "sata0.present": "TRUE", "sata0:0.present": "TRUE",
+        "sata0:0.fileName": "boot.vmdk",
+        "sata0:1.present": "TRUE", "sata0:1.deviceType": "cdrom-image",
+        "sata0:1.fileName": str(iso), "sata0:1.startConnected": "TRUE",
+        "sata0:2.present": "TRUE", "sata0:2.fileName": "save.vmdk",
+        "serial0.present": "TRUE", "serial0.fileType": "file",
+        "serial0.fileName": "console.log", "serial0.startConnected": "TRUE",
+    }
+    for bridge in range(4, 8):
+        prefix = f"pciBridge{bridge}."
+        config.update({prefix+"present": "TRUE", prefix+"virtualDev": "pcieRootPort",
+                       prefix+"functions": "8"})
+    with vmx.open("x", encoding="utf-8", newline="\n") as fp:
+        for key, value in config.items():
+            fp.write(f'{key} = "{value}"\n')
+    return vmx
+
+
+class Guest:
+    def wait(self, start=0, timeout=30):
+        end = time.monotonic() + timeout
+        while True:
+            text = self.log()[start:].replace(b"\r", b"")
+            if any(marker in text for marker in
+                   (b"FAULT", b"PANIC", b"FAILED", b"ENOSYS", b"Restarting shell")):
+                raise RuntimeError(f"Kernel error\n{text[-1024:]!r}")
+            if text.endswith(PROMPT):
+                return text[:-len(PROMPT)].decode("ascii", errors="replace")
+            if time.monotonic() > end:
+                raise TimeoutError(f"No interactive prompt\n{text[-1024:]!r}")
+            time.sleep(.02)
+
+    def check(self, command, expected="", status=0):
+        # Include the exit status so quiet failing commands never pass.
+        line = command + "; echo rc-$?"
+        start = len(self.log())
+        self.send(line)
+        result = self.wait(start)
+        output = result.removeprefix(line + "\n").removesuffix(f"rc-{status}\n")
+        if result != f"{line}\n{output}rc-{status}\n":
+            raise RuntimeError(f"Unexpected status or echo for {command!r}\n{result!r}")
+        if isinstance(expected, str):
+            valid = (output == (expected + "\n" if expected else ""))
+        else:
+            valid = expected.fullmatch(output) is not None
+        if not valid:
+            raise RuntimeError(f"{command!r}: expected {expected!r}, got {output!r}")
+        print("  PASS", command, flush=True)
+
+    def verify(self, boot, previous):
+        transcript = self.wait()
+        for marker in ("ExitBootServices OK", "ATAPI sectors", "SquashFS layers 0000000000000006",
+                       "SquashFS + writable overlay"):
+            if marker not in transcript:
+                raise RuntimeError(f"Boot is missing {marker!r}")
+        generation = int(re.search(r"save generation ([a-f0-9]+)", transcript)[1], 16)
+        if (boot == 1 and generation != 0) or (boot > 1 and generation <= previous):
+            raise RuntimeError(f"Wrong generation {generation}, previous {previous}")
+        print(f"Cold boot {boot} loaded generation {generation}", flush=True)
+        self.check("uname -srm", "Rusnux 0.1 x86_64")
+        self.check("readlink /usr/bin/sha256sum", "sha256sum-FULL")
+        self.check("sha256sum /usr/bin/dash", f"{SHELL}  /usr/bin/dash")
+
+        if boot == 1:
+            self.check("cat /etc/hostname", "puppypc")
+            self.check("test -s /etc/issue")
+            self.check("test ! -e /root/phase5")
+            self.check("mkdir /root/phase5")
+            self.check("cd /root/phase5 && pwd", "/root/phase5")
+            self.check("echo first > state")
+            self.check("ln -s state link")
+            self.check("echo copy-up >> /etc/hostname")
+            self.check("rm /etc/issue")
+            self.check("/usr/bin/printf '%09000d' 1 > large")
+            self.check("chmod 600 large")
+            self.check("touch -d @123456 large")
+            self.check("cp /bin/dash shell")
+            self.check("cd /")
+            self.check("getconf PAGESIZE", "4096")
+            self.check("echo pipe-ok | cat", "pipe-ok")
+            self.check("/usr/bin/gtk_text_info", "Syntax: /usr/bin/gtk_text_info <input_command>", 1)
+            layers = ":".join((ROOT / "tools/testing/x86_64/layers.txt").read_text().splitlines())
+            self.check("cat /proc/self/mountinfo",
+                       f"1 0 0:1 / / rw - overlay overlay rw,lowerdir={layers},upperdir=sata0.2\n"
+                       "2 1 0:2 / /proc ro - proc proc ro")
+            self.check("stat -f -c %t /proc", "9fa0")
+            self.check("stat -f -c %t /", "794c7630")
+            self.check("head -n 4 /etc/DISTRO_SPECS",
+                       re.compile(r'[^\n]*\nDISTRO_NAME="TrixiePup64Wayland"\n[^\n]*\nDISTRO_VERSION=2606\n'))
+            self.check("df -h /", re.compile(r"Filesystem[^\n]*\noverlay\s+16M\s+.+ /\n"))
+        if boot == 2:
+            self.check("cat /root/phase5/link", "first")
+            self.check("echo second >> /root/phase5/link")
+            self.check("mv /root/phase5/large /root/phase5/block")
+            self.check("bash -c 'echo bash-ok'", "bash-ok")
+        self.check("cat /etc/hostname", "puppypc\ncopy-up")
+        self.check("test ! -e /etc/issue && echo whiteout-ok", "whiteout-ok")
+        self.check("cat /root/phase5/state", "first" if boot == 1 else "first\nsecond")
+        self.check("readlink /root/phase5/link", "state")
+        name = "large" if boot == 1 else "block"
+        self.check(f"stat -c '%a %Y %s' /root/phase5/{name}", "600 123456 9000")
+        self.check(f"wc -c < /root/phase5/{name}", "9000")
+        self.check("/root/phase5/shell -c 'echo upper-elf-ok'", "upper-elf-ok")
+        if boot == 3:
+            self.check("test ! -e /root/phase5/large")
+            self.check("ls -1 /root/phase5", "block\nlink\nshell\nstate")
+            self.check("cat /root/phase5/link", "first\nsecond")
+            self.check("sha256sum /root/phase5/shell", f"{SHELL}  /root/phase5/shell")
+        self.check("sync")
+        return generation
+
+
+class QemuGuest(Guest):
+    def __init__(self, qemu, iso, directory):
+        self.directory = directory
+        self.process = None
+        save = directory / "save.raw"
+        provision(save)
+        firmware = qemu / "share"
+        self.command = [
+            qemu / "qemu-system-x86_64.exe", "-machine", "q35", "-cpu", "max", "-m", "1024",
+            "-nic", "none", "-display", "none", "-monitor", "none", "-no-reboot",
+            "-drive", f"if=pflash,format=raw,readonly=on,file={firmware / 'edk2-x86_64-code.fd'}",
+            "-drive", f"if=pflash,format=raw,snapshot=on,file={firmware / 'edk2-i386-vars.fd'}",
+            "-drive", "if=none,id=esp,format=raw,snapshot=on,file=fat:ro:esp",
+            "-device", "ide-hd,drive=esp,bus=ide.0,bootindex=1",
+            "-drive", f"media=cdrom,if=none,id=cd,readonly=on,format=raw,file={iso}",
+            "-device", "ide-cd,drive=cd,bus=ide.1",
+            "-drive", f"file={save},if=none,id=upper,format=raw",
+            "-device", "ide-hd,drive=upper,bus=ide.2", "-serial", "stdio",
+        ]
+
+    def start(self):
+        self.output = bytearray()
+        self.process = sp.Popen(self.command, cwd=OUT, stdin=sp.PIPE, stdout=sp.PIPE,
+                                stderr=sp.STDOUT, bufsize=0)
+        self.reader = threading.Thread(target=self.read_output, daemon=True)
+        self.reader.start()
+
+    def read_output(self):
+        while chunk := self.process.stdout.read(4096):
+            self.output.extend(chunk)
+
+    def log(self):
+        if self.process.poll() is not None:
+            raise RuntimeError(f"QEMU exited: {self.output[-1024:]!r}")
+        return bytes(self.output)
+
+    def send(self, line):
+        # Windows QEMU with stdio on a pipe accepts LF. Pace the 16550 FIFO.
+        for ch in (line + "\n").encode("ascii"):
+            self.process.stdin.write(bytes([ch]))
+            time.sleep(.014)
+
+    def stop(self, boot):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait(timeout=15)
+        self.reader.join(timeout=5)
+        self.process.stdin.close()
+        self.process.stdout.close()
+        (self.directory / f"boot-{boot}.log").write_bytes(self.output)
+
+
+def media_checks(qemu, iso, directory):
+    """Reject foreign media and recover the older bank from a damaged copy."""
+    refused = directory / "unmarked"
+    refused.mkdir()
+    guest = QemuGuest(qemu, iso, refused)
+    raw = refused / "save.raw"
+    with raw.open("r+b") as fp:
+        fp.write(b"UNRELATED-MEDIA!")
+    before = digest(raw)
+    guest.start()
+    try:
+        end = time.monotonic() + 30
+        while b"FAILED overlay Unmarked" not in guest.log():
+            if time.monotonic() >= end or PROMPT in guest.log():
+                raise RuntimeError(f"Expected unmarked media rejection, got {guest.log()[-512:]!r}")
+            time.sleep(.02)
+    finally:
+        guest.stop("refused")
+    if digest(raw) != before:
+        raise RuntimeError("Unmarked disk was modified")
+    print("  PASS unmarked disk rejected and unchanged", flush=True)
+
+    recovery = directory / "recovery"
+    recovery.mkdir()
+    guest = QemuGuest(qemu, iso, recovery)
+    copy = recovery / "save.raw"
+    shutil.copyfile(directory / "save.raw", copy)
+    with copy.open("r+b") as fp:
+        banks = []
+        for index in range(2):
+            fp.seek((1 + index) * 512)
+            header = fp.read(512)
+            if header[:8] != b"RXLAYER1":
+                raise RuntimeError("Missing committed save bank")
+            banks.append((int.from_bytes(header[12:20], "little"), index))
+        older, newer = sorted(banks)
+        # Simulate a torn sector in the newest payload, keeping its header.
+        pos = (8 + newer[1] * ((65536 - 8) // 2)) * 512 + 5
+        fp.seek(pos)
+        byte = fp.read(1)[0]
+        fp.seek(pos)
+        fp.write(bytes([byte ^ 1]))
+    before = digest(copy)
+    guest.start()
+    try:
+        boot = guest.wait()
+        if f"save generation {older[0]:016x}" not in boot:
+            raise RuntimeError("Did not recover the previous complete bank")
+        guest.check("cat /etc/hostname", "puppypc\ncopy-up")
+        guest.check("test ! -e /etc/issue")
+    finally:
+        guest.stop("recovery")
+    if digest(copy) != before:
+        raise RuntimeError("Recovery modified the original evidence")
+    print(f"  PASS damaged generation {newer[0]} skipped, recovered {older[0]}", flush=True)
+
+
+class VMwareGuest(Guest):
+    def __init__(self, station, vmx):
+        self.vmx = vmx
+        self.directory = vmx.parent
+        self.vmrun = [station / "vmrun.exe", "-T", "ws"]
+        self.mks = [station / "vmcli.exe", vmx, "MKS"]
+        self.console = self.directory / "console.log"
+
+    def start(self):
+        if self.console.exists():
+            raise FileExistsError(self.console)
+        sp.run([*self.vmrun, "start", self.vmx, "gui"], check=True, timeout=90)
+
+    def log(self):
+        try:
+            return self.console.read_bytes()
+        except FileNotFoundError:
+            return b""
+
+    def mks_command(self, action, arg):
+        # Workstation can reject a new pipe while it releases the previous
+        # connection. Never retry a command after the guest echoed any input.
+        before = self.log()
+        for attempt in range(4):
+            result = sp.run([*self.mks, action, arg], capture_output=True, timeout=15)
+            if result.returncode == 0:
+                return
+            error = result.stdout + result.stderr
+            if b"Failed to open a local pipe" not in error or attempt == 3:
+                raise RuntimeError(f"{action}: {error!r}")
+            time.sleep(.5 * (attempt + 1))
+            if action == "sendKeySequence" and self.log() != before:
+                return
+
+    def send(self, line):
+        self.mks_command("sendKeySequence", line + "\n")
+
+    def stop(self, boot):
+        try:
+            self.mks_command("captureScreenshot", self.directory / f"boot-{boot}.png")
+        finally:
+            # This VM and both disks were created by this invocation.
+            sp.run([*self.vmrun, "stop", self.vmx, "hard"], check=True, timeout=45)
+            if self.console.exists():
+                self.console.rename(self.directory / f"boot-{boot}.log")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--iso", type=Path, default=ISO)
+    parser.add_argument("--qemu", type=Path, default=QEMU)
+    parser.add_argument("--station", type=Path, default=VMWARE)
+    parser.add_argument("--vmware-new", type=Path, metavar="DIR",
+                        help="Test with VMware in a new directory, instead of QEMU")
+    parser.add_argument("--interactive", action="store_true",
+                        help="Create a clean VMware guest, boot it and leave it at the prompt")
+    parser.add_argument("--no-build", action="store_true", help="Reuse the disk-root EFI binary")
+    opts = parser.parse_args()
+    iso = opts.iso.resolve(strict=True)
+    if opts.interactive and not opts.vmware_new:
+        parser.error("--interactive requires --vmware-new")
+    if opts.vmware_new and opts.vmware_new.exists():
+        parser.error("Use a new VMware directory. Existing disks will not be replaced.")
+    if digest(iso) != DIGEST:
+        raise SystemExit("Unexpected TrixiePup64 Wayland 2606 ISO digest")
+    if not opts.no_build:
+        sp.run([shutil.which("pwsh") or "powershell", "-NoProfile", "-File",
+                ROOT / "scripts/build-x86_64.ps1", "-DiskRoot"], cwd=ROOT, check=True)
+    efi = OUT / "esp/EFI/BOOT/BOOTX64.EFI"
+    if not efi.is_file():
+        raise FileNotFoundError(efi)
+    if opts.vmware_new:
+        vmx = create_vm(opts.vmware_new, iso, opts.qemu)
+        guest = VMwareGuest(opts.station, vmx)
+    else:
+        directory = Path(tempfile.mkdtemp(prefix="qemu-", dir=OUT))
+        guest = QemuGuest(opts.qemu, iso, directory)
+    print(f"Evidence: {guest.directory}", flush=True)
+    record = guest.directory / "evidence.txt"
+    record.write_text(f"ISO {DIGEST}\nEFI {digest(efi)}\n", encoding="ascii")
+    if opts.interactive:
+        guest.start()
+        print(guest.wait())
+        print(f"Interactive VM: {guest.vmx}")
+        return
+    generation = 0
+    for boot in (1, 2, 3):
+        guest.start()
+        try:
+            generation = guest.verify(boot, generation)
+        except BaseException as failure:
+            try:
+                guest.stop(boot)
+            except Exception as cleanup:
+                failure.add_note(f"Guest cleanup failed: {cleanup}")
+            raise
+        guest.stop(boot)
+        with record.open("a", encoding="ascii") as out:
+            out.write(f"boot {boot} generation {generation} PASS\n")
+    if isinstance(guest, QemuGuest):
+        media_checks(opts.qemu, iso, guest.directory)
+        with record.open("a", encoding="ascii") as out:
+            out.write("unmarked media and damaged checkpoint recovery PASS\n")
+    if digest(iso) != DIGEST:
+        raise RuntimeError("Original ISO changed")
+    with record.open("a", encoding="ascii") as out:
+        out.write(f"ISO after three cold boots {DIGEST}\n")
+    print("Disk root PASSED, three cold boots, original ISO unchanged")
+
+
+if __name__ == "__main__":
+    main()

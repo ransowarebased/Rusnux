@@ -1,7 +1,7 @@
 use super::*;
-pub const FDS: usize = 32;
-pub const NONE: u8 = 255;
-pub const LIB: u8 = 3;
+pub(crate) const FDS: usize = 32;
+pub(crate) const NONE: u8 = 255;
+pub(crate) const LIB: u8 = 3;
 const PIPES: usize = 4;
 const CAP: usize = 4096;
 const FIRST: u8 = 4;
@@ -20,7 +20,9 @@ const EMPTY: Pipe = Pipe {
     readers: false,
     writers: false,
 };
-pub struct Io {
+pub(crate) struct Io {
+    #[cfg(feature = "disk-root")]
+    pub files: syscall::Files,
     pipes: [Pipe; PIPES],
     pub screen: console::Screen,
     keyboard: console::Keyboard,
@@ -37,13 +39,15 @@ pub struct Io {
     pub written: usize,
 }
 impl Io {
-    pub fn new(screen: console::Screen) -> Self {
+    pub(crate) fn new(screen: console::Screen, _clock: &Clock) -> Self {
         let mut term = [0; 36];
         for (i, v) in [0x500u32, 5, 0xbf, 0x8a3b].iter().enumerate() {
             term[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes())
         }
         term[16..25].copy_from_slice(&[0, 3, 28, 127, 21, 4, 0, 1, 0]);
         Self {
+            #[cfg(feature = "disk-root")]
+            files: syscall::Files::mount(_clock),
             pipes: [EMPTY; PIPES],
             screen,
             keyboard: Default::default(),
@@ -60,10 +64,10 @@ impl Io {
             written: 0,
         }
     }
-    pub fn buffered(&self) -> bool {
+    pub(crate) fn buffered(&self) -> bool {
         self.queued != 0 || self.ready
     }
-    pub fn poll(&mut self) -> bool {
+    pub(crate) fn poll(&mut self) -> bool {
         if !self.interactive {
             return false;
         }
@@ -116,14 +120,16 @@ impl Io {
         }
         false
     }
-    pub fn sync(&mut self, tasks: &[Task]) {
+    pub(crate) fn sync(&mut self, tasks: &[Task]) {
+        #[cfg(feature = "disk-root")]
+        self.files.reclaim(tasks);
         for p in &mut self.pipes {
             p.readers = false;
             p.writers = false
         }
         for t in tasks.iter().filter(|t| t.live()) {
             for &fd in &t.fd {
-                if (FIRST..NULL).contains(&fd) {
+                if (FIRST..FIRST + 2 * PIPES as u8).contains(&fd) {
                     let pipe = &mut self.pipes[((fd - FIRST) / 2) as usize];
                     if fd % 2 == 0 {
                         pipe.readers = true
@@ -134,7 +140,7 @@ impl Io {
             }
         }
     }
-    pub fn pipe(&mut self, t: &mut Task, addr: usize, flags: usize) -> Result<usize, isize> {
+    pub(crate) fn pipe(&mut self, t: &mut Task, addr: usize, flags: usize) -> Result<usize, isize> {
         if flags & !0x80000 != 0 {
             return Err(-22);
         }
@@ -157,7 +163,11 @@ impl Io {
         }
         Ok(0)
     }
-    pub fn read(&mut self, obj: u8, buf: &mut [u8]) -> Result<usize, isize> {
+    pub(crate) fn read(&mut self, obj: u8, buf: &mut [u8]) -> Result<usize, isize> {
+        #[cfg(feature = "disk-root")]
+        if syscall::file(obj) {
+            return self.files.read(obj, buf, None);
+        }
         if obj == NULL || buf.is_empty() {
             return Ok(0);
         }
@@ -187,7 +197,11 @@ impl Io {
         p.len -= n;
         Ok(n)
     }
-    pub fn write(&mut self, obj: u8, data: &[u8]) -> Result<usize, isize> {
+    pub(crate) fn write(&mut self, obj: u8, data: &[u8]) -> Result<usize, isize> {
+        #[cfg(feature = "disk-root")]
+        if syscall::file(obj) {
+            return self.files.write(obj, data, None);
+        }
         if obj == NULL {
             return Ok(data.len());
         }
@@ -227,7 +241,12 @@ impl Io {
         }
         Ok(n)
     }
-    pub fn ioctl(&mut self, vm: &mut Space, request: usize, arg: usize) -> Result<usize, isize> {
+    pub(crate) fn ioctl(
+        &mut self,
+        vm: &mut Space,
+        request: usize,
+        arg: usize,
+    ) -> Result<usize, isize> {
         match request {
             0x5401 => vm.put(arg, &self.term)?,
             0x5402..=0x5404 => self.term = vm.get(arg)?,
@@ -240,21 +259,86 @@ impl Io {
     }
 }
 impl Task {
-    pub fn fd(&self, n: usize) -> u8 {
+    pub(super) fn poll_fds(
+        &mut self,
+        io: &Io,
+        clock: &Clock,
+        p: usize,
+        n: usize,
+        ms: i32,
+    ) -> Result<usize, isize> {
+        const POLLIN: u16 = 0x41; // POLLIN and POLLRDNORM
+        const POLLOUT: u16 = 0x104; // POLLOUT and POLLWRNORM
+        const POLLERR: u16 = 8;
+        const POLLHUP: u16 = 16;
+        const POLLNVAL: u16 = 32;
+        if n > FDS {
+            return Err(-22);
+        }
+        let now = clock.ns();
+        if !self.blocked {
+            self.poll_until = if ms < 0 {
+                u64::MAX
+            } else {
+                now.saturating_add(ms as u64 * 1_000_000)
+            };
+        }
+        let mut ready = 0;
+        for i in 0..n {
+            let at = p.checked_add(i * 8).ok_or(-14isize)?;
+            let item = self.vm.get::<8>(at)?;
+            let fd = i32::from_le_bytes(item[..4].try_into().unwrap());
+            let req = u16::from_le_bytes(item[4..6].try_into().unwrap());
+            let obj = self.fd(fd as usize);
+            let flags = if fd < 0 {
+                0
+            } else if obj == NONE {
+                POLLNVAL
+            } else if obj <= 2 {
+                req & (POLLOUT | if io.ready { POLLIN } else { 0 })
+            } else if (FIRST..FIRST + 2 * PIPES as u8).contains(&obj) {
+                let pipe = &io.pipes[usize::from((obj - FIRST) / 2)];
+                if obj % 2 == 0 {
+                    (if pipe.len != 0 { req & POLLIN } else { 0 })
+                        | if pipe.writers { 0 } else { POLLHUP }
+                } else {
+                    (if pipe.len < CAP { req & POLLOUT } else { 0 })
+                        | if pipe.readers { 0 } else { POLLERR }
+                }
+            } else {
+                req & (POLLIN | POLLOUT)
+            };
+            self.vm.put(at + 6, &flags.to_le_bytes())?;
+            ready += usize::from(flags != 0);
+        }
+        if ready != 0 || now >= self.poll_until {
+            Ok(ready)
+        } else {
+            Err(BLOCK)
+        }
+    }
+    pub(crate) fn fd(&self, n: usize) -> u8 {
         self.fd.get(n).copied().unwrap_or(NONE)
     }
-    pub fn close(&mut self, n: usize) -> Result<usize, isize> {
+    pub(crate) fn close(&mut self, n: usize) -> Result<usize, isize> {
         if self.fd(n) == NONE {
             return Err(-9);
         }
         self.fd[n] = NONE;
         self.cloexec &= !(1 << n);
+        #[cfg(not(feature = "disk-root"))]
         if !self.fd.contains(&LIB) {
             self.offset = None
         }
         Ok(0)
     }
-    pub fn dup(&mut self, a: usize, b: usize, exact: bool, clo: bool) -> Result<usize, isize> {
+    pub(crate) fn dup(
+        &mut self,
+        a: usize,
+        b: usize,
+        exact: bool,
+        clo: bool,
+    ) -> Result<usize, isize> {
         if self.fd(a) == NONE || b >= FDS {
             return Err(-9);
         }

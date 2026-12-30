@@ -2,49 +2,80 @@ use super::*;
 use core::arch::x86_64::{__cpuid, _rdtsc};
 
 #[derive(Clone, Copy)]
-pub struct Clock {
+pub(crate) struct Clock {
     epoch: u64,
     start: u64,
     hz: u64,
 }
 impl Clock {
-    pub unsafe fn start(
+    pub(crate) unsafe fn start(
         time: unsafe extern "efiapi" fn(*mut u16, usize) -> usize,
         stall: unsafe extern "efiapi" fn(usize) -> usize,
     ) -> Self {
         let mut data = [0u16; 8];
+        // SAFETY: this firmware callback receives space for a complete EFI_TIME.
         let ok = unsafe { time(data.as_mut_ptr(), 0) } == 0;
+        // SAFETY: the boot CPU supports RDTSC at CPL0.
         let start = unsafe { _rdtsc() };
+        // SAFETY: the boot services table still owns this function pointer.
         unsafe { stall(20000) };
+        // SAFETY: the same CPU measures the interval across the firmware delay.
         let hz = (unsafe { _rdtsc() } - start) * 50;
-        let y = data[0] as u64;
-        let m = (data[1] & 255) as u64;
-        let day = (data[1] >> 8) as u64;
+        let y = u64::from(data[0]);
+        let m = u64::from(data[1] & 255);
+        let day = u64::from(data[1] >> 8);
         let leap = |n: u64| n % 4 == 0 && (n % 100 != 0 || n % 400 == 0);
         let mut days = 0;
         if ok && (1970..=9999).contains(&y) && (1..=12).contains(&m) && day > 0 {
             for n in 1970..y {
-                days += 365 + leap(n) as u64;
+                days += 365 + u64::from(leap(n));
             }
             days += [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334][m as usize - 1] + day
                 - 1
-                + (m > 2 && leap(y)) as u64;
+                + u64::from(m > 2 && leap(y));
         }
         let epoch = days * 86400
-            + (data[2] & 255) as u64 * 3600
-            + (data[2] >> 8) as u64 * 60
-            + (data[3] & 255) as u64;
+            + u64::from(data[2] & 255) * 3600
+            + u64::from(data[2] >> 8) * 60
+            + u64::from(data[3] & 255);
         Self {
             epoch,
             start,
             hz: hz.max(1),
         }
     }
-    pub fn ns(&self) -> u64 {
-        let ticks = unsafe { _rdtsc() }.wrapping_sub(self.start);
-        (ticks as u128 * 1_000_000_000 / self.hz as u128) as u64
+    #[cfg(feature = "disk-root")]
+    pub(crate) fn timeout(&self) -> u64 {
+        self.hz.saturating_mul(5)
     }
-    pub fn read(&self, vm: &mut Space, id: usize, p: usize) -> Result<usize, isize> {
+    #[cfg(feature = "disk-root")]
+    pub(crate) fn seconds(&self) -> u32 {
+        (self.epoch + self.ns() / 1_000_000_000) as u32
+    }
+    #[cfg(feature = "disk-root")]
+    pub(super) fn gettimeofday(
+        &self,
+        vm: &mut Space,
+        tv: usize,
+        tz: usize,
+    ) -> Result<usize, isize> {
+        let ns = self.ns();
+        if tv != 0 {
+            let buf = vm.user(tv, 16, true).ok_or(-14isize)?;
+            buf[..8].copy_from_slice(&(self.epoch + ns / 1_000_000_000).to_le_bytes());
+            buf[8..].copy_from_slice(&(ns / 1000 % 1_000_000).to_le_bytes());
+        }
+        if tz != 0 {
+            vm.put(tz, &[0; 8])?
+        }
+        Ok(0)
+    }
+    pub(crate) fn ns(&self) -> u64 {
+        // SAFETY: the boot CPU reads its calibrated TSC at CPL0.
+        let ticks = unsafe { _rdtsc() }.wrapping_sub(self.start);
+        (u128::from(ticks) * 1_000_000_000 / u128::from(self.hz)) as u64
+    }
+    pub(crate) fn read(&self, vm: &mut Space, id: usize, p: usize) -> Result<usize, isize> {
         let epoch = match id {
             0 | 5 => self.epoch,
             1 | 4 | 6 | 7 => 0,
@@ -59,7 +90,7 @@ impl Clock {
     }
 }
 
-pub fn random(dst: &mut [u8]) -> Result<usize, isize> {
+pub(crate) fn random(dst: &mut [u8]) -> Result<usize, isize> {
     if __cpuid(1).ecx & (1 << 30) == 0 {
         return Err(-11);
     }
@@ -67,6 +98,7 @@ pub fn random(dst: &mut [u8]) -> Result<usize, isize> {
         let mut ok = 0u8;
         let mut word: u64 = 0;
         for _ in 0..16 {
+            // SAFETY: CPUID confirmed RDRAND support. Carry reports success.
             unsafe {
                 core::arch::asm!("rdrand {}","setc {}",out(reg)word,out(reg_byte)ok,options(nostack))
             }
@@ -83,14 +115,14 @@ pub fn random(dst: &mut [u8]) -> Result<usize, isize> {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct Registration {
+pub(crate) struct Registration {
     pub robust: usize,
     pub rseq: usize,
     signature: usize,
     pub clear_tid: usize,
 }
 impl Registration {
-    pub fn register(
+    pub(crate) fn register(
         &mut self,
         vm: &mut Space,
         p: usize,
@@ -123,7 +155,7 @@ impl Registration {
     }
     /// Interrupt an active rseq critical section on a preemptive switch.
     /// A single vCPU keeps both CPU identifiers at zero.
-    pub fn preempt(&self, vm: &mut Space, ip: &mut usize) -> Result<(), isize> {
+    pub(crate) fn preempt(&self, vm: &mut Space, ip: &mut usize) -> Result<(), isize> {
         if self.rseq == 0 {
             return Ok(());
         }
@@ -153,7 +185,7 @@ impl Registration {
         }
         Ok(())
     }
-    pub fn release(&self, vm: &mut Space, pid: usize) {
+    pub(crate) fn release(&self, vm: &mut Space, pid: usize) {
         if self.clear_tid != 0 {
             let _ = vm.put(self.clear_tid, &[0; 4]);
         }

@@ -1,30 +1,46 @@
 //! Independent page tables and fixed physical slots on small EFI VMs.
 use core::{arch::asm, ptr::addr_of_mut};
-pub const BASE: usize = 1 << 32;
-pub const SIZE: usize = 20 << 20;
-pub const END: usize = BASE + SIZE;
-pub const PAGE: usize = 4096;
+#[cfg(feature = "disk-root")]
+pub(crate) mod init;
+pub(crate) const BASE: usize = 1 << 32;
+pub(crate) const SIZE: usize = if cfg!(feature = "disk-root") {
+    36 << 20
+} else {
+    20 << 20
+};
+// One last-level table maps 2 MiB. The first seven tables cover the
+// kernel identity mapping and the upper levels of the user mapping.
+const LEAF_TABLES: usize = SIZE >> 21;
+const TABLE_COUNT: usize = 7 + LEAF_TABLES;
+pub(crate) const END: usize = BASE + SIZE;
+pub(crate) const PAGE: usize = 4096;
 const NX: u64 = 1 << 63;
 
 #[repr(C, align(4096))]
 struct Pages<T>(T);
-pub const SLOTS: usize = 5;
-static mut RAM: [Pages<[u8; SIZE]>; SLOTS] = [const { Pages([0; SIZE]) }; SLOTS];
-static mut TABLES: [Pages<[[u64; 512]; 17]>; SLOTS] = [const { Pages([[0; 512]; 17]) }; SLOTS];
+pub(crate) const SLOTS: usize = 5;
+// execve builds a replacement image before discarding the old mappings.
+const SPACES: usize = SLOTS + cfg!(feature = "disk-root") as usize;
+static mut RAM: [Pages<[u8; SIZE]>; SPACES] = [const { Pages([0; SIZE]) }; SPACES];
+static mut TABLES: [Pages<[[u64; 512]; TABLE_COUNT]>; SPACES] =
+    [const { Pages([[0; 512]; TABLE_COUNT]) }; SPACES];
 
-pub struct Space {
+pub(crate) struct Space {
     root: usize,
     ram: &'static mut [u8],
     pt: &'static mut [u64],
 }
 impl Space {
     /// Called once per distinct slot, with interrupts masked and EFI identity mappings still active.
-    pub unsafe fn install(slot: usize) -> Self {
+    pub(crate) unsafe fn install(slot: usize) -> Self {
+        // SAFETY: install is called exactly once per backing slot.
         let ram = unsafe { &mut *addr_of_mut!(RAM[slot].0) };
+        // SAFETY: the same slot uniquely owns these page-aligned tables.
         let t = unsafe { &mut *addr_of_mut!(TABLES[slot].0) };
         let root = t.as_ptr() as usize;
         let table = |n: usize| (root + n * PAGE) as u64 | 7;
         let sp: usize;
+        // SAFETY: reading the boot stack pointer does not modify the stack.
         unsafe { asm!("mov {}, rsp",out(reg) sp) };
         assert!(sp < BASE && root + size_of_val(t) <= BASE && ram.as_ptr() as usize + SIZE <= BASE);
         t[0][0] = table(1);
@@ -36,17 +52,19 @@ impl Space {
             }
         }
         t[1][4] = table(6);
-        for i in 0..10 {
+        for i in 0..LEAF_TABLES {
             t[6][i] = table(7 + i);
         }
         let pt = t[7..].as_flattened_mut();
+        // SAFETY: the new PML4 maps the stack, kernel and all low device addresses.
         unsafe { asm!("mov cr3, {}",in(reg) root,options(nostack)) };
         Self { root, ram, pt }
     }
-    pub fn activate(&self) {
+    pub(crate) fn activate(&self) {
+        // SAFETY: this root remains allocated and maps the running kernel identically.
         unsafe { asm!("mov cr3, {}",in(reg) self.root,options(nostack)) }
     }
-    pub fn fork_from(&mut self, parent: &Space) {
+    pub(crate) fn fork_from(&mut self, parent: &Space) {
         for (i, &pte) in parent.pt.iter().enumerate() {
             let at = i * PAGE;
             if self.pt[i] != 0 && pte == 0 {
@@ -60,33 +78,34 @@ impl Space {
             };
         }
     }
-    pub fn put(&mut self, addr: usize, data: &[u8]) -> Result<(), isize> {
+    pub(crate) fn put(&mut self, addr: usize, data: &[u8]) -> Result<(), isize> {
         self.user(addr, data.len(), true)
             .ok_or(-14isize)?
             .copy_from_slice(data);
         Ok(())
     }
-    pub fn get<const N: usize>(&mut self, addr: usize) -> Result<[u8; N], isize> {
+    pub(crate) fn get<const N: usize>(&mut self, addr: usize) -> Result<[u8; N], isize> {
         Ok(self
             .user(addr, N, false)
             .ok_or(-14isize)?
             .try_into()
             .unwrap())
     }
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         for (i, pte) in self.pt.iter_mut().enumerate() {
             if *pte != 0 {
                 self.ram[i * PAGE..(i + 1) * PAGE].fill(0);
                 *pte = 0
             }
         }
+        // SAFETY: the active root is valid. Reloading CR3 flushes old user translations.
         unsafe { asm!("mov rax, cr3","mov cr3, rax",out("rax") _) };
     }
-    pub fn bytes(&mut self, addr: usize, len: usize) -> Option<&mut [u8]> {
+    pub(crate) fn bytes(&mut self, addr: usize, len: usize) -> Option<&mut [u8]> {
         let i = addr.checked_sub(BASE)?;
         self.ram.get_mut(i..i.checked_add(len)?)
     }
-    pub fn user(&mut self, addr: usize, len: usize, write: bool) -> Option<&mut [u8]> {
+    pub(crate) fn user(&mut self, addr: usize, len: usize, write: bool) -> Option<&mut [u8]> {
         let i = addr.checked_sub(BASE)?;
         let end = i.checked_add(len)?;
         let flags = if write { 7 } else { 5 };
@@ -100,7 +119,7 @@ impl Space {
         }
         self.bytes(addr, len)
     }
-    pub fn map(&mut self, addr: usize, len: usize, prot: usize) -> Option<()> {
+    pub(crate) fn map(&mut self, addr: usize, len: usize, prot: usize) -> Option<()> {
         let i = addr.checked_sub(BASE)?;
         let end = i.checked_add(len)?;
         if end > SIZE || prot > 7 || len == 0 {
@@ -114,6 +133,7 @@ impl Space {
             } else {
                 pa as u64 | 5 | (prot as u64 & 2) | if prot & 4 == 0 { NX } else { 0 }
             };
+            // SAFETY: the checked page index lies within this canonical user mapping.
             unsafe { asm!("invlpg [{}]",in(reg) (BASE+n*PAGE),options(nostack)) };
         }
         Some(())

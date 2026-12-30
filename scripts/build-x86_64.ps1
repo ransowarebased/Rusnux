@@ -1,9 +1,17 @@
-param([switch]$Test, [string]$QemuDir = 'D:\Programacao\qemu', [string]$Fixtures)
+param([switch]$Test, [string]$QemuDir = 'D:\Programacao\qemu', [string]$Fixtures, [switch]$DiskRoot, [string]$Layers)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'out\x86_64'
 $features = @('uefi-boot')
 $marker = 'Rusnux x86_64 conventional RAM found, ExitBootServices OK'
+if ($DiskRoot) {
+    if ($Fixtures) { throw 'Select either -Fixtures or -DiskRoot' }
+    if ($Test) { throw 'Use tools/testing/test-x86_64-storage.py for the disk-root boot test' }
+    if (!$Layers) { $Layers = Join-Path $root 'tools\testing\x86_64\layers.txt' }
+    $env:RUSNUX_SFS = (Resolve-Path $Layers).Path
+    $out = Join-Path $out 'storage'
+    $features = @('disk-root')
+}
 if ($Fixtures) {
     $out = Join-Path $out 'userspace'
     $features = @('userspace')

@@ -118,7 +118,11 @@ impl Scheduler {
                 found = true;
             }
         }
-        if found { Ok(0) } else { Err(-3) }
+        if found {
+            Ok(0)
+        } else {
+            Err(-3)
+        }
     }
     fn step(&mut self, i: usize) {
         let t = &mut self.tasks[i];
@@ -130,6 +134,7 @@ impl Scheduler {
         }
         if !s.blocked {
             entry::fs(s.fs);
+            // SAFETY: the selected task owns its active page tables and saved register frame.
             let tick = unsafe { entry::enter(&mut s.ctx) };
             entry::fs(0);
             if tick != 0 {
@@ -149,7 +154,7 @@ impl Scheduler {
                 return;
             }
             56..=58 => self.fork(i, args),
-            59 => match t.exec(a, b, c) {
+            59 => match t.exec(&mut self.io, a, b, c) {
                 Ok(()) => return,
                 Err(e) => Err(e),
             },
@@ -179,7 +184,7 @@ impl Scheduler {
             t.ctx.regs[0] = rc.unwrap_or_else(|e| e as usize)
         }
     }
-    fn launch(&mut self, exe: &[u8], args: &[&str], env: &[&str]) -> usize {
+    fn launch(&mut self, exe: &[u8], loader: &[u8], args: &[&str], env: &[&str]) -> usize {
         for t in &mut self.tasks {
             t.state = State::fresh()
         }
@@ -188,7 +193,7 @@ impl Scheduler {
         let root = &mut self.tasks[0];
         root.vm.activate();
         root.vm.reset();
-        let (ip, sp) = elf::prepare(&mut root.vm, exe, LOADER, args, env).expect("ELF");
+        let (ip, sp) = elf::prepare(&mut root.vm, exe, loader, args, env).expect("ELF");
         root.pid = 1;
         root.ctx = Context::new(ip, sp);
         loop {
@@ -211,6 +216,7 @@ impl Scheduler {
             }
             if self.tasks.iter().all(|t| !t.live() || t.blocked) {
                 if self.timer && self.ticks != 0 && !self.io.buffered() {
+                    // SAFETY: the IDT and periodic APIC tick are installed before enabling interrupts.
                     unsafe { core::arch::asm!("sti", "hlt", "cli", options(nostack)) }
                 } else {
                     for _ in 0..256 {
@@ -221,66 +227,108 @@ impl Scheduler {
         }
     }
 }
-pub unsafe fn run(screen: console::Screen, clock: Clock) -> ! {
+pub(crate) unsafe fn run(screen: console::Screen, clock: Clock) -> ! {
+    // SAFETY: the EFI handoff excludes other CPUs and interrupts at this point.
     unsafe { entry::install() };
     let mut scheduler = Scheduler {
         tasks: core::array::from_fn(|i| Task {
+            // SAFETY: from_fn provides each physical task slot exactly once.
             vm: unsafe { Space::install(i) },
             state: State::fresh(),
         }),
-        io: Io::new(screen),
+        io: Io::new(screen, &clock),
         clock,
         next_pid: 2,
         timer: false,
         ticks: 0,
     };
+    // SAFETY: the timer vector is installed and clock calibration is complete.
     scheduler.timer = unsafe { entry::timer(&scheduler.clock) };
     if !scheduler.timer {
         serial(b"FAILED: xAPIC timer required\r\n");
         halt()
     }
     serial(b"xAPIC timer enabled\r\n");
-    let vm = &mut scheduler.tasks[0].vm;
-    let mut header = [0u8; 64];
-    header.copy_from_slice(&CASES[0].0[..64]);
-    assert!(elf::valid_header(&header));
-    assert!(elf::prepare(vm, &header, LOADER, &["truncated"], &[]).is_none());
-    header[18] = 183;
-    assert!(!elf::valid_header(&header));
-    assert!(vm.user(BASE - 1, 2, false).is_none() && vm.user(END - 1, 2, false).is_none());
-    vm.map(BASE, PAGE, 5).unwrap();
-    assert!(vm.user(BASE, 1, false).is_some() && vm.user(BASE, 1, true).is_none());
-    assert!(vm.user(BASE + PAGE - 1, 2, false).is_none());
-    serial(b"ELF and user buffer checks passed\r\n");
-    for &(exe, args, expected, status) in CASES {
-        serial(b"\r\nEXEC ");
-        serial(args[0].as_bytes());
-        serial(b"\r\n");
-        let rc = scheduler.launch(exe, args, &[]);
-        serial(b"\r\nwait status / calls ");
-        hex(rc);
-        hex(scheduler.tasks[0].calls);
-        if rc != status << 8 || &scheduler.io.output[..scheduler.io.written] != expected {
-            serial(b"FAILED\r\n");
-            halt()
+    #[cfg(feature = "disk-root")]
+    {
+        scheduler.io.interactive = true;
+        scheduler.io.screen.clear();
+        loop {
+            let shell = scheduler
+                .io
+                .files
+                .executable("/bin/dash")
+                .expect("root shell");
+            let loader = scheduler
+                .io
+                .files
+                .executable(elf::LOADER_PATH)
+                .expect("root loader");
+            scheduler
+                .io
+                .screen
+                .print(b"Rusnux x86_64  |  SquashFS + writable overlay  |  /bin/dash\n");
+            scheduler.launch(
+                &shell,
+                &loader,
+                &["/bin/dash", "-i"],
+                &[
+                    "PS1=rusnux# ",
+                    "PATH=/bin:/usr/bin:/sbin:/usr/sbin",
+                    "HOME=/root",
+                    "TERM=dumb",
+                    "LC_ALL=C",
+                ],
+            );
+            scheduler.io.files.sync().expect("save on exit");
+            scheduler.io.screen.print(b"\nRestarting shell\n");
         }
-        serial(b"PASS\r\n");
     }
-    serial(b"Preemptions ");
-    hex(scheduler.ticks);
-    serial(b"\r\nx86_64 userspace PASSED\r\n");
-    scheduler.io.interactive = true;
-    scheduler.io.screen.clear();
-    loop {
-        scheduler
-            .io
-            .screen
-            .print(b"Rusnux x86_64  |  TrixiePup 2606  |  dash\n");
-        scheduler.launch(
-            SHELL,
-            &["/bin/dash", "-i"],
-            &["PS1=rusnux# ", "PATH=/bin:/usr/bin", "HOME=/", "TERM=dumb"],
-        );
-        scheduler.io.screen.print(b"\nRestarting shell\n");
+    #[cfg(not(feature = "disk-root"))]
+    {
+        let vm = &mut scheduler.tasks[0].vm;
+        let mut header = [0u8; 64];
+        header.copy_from_slice(&CASES[0].0[..64]);
+        assert!(elf::valid_header(&header));
+        assert!(elf::prepare(vm, &header, LOADER, &["truncated"], &[]).is_none());
+        header[18] = 183;
+        assert!(!elf::valid_header(&header));
+        assert!(vm.user(BASE - 1, 2, false).is_none() && vm.user(END - 1, 2, false).is_none());
+        vm.map(BASE, PAGE, 5).unwrap();
+        assert!(vm.user(BASE, 1, false).is_some() && vm.user(BASE, 1, true).is_none());
+        assert!(vm.user(BASE + PAGE - 1, 2, false).is_none());
+        serial(b"ELF and user buffer checks passed\r\n");
+        for &(exe, args, expected, status) in CASES {
+            serial(b"\r\nEXEC ");
+            serial(args[0].as_bytes());
+            serial(b"\r\n");
+            let rc = scheduler.launch(exe, LOADER, args, &[]);
+            serial(b"\r\nwait status / calls ");
+            hex(rc);
+            hex(scheduler.tasks[0].calls);
+            if rc != status << 8 || &scheduler.io.output[..scheduler.io.written] != expected {
+                serial(b"FAILED\r\n");
+                halt()
+            }
+            serial(b"PASS\r\n");
+        }
+        serial(b"Preemptions ");
+        hex(scheduler.ticks);
+        serial(b"\r\nx86_64 userspace PASSED\r\n");
+        scheduler.io.interactive = true;
+        scheduler.io.screen.clear();
+        loop {
+            scheduler
+                .io
+                .screen
+                .print(b"Rusnux x86_64  |  TrixiePup 2606  |  dash\n");
+            scheduler.launch(
+                SHELL,
+                LOADER,
+                &["/bin/dash", "-i"],
+                &["PS1=rusnux# ", "PATH=/bin:/usr/bin", "HOME=/", "TERM=dumb"],
+            );
+            scheduler.io.screen.print(b"\nRestarting shell\n");
+        }
     }
 }

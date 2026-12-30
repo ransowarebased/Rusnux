@@ -1,7 +1,7 @@
 //! EFI framebuffer and polled AT keyboard for the virtual console.
-use rusnux_fonts as font;
 use crate::serial;
 use core::{arch::asm, ptr};
+use rusnux_fonts as font;
 #[repr(C)]
 struct Info {
     version: u32,
@@ -26,7 +26,7 @@ struct Gop {
     mode: *const Mode,
 }
 #[derive(Clone, Copy, Default)]
-pub struct Screen {
+pub(crate) struct Screen {
     base: usize,
     stride: usize,
     cols: usize,
@@ -36,11 +36,12 @@ pub struct Screen {
 }
 const W: usize = font::FONT_WIDTH * 2;
 const H: usize = font::FONT_HEIGHT * 2 + 4;
-pub unsafe fn locate(
+pub(crate) unsafe fn locate(
     locate: unsafe extern "efiapi" fn(*const u32, usize, *mut usize) -> usize,
 ) -> Screen {
     let guid = [0x9042a9de, 0x4a3823dc, 0xde7afb96, 0x6a5180d0];
     let mut p = 0;
+    // SAFETY: the locate callback is used while the firmware owns the GOP tables.
     unsafe {
         if locate(guid.as_ptr(), 0, &mut p) == 0 && p != 0 {
             let m = &*(*(p as *const Gop)).mode;
@@ -67,13 +68,14 @@ pub unsafe fn locate(
     Screen::default()
 }
 impl Screen {
-    pub fn size(&self) -> [u8; 8] {
+    pub(crate) fn size(&self) -> [u8; 8] {
         [self.rows as u8, 0, self.cols as u8, 0, 0, 0, 0, 0]
     }
     fn pixel(&self, i: usize, c: u32) {
+        // SAFETY: the geometry and stride were checked against the low GOP aperture.
         unsafe { ptr::write_volatile((self.base as *mut u32).add(i), c) }
     }
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         for i in 0..(self.rows * H + 16) * self.stride {
             self.pixel(i, 0x101820)
         }
@@ -97,7 +99,7 @@ impl Screen {
             }
         }
     }
-    pub fn print(&mut self, bytes: &[u8]) {
+    pub(crate) fn print(&mut self, bytes: &[u8]) {
         serial(bytes);
         if self.base == 0 {
             return;
@@ -128,6 +130,7 @@ impl Screen {
             if self.y >= self.rows {
                 self.y -= 1;
                 let line = H * self.stride;
+                // SAFETY: rows fit the mapped framebuffer and ptr::copy permits overlap.
                 unsafe {
                     let fb = (self.base as *mut u32).add(8 * self.stride);
                     ptr::copy(fb.add(line), fb, self.y * line)
@@ -140,18 +143,19 @@ impl Screen {
         self.glyph(b'_')
     }
 }
-pub fn input(port: u16) -> u8 {
+pub(crate) fn input(port: u16) -> u8 {
     let byte: u8;
+    // SAFETY: port reads run only in kernel mode on the CPU owning the console.
     unsafe { asm!("in al,dx",in("dx")port,out("al")byte,options(nostack)) };
     byte
 }
 #[derive(Default)]
-pub struct Keyboard {
+pub(crate) struct Keyboard {
     shift: bool,
     ctrl: bool,
 }
 impl Keyboard {
-    pub fn poll(&mut self) -> Option<u8> {
+    pub(crate) fn poll(&mut self) -> Option<u8> {
         if input(0x3fd) & 1 != 0 {
             return Some(input(0x3f8));
         }

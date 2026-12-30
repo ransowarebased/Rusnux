@@ -3,7 +3,7 @@
 use core::{arch::asm, panic::PanicInfo, ptr};
 
 #[cfg(feature = "userspace")]
-use crate::{entry, kernel, mm};
+use crate::kernel;
 
 #[cfg(feature = "userspace")]
 pub(crate) fn hex(v: usize) {
@@ -48,6 +48,7 @@ struct Map([u8; 128 * 1024]);
 static mut MAP: Map = Map([0; 128 * 1024]);
 
 pub(crate) fn out(port: u16, value: u8) {
+    // SAFETY: only the boot CPU programs COM1 and the legacy PIC at CPL0.
     unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nostack)) }
 }
 
@@ -55,6 +56,7 @@ pub(crate) fn serial(bytes: &[u8]) {
     for &byte in bytes {
         for _ in 0..100_000 {
             let status: u8;
+            // SAFETY: the guest exposes the COM1 line status register at this port.
             unsafe { asm!("in al, dx", in("dx") COM1 + 5, out("al") status, options(nostack)) }
             if status & 0x20 != 0 {
                 out(COM1, byte);
@@ -66,12 +68,18 @@ pub(crate) fn serial(bytes: &[u8]) {
 
 pub(crate) fn halt() -> ! {
     loop {
+        // SAFETY: the CPU is in kernel mode and will never resume this context.
         unsafe { asm!("cli", "hlt", options(nostack)) }
     }
 }
 
 #[panic_handler]
-fn panic(_: &PanicInfo<'_>) -> ! {
+fn panic(_info: &PanicInfo<'_>) -> ! {
+    #[cfg(feature = "disk-root")]
+    if let Some(loc) = _info.location() {
+        serial(loc.file().as_bytes());
+        hex(loc.line() as usize);
+    }
     serial(b"PANIC\r\n");
     halt()
 }
@@ -86,36 +94,54 @@ unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> u
     out(COM1 + 2, 7);
     out(COM1 + 4, 3);
     serial(b"Rusnux x86_64 X1.0 UEFI\r\n");
+    // SAFETY: the entry ABI supplies a valid table until ExitBootServices succeeds.
     let boot = unsafe { &*(*table).boot };
     #[cfg(feature = "userspace")]
+    // SAFETY: GOP and the clock callbacks are queried before firmware handoff.
     let (screen, clock) = unsafe {
         (
             kernel::console::locate(boot.locate),
             kernel::Clock::start((*(*table).runtime).get_time, boot.stall),
         )
     };
+    // SAFETY: this single EFI entry owns the static scratch area.
     let map = unsafe { ptr::addr_of_mut!(MAP.0).cast::<u8>() };
     for _ in 0..3 {
         let mut size = size_of::<Map>();
         let (mut key, mut stride, mut version) = (0, 0, 0);
+        // SAFETY: size describes the entire aligned buffer and the outputs are local.
         let status = unsafe { (boot.get_map)(&mut size, map, &mut key, &mut stride, &mut version) };
-        if status != 0 || stride < 40 || size < stride || !size.is_multiple_of(stride) {
+        if status != 0
+            || size > size_of::<Map>()
+            || stride < 40
+            || size < stride
+            || !size.is_multiple_of(stride)
+        {
             serial(b"GetMemoryMap failed\r\n");
             halt();
         }
         // No firmware allocations or logging between these calls.
+        // SAFETY: image and key belong to this still-active boot services instance.
         match unsafe { (boot.exit)(image, key) } {
             0 => {
+                // SAFETY: kernel mode is active and its IDT has not been installed yet.
                 unsafe { asm!("cli", options(nostack)) };
+                // SAFETY: the successful call filled exactly size bytes of MAP.
                 let descriptors = unsafe { core::slice::from_raw_parts(map, size) };
                 if descriptors
                     .chunks_exact(stride)
                     .any(|d| d[..4] == 7u32.to_le_bytes())
                 {
                     serial(b"Rusnux x86_64 conventional RAM found, ExitBootServices OK\r\n");
-                    #[cfg(feature = "userspace")]
+                    #[cfg(all(feature = "userspace", not(feature = "disk-root")))]
+                    // SAFETY: the CPU owns the low identity mapping with interrupts disabled.
                     unsafe {
                         kernel::run(screen, clock)
+                    }
+                    #[cfg(feature = "disk-root")]
+                    // SAFETY: firmware has released the CPU. The boot image owns the new stack.
+                    unsafe {
+                        crate::mm::init::enter(screen, clock)
                     }
                 } else {
                     serial(b"No conventional RAM\r\n");

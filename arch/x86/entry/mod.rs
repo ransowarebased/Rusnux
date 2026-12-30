@@ -6,10 +6,12 @@ use core::{
 };
 
 const EFER: u32 = 0xc0000080;
-pub fn fs(base: usize) {
+pub(crate) fn fs(base: usize) {
+    // SAFETY: the scheduler passes zero or a canonical address in the user range.
     unsafe { msr(0xc0000100, base as u64) }
 }
 unsafe fn msr(id: u32, value: u64) {
+    // SAFETY: callers supply supported MSRs and valid values at CPL0.
     unsafe {
         asm!("wrmsr",in("ecx")id,in("eax")value as u32,in("edx")(value>>32) as u32, options(nostack))
     };
@@ -36,7 +38,7 @@ static mut TSS: [u8; 104] = [0; 104];
 static mut IDT: [u128; 256] = [0; 256];
 
 unsafe extern "sysv64" {
-    pub fn enter(ctx: *mut Context) -> usize;
+    pub(crate) fn enter(ctx: *mut Context) -> usize;
     fn timer_entry();
     fn spurious();
     fn syscall_entry();
@@ -44,7 +46,8 @@ unsafe extern "sysv64" {
     fn fault_plain();
 }
 
-pub unsafe fn install() {
+pub(crate) unsafe fn install() {
+    // SAFETY: interrupts are disabled on the only CPU and these tables are static.
     unsafe {
         let tss = addr_of_mut!(TSS) as u64;
         let stack = addr_of_mut!(FAULT_STACK.0) as usize + 65536;
@@ -80,7 +83,7 @@ pub unsafe fn install() {
         let lo: u32;
         let hi: u32;
         asm!("rdmsr",in("ecx") EFER,out("eax")lo,out("edx")hi);
-        msr(EFER, ((hi as u64) << 32) | lo as u64 | 0x801);
+        msr(EFER, (u64::from(hi) << 32) | u64::from(lo) | 0x801);
         msr(0xc0000081, (16 << 48) | (8 << 32));
         msr(0xc0000082, syscall_entry as *const () as u64);
         msr(0xc0000084, 0x47700);
@@ -100,12 +103,12 @@ extern "sysv64" fn exception(code: usize, ip: usize, cr2: usize) -> ! {
 // dereferenced in supervisor mode. Save SSE/x87 state across process switches.
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
-pub struct Context {
+pub(crate) struct Context {
     pub regs: [usize; 20],
     pub fp: [u8; 512],
 }
 impl Context {
-    pub fn new(ip: usize, sp: usize) -> Self {
+    pub(crate) fn new(ip: usize, sp: usize) -> Self {
         let mut c = Self {
             regs: [0; 20],
             fp: [0; 512],
@@ -242,7 +245,8 @@ fault_error:
 static mut apic_eoi: usize = 0;
 /// Calibrate the legacy xAPIC countdown against the EFI-calibrated TSC.
 /// Return false if the required timer is unavailable.
-pub unsafe fn timer(clock: &crate::kernel::Clock) -> bool {
+pub(crate) unsafe fn timer(clock: &crate::kernel::Clock) -> bool {
+    // SAFETY: the IDT is live. Verify xAPIC mode and a low MMIO base before access.
     unsafe {
         let low: u32;
         let high: u32;

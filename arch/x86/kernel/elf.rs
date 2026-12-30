@@ -1,8 +1,16 @@
 //! Minimal ELF64 PIE loader for the x86-64 bring-up harness.
-use crate::mm::{BASE, END, PAGE, Space};
+use crate::mm::{Space, BASE, END, PAGE};
 
+#[cfg(feature = "disk-root")]
+pub(crate) const LOADER_PATH: &str = "/lib64/ld-linux-x86-64.so.2";
 const INTERP: usize = BASE + 0x400000;
 const LIMIT: usize = 0x400000;
+pub(super) const ARG_COUNT: usize = if cfg!(feature = "disk-root") { 128 } else { 32 };
+pub(super) const ARG_LEN: usize = if cfg!(feature = "disk-root") {
+    1024
+} else {
+    256
+};
 fn word(data: &[u8], i: usize) -> Option<usize> {
     Some(usize::from_le_bytes(data.get(i..i + 8)?.try_into().ok()?))
 }
@@ -12,7 +20,7 @@ struct Image {
     count: usize,
     dynamic: bool,
 }
-pub fn valid_header(data: &[u8]) -> bool {
+pub(crate) fn valid_header(data: &[u8]) -> bool {
     data.len() >= 64
         && &data[..7] == b"\x7fELF\x02\x01\x01"
         && data[16..20] == [3, 0, 62, 0]
@@ -79,7 +87,7 @@ fn load(vm: &mut Space, data: &[u8], base: usize) -> Option<Image> {
     })
 }
 
-pub fn prepare(
+pub(crate) fn prepare(
     vm: &mut Space,
     exe: &[u8],
     loader: &[u8],
@@ -97,10 +105,10 @@ pub fn prepare(
         (app.entry, 0)
     };
     vm.map(END - 0x200000, 0x200000, 3)?;
-    if args.is_empty() || args.len() + env.len() > 32 {
+    if args.is_empty() || args.len() + env.len() > ARG_COUNT {
         return None;
     }
-    let mut argv = [0usize; 34];
+    let mut argv = [0usize; ARG_COUNT + 2];
     let mut top = END;
     for (i, s) in args.iter().chain(env).enumerate() {
         top = top.checked_sub(s.len() + 1)?;

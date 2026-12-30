@@ -6,6 +6,8 @@
 #![no_main]
 #![allow(unsafe_op_in_unsafe_fn, missing_docs, clippy::all)]
 
+#[cfg(feature = "disk-root")]
+extern crate alloc;
 #[path = "boot/efi.rs"]
 mod efi;
 #[cfg(feature = "userspace")]
@@ -14,6 +16,9 @@ mod entry;
 mod kernel;
 #[cfg(feature = "userspace")]
 mod mm;
+#[cfg(feature = "disk-root")]
+#[path = "pci/direct.rs"]
+mod pci;
 
 #[cfg(feature = "userspace")]
 pub(crate) use efi::{halt, hex, out, serial};

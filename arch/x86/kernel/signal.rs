@@ -1,13 +1,13 @@
 use super::*;
 #[derive(Clone, Copy, Default)]
-pub struct Action {
+pub(crate) struct Action {
     handler: usize,
     flags: usize,
     restorer: usize,
     mask: usize,
 }
 #[derive(Clone, Copy)]
-pub struct Signals {
+pub(crate) struct Signals {
     suspended: Option<usize>,
     actions: [Action; 64],
     mask: usize,
@@ -19,7 +19,7 @@ fn bit(n: usize) -> usize {
 }
 const UNMASKABLE: usize = (1 << 8) | (1 << 18);
 impl Signals {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             suspended: None,
             actions: [Action::default(); 64],
@@ -28,10 +28,10 @@ impl Signals {
             saved: None,
         }
     }
-    pub fn fork(&mut self) {
+    pub(crate) fn fork(&mut self) {
         self.pending = 0
     }
-    pub fn exec(&mut self) {
+    pub(crate) fn exec(&mut self) {
         for a in &mut self.actions {
             if a.handler != 1 {
                 *a = Action::default()
@@ -39,7 +39,7 @@ impl Signals {
         }
         self.saved = None;
     }
-    pub fn action(
+    pub(crate) fn action(
         &mut self,
         vm: &mut Space,
         n: usize,
@@ -75,7 +75,7 @@ impl Signals {
         }
         Ok(0)
     }
-    pub fn mask(
+    pub(crate) fn mask(
         &mut self,
         vm: &mut Space,
         how: usize,
@@ -102,7 +102,7 @@ impl Signals {
         self.mask = mask & !UNMASKABLE;
         Ok(0)
     }
-    pub fn suspend(&mut self, vm: &mut Space, p: usize, len: usize) -> Result<usize, isize> {
+    pub(crate) fn suspend(&mut self, vm: &mut Space, p: usize, len: usize) -> Result<usize, isize> {
         if len != 8 {
             return Err(-22);
         }
@@ -113,12 +113,12 @@ impl Signals {
         }
         Err(BLOCK)
     }
-    pub fn send(&mut self, n: usize) {
+    pub(crate) fn send(&mut self, n: usize) {
         if n != 0 && self.actions[n - 1].handler != 1 {
             self.pending |= bit(n)
         }
     }
-    pub fn restore(&mut self, c: &mut Context) -> bool {
+    pub(crate) fn restore(&mut self, c: &mut Context) -> bool {
         if let Some((ctx, mask)) = self.saved.take() {
             *c = ctx;
             self.mask = mask;
@@ -127,7 +127,7 @@ impl Signals {
             false
         }
     }
-    pub fn deliver(
+    pub(crate) fn deliver(
         &mut self,
         vm: &mut Space,
         c: &mut Context,
