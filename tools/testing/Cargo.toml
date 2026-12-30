@@ -15,3 +15,4 @@ path = "check-dtb.rs"
 rusnux-arm-smccc = { path = "../../arch/arm64/kernel", features = ["devtree"] }
 rusnux-board-sm6125-ginkgo = { path = "../../arch/arm64/boards/sm6125-ginkgo", default-features = false }
 rusnux-of = { path = "../../drivers/of" }
+rusnux-drv-display = { path = "../../drivers/video" }

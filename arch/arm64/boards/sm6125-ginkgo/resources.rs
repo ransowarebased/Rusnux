@@ -40,6 +40,8 @@ pub struct Spmi {
 pub struct Usb {
     /// QSCRATCH wrapper register window (encloses the DWC3 core).
     pub wrapper: MemRange,
+    /// DWC3 interrupt resolved through the device tree.
+    pub irq: u32,
     /// QUSB2 PHY register window.
     pub phy: MemRange,
     /// PHY clamp/reset register window.
@@ -156,6 +158,7 @@ impl Resources {
             }
         });
 
+        let mut gcc_id = None;
         let (mut wake, mut arb, mut gcc, mut phy) = (None, None, None, None);
         let (mut uart, mut watchdog, mut pshold) = (None, None, None);
         let (mut splash, mut ramoops, mut qsee) = (None, None, None);
@@ -178,6 +181,7 @@ impl Resources {
                 arb = resolve_spmi(d);
             } else if n.is_compatible("qcom,gcc-trinket") || n.is_compatible("qcom,gcc-sm6125") {
                 gcc = d.checked_reg(0, 0x38010, ADDR_BITS);
+                gcc_id = gcc.and_then(|_| n.phandle());
             } else if n.is_compatible("qcom,sde-kms") {
                 display = resolve_display(d);
             } else if n.is_compatible("qcom,kgsl-3d0") {
@@ -219,6 +223,22 @@ impl Resources {
                 if !non_rem || !width8 {
                     return;
                 }
+                // Match the SDHCI probe before mapping the host. Each GCC
+                // clock specifier contains a provider phandle and one cell.
+                let (Some(provider), Some(names), Some(clocks)) =
+                    (gcc_id, n.property("clock-names"), n.property("clocks"))
+                else {
+                    return;
+                };
+                for name in ["iface", "core"] {
+                    let index = names.value.split(|b| *b == 0).position(|s| {
+                        s.strip_suffix(b"_clk").unwrap_or(s) == name.as_bytes()
+                    });
+                    let clock = index.and_then(|i| clocks.value.chunks_exact(8).nth(i));
+                    if !clock.is_some_and(|c| c[..4] == provider.to_be_bytes()) {
+                        return;
+                    }
+                }
                 let (Some(host), Some(queue), Some(irq)) = (
                     d.checked_named_reg("hc_mem", 0, 0x38c, ADDR_BITS)
                         .or_else(|| d.checked_named_reg("hc", 0, 0x38c, ADDR_BITS)),
@@ -244,12 +264,15 @@ impl Resources {
                 ) else {
                     return;
                 };
+                let Some(irq) = resolve_spi(d, "dwc_usb3", gic_id, wake) else {
+                    return;
+                };
                 if core.base == wrapper.base
                     && core.size <= wrapper.size
-                    && resolve_spi(d, "dwc_usb3", gic_id, wake).is_some()
                 {
                     usb = Some(Usb {
                         wrapper,
+                        irq,
                         phy,
                         clamp,
                     });

@@ -1,7 +1,12 @@
 //! Host-side check of the kernel's matcher, without touching device registers.
 use rusnux_arm_smccc::devtree as platform;
 use rusnux_board_sm6125_ginkgo::resources;
+use rusnux_drv_display::{BlockList, PipeClass};
 use rusnux_of::fdt;
+
+fn offsets(list: &BlockList) -> Vec<usize> {
+    (0..list.len()).map(|i| list.get(i).unwrap()).collect()
+}
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -37,21 +42,32 @@ fn main() {
             );
             println!("timer_ppis={:?}", r.timer_ppis);
             if let Some(d) = r.display {
+                let c = d.catalog;
+                let vig = c.sspp_class[..c.sspp.len()].iter().enumerate().fold(
+                    0u32,
+                    |mask, (i, class)| {
+                        if *class == PipeClass::Vig {
+                            mask | (1 << i)
+                        } else {
+                            mask
+                        }
+                    },
+                );
                 println!(
                     "sde={:#x} top={:#x} ctl0={:#x} sspp={:x?} vig={:#x} intf={:x?} dsi={:#x}",
                     d.mdp.base,
-                    d.top,
-                    d.ctl.values[0],
-                    &d.sspp.values[..d.sspp.len],
-                    d.vig_mask,
-                    &d.intf.values[..d.intf.len],
-                    d.dsi_mask
+                    c.top,
+                    c.ctl.get(0).expect("first control path"),
+                    offsets(&c.sspp),
+                    vig,
+                    offsets(&c.intf),
+                    c.dsi_intf_mask
                 );
             }
             if let Some(g) = r.gpu {
                 println!(
                     "gpu={:#x} smmu={:#x} gpucc={:#x}",
-                    g.regs.base, g.smmu.base, g.gpucc.base
+                    g.regs.0, g.smmu.0, g.gpucc.0
                 );
             }
             for window in r.mmio() {
@@ -76,7 +92,7 @@ fn main() {
             if let Some(u) = r.usb {
                 println!(
                     "usb={:#x} irq={} phy={:#x} clamp={:#x}",
-                    u.core.base, u.irq, u.phy.base, u.clamp.base
+                    u.wrapper.base, u.irq, u.phy.base, u.clamp.base
                 );
             }
             for (label, window) in [

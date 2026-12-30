@@ -3,6 +3,34 @@
 version = 4
 
 [[package]]
+name = "rusnux-arch"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-arch-x86",
+ "rusnux-asm-generic",
+]
+
+[[package]]
+name = "rusnux-arch-aarch64"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arm-smccc",
+ "rusnux-asm",
+ "rusnux-asm-generic",
+ "rusnux-drv-clocksource",
+ "rusnux-drv-irqchip",
+ "rusnux-drv-psci",
+]
+
+[[package]]
+name = "rusnux-arch-x86"
+version = "0.1.0"
+dependencies = [
+ "rusnux-asm-generic",
+]
+
+[[package]]
 name = "rusnux-arm-smccc"
 version = "0.1.0"
 dependencies = [
@@ -10,10 +38,95 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-ashmem"
+version = "0.1.0"
+dependencies = [
+ "rusnux-lib",
+ "rusnux-linux",
+ "rusnux-mm",
+ "rusnux-uapi",
+]
+
+[[package]]
+name = "rusnux-asm"
+version = "0.1.0"
+
+[[package]]
+name = "rusnux-asm-generic"
+version = "0.1.0"
+
+[[package]]
 name = "rusnux-board-sm6125-ginkgo"
 version = "0.1.0"
 dependencies = [
+ "rusnux-drv-display",
+ "rusnux-drv-gpu",
  "rusnux-of",
+]
+
+[[package]]
+name = "rusnux-drm-msm"
+version = "0.1.0"
+dependencies = [
+ "rusnux-lib",
+]
+
+[[package]]
+name = "rusnux-drv-android"
+version = "0.1.0"
+dependencies = [
+ "rusnux-ashmem",
+ "rusnux-linux",
+ "rusnux-locking",
+ "rusnux-mm",
+ "rusnux-uapi",
+]
+
+[[package]]
+name = "rusnux-drv-clocksource"
+version = "0.1.0"
+dependencies = [
+ "rusnux-asm",
+]
+
+[[package]]
+name = "rusnux-drv-display"
+version = "0.1.0"
+dependencies = [
+ "rusnux-drm-msm",
+ "rusnux-lib",
+]
+
+[[package]]
+name = "rusnux-drv-gpu"
+version = "0.1.0"
+dependencies = [
+ "rusnux-drv-android",
+ "rusnux-drv-iommu",
+ "rusnux-lib",
+ "rusnux-uapi",
+]
+
+[[package]]
+name = "rusnux-drv-iommu"
+version = "0.1.0"
+dependencies = [
+ "rusnux-lib",
+]
+
+[[package]]
+name = "rusnux-drv-irqchip"
+version = "0.1.0"
+dependencies = [
+ "rusnux-asm",
+]
+
+[[package]]
+name = "rusnux-drv-psci"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arm-smccc",
+ "rusnux-asm",
 ]
 
 [[package]]
@@ -22,9 +135,53 @@ version = "0.1.0"
 dependencies = [
  "rusnux-arm-smccc",
  "rusnux-board-sm6125-ginkgo",
+ "rusnux-drv-display",
  "rusnux-of",
 ]
 
 [[package]]
+name = "rusnux-fonts"
+version = "0.1.0"
+
+[[package]]
+name = "rusnux-lib"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch",
+ "rusnux-fonts",
+ "rusnux-locking",
+]
+
+[[package]]
+name = "rusnux-linux"
+version = "0.1.0"
+dependencies = [
+ "rusnux-locking",
+ "rusnux-uapi",
+]
+
+[[package]]
+name = "rusnux-locking"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch",
+]
+
+[[package]]
+name = "rusnux-mm"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch",
+ "rusnux-lib",
+ "rusnux-linux",
+ "rusnux-locking",
+ "rusnux-uapi",
+]
+
+[[package]]
 name = "rusnux-of"
+version = "0.1.0"
+
+[[package]]
+name = "rusnux-uapi"
 version = "0.1.0"

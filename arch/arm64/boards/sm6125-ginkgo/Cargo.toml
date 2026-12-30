@@ -12,8 +12,6 @@ board = [
     "dep:rusnux-arch-aarch64",
     "dep:rusnux-kernel-core",
     "dep:rusnux-drv-console",
-    "dep:rusnux-drv-display",
-    "dep:rusnux-drv-gpu",
     "dep:rusnux-drv-audio",
     "dep:rusnux-drv-input",
     "dep:rusnux-drv-ion",
@@ -29,8 +27,8 @@ rusnux-drv-trustzone = { path = "../../../../drivers/firmware/qcom", optional = 
 rusnux-arch-aarch64 = { path = "../..", optional = true }
 rusnux-kernel-core = { path = "../../../../kernel", optional = true }
 rusnux-drv-console = { path = "../../../../drivers/tty/serial", optional = true }
-rusnux-drv-display = { path = "../../../../drivers/video", optional = true }
-rusnux-drv-gpu = { path = "../../../../drivers/gpu", optional = true }
+rusnux-drv-display = { path = "../../../../drivers/video" }
+rusnux-drv-gpu = { path = "../../../../drivers/gpu" }
 rusnux-drv-audio = { path = "../../../../sound/soc/qcom", optional = true }
 rusnux-drv-input = { path = "../../../../drivers/input", optional = true }
 rusnux-drv-ion = { path = "../../../../drivers/staging/android/ion", optional = true }
