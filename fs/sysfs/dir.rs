@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use rusnux_arch_aarch64::IrqSafeSpinLock;
 
 use super::{read_slice_at, DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
-use crate::fdt::FdtNode;
+use rusnux_of::fdt::FdtNode;
 
 const SYSFS_MAGIC: i64 = 0x6265_6572;
 const ROOT_INO: u64 = 1;
@@ -257,7 +257,7 @@ pub fn create_blob(path: &str, mode: u32, data: &'static [u8]) -> Result<(), Vfs
 }
 
 /// Creates the directory `path` showing the properties of `dt` as files.
-pub(crate) fn create_dt_dir(path: &str, dt: FdtNode<'static>) -> Result<(), VfsError> {
+pub fn create_dt_dir(path: &str, dt: FdtNode<'static>) -> Result<(), VfsError> {
     let mut tree = TREE.lock();
     let ino = tree.dir_all(path)?;
     if let Some(Node {
@@ -314,6 +314,24 @@ pub fn remove_link_to(path: &str, target: &str) {
     }
 }
 
+/// Callbacks supplied by the driver core (`drivers/base`) to break the
+/// dependency cycle between `sysfs` and device registration.
+#[derive(Clone, Copy)]
+struct DeviceHooks {
+    driver_init: fn(),
+    sync_cpus: fn(),
+}
+
+static DEVICE_HOOKS: IrqSafeSpinLock<Option<DeviceHooks>> = IrqSafeSpinLock::new(None);
+
+/// Registers the driver core hooks invoked lazily by [`SysFs`].
+pub fn register_device_hooks(driver_init: fn(), sync_cpus: fn()) {
+    *DEVICE_HOOKS.lock() = Some(DeviceHooks {
+        driver_init,
+        sync_cpus,
+    });
+}
+
 /// Handle to the system `sysfs` tree.
 #[derive(Default)]
 pub struct SysFs;
@@ -321,14 +339,20 @@ pub struct SysFs;
 impl SysFs {
     /// Returns a mountable handle, registering the generic devices first.
     pub fn new() -> Self {
-        crate::device::driver_init();
+        let hook = DEVICE_HOOKS.lock().map(|h| h.driver_init);
+        if let Some(driver_init) = hook {
+            driver_init();
+        }
         Self
     }
 
     /// Publishes devices discovered lazily (processors brought up after boot).
     fn sync(path: &str) {
         if path.starts_with("devices/system/cpu") || path.starts_with("bus/cpu") {
-            crate::device::sync_cpus();
+            let hook = DEVICE_HOOKS.lock().map(|h| h.sync_cpus);
+            if let Some(sync_cpus) = hook {
+                sync_cpus();
+            }
         }
     }
 

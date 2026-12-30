@@ -47,8 +47,15 @@ pub mod runtime;
 pub mod selftest;
 #[path = "sched/core.rs"]
 pub mod task;
-#[path = "../fs/vfs.rs"]
-pub mod vfs;
+pub mod vfs {
+    pub use rusnux_fs::vfs::*;
+    #[path = "../../drivers/base/devtmpfs.rs"]
+    pub mod devtmpfs;
+    #[path = "../../fs/proc/base.rs"]
+    pub mod procfs;
+    pub use devtmpfs::DevTmpFs;
+    pub use procfs::ProcFs;
+}
 
 #[path = "../arch/arm64/kernel/entry-common.rs"]
 mod el0_entry;

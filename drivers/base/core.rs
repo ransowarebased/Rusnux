@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use rusnux_arch_aarch64::{smp, IrqSafeSpinLock};
 
 use crate::vfs::char_dev::mkdev;
+pub use crate::vfs::char_dev::CharNode;
 use crate::vfs::devtmpfs::DevTmpFs;
 use crate::vfs::{sysfs, NodeKind, VfsError};
 
@@ -22,30 +23,6 @@ pub mod mem;
 
 /// Uevents kept while waiting for delivery; older ones are dropped.
 const MAX_PENDING_UEVENTS: usize = 64;
-
-/// A character node known at build time.
-#[derive(Clone, Copy, Debug)]
-pub struct CharNode {
-    /// Kernel device name (`sysfs` directory name).
-    pub name: &'static str,
-    /// Path of the node relative to `/dev`.
-    pub devname: &'static str,
-    /// Class directory under `/sys/class`.
-    pub class: &'static str,
-    /// Major number.
-    pub major: u32,
-    /// Minor number.
-    pub minor: u32,
-    /// Default node permissions.
-    pub mode: u32,
-}
-
-impl CharNode {
-    /// Encoded `dev_t`.
-    pub const fn rdev(&self) -> u64 {
-        mkdev(self.major, self.minor)
-    }
-}
 
 /// How a device is grouped in `sysfs`.
 #[derive(Clone, Copy, Debug)]
@@ -378,6 +355,7 @@ pub fn driver_init() {
     if DONE.swap(true, Ordering::AcqRel) {
         return;
     }
+    sysfs::register_device_hooks(driver_init, sync_cpus);
     mem::register_drivers();
     if let Err(e) = add_skeleton() {
         crate::log_warn!("sysfs", "skeleton: {:?}", e);

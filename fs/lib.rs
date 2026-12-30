@@ -19,6 +19,9 @@ pub mod fscrypt;
 pub mod gpt;
 #[path = "pstore/ramoops.rs"]
 pub mod ramoops;
+#[cfg(target_arch = "aarch64")]
+#[path = "vfs.rs"]
+pub mod vfs;
 pub use rusnux_block::{ramdisk, BlockDevice, StorageError};
 pub use rusnux_dm::verity;
 

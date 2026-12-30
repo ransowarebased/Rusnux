@@ -252,10 +252,12 @@ version = "0.1.0"
 name = "rusnux-fs"
 version = "0.1.0"
 dependencies = [
+ "rusnux-arch-aarch64",
  "rusnux-block",
  "rusnux-dm",
  "rusnux-drv-console",
  "rusnux-lib",
+ "rusnux-of",
  "rusnux-uapi",
 ]
 
