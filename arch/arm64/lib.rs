@@ -6,34 +6,19 @@
 //! Zero dependency on `rusnux-lib`, `rusnux-linux`, `rusnux-uapi`, or
 //! `rusnux-locking` so the crate graph remains strictly acyclic.
 
-#[path = "kernel/head.rs"]
-pub mod boot;
-#[path = "include/asm/processor.rs"]
-pub mod context;
-#[path = "kernel/entry.rs"]
-pub mod exceptions;
-pub use rusnux_drv_irqchip as gic;
-#[path = "mm/mmu.rs"]
-pub mod mmu;
-#[path = "include/asm/mmu_context.rs"]
-pub mod mmu_context;
-#[path = "include/asm/pgalloc.rs"]
-pub mod pgalloc;
-#[path = "mm/pgd.rs"]
-pub mod pgd;
-pub use rusnux_asm_generic::once;
+mod include;
+mod kernel;
+mod mm;
+
+pub use include::asm::{mmu_context, pgalloc, processor as context};
+pub use kernel::{entry as exceptions, head as boot, irq, psci as psci_ctl, smp, usermode};
+pub use mm::{mmu, pgd};
 pub use rusnux_arm_smccc as smccc;
-pub use rusnux_drv_psci as psci;
-#[path = "kernel/irq.rs"]
-pub mod irq;
-#[path = "kernel/psci.rs"]
-pub mod psci_ctl;
-#[path = "kernel/smp.rs"]
-pub mod smp;
 pub use rusnux_asm::{arch_timer, barrier, cacheflush, cputype, io, irqflags, sysreg, tlbflush};
+pub use rusnux_asm_generic::once;
 pub use rusnux_drv_clocksource as timer;
-#[path = "kernel/usermode.rs"]
-pub mod usermode;
+pub use rusnux_drv_irqchip as gic;
+pub use rusnux_drv_psci as psci;
 
 /// Page-size constants and flag re-exports.
 pub mod page {

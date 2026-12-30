@@ -2,12 +2,13 @@
 //! Input devices, touch controllers, sensors and haptic feedback.
 
 pub mod evdev;
+pub mod misc;
 pub use rusnux_iio as sensors;
 pub use rusnux_linux::input::InputError;
-#[path = "touchscreen/touch.rs"]
-pub mod touch;
-#[path = "misc/qti-haptics.rs"]
-pub mod vibrator;
+pub mod touchscreen;
+
+pub use misc as vibrator;
+pub use touchscreen as touch;
 
 pub use evdev::{
     AbsCode, InputEvent, InputEventQueue, InputEventType, KeyCode, SynCode,

@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use rusnux_arch::IrqSafeSpinLock;
 
-use super::{read_slice_at, DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
+use super::super::{read_slice_at, DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
 use rusnux_of::fdt::FdtNode;
 
 const SYSFS_MAGIC: i64 = 0x6265_6572;

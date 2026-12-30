@@ -6,44 +6,38 @@ use core::fmt::Write;
 
 use rusnux_kernel_core::fdt::Fdt;
 
-#[path = "tty/serial/amba-pl011.rs"]
-pub mod amba_pl011;
-#[path = "clk/clk.rs"]
+mod base;
 pub mod clk;
 #[path = "usb/dwc3/dwc3-qcom.rs"]
 pub mod dwc3_qcom;
-#[path = "video/fbdev/core/fbcon.rs"]
-pub mod fbcon;
-#[path = "clk/qcom/gcc-sm6125.rs"]
-pub mod gcc_sm6125;
-#[path = "input/keyboard/gpio_keys.rs"]
-pub mod gpio_keys;
-#[path = "power/reset/msm-poweroff.rs"]
-pub mod msm_poweroff;
-#[path = "phy/qualcomm/phy-qcom-qusb2.rs"]
-pub mod phy_qcom_qusb2;
-#[path = "base/platform.rs"]
-pub mod platform;
-#[path = "power/supply/power_supply_core.rs"]
-pub mod power_supply;
-#[path = "i2c/busses/i2c-qcom-geni.rs"]
-pub mod qcom_geni_i2c;
-#[path = "tty/serial/qcom_geni_serial.rs"]
-pub mod qcom_geni_serial;
-#[path = "watchdog/qcom-wdt.rs"]
-pub mod qcom_wdt;
-#[path = "rtc/class.rs"]
+#[path = "video/fbdev/mod.rs"]
+mod fbdev;
+mod i2c;
+#[path = "input/keyboard/mod.rs"]
+mod keyboard;
+mod phy;
+mod power;
 pub mod rtc;
 #[path = "mmc/host/sdhci-msm.rs"]
 pub mod sdhci_msm;
-#[path = "video/fbdev/simplefb.rs"]
-pub mod simplefb;
+#[path = "tty/serial/mod.rs"]
+mod serial;
 #[path = "soc/qcom/smem.rs"]
 pub mod smem;
-#[path = "spmi/spmi.rs"]
 pub mod spmi;
-#[path = "spmi/spmi-pmic-arb.rs"]
-pub mod spmi_pmic_arb;
+mod watchdog;
+
+pub use base::platform;
+pub use clk::qcom::gcc_sm6125;
+pub use fbdev::{fbcon, simplefb};
+pub use i2c::qcom_geni_i2c;
+pub use keyboard::gpio_keys;
+pub use phy::phy_qcom_qusb2;
+pub use power::msm_poweroff;
+pub use power::supply as power_supply;
+pub use serial::{amba_pl011, qcom_geni_serial};
+pub use spmi::spmi_pmic_arb;
+pub use watchdog::qcom_wdt;
 
 pub use clk::{ClockController, ClockDesc, ClockTableProfile, ResetController, ResetDesc};
 pub use gcc_sm6125::{trinket_gcc_profile, GccSm6125, SM6125_CLOCKS};

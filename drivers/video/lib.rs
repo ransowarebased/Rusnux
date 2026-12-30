@@ -4,10 +4,8 @@
 #[cfg(test)]
 extern crate std;
 
-#[path = "backlight/backlight.rs"]
 pub mod backlight;
-#[path = "backlight/qcom_wled.rs"]
-pub mod qcom_wled;
+pub use backlight::qcom_wled;
 pub use rusnux_drm_msm::dsi;
 pub use rusnux_lib::fonts::font_8x8 as font8x8;
 pub use rusnux_drm_msm::mdss_sde;

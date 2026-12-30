@@ -11,9 +11,9 @@ const SIGALRM: u32 = 14;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct ItimerVal {
-    pub(super) it_interval: Timeval,
-    pub(super) it_value: Timeval,
+pub(crate) struct ItimerVal {
+    pub(crate) it_interval: Timeval,
+    pub(crate) it_value: Timeval,
 }
 
 const _: () = {
@@ -83,7 +83,7 @@ pub(crate) fn check_expired_itimers(rt: &mut KernelSyscallRuntime, now_ns: u64) 
     Some(SIGALRM)
 }
 
-pub(super) fn sys_getitimer(
+pub(crate) fn sys_getitimer(
     rt: &mut KernelSyscallRuntime,
     which: i32,
     curr_value: usize,
@@ -103,7 +103,7 @@ pub(super) fn sys_getitimer(
     Ok(0)
 }
 
-pub(super) fn sys_setitimer(
+pub(crate) fn sys_setitimer(
     rt: &mut KernelSyscallRuntime,
     which: i32,
     new_value: usize,

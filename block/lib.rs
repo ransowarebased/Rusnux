@@ -1,8 +1,8 @@
 #![no_std]
 //! Block device interface, RAM-backed storage and GPT partitions.
 
-#[path = "partitions/efi.rs"]
-pub mod gpt;
+mod partitions;
+pub use partitions::efi as gpt;
 pub mod bio;
 pub mod ioprio;
 

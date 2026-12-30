@@ -80,7 +80,7 @@ impl KernelSyscallRuntime {
         entry
     }
 
-    pub(super) fn leave_syscall(&mut self) {
+    pub(crate) fn leave_syscall(&mut self) {
         self.deliver_uevents();
     }
 

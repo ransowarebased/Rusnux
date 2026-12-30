@@ -8,7 +8,6 @@ extern crate std;
 
 pub use rusnux_lib::regio;
 
-#[path = "dsi/dsi_host.rs"]
 pub mod dsi;
-#[path = "sde/sde_kms.rs"]
-pub mod mdss_sde;
+pub mod sde;
+pub use sde as mdss_sde;

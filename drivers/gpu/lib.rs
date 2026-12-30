@@ -9,20 +9,16 @@
 #[cfg(test)]
 extern crate std;
 
-#[path = "msm/adreno_a6xx.rs"]
-pub mod a6xx;
-#[path = "msm/kgsl_gmu.rs"]
-pub mod gmu;
-pub use rusnux_uapi::linux::msm_kgsl as kgsl;
-#[path = "msm/kgsl.rs"]
-pub mod kgsl_device;
-#[path = "msm/adreno_pm4types.rs"]
-pub mod pm4;
-#[path = "msm/kgsl_pwrctrl.rs"]
-pub mod power;
+pub mod msm;
+
+pub use msm::adreno_a6xx as a6xx;
+pub use msm::adreno_pm4types as pm4;
+pub use msm::adreno_ringbuffer as ringbuffer;
+pub use msm::kgsl as kgsl_device;
+pub use msm::kgsl_gmu as gmu;
+pub use msm::kgsl_pwrctrl as power;
 pub use rusnux_lib::regio;
-#[path = "msm/adreno_ringbuffer.rs"]
-pub mod ringbuffer;
+pub use rusnux_uapi::linux::msm_kgsl as kgsl;
 
 pub use rusnux_drv_android::ioctl;
 pub use rusnux_drv_iommu::{io_pgtable, smmu};

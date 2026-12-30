@@ -1,5 +1,5 @@
 //! Enforcement state and the status page ABI.
-use super::*;
+use super::super::*;
 use alloc::boxed::Box;
 use core::mem::{offset_of, size_of};
 /// ABI-exact `/sys/fs/selinux/status` kernel status page structure (20 bytes).
@@ -66,18 +66,18 @@ impl SelinuxStatus {
 /// Clean-room Linux `/sys/fs/selinux` state machine.
 pub struct SelinuxState {
     mode: SelinuxMode,
-    pub(super) checkreqprot: u32,
+    pub(in crate::selinux) checkreqprot: u32,
     policyvers: u32,
     mls: u32,
     deny_unknown: u32,
     reject_unknown: u32,
     policyload: u32,
     sequence: u32,
-    pub(super) denial_count: u32,
+    pub(in crate::selinux) denial_count: u32,
     policy: Option<SelinuxPolicyInfo>,
-    pub(super) server: Option<Box<ss::Policy>>,
-    pub(super) avc: avc::Avc,
-    pub(super) audit_queue: alloc::vec::Vec<avc::AvcAudit>,
+    pub(in crate::selinux) server: Option<Box<ss::Policy>>,
+    pub(in crate::selinux) avc: avc::Avc,
+    pub(in crate::selinux) audit_queue: alloc::vec::Vec<avc::AvcAudit>,
 }
 
 // Keep `SelinuxState` compact so callers never risk large stack/static frames.

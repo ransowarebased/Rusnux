@@ -5,10 +5,11 @@
 //! - `rpmsg/qcom_glink_native`: `GlinkChannel` and `SmdPacketHeader`
 
 pub mod apr;
+// Hyphenated upstream filename retained without renaming.
 #[path = "peripheral-loader.rs"]
 pub mod pil;
-#[path = "qmi_encdec.rs"]
-pub mod qmi;
+pub mod qmi_encdec;
+pub use qmi_encdec as qmi;
 pub mod smcinvoke;
 pub use rusnux_rpmsg as transport;
 

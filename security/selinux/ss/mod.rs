@@ -8,6 +8,7 @@ pub(super) mod header;
 mod policydb;
 mod services;
 mod sidtab;
+pub(super) mod status;
 
 use super::{SelinuxError, SelinuxError::InvalidValue, SELINUX_MAX_CONTEXT_LEN};
 use alloc::{collections::BTreeMap, string::String, vec::Vec};

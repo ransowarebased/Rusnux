@@ -21,6 +21,7 @@ use crate::core::{
     mmc_ops::MmcCommand,
 };
 
+// Hyphenated upstream filenames retained without renaming.
 #[path = "cqhci-core.rs"]
 mod cqhci;
 #[path = "sdhci-pltfm.rs"]

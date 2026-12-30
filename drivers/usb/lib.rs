@@ -9,7 +9,6 @@
 //! - SoC glue (`dwc3-qcom`) and PHY drivers live in `rusnux-drivers`.
 //! - `gadget/function/`: USB gadget functions (`f_acm` CDC-ACM descriptors)
 
-#[path = "dwc3/core.rs"]
 pub mod dwc3;
 pub mod gadget;
 

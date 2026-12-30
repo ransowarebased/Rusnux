@@ -11,8 +11,8 @@ pub use rusnux_drv_android::ioctl;
 pub use rusnux_drv_modem::smcinvoke;
 pub use rusnux_drv_psci::qcom_scm as scm;
 pub use rusnux_misc_qseecom as qseecom;
-#[path = "tz_log.rs"]
-pub mod tzlog;
+pub mod tz_log;
+pub use tz_log as tzlog;
 
 pub use qce::{
     QceAuthAlg, QceBamCmdDesc, QceCipherAlg, QceCipherMode, QceCryptoReq, QceKeyConfig, QceProfile,

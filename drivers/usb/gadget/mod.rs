@@ -1,7 +1,8 @@
 //! USB gadget function protocols (CDC-ACM serial console).
 
-#[path = "function/f_acm.rs"]
-pub mod cdc;
+pub mod function;
+
+pub use function::f_acm as cdc;
 
 pub use cdc::{
     build_config_desc, encode_string_desc, encode_string_desc_with_serial, CdcAcmState,

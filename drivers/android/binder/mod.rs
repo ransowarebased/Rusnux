@@ -6,8 +6,8 @@
 
 use rusnux_uapi::linux::android::binder as abi;
 pub mod allocation;
-#[path = "rust_binderfs.rs"]
-pub mod binderfs;
+pub mod rust_binderfs;
+pub use rust_binderfs as binderfs;
 pub mod context;
 pub mod debug;
 pub mod deferred_close;

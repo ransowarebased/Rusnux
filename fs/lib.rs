@@ -15,17 +15,14 @@ pub mod eventfd;
 pub mod eventpoll;
 pub mod exec;
 pub mod ext4;
-#[path = "ext4/file.rs"]
-pub mod ext4_file;
-#[path = "ext4/selftest.rs"]
-pub mod ext4_selftest;
-#[path = "f2fs/super.rs"]
+pub use ext4::file as ext4_file;
+pub use ext4::selftest as ext4_selftest;
 pub mod f2fs;
 pub mod fcntl;
 pub mod file;
 pub mod file_table;
-#[path = "crypto/crypto.rs"]
-pub mod fscrypt;
+mod crypto;
+pub use crypto::crypto as fscrypt;
 pub mod ioctl;
 pub mod namei;
 pub mod namespace;
@@ -41,14 +38,12 @@ pub mod vfs_file;
 pub mod xattr;
 pub use rusnux_block::gpt;
 pub mod locks;
-#[path = "proc/attr.rs"]
-pub mod proc_attr;
-#[path = "proc/base.rs"]
-pub mod procfs;
-#[path = "proc/namespaces.rs"]
-pub mod procns;
-#[path = "pstore/ram.rs"]
-pub mod ramoops;
+mod proc;
+pub use proc::attr as proc_attr;
+pub use proc::base as procfs;
+pub use proc::namespaces as procns;
+mod pstore;
+pub use pstore::ram as ramoops;
 pub mod sync;
 #[path = "vfs.rs"]
 pub mod vfs;

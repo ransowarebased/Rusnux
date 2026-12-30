@@ -7,12 +7,6 @@ use crate::task::TaskId;
 use rusnux_arch::{mmu, usermode};
 use rusnux_linux_compat::types::FutexOp;
 
-#[path = "syscalls.rs"]
-mod syscalls;
-#[path = "waitwake.rs"]
-mod waitwake;
-pub(crate) use syscalls::{sys_futex, sys_set_robust_list};
-
 /// Default bitset matching all waiters for `FUTEX_WAIT` / `FUTEX_WAKE`.
 pub(crate) const FUTEX_BITSET_MATCH_ANY: u32 = u32::MAX;
 
@@ -36,13 +30,13 @@ impl FutexQueue {
         }
     }
 
-    fn enqueue(&mut self, key: u64, bitset: u32, tid: TaskId) {
+    pub(super) fn enqueue(&mut self, key: u64, bitset: u32, tid: TaskId) {
         if let Some(slot) = self.slots.iter_mut().find(|s| s.is_none()) {
             *slot = Some(Waiter { key, bitset, tid });
         }
     }
 
-    fn dequeue(
+    pub(super) fn dequeue(
         &mut self,
         key: u64,
         bitset: u32,

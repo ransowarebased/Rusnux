@@ -3,7 +3,7 @@ use rusnux_arch::timer;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Timeval;
 
-pub(super) fn sys_adjtimex(_rt: &mut KernelSyscallRuntime, buf: usize) -> Result<usize, Errno> {
+pub(crate) fn sys_adjtimex(_rt: &mut KernelSyscallRuntime, buf: usize) -> Result<usize, Errno> {
     if buf == 0 {
         return Err(Errno::EFAULT);
     }
@@ -11,7 +11,7 @@ pub(super) fn sys_adjtimex(_rt: &mut KernelSyscallRuntime, buf: usize) -> Result
     Ok(0)
 }
 
-pub(super) fn sys_gettimeofday(
+pub(crate) fn sys_gettimeofday(
     _rt: &mut KernelSyscallRuntime,
     tv: usize,
     tz: usize,

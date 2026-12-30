@@ -10,7 +10,7 @@ const CLOCK_BOOTTIME: i32 = 7;
 // `clock_nanosleep` flags.
 const TIMER_ABSTIME: i32 = 1;
 
-pub(super) fn sys_clock_gettime(
+pub(crate) fn sys_clock_gettime(
     _rt: &mut KernelSyscallRuntime,
     clockid: i32,
     tp: usize,
@@ -32,7 +32,7 @@ pub(super) fn sys_clock_gettime(
     }
 }
 
-pub(super) fn sys_clock_getres(
+pub(crate) fn sys_clock_getres(
     _rt: &mut KernelSyscallRuntime,
     _clockid: i32,
     tp: usize,
@@ -50,7 +50,7 @@ pub(super) fn sys_clock_getres(
     Ok(0)
 }
 
-pub(super) fn sys_clock_settime(
+pub(crate) fn sys_clock_settime(
     rt: &mut KernelSyscallRuntime,
     clockid: i32,
     tp: usize,
@@ -69,7 +69,7 @@ pub(super) fn sys_clock_settime(
     Ok(0)
 }
 
-pub(super) fn sys_clock_nanosleep(
+pub(crate) fn sys_clock_nanosleep(
     rt: &mut KernelSyscallRuntime,
     clockid: i32,
     flags: i32,

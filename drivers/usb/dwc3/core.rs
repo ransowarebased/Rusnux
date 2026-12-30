@@ -5,11 +5,6 @@
 //! Physical base, size, IRQ, cache maintenance callbacks, and optional vendor
 //! wrapper/PHY profiles are injected strictly via [`Dwc3Profile`] / [`DmaCacheOps`].
 
-mod ep0;
-pub mod regs;
-mod selftest;
-mod trb;
-
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{compiler_fence, Ordering};
 
@@ -79,16 +74,16 @@ pub trait UsbPhy: Sync {
     unsafe fn init(&self, delay_us: fn(u32)) -> bool;
 }
 
-use ep0::Ep0Phase;
-pub use regs::{bits, reg, DWC3_GSNPSID_CORE_2X, DWC3_GSNPSID_CORE_31, DWC3_GSNPSID_DWC3_MASK};
-pub use regs::{PHY_EP0_IN, PHY_EP0_OUT, PHY_EP1_IN, PHY_EP1_OUT, PHY_EP2_IN};
-use regs::bits::*;
-pub use selftest::selftest_usb;
-use trb::{
+use super::ep0::Ep0Phase;
+pub use super::regs::{bits, reg, DWC3_GSNPSID_CORE_2X, DWC3_GSNPSID_CORE_31, DWC3_GSNPSID_DWC3_MASK};
+pub use super::regs::{PHY_EP0_IN, PHY_EP0_OUT, PHY_EP1_IN, PHY_EP1_OUT, PHY_EP2_IN};
+use super::regs::bits::*;
+pub use super::selftest::selftest_usb;
+use super::trb::{
     AlignedDataBuf, AlignedEvtRing, AlignedSetupBuf, AlignedTrb, BULK_DMA_BUF_SIZE,
     EP0_DATA_BUF_SIZE, EVT_RING_WORDS,
 };
-pub use trb::{Dwc3Event, Dwc3Trb};
+pub use super::trb::{Dwc3Event, Dwc3Trb};
 
 /// Default TX staging ring capacity (16 KiB keeps all boot/selftest logs until COMx opens).
 pub const TX_LOG_CAPACITY: usize = 16_384;
@@ -96,7 +91,7 @@ pub const TX_LOG_CAPACITY: usize = 16_384;
 pub const RX_RING_CAPACITY: usize = 512;
 
 const POLL_TIMEOUT: u32 = 1_000_000;
-const EP_COUNT: usize = 6;
+pub(super) const EP_COUNT: usize = 6;
 
 fn noop_cache_op(_addr: usize, _len: usize) {}
 
@@ -215,34 +210,34 @@ impl Dwc3Profile {
 /// All DMA buffers are 64-byte cacheline-aligned and sized for static `.bss`
 /// placement with zero heap allocation (`const fn new`).
 pub struct Dwc3Controller {
-    profile: Dwc3Profile,
+    pub(super) profile: Dwc3Profile,
     cache_ops: DmaCacheOps,
     soft_disconnect_delay: Option<fn()>,
-    core_id: u32,
-    configured: bool,
-    high_speed: bool,
-    ep0_phase: Ep0Phase,
-    pending_setup: UsbSetupPacket,
-    cdc_state: CdcAcmState,
+    pub(super) core_id: u32,
+    pub(super) configured: bool,
+    pub(super) high_speed: bool,
+    pub(super) ep0_phase: Ep0Phase,
+    pub(super) pending_setup: UsbSetupPacket,
+    pub(super) cdc_state: CdcAcmState,
     ep_rsc: [u8; EP_COUNT],
-    ep_active: [bool; EP_COUNT],
-    tx_in_flight: bool,
-    dev_reset_cnt: u32,
-    setup_cnt: u32,
+    pub(super) ep_active: [bool; EP_COUNT],
+    pub(super) tx_in_flight: bool,
+    pub(super) dev_reset_cnt: u32,
+    pub(super) setup_cnt: u32,
     ep1_in_tx_bytes: u32,
-    evt_words_cnt: u32,
+    pub(super) evt_words_cnt: u32,
     init_stage: u8,
     halt_timed_out: bool,
     last_err: Option<Dwc3Error>,
-    evt_ring: AlignedEvtRing,
-    evt_idx: usize,
-    ep0_out_trb: AlignedTrb,
-    ep0_in_trb: AlignedTrb,
-    ep1_out_trb: AlignedTrb,
+    pub(super) evt_ring: AlignedEvtRing,
+    pub(super) evt_idx: usize,
+    pub(super) ep0_out_trb: AlignedTrb,
+    pub(super) ep0_in_trb: AlignedTrb,
+    pub(super) ep1_out_trb: AlignedTrb,
     ep1_in_trb: AlignedTrb,
-    ep0_setup_buf: AlignedSetupBuf,
-    ep0_data_buf: AlignedDataBuf,
-    ep1_out_buf: AlignedDataBuf,
+    pub(super) ep0_setup_buf: AlignedSetupBuf,
+    pub(super) ep0_data_buf: AlignedDataBuf,
+    pub(super) ep1_out_buf: AlignedDataBuf,
     ep1_in_buf: AlignedDataBuf,
     tx_log: [u8; TX_LOG_CAPACITY],
     tx_head: usize,
@@ -397,7 +392,7 @@ impl Dwc3Controller {
     /// # Safety
     /// `self.profile.base + off` must point to a valid, 4-byte-aligned, readable DWC3 MMIO register.
     #[inline]
-    unsafe fn rd32(&self, off: usize) -> u32 {
+    pub(super) unsafe fn rd32(&self, off: usize) -> u32 {
         // SAFETY: Guaranteed by caller under this function's `# Safety` contract.
         unsafe { read_volatile((self.profile.base + off) as *const u32) }
     }
@@ -407,7 +402,7 @@ impl Dwc3Controller {
     /// # Safety
     /// `self.profile.base + off` must point to a valid, 4-byte-aligned, writable DWC3 MMIO register.
     #[inline]
-    unsafe fn wr32(&self, off: usize, val: u32) {
+    pub(super) unsafe fn wr32(&self, off: usize, val: u32) {
         // SAFETY: Guaranteed by caller under this function's `# Safety` contract.
         unsafe { write_volatile((self.profile.base + off) as *mut u32, val) };
     }
@@ -419,19 +414,19 @@ impl Dwc3Controller {
     }
 
     #[inline]
-    fn clean_buf<T>(&self, ptr: *const T, len: usize) {
+    pub(super) fn clean_buf<T>(&self, ptr: *const T, len: usize) {
         (self.cache_ops.clean)(ptr as usize, len);
         compiler_fence(Ordering::SeqCst);
     }
 
     #[inline]
-    fn inv_buf<T>(&self, ptr: *const T, len: usize) {
+    pub(super) fn inv_buf<T>(&self, ptr: *const T, len: usize) {
         compiler_fence(Ordering::SeqCst);
         (self.cache_ops.inv)(ptr as usize, len);
     }
 
     #[inline]
-    fn clean_inv_buf<T>(&self, ptr: *const T, len: usize) {
+    pub(super) fn clean_inv_buf<T>(&self, ptr: *const T, len: usize) {
         (self.cache_ops.clean_inv)(ptr as usize, len);
         compiler_fence(Ordering::SeqCst);
     }
@@ -739,7 +734,7 @@ impl Dwc3Controller {
         Ok(())
     }
 
-    fn configure_ep(
+    pub(super) fn configure_ep(
         &self,
         phy_ep: u8,
         ep_type_bits: u32,
@@ -757,7 +752,7 @@ impl Dwc3Controller {
         self.ep_cmd(phy_ep, DEPCMD_SETEPCONFIG, p0, p1, 0)
     }
 
-    fn set_dev_addr(&self, addr: u8) {
+    pub(super) fn set_dev_addr(&self, addr: u8) {
         // SAFETY: `self.profile.base` is assumed to map valid, writable DWC3 MMIO.
         unsafe {
             let mut dcfg = self.rd32(reg::DCFG);
@@ -767,7 +762,7 @@ impl Dwc3Controller {
         }
     }
 
-    fn start_xfer(&mut self, phy_ep: u8, trb_pa: u64) -> Result<(), Dwc3Error> {
+    pub(super) fn start_xfer(&mut self, phy_ep: u8, trb_pa: u64) -> Result<(), Dwc3Error> {
         // DWC3 DEPSTARTXFER: PAR0 = TDAddrHigh, PAR1 = TDAddrLow, PAR2 = 0.
         let p0 = (trb_pa >> 32) as u32;
         let p1 = trb_pa as u32;
@@ -780,7 +775,7 @@ impl Dwc3Controller {
         Ok(())
     }
 
-    fn end_xfer(&mut self, phy_ep: u8) {
+    pub(super) fn end_xfer(&mut self, phy_ep: u8) {
         let idx = phy_ep as usize;
         if idx >= EP_COUNT || !self.ep_active[idx] {
             return;
@@ -794,7 +789,7 @@ impl Dwc3Controller {
         }
     }
 
-    fn bulk_max_packet(&self) -> u16 {
+    pub(super) fn bulk_max_packet(&self) -> u16 {
         if self.high_speed {
             USB_MAXPKT_BULK_HS
         } else {
@@ -846,7 +841,7 @@ impl Dwc3Controller {
         ring_pop(&self.tx_log, self.tx_head, &mut self.tx_tail, out)
     }
 
-    fn enqueue_rx(&mut self, bytes: &[u8]) -> usize {
+    pub(super) fn enqueue_rx(&mut self, bytes: &[u8]) -> usize {
         ring_push(&mut self.rx_ring, &mut self.rx_head, self.rx_tail, bytes)
     }
 

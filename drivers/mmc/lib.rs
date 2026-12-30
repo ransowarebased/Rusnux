@@ -6,8 +6,9 @@
 
 mod core;
 
-#[path = "host/sdhci.rs"]
-pub mod sdhci;
+pub mod host;
+
+pub use host::sdhci;
 
 pub use rusnux_block::{BlockDevice, StorageError};
 pub use sdhci::{

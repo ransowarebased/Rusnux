@@ -2,7 +2,10 @@
 
 Directory and file names follow the Linux source tree: a file sits where Linux
 keeps the same responsibility, under the Linux name, with `.rs` in place of `.c`
-or `.h`. The reference is [upstream Linux v4.14](https://github.com/torvalds/linux/tree/v4.14),
+or `.h`. Where a Linux name conflicts with a Rust convention, Rust wins: a file
+or directory declared with `mod` uses `_` where Linux has `-`
+(`irq-gic-v3.c` -> `irq_gic_v3.rs`). Names that still carry a hyphen are pending
+rename. The reference is [upstream Linux v4.14](https://github.com/torvalds/linux/tree/v4.14),
 current mainline for what v4.14 lacks, and the Qualcomm msm-4.14 vendor tree for
 downstream drivers. Only paths, names and the division of responsibility are
 mirrored; no Linux code is used. See [the path table](#rusnux-path---linux-path)
@@ -377,7 +380,8 @@ its debug macro are omitted because those APIs do not exist here.
 
 ## Rusnux path -> Linux path
 
-Files not listed here have the Linux path of the same name. "Index" means a
+Files not listed here have the Linux path of the same name, with `_` for `-` in
+module names. "Index" means a
 file that only exists because Rust needs a module or crate root.
 
 | Rusnux path | Linux path | Why it differs |

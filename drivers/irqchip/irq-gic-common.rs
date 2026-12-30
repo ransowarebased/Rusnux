@@ -9,6 +9,7 @@
 
 use rusnux_asm::{barrier, cputype, io, smp};
 
+// Hyphenated upstream filenames retained without renaming.
 #[path = "irq-gic.rs"]
 mod v2;
 #[path = "irq-gic-v3.rs"]

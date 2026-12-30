@@ -688,25 +688,26 @@ pub use rusnux_asm_generic::{
     usermode,
 };
 
+mod include;
+
 /// x86-64 IRQ hook contract (the hooks take the x86-64 trap frame).
+// `arch/x86/kernel/mod.rs` is owned by the standalone `rusnux-boot-x86` binary.
 #[path = "kernel/irq.rs"]
 pub mod irq;
 
 /// x86-64 four-level page tables.
+// `arch/x86/mm/mod.rs` is owned by the standalone `rusnux-boot-x86` binary.
 #[path = "mm/pgtable.rs"]
 pub mod mmu;
 
 /// x86-64 page-table page allocation helpers.
-#[path = "include/asm/pgalloc.rs"]
-pub mod pgalloc;
+pub use include::asm::pgalloc;
 
 /// x86-64 address-space switch.
-#[path = "include/asm/mmu_context.rs"]
-pub mod mmu_context;
+pub use include::asm::mmu_context;
 
 /// x86-64 trap frame (`pt_regs`) and syscall register convention.
-#[path = "include/asm/ptrace.rs"]
-pub mod exceptions;
+pub use include::asm::ptrace as exceptions;
 
 /// Page constants and flag re-exports.
 pub mod page {

@@ -7,8 +7,7 @@
 
 #[cfg(feature = "disk-root")]
 extern crate alloc;
-#[path = "boot/efi.rs"]
-mod efi;
+mod boot;
 #[cfg(feature = "userspace")]
 mod entry;
 #[cfg(feature = "userspace")]
@@ -16,8 +15,7 @@ mod kernel;
 #[cfg(feature = "userspace")]
 mod mm;
 #[cfg(feature = "disk-root")]
-#[path = "pci/direct.rs"]
 mod pci;
 
 #[cfg(feature = "userspace")]
-pub(crate) use efi::{halt, hex, out, serial};
+pub(crate) use boot::{halt, hex, out, serial};

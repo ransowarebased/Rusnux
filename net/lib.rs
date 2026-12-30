@@ -7,24 +7,20 @@
 
 extern crate alloc;
 
-#[path = "ipv4/af_inet_file.rs"]
-pub mod af_inet;
-#[path = "netlink/af_netlink_file.rs"]
-pub mod af_netlink;
-#[path = "unix/af_unix.rs"]
-pub mod af_unix;
-#[path = "ipv4/af_inet.rs"]
-pub mod inet;
-pub use rusnux_drv_net::loopback;
-#[path = "core/rtnetlink.rs"]
-pub mod rtnetlink;
-#[path = "core/scm.rs"]
-pub mod scm;
-pub mod socket;
-#[path = "core/skbuff.rs"]
-pub mod netbuf;
-#[path = "netlink/af_netlink.rs"]
+mod core;
+mod ipv4;
+mod unix;
+
+pub use ipv4::af_inet as inet;
+pub use ipv4::af_inet_file as af_inet;
 pub mod netlink;
+pub use netlink::af_netlink_file as af_netlink;
+pub use unix::af_unix;
+pub use rusnux_drv_net::loopback;
+pub use core::rtnetlink;
+pub use core::scm;
+pub mod socket;
+pub use core::skbuff as netbuf;
 
 pub use inet::{
     InetAddr, InetSockInfo, InetSocketTable, AF_INET, AF_INET6, INET_STREAM_BUF_CAP, IPPROTO_ICMP,

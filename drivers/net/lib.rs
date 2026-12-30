@@ -7,7 +7,6 @@
 //! Pure-software packet buffers & Netlink protocols live in `rusnux-net`.
 
 #[cfg(feature = "qcom")]
-#[path = "ipa/ipa_main.rs"]
 pub mod ipa;
 pub mod loopback;
 #[cfg(feature = "qcom")]

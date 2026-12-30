@@ -3,7 +3,7 @@
 use rusnux_kernel_core::runtime::KernelSyscallRuntime;
 use rusnux_linux_compat::{dispatch_syscall, errno::Errno, syscall_nr::SYS_FUTEX, FutexOp};
 
-pub(super) fn run(rt: &mut KernelSyscallRuntime) -> bool {
+pub(crate) fn run(rt: &mut KernelSyscallRuntime) -> bool {
     let words = [7u32, 7u32];
     let a = words.as_ptr() as usize;
     let b = core::ptr::addr_of!(words[1]) as usize;

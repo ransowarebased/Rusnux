@@ -5,8 +5,8 @@
 extern crate alloc;
 
 pub mod fadvise;
-#[path = "slob.rs"]
-pub mod heap;
+pub mod slob;
+pub use slob as heap;
 pub mod madvise;
 pub mod memfd;
 pub mod mlock;
@@ -14,12 +14,12 @@ pub mod mmap;
 pub mod mprotect;
 pub mod mremap;
 pub mod msync;
-#[path = "page_alloc.rs"]
-pub mod pmm;
+pub mod page_alloc;
+pub use page_alloc as pmm;
 pub mod readahead;
 pub mod shmem;
-#[path = "vma.rs"]
-pub mod vmm;
+pub mod vma;
+pub use vma as vmm;
 
 /// Standard architectural page size (4 KiB).
 pub const PAGE_SIZE: u64 = 4096;

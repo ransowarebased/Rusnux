@@ -8,7 +8,7 @@ const SCHED_MAX_POLICY: i32 = 6;
 
 const _: () = assert!(size_of::<SchedParam>() == 4);
 
-pub(super) fn sys_sched_yield(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
+pub(crate) fn sys_sched_yield(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
     if rt.unwind_on_exit
         && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid)
             || crate::task::has_other_runnable_task(rt.tid))
@@ -18,7 +18,7 @@ pub(super) fn sys_sched_yield(rt: &mut KernelSyscallRuntime) -> Result<usize, Er
     Ok(0)
 }
 
-pub(super) fn sys_sched_setparam(
+pub(crate) fn sys_sched_setparam(
     _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     _param: usize,
@@ -26,7 +26,7 @@ pub(super) fn sys_sched_setparam(
     Ok(0)
 }
 
-pub(super) fn sys_sched_setscheduler(
+pub(crate) fn sys_sched_setscheduler(
     _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     policy: i32,
@@ -38,14 +38,14 @@ pub(super) fn sys_sched_setscheduler(
     Ok(0)
 }
 
-pub(super) fn sys_sched_getscheduler(
+pub(crate) fn sys_sched_getscheduler(
     _rt: &mut KernelSyscallRuntime,
     _pid: i32,
 ) -> Result<usize, Errno> {
     Ok(SCHED_NORMAL as usize)
 }
 
-pub(super) fn sys_sched_getparam(
+pub(crate) fn sys_sched_getparam(
     _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     param: usize,
@@ -57,7 +57,7 @@ pub(super) fn sys_sched_getparam(
     Ok(0)
 }
 
-pub(super) fn sys_sched_get_priority_max(
+pub(crate) fn sys_sched_get_priority_max(
     _rt: &mut KernelSyscallRuntime,
     policy: i32,
 ) -> Result<usize, Errno> {
@@ -68,7 +68,7 @@ pub(super) fn sys_sched_get_priority_max(
     }
 }
 
-pub(super) fn sys_sched_get_priority_min(
+pub(crate) fn sys_sched_get_priority_min(
     _rt: &mut KernelSyscallRuntime,
     policy: i32,
 ) -> Result<usize, Errno> {
@@ -79,7 +79,7 @@ pub(super) fn sys_sched_get_priority_min(
     }
 }
 
-pub(super) fn sys_sched_rr_get_interval(
+pub(crate) fn sys_sched_rr_get_interval(
     _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     interval: usize,
@@ -97,7 +97,7 @@ pub(super) fn sys_sched_rr_get_interval(
     Ok(0)
 }
 
-pub(super) fn sys_sched_getaffinity(
+pub(crate) fn sys_sched_getaffinity(
     _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     len: usize,
@@ -131,7 +131,7 @@ pub(super) fn sys_sched_getaffinity(
     Ok(size_of::<u64>())
 }
 
-pub(super) fn sys_sched_setaffinity(
+pub(crate) fn sys_sched_setaffinity(
     _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     _len: usize,

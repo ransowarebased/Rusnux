@@ -3,7 +3,7 @@ use rusnux_arch::timer;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Timespec;
 
-pub(super) fn sys_nanosleep(
+pub(crate) fn sys_nanosleep(
     rt: &mut KernelSyscallRuntime,
     req: usize,
     rem: usize,

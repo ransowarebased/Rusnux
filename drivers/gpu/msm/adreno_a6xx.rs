@@ -4,7 +4,7 @@
 //! SM6125 hardware. The A610 clock-gating, protected-mode and UCHE tables are
 //! not programmed yet, so this brings up the command path, not rendering.
 
-use super::pm4;
+use super::adreno_pm4types as pm4;
 use crate::regio::RegisterIo;
 use crate::ringbuffer::{CpRingBuffer, RingBufferError};
 

@@ -2,7 +2,6 @@
 //! virtual filesystems (`devtmpfs`, `procfs`, `sysfs`, `tmpfs`).
 
 pub mod char_dev;
-#[path = "sysfs/dir.rs"]
 pub mod sysfs;
 pub use rusnux_mm::shmem as tmpfs;
 
