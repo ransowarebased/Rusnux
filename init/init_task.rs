@@ -7,6 +7,7 @@ use crate::runtime::*;
 use crate::SECCOMP_MODE_DISABLED;
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rusnux_linux_compat::types::{Rlimit, SigAltStack};
 
@@ -25,11 +26,6 @@ impl PosixState {
             rlim_max: DEFAULT_NOFILE_RLIMIT * 4,
         };
         Self {
-            suid: 0,
-            sgid: 0,
-            fsuid: 0,
-            fsgid: 0,
-            groups: Vec::new(),
             pgid: 1,
             sid: 1,
             nice: 0,
@@ -97,10 +93,7 @@ impl KernelSyscallRuntime {
             pid: 1,
             tid: 1,
             ppid: 0,
-            uid: 0,
-            euid: 0,
-            gid: 0,
-            egid: 0,
+            cred: Arc::new(Cred::root()),
             clear_child_tid: 0,
             robust_list_head: 0,
             robust_list_len: 0,
@@ -111,9 +104,6 @@ impl KernelSyscallRuntime {
             unwind_on_exit: true,
             vmm: AddressSpace::new_va39(),
             vfs: None,
-            security: rusnux_security::selinux::TaskSecurity::new(
-                crate::cred::Creds::root().selinux_sid,
-            ),
             seccomp_denials: 0,
             exec_path: String::from("/init"),
             umask: 0o022,

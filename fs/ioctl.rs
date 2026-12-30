@@ -482,7 +482,7 @@ pub(super) fn sys_ioctl(
     match kind {
         FdKind::Binder { instance_id, .. } => {
             let pid = rt.pid as i32;
-            let euid = rt.euid;
+            let euid = rt.cred.euid;
             let tid = rt.tid;
             match cmd {
                 BINDER_VERSION => {
@@ -770,7 +770,7 @@ pub(super) fn sys_ioctl(
         }
         FdKind::Ashmem { id, .. } => match cmd {
             ASHMEM_PURGE_ALL_CACHES => {
-                if rt.euid != 0 {
+                if rt.cred.euid != 0 {
                     return Err(Errno::EPERM);
                 }
                 Ok(crate::file::ASHMEM.lock().purge_all_with(pmm_free_frame))

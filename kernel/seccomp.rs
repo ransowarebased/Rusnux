@@ -131,7 +131,7 @@ impl KernelSyscallRuntime {
         if (flags & !SECCOMP_KNOWN_FILTER_FLAGS) != 0 {
             return Err(Errno::EINVAL);
         }
-        if !self.no_new_privs && self.euid != 0 {
+        if !self.no_new_privs && self.cred.euid != 0 {
             return Err(Errno::EACCES);
         }
         if fprog_ptr == 0 {

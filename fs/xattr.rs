@@ -116,7 +116,7 @@ fn xattr(
                 .map_err(vfs_to_errno)?
                 .1
                 .uid;
-            if rt.euid != 0 && rt.euid != owner {
+            if rt.cred.euid != 0 && rt.cred.euid != owner {
                 return Err(Errno::EPERM);
             }
             let mut data = vec![0; size];
@@ -126,7 +126,7 @@ fn xattr(
                     .lock()
                     .context_to_sid(&data)
                     .map_err(selinux_to_errno)?;
-                let current = rt.security.sid;
+                let current = rt.cred.security.sid;
                 rt.avc_check(current, old, class, &["relabelfrom"], Some(&path))?;
                 rt.avc_check(current, new, class, &["relabelto"], Some(&path))?;
                 let mut selinux = crate::selinux_hooks::SELINUX.lock();
@@ -136,7 +136,7 @@ fn xattr(
                         .map_err(selinux_to_errno)?;
                 }
             } else {
-                if rt.euid != 0 {
+                if rt.cred.euid != 0 {
                     return Err(Errno::EACCES);
                 }
                 let label = data.strip_suffix(&[0]).unwrap_or(&data);

@@ -171,7 +171,7 @@ pub(super) fn sys_mount(
     data: usize,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     rt.mac_capable(crate::CAP_SYS_ADMIN)?;
@@ -264,7 +264,7 @@ pub(super) fn sys_umount2(
     flags: i32,
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     rt.mac_capable(crate::CAP_SYS_ADMIN)?;

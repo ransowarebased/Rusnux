@@ -59,7 +59,7 @@ pub(super) fn sys_execve(
     if let Some(hook) = hook {
         let next_sid = rt.mac_exec(&rt.absolute(&path))?;
         let code = hook(&path)?;
-        rt.security.exec(next_sid);
+        rt.cred_mut().security.exec(next_sid);
         return Ok(code as usize);
     }
     Err(Errno::ENOENT)
@@ -328,9 +328,9 @@ impl RunQueue {
         let env: Vec<_> = a.env.iter().map(String::as_str).collect();
         let argv: Vec<_> = exe.argv.iter().map(String::as_str).collect();
         let mut plan = exe.plan(&a.path, &argv, &env);
-        plan.uid = rt.uid;
-        plan.gid = rt.gid;
-        plan.effective_ids = (rt.euid, rt.egid);
+        plan.uid = rt.cred.uid;
+        plan.gid = rt.cred.gid;
+        plan.effective_ids = (rt.cred.euid, rt.cred.egid);
         let mut fresh = self.spare()?;
         let image = match fresh.load(&self.layout, &plan) {
             Ok(img) => img,
@@ -342,16 +342,16 @@ impl RunQueue {
         self.active_mem.sync_tables();
         fresh.activate()?;
         fresh.install(rt, &exe.path, &image);
-        rt.security.exec(next_sid);
+        rt.cred_mut().security.exec(next_sid);
         if let Some(task) = crate::task::SCHEDULER
             .lock()
             .get_mut(self.tasks[self.active_idx].sched_id)
         {
-            task.creds.selinux_sid = next_sid;
+            task.creds.security.sid = next_sid;
         }
         rt.reset_sigactions_on_exec(rt.pid);
         procfs::publish_process(rt.pid, rt.ppid, &argv, &exe.path, &image);
-        procfs::set_task_security(rt.pid, rt.security);
+        procfs::set_task_security(rt.pid, rt.cred.security);
         let old_mem = core::mem::replace(&mut self.active_mem, fresh);
         if let Some(vparent_pid) = self.tasks[self.active_idx].vfork_parent_pid.take() {
             if let Some(parent) = self.tasks.iter_mut().find(|t| t.pid == vparent_pid) {

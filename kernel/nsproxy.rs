@@ -346,7 +346,7 @@ pub(super) fn sys_setns(
     if nstype != 0 && nstype as u32 as usize != kind.flag() {
         return Err(Errno::EINVAL);
     }
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     let mut ns = rt.ns;
@@ -448,7 +448,7 @@ impl KernelSyscallRuntime {
         if flags == 0 {
             return Ok(());
         }
-        if self.euid != 0 {
+        if self.cred.euid != 0 {
             return Err(Errno::EPERM);
         }
         let mut ns = self.ns;
@@ -486,7 +486,7 @@ impl KernelSyscallRuntime {
     /// Checks that `fork`/`clone(flags)` may create a process.
     pub(crate) fn check_new_process(&mut self, flags: usize) -> Result<(), Errno> {
         if flags & CLONE_NS_MASK != 0 {
-            if self.euid != 0 {
+            if self.cred.euid != 0 {
                 return Err(Errno::EPERM);
             }
             if flags & CLONE_NEWNS != 0 && flags & CLONE_FS != 0 {

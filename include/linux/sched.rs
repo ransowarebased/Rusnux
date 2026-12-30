@@ -9,6 +9,7 @@ pub use crate::task::{WaitReason, WaitRequest};
 use crate::vfs::Vfs;
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::mmu::PageFlags;
 use rusnux_arch_aarch64::TaskContext;
@@ -123,11 +124,6 @@ pub type MapPageFn = fn(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()
 pub(crate) type ExecveHookFn = fn(path: &str) -> Result<i32, Errno>;
 
 pub(crate) struct PosixState {
-    pub(crate) suid: u32,
-    pub(crate) sgid: u32,
-    pub(crate) fsuid: u32,
-    pub(crate) fsgid: u32,
-    pub(crate) groups: Vec<u32>,
     pub(crate) pgid: u64,
     pub(crate) sid: u64,
     pub(crate) nice: i32,
@@ -151,14 +147,9 @@ pub struct KernelSyscallRuntime {
     pub tid: u64,
     /// Parent process identifier reported by `getppid`.
     pub ppid: u64,
-    /// Real user ID.
-    pub uid: u32,
-    /// Effective user ID.
-    pub euid: u32,
-    /// Real group ID.
-    pub gid: u32,
-    /// Effective group ID.
-    pub egid: u32,
+    /// Task credentials, capabilities, supplementary groups and SELinux SIDs.
+    /// Shared via `Arc` and replaced copy-on-write on mutation.
+    pub cred: Arc<Cred>,
     /// Address registered via `set_tid_address` for child-exit clearing.
     pub clear_child_tid: usize,
     /// Userspace head pointer registered via `set_robust_list`.
@@ -180,8 +171,6 @@ pub struct KernelSyscallRuntime {
     pub vmm: AddressSpace,
     /// Optional mounted VFS for the active mount namespace.
     pub vfs: Option<Vfs>,
-    /// Active task SIDs. Saved on task switch separately from the shared policy.
-    pub security: rusnux_security::selinux::TaskSecurity,
     /// Total number of syscalls blocked by `seccomp`.
     pub seccomp_denials: u64,
     /// Path reported by `readlinkat("/proc/self/exe", ...)`.
@@ -240,7 +229,7 @@ pub enum TaskState {
     /// Exited and awaiting parent reap/status collection.
     Zombie,
 }
-pub use crate::cred::Creds;
+pub use crate::cred::{Cred, Creds};
 
 /// Kernel/userspace schedulable task descriptor.
 #[derive(Clone, Debug)]

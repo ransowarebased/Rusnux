@@ -10,6 +10,7 @@ use crate::task::{RunQueue, TaskState, UserTask, WaitReason, MAX_TASKS};
 use crate::vfs::procfs;
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg};
 use rusnux_linux_compat::errno::Errno;
@@ -26,20 +27,13 @@ fn alloc_pid() -> u64 {
     pid
 }
 
-#[derive(Clone)]
-struct Identity {
-    // uid, euid, gid, egid, suid, sgid, fsuid, fsgid
-    ids: [u32; 8],
-    groups: Vec<u32>,
-    root_dir: String,
-}
-
 /// Saved syscall-visible state of a suspended or backgrounded process.
 pub struct ParentState {
     pid: u64,
     tid: u64,
     ppid: u64,
-    security: rusnux_security::selinux::TaskSecurity,
+    cred: Arc<crate::cred::Cred>,
+    root_dir: String,
     fds: Vec<Option<FdEntry>>,
     vmm: AddressSpace,
     brk_base: u64,
@@ -60,7 +54,6 @@ pub struct ParentState {
     sig_altstack: SigAltStack,
     itimers: [ItimerVal; 3],
     ns: crate::nsproxy::NsProxy,
-    identity: Identity,
     no_new_privs: bool,
     seccomp_mode: u32,
     seccomp_stack: Option<Box<SeccompFilterStack<MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS>>>,
@@ -137,7 +130,7 @@ pub(super) fn sys_clone(
         let mut sched = crate::task::SCHEDULER.lock();
         let child_sid = sched.spawn("clone-child", 0, stack);
         if let Some(task) = sched.get_mut(child_sid) {
-            task.creds.selinux_sid = rt.security.sid;
+            task.creds.security.sid = rt.cred.security.sid;
         }
         child_sid
     };
@@ -151,28 +144,6 @@ pub(super) fn sys_clone(
 }
 
 impl KernelSyscallRuntime {
-    fn identity(&self) -> Identity {
-        let posix = &self.posix;
-        Identity {
-            ids: [
-                self.uid, self.euid, self.gid, self.egid, posix.suid, posix.sgid, posix.fsuid,
-                posix.fsgid,
-            ],
-            groups: posix.groups.clone(),
-            root_dir: posix.root_dir.clone(),
-        }
-    }
-
-    fn set_identity(&mut self, identity: Identity) {
-        let posix = &mut self.posix;
-        [
-            self.uid, self.euid, self.gid, self.egid, posix.suid, posix.sgid, posix.fsuid,
-            posix.fsgid,
-        ] = identity.ids;
-        posix.groups = identity.groups;
-        posix.root_dir = identity.root_dir;
-    }
-
     /// Records the `CLONE_CHILD_CLEARTID` address on the active process.
     pub fn set_clear_child_tid(&mut self, addr: usize) {
         self.clear_child_tid = addr;
@@ -210,7 +181,8 @@ impl KernelSyscallRuntime {
             pid: self.pid,
             tid: self.tid,
             ppid: self.ppid,
-            security: self.security,
+            cred: Arc::clone(&self.cred),
+            root_dir: self.posix.root_dir.clone(),
             fds,
             vmm: self.vmm.clone(),
             brk_base: self.brk_base,
@@ -231,7 +203,6 @@ impl KernelSyscallRuntime {
             sig_altstack: self.posix.sig_altstack,
             itimers: self.posix.itimers,
             ns: self.ns,
-            identity: self.identity(),
             no_new_privs: self.no_new_privs,
             seccomp_mode: self.seccomp_mode,
             // The child gets its own stack; filters it adds stay with it.
@@ -255,7 +226,8 @@ impl KernelSyscallRuntime {
         core::mem::swap(&mut self.pid, &mut other.pid);
         core::mem::swap(&mut self.tid, &mut other.tid);
         core::mem::swap(&mut self.ppid, &mut other.ppid);
-        core::mem::swap(&mut self.security, &mut other.security);
+        core::mem::swap(&mut self.cred, &mut other.cred);
+        core::mem::swap(&mut self.posix.root_dir, &mut other.root_dir);
         core::mem::swap(&mut self.fds, &mut other.fds);
         core::mem::swap(&mut self.vmm, &mut other.vmm);
         core::mem::swap(&mut self.brk_base, &mut other.brk_base);
@@ -283,8 +255,6 @@ impl KernelSyscallRuntime {
         core::mem::swap(&mut self.no_new_privs, &mut other.no_new_privs);
         core::mem::swap(&mut self.seccomp_mode, &mut other.seccomp_mode);
         core::mem::swap(&mut self.seccomp_stack, &mut other.seccomp_stack);
-        let identity = self.identity();
-        self.set_identity(core::mem::replace(&mut other.identity, identity));
         self.switch_ns_data(other.ns, self.ns);
     }
 
@@ -301,7 +271,8 @@ impl KernelSyscallRuntime {
         self.pid = state.pid;
         self.tid = state.tid;
         self.ppid = state.ppid;
-        self.security = state.security;
+        self.cred = state.cred;
+        self.posix.root_dir = state.root_dir;
         self.fds = state.fds;
         self.vmm = state.vmm;
         self.brk_base = state.brk_base;
@@ -326,7 +297,6 @@ impl KernelSyscallRuntime {
         self.seccomp_stack = state.seccomp_stack;
         let old = core::mem::replace(&mut self.ns, state.ns);
         self.switch_ns_data(old, state.ns);
-        self.set_identity(state.identity);
     }
 
     /// Appends a zombie `(child_pid, status)` entry to the active process.
@@ -369,7 +339,8 @@ impl KernelSyscallRuntime {
         self.pid = state.pid;
         self.tid = state.tid;
         self.ppid = state.ppid;
-        self.security = state.security;
+        self.cred = state.cred;
+        self.posix.root_dir = state.root_dir;
         self.vmm = state.vmm;
         self.brk_base = state.brk_base;
         self.brk_cur = state.brk_cur;
@@ -395,7 +366,6 @@ impl KernelSyscallRuntime {
         let old = core::mem::replace(&mut self.ns, state.ns);
         nsproxy::NS_TABLES.lock().put_proxy(old);
         self.switch_ns_data(old, state.ns);
-        self.set_identity(state.identity);
         child
     }
 }
@@ -507,7 +477,7 @@ impl RunQueue {
 
                 let child_sid = sched.spawn("vfork-child", 0, frame.sp_el0 as usize);
                 if let Some(task) = sched.get_mut(child_sid) {
-                    task.creds.selinux_sid = rt.security.sid;
+                    task.creds.security.sid = rt.cred.security.sid;
                 }
                 for _ in 0..self.tasks.len().saturating_add(2) {
                     match sched.pick_next() {
@@ -579,7 +549,7 @@ impl RunQueue {
             let mut sched = crate::task::SCHEDULER.lock();
             let child_sid = sched.spawn("fork-child", 0, child_frame.sp_el0 as usize);
             if let Some(task) = sched.get_mut(child_sid) {
-                task.creds.selinux_sid = rt.security.sid;
+                task.creds.security.sid = rt.cred.security.sid;
             }
             child_sid
         };

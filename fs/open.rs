@@ -82,7 +82,7 @@ pub(super) fn sys_openat(
     if let Some(instance_id) = crate::binder_file::binder_lookup_instance(&path) {
         rt.mac_open(&path, true, read, write, append)?;
         let pid = rt.pid as i32;
-        let euid = rt.euid;
+        let euid = rt.cred.euid;
         crate::binder_file::binder_open_instance(instance_id, pid, euid)?;
         match rt.alloc_fd_from(
             0,
@@ -375,7 +375,7 @@ pub(super) fn sys_fchdir(rt: &mut KernelSyscallRuntime, fd: i32) -> Result<usize
 
 pub(super) fn sys_chroot(rt: &mut KernelSyscallRuntime, ptr: usize) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     rt.mac_capable(super::CAP_SYS_CHROOT)?;

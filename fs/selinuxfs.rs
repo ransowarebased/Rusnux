@@ -77,7 +77,7 @@ impl KernelSyscallRuntime {
             return Ok(());
         }
         let node = format!("/{rel}");
-        let source = self.security.sid;
+        let source = self.cred.security.sid;
         if !rel.is_empty() {
             for (index, _) in node.match_indices('/') {
                 let dir = &node[..index.max(1)];
@@ -161,11 +161,11 @@ impl KernelSyscallRuntime {
         }
         let perm = selinuxfs_write_permission(name).ok_or(Errno::EACCES)?;
         let transaction = selinuxfs_is_transaction(name);
-        if !transaction && self.euid != 0 {
+        if !transaction && self.cred.euid != 0 {
             return Err(Errno::EPERM);
         }
         if self.mac_active() {
-            let source = self.security.sid;
+            let source = self.cred.security.sid;
             self.avc_check(source, SECINITSID_SECURITY, "security", &[perm], None)?;
         }
         let limit = if name == "load" {

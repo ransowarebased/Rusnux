@@ -115,10 +115,10 @@ impl KernelSyscallRuntime {
     fn bpf_env(&self) -> KernelEnv {
         KernelEnv {
             pid_tgid: (self.pid << 32) | self.tid,
-            uid_gid: (u64::from(self.egid) << 32) | u64::from(self.euid),
+            uid_gid: (u64::from(self.cred.egid) << 32) | u64::from(self.cred.euid),
             cgroup: CGROUPS.lock().v2_node(self.pid),
             cookie: 0,
-            sock_uid: self.euid,
+            sock_uid: self.cred.euid,
         }
     }
 
@@ -164,7 +164,7 @@ impl KernelSyscallRuntime {
         let meta = SockMeta {
             cookie,
             cgroup: CGROUPS.lock().v2_node(self.pid),
-            uid: self.euid,
+            uid: self.cred.euid,
             filter: None,
         };
         if let Some(old) = INET_META.lock().insert(sock, meta).and_then(|m| m.filter) {
@@ -326,7 +326,7 @@ pub(super) fn sys_bpf(
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     // Loading programs is privileged; there is no unprivileged mode.
-    if rt.euid != 0 {
+    if rt.cred.euid != 0 {
         return Err(Errno::EPERM);
     }
     if size > 4096 {

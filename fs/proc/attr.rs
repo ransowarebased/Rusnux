@@ -51,7 +51,7 @@ impl KernelSyscallRuntime {
 
     fn proc_attr_value(&mut self, pid: u64, attr: usize) -> Result<Vec<u8>, Errno> {
         let security = if pid == self.pid {
-            self.security
+            self.cred.security
         } else {
             let target = procfs::task_security(&alloc::format!("{pid}")).ok_or(Errno::ESRCH)?;
             self.mac_task(target.sid, "getattr")?;
@@ -145,7 +145,7 @@ impl KernelSyscallRuntime {
                 .context_to_sid(&data)
                 .map_err(|_| Errno::EINVAL)?
         };
-        let mut next = self.security;
+        let mut next = self.cred.security;
         match ATTRS[attr] {
             "current" => {
                 if sid == 0 {
@@ -168,9 +168,9 @@ impl KernelSyscallRuntime {
 
     /// Commit new SIDs for the running task.
     pub(super) fn set_task_security(&mut self, security: TaskSecurity) {
-        self.security = security;
+        self.cred_mut().security = security;
         if let Some(task) = crate::task::SCHEDULER.lock().current_mut() {
-            task.creds.selinux_sid = security.sid;
+            task.creds.security.sid = security.sid;
         }
         procfs::set_task_security(self.pid, security);
     }

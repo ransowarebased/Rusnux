@@ -19,7 +19,7 @@ pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opti
     let pid = rt.pid;
     let pidns = rt.ns.pid;
     crate::vfs::procfs::set_caller(pid);
-    crate::cgroupfs::set_caller(pid, rt.euid);
+    crate::cgroupfs::set_caller(pid, rt.cred.euid);
     if pidns != nsproxy::INIT_PID_NS {
         if let Err(e) = translate_pid_args(pidns, nr, &mut args) {
             frame.set_return_val(e.as_isize());
