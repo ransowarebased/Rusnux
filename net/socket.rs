@@ -189,7 +189,7 @@ pub fn sys_socket<C: NetHost>(
 ) -> Result<usize, Errno> {
     let sock_type = ty & SOCK_TYPE_MASK;
     let fd_flags = if (ty & SOCK_CLOEXEC) != 0 {
-        FD_CLOEXEC as i32
+        FD_CLOEXEC
     } else {
         0
     };
@@ -233,7 +233,7 @@ pub fn sys_socketpair<C: NetHost>(
     let sock_type = ty & SOCK_TYPE_MASK;
     cx.validate_user_range(sv, size_of::<[i32; 2]>(), true)?;
     let fd_flags = if (ty & SOCK_CLOEXEC) != 0 {
-        FD_CLOEXEC as i32
+        FD_CLOEXEC
     } else {
         0
     };
@@ -307,7 +307,7 @@ pub fn sys_accept4<C: NetHost>(
 /// Descriptor and file status flags of an `accept4(2)`.
 pub(crate) fn accept_flags(flags: i32) -> (i32, i32) {
     let fd_flags = if (flags & SOCK_CLOEXEC) != 0 {
-        FD_CLOEXEC as i32
+        FD_CLOEXEC
     } else {
         0
     };

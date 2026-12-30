@@ -97,7 +97,7 @@ pub fn encode_scm_rights<C: NetHost>(
         *out_flags |= MSG_CTRUNC;
     }
 
-    let fd_flags = if cloexec { FD_CLOEXEC as i32 } else { 0 };
+    let fd_flags = if cloexec { FD_CLOEXEC } else { 0 };
     let mut installed = Vec::with_capacity(deliver_count);
     let mut iter = rx_fds.into_iter();
     for _ in 0..deliver_count {

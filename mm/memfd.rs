@@ -159,7 +159,7 @@ pub fn sys_memfd_create<C: MemfdHost>(
     flags: u32,
 ) -> Result<usize, Errno> {
     let _name = cx.read_cstr(name, 249)?;
-    let fd_flags = if (flags & 1) != 0 { FD_CLOEXEC as i32 } else { 0 };
+    let fd_flags = if (flags & 1) != 0 { FD_CLOEXEC } else { 0 };
     let id = MEMFDS.lock().create()?;
     cx.label_memfd(id);
     let file = Arc::new(File::new(Box::new(MemfdFile(id)), None, 0));

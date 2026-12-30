@@ -135,6 +135,8 @@ impl BootMemory {
 }
 
 /// Maps one user page into the active root page table and invalidates TLBs.
+// Preserves the `MapPageFn` callback ABI (`fn(usize, usize, PageFlags) -> Result<(), ()>`).
+#[allow(clippy::result_unit_err)]
 pub fn map_user_page_cb<A: PageTableAllocator + Default>(
     va: usize,
     pa: usize,

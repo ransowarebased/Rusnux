@@ -1288,14 +1288,9 @@ pub fn selftest_runtime_phase2() -> bool {
     }
     // `TRAP` leaves `x0` alone and raises `SIGSYS`, even when it is blocked.
     rt_deny.set_sig_mask(u64::MAX);
-    if dispatch_syscall(&mut *rt_deny, SYS_GETPID, [7, 0, 0, 0, 0, 0]) != 7
-        || rt_deny.take_next_pending_signal() != Some(31)
-        || rt_deny.seccomp.denials != 4
-    {
-        return false;
-    }
-
-    true
+    dispatch_syscall(&mut *rt_deny, SYS_GETPID, [7, 0, 0, 0, 0, 0]) == 7
+        && rt_deny.take_next_pending_signal() == Some(31)
+        && rt_deny.seccomp.denials == 4
 }
 
 /// Phase-3 self-test verifying:

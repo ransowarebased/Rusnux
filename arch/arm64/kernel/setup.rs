@@ -32,11 +32,11 @@ pub type BoardData = ();
 pub type Machine = matching::Machine<BoardData>;
 
 fn for_each_mmio_dyn(f: &mut dyn FnMut(usize, usize)) {
-    for_each_mmio(|base, size| f(base, size));
+    for_each_mmio(f);
 }
 
 fn for_each_non_cacheable_dyn(f: &mut dyn FnMut(usize, usize)) {
-    for_each_non_cacheable(|base, size| f(base, size));
+    for_each_non_cacheable(f);
 }
 
 static PLATFORM_OPS: PlatformOps = PlatformOps {

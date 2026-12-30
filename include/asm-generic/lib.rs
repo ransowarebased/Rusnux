@@ -1441,7 +1441,7 @@ pub mod exceptions {
 
     /// Portable trap frame mirroring the AArch64 register snapshot layout.
     #[repr(C)]
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, Default)]
     pub struct TrapFrame {
         /// General-purpose registers `x0..x30`.
         pub x: [u64; 31],
@@ -1461,22 +1461,6 @@ pub mod exceptions {
         pub fpcr: u64,
         /// Floating-point status register.
         pub fpsr: u64,
-    }
-
-    impl Default for TrapFrame {
-        fn default() -> Self {
-            Self {
-                x: [0; 31],
-                sp_el0: 0,
-                elr: 0,
-                spsr: 0,
-                esr: 0,
-                far: 0,
-                q: [0; 32],
-                fpcr: 0,
-                fpsr: 0,
-            }
-        }
     }
 
     impl TrapFrame {

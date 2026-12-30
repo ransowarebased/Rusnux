@@ -44,6 +44,8 @@ pub fn set_protect_page_cb(cb: ProtectPageFn) {
 }
 
 /// Clears one L3 user PTE via the registered unmap callback.
+// Preserves the `UnmapPageFn` callback ABI used by `mm/mprotect.rs` and arch callers.
+#[allow(clippy::result_unit_err)]
 pub fn unmap_user_page_hw(va: usize) -> Result<Option<usize>, ()> {
     let cb = *UNMAP_PAGE_CB.lock();
     match cb {
@@ -53,6 +55,8 @@ pub fn unmap_user_page_hw(va: usize) -> Result<Option<usize>, ()> {
 }
 
 /// Updates permissions on one L3 user PTE via the registered protect callback.
+// Preserves the `ProtectPageFn` callback ABI used by `mm/mprotect.rs` and arch callers.
+#[allow(clippy::result_unit_err)]
 pub fn protect_user_page_hw(va: usize, flags: PageFlags) -> Result<bool, ()> {
     let cb = *PROTECT_PAGE_CB.lock();
     match cb {

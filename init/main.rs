@@ -207,8 +207,8 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         &tree,
         boot.dtb_ptr(),
         platform::has_strict_mmio(&machine),
-        |f| platform::for_each_machine_mmio(&machine, |b, s| f(b, s)),
-        |f| platform::for_each_machine_buffer(&machine, |b, s| f(b, s)),
+        |f| platform::for_each_machine_mmio(&machine, f),
+        |f| platform::for_each_machine_buffer(&machine, f),
     ) else {
         panic!("invalid boot memory map");
     };
