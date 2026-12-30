@@ -117,6 +117,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-drv-base"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arch-aarch64",
+ "rusnux-char",
+ "rusnux-fs",
+ "rusnux-printk",
+]
+
+[[package]]
 name = "rusnux-drv-bus"
 version = "0.1.0"
 dependencies = [
@@ -284,6 +294,7 @@ dependencies = [
  "rusnux-bpf",
  "rusnux-cgroup",
  "rusnux-char",
+ "rusnux-drv-base",
  "rusnux-fs",
  "rusnux-ipc",
  "rusnux-lib",

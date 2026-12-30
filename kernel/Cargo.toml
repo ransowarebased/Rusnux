@@ -24,6 +24,7 @@ rusnux-ipc = { path = "../ipc", features = ["alloc"] }
 rusnux-security = { path = "../security" }
 rusnux-fs = { path = "../fs" }
 rusnux-char = { path = "../drivers/char" }
+rusnux-drv-base = { path = "../drivers/base" }
 rusnux-net = { path = "../net" }
 rusnux-of = { path = "../drivers/of" }
 rusnux-bpf = { path = "bpf" }

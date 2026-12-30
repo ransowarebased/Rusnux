@@ -13,8 +13,7 @@ pub use rusnux_linux::{console, kprint, kprintln};
 mod cred;
 pub use rusnux_fs::binfmt_elf as elf;
 use rusnux_fs::binfmt_script;
-#[path = "../drivers/base/core.rs"]
-pub mod device;
+pub use rusnux_drv_base as device;
 pub use rusnux_of::fdt;
 #[path = "../drivers/of/kobj.rs"]
 pub mod of_kobj;
@@ -76,12 +75,10 @@ pub mod selftest;
 #[path = "sched/core.rs"]
 pub mod task;
 pub mod vfs {
+    pub use rusnux_drv_base::devtmpfs::{self, DevTmpFs};
     pub use rusnux_fs::vfs::*;
-    #[path = "../../drivers/base/devtmpfs.rs"]
-    pub mod devtmpfs;
     #[path = "../../fs/proc/base.rs"]
     pub mod procfs;
-    pub use devtmpfs::DevTmpFs;
     pub use procfs::ProcFs;
 }
 

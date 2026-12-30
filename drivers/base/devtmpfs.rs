@@ -12,8 +12,9 @@ use alloc::vec::Vec;
 
 use rusnux_arch_aarch64::IrqSafeSpinLock;
 
-use super::{DirEntry, Filesystem, NodeKind, Stat, TmpFs, VfsError, VfsStatFs};
-use crate::device::{mem, CharNode};
+use rusnux_char::mem;
+use rusnux_fs::vfs::char_dev::CharNode;
+use rusnux_fs::vfs::{DirEntry, Filesystem, NodeKind, Stat, TmpFs, VfsError, VfsStatFs};
 
 static SYSTEM: IrqSafeSpinLock<Option<Arc<TmpFs>>> = IrqSafeSpinLock::new(None);
 
@@ -43,7 +44,7 @@ impl DevTmpFs {
 
     /// A separate superblock, detached from hotplug. Used by self-tests.
     pub fn private() -> Self {
-        crate::device::driver_init();
+        crate::driver_init();
         Self {
             tree: new_superblock(),
         }
@@ -188,7 +189,7 @@ impl Filesystem for DevTmpFs {
 }
 
 /// Boxes a handle to the system instance for mounting.
-pub(crate) fn system_fs() -> Box<dyn Filesystem> {
-    crate::device::driver_init();
+pub fn system_fs() -> Box<dyn Filesystem> {
+    crate::driver_init();
     Box::new(DevTmpFs::system())
 }
