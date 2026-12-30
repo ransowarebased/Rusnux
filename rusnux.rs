@@ -4,15 +4,6 @@
 
 extern crate alloc;
 
-// Each filesystem source keeps its reusable operations and task bindings
-// together. Only the latter need the crate that owns KernelSyscallRuntime.
-macro_rules! task_operations {
-    ($($item:item)*) => { $($item)* };
-}
-macro_rules! shared_operations {
-    ($($tokens:tt)*) => {};
-}
-
 #[path = "kernel/lib.rs"]
 mod api;
 pub use api::*;
@@ -21,8 +12,12 @@ pub use api::*;
 mod arch_runtime;
 #[path = "kernel/cred.rs"]
 mod cred;
-#[path = "fs/ext4/file.rs"]
-mod ext4_runtime;
+#[path = "fs/runtime/mod.rs"]
+mod fs_runtime;
+use fs_runtime::{
+    char_dev, d_path, elf_load, eventfd, eventpoll, exec, file, file_table, namei, namespace, open,
+    pipe, proc_namespaces as procns, read_write, readdir, select, stat, statfs, utimes, xattr,
+};
 #[path = "kernel/printk/syslog.rs"]
 pub mod log;
 #[path = "drivers/of/runtime.rs"]
@@ -73,30 +68,8 @@ use rusnux_lib::global;
 mod uaccess;
 pub(crate) use rusnux_drv_android::ashmem::ashmem_file;
 pub(crate) use rusnux_fs::ext4_file;
-#[path = "fs/char_dev.rs"]
-mod char_dev;
 pub(crate) use rusnux_tty as tty_io;
-#[path = "fs/d_path.rs"]
-mod d_path;
-#[path = "fs/elf_load.rs"]
-mod elf_load;
-#[path = "fs/eventfd.rs"]
-mod eventfd;
-#[path = "fs/eventpoll.rs"]
-mod eventpoll;
-#[path = "fs/exec.rs"]
-mod exec;
-#[path = "fs/file_table.rs"]
-mod file_table;
-#[path = "fs/proc/attr.rs"]
-mod proc_attr;
-#[path = "fs/proc/namespaces.rs"]
-mod procns;
 use rusnux_fs::fcntl;
-#[path = "fs/file.rs"]
-mod file;
-#[path = "fs/vfs_file.rs"]
-mod vfs_file;
 use rusnux_fs::ioctl;
 #[path = "kernel/bpf/syscall.rs"]
 mod bpf_syscall;
@@ -122,36 +95,18 @@ mod hrtimer;
 mod itimer;
 #[path = "mm/runtime.rs"]
 mod mmap;
-#[path = "fs/namei.rs"]
-mod namei;
-#[path = "fs/namespace.rs"]
-mod namespace;
 #[path = "kernel/nsproxy.rs"]
 mod nsproxy;
-#[path = "fs/open.rs"]
-mod open;
-#[path = "fs/pipe.rs"]
-mod pipe;
 #[path = "kernel/time/posix-timers.rs"]
 mod posix_timers;
-#[path = "fs/read_write.rs"]
-mod read_write;
-#[path = "fs/readdir.rs"]
-mod readdir;
 #[path = "kernel/sched/syscalls.rs"]
 mod sched;
 #[path = "kernel/seccomp.rs"]
 pub mod seccomp;
-#[path = "fs/select.rs"]
-mod select;
 #[path = "kernel/signal.rs"]
 mod signal;
 #[path = "net/runtime.rs"]
 mod socket;
-#[path = "fs/stat.rs"]
-mod stat;
-#[path = "fs/statfs.rs"]
-mod statfs;
 #[path = "kernel/sys.rs"]
 mod sys;
 #[path = "kernel/syscalls.rs"]
@@ -160,10 +115,6 @@ mod syscalls;
 mod time;
 #[path = "kernel/trace/trace_syscalls.rs"]
 mod trace;
-#[path = "fs/utimes.rs"]
-mod utimes;
-#[path = "fs/xattr.rs"]
-mod xattr;
 pub(crate) use rusnux_security::selinux::hooks as selinux_hooks;
 pub(crate) use rusnux_security::selinux::selinuxfs_vfs as selinuxfs;
 pub(crate) use socket as af_unix;
