@@ -110,7 +110,17 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch::Gic>
         log_warn!("el0", "RAM window unavailable");
         return false;
     };
-    if pt.identity_map_ram(base, size).is_err() {
+    extern "C" {
+        static __text_start: u8;
+        static __text_end: u8;
+    }
+    let text_start = core::ptr::addr_of!(__text_start) as usize;
+    let text_end = core::ptr::addr_of!(__text_end) as usize;
+    let text = text_end
+        .checked_sub(text_start)
+        .filter(|&len| len > 0)
+        .map(|len| (text_start, len));
+    if rusnux_kernel_core::UserLayout::map_ram_wx(&mut pt, base, size, text).is_err() {
         log_warn!("el0", "RAM identity map failed");
         return false;
     }

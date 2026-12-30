@@ -19,6 +19,94 @@ pub struct UserLayout {
     pub ram: (usize, usize),
     /// Device windows discovered at boot, as (base, length) pairs.
     pub mmio: alloc::vec::Vec<(usize, usize)>,
+    /// Executable kernel code (`.text`) range as `(base, length)`.
+    ///
+    /// Mapped read-only and executable via `identity_map_text`, while all
+    /// remaining RAM in [`Self::ram`] is mapped via `identity_map_ram` (which is
+    /// writable and non-executable on x86-64 for W^X enforcement).
+    ///
+    /// Callers must ensure the `.text` range does not share a 4 KiB page with
+    /// writable data (`.data`, `.bss`, stack, or heap). On bare-metal/UEFI
+    /// x86-64 targets, `text` must be `Some(...)`; passing `None` returns
+    /// `Err(Errno::EINVAL)` instead of mapping kernel code non-executable.
+    /// `None` is only accepted on non-x86 targets or hosted tests.
+    pub text: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WxKind {
+    Ram,
+    Text,
+}
+
+fn map_ram_wx_ops(
+    ram_base: usize,
+    ram_len: usize,
+    text: Option<(usize, usize)>,
+    mut map: impl FnMut(WxKind, usize, usize) -> Result<(), mmu::MmuError>,
+) -> Result<(), Errno> {
+    let ram_end = ram_base.checked_add(ram_len).ok_or(Errno::EINVAL)?;
+    let mask = PAGE_SIZE - 1;
+    if (ram_base | ram_len) & mask != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let Some((text_base, text_len)) = text else {
+        #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+        {
+            let _ = &mut map;
+            return Err(Errno::EINVAL);
+        }
+        #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
+        {
+            return map(WxKind::Ram, ram_base, ram_len).map_err(|_| Errno::ENOMEM);
+        }
+    };
+    if text_len == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let text_raw_end = text_base.checked_add(text_len).ok_or(Errno::EINVAL)?;
+    let text_start = text_base & !mask;
+    let text_end = text_raw_end.checked_add(mask).ok_or(Errno::EINVAL)? & !mask;
+    if text_start < ram_base || text_end > ram_end || text_start >= text_end {
+        return Err(Errno::EINVAL);
+    }
+    if text_start > ram_base {
+        map(WxKind::Ram, ram_base, text_start - ram_base).map_err(|_| Errno::ENOMEM)?;
+    }
+    map(WxKind::Text, text_start, text_end - text_start).map_err(|_| Errno::ENOMEM)?;
+    if ram_end > text_end {
+        map(WxKind::Ram, text_end, ram_end - text_end).map_err(|_| Errno::ENOMEM)?;
+    }
+    Ok(())
+}
+
+impl UserLayout {
+    /// Identity-maps `[ram_base, ram_base + ram_len)` with W^X separation when
+    /// `text` is provided.
+    ///
+    /// Splits the RAM window into up to three disjoint, page-aligned regions so
+    /// architectures that reject overlapping mappings with different attributes
+    /// (such as x86-64) never fail with `AlreadyMapped`:
+    /// - `[ram_base, text_start)` via `identity_map_ram` (RW+NX on x86-64)
+    /// - `[text_start, text_end)` via `identity_map_text` (RO+X)
+    /// - `[text_end, ram_end)` via `identity_map_ram` (RW+NX on x86-64)
+    ///
+    /// When `text` is `Some`, its bounds are rounded outward to `PAGE_SIZE`
+    /// boundaries and rejected if empty, overflowing, or outside the RAM window.
+    /// Callers must ensure `.text` does not share a 4 KiB page with writable
+    /// sections. On bare-metal/UEFI x86-64, `text == None` returns
+    /// `Err(Errno::EINVAL)` rather than mapping kernel code non-executable.
+    pub fn map_ram_wx<A: PageTableAllocator>(
+        pt: &mut PageTableBuilder<'_, A>,
+        ram_base: usize,
+        ram_len: usize,
+        text: Option<(usize, usize)>,
+    ) -> Result<(), Errno> {
+        map_ram_wx_ops(ram_base, ram_len, text, |kind, base, len| match kind {
+            WxKind::Ram => pt.identity_map_ram(base, len),
+            WxKind::Text => pt.identity_map_text(base, len),
+        })
+    }
 }
 
 const SIZE: usize = 32 * 1024 * 1024;
@@ -165,7 +253,7 @@ impl Space {
             pt.identity_map_mmio(base, len).map_err(|_| Errno::ENOMEM)?;
         }
         let (start, len) = layout.ram;
-        pt.identity_map_ram(start, len).map_err(|_| Errno::ENOMEM)?;
+        UserLayout::map_ram_wx(&mut pt, start, len, layout.text)?;
         let mut next = self.base + TABLES * PAGE_SIZE;
         // SAFETY: Every segment and stack page gets a distinct frame outside the table prefix.
         let img = unsafe {
@@ -280,5 +368,110 @@ impl Space {
         ROOT_PT_PA.store(self.base, Ordering::Release);
         USED.store(self.tables, Ordering::Release);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn record_wx(
+        ram_base: usize,
+        ram_len: usize,
+        text: Option<(usize, usize)>,
+    ) -> Result<Vec<(WxKind, usize, usize)>, Errno> {
+        let mut ops = Vec::new();
+        map_ram_wx_ops(ram_base, ram_len, text, |kind, base, len| {
+            ops.push((kind, base, len));
+            Ok(())
+        })?;
+        Ok(ops)
+    }
+
+    #[test]
+    fn map_ram_wx_splits_disjoint_segments_around_text() {
+        let ram_base = 0x1000_0000;
+        let ram_len = 0x0040_0000;
+        let text_base = 0x1000_2000;
+        let text_len = 0x0000_5000;
+        let ops = record_wx(ram_base, ram_len, Some((text_base, text_len))).unwrap();
+        assert_eq!(
+            ops,
+            vec![
+                (WxKind::Ram, 0x1000_0000, 0x0000_2000),
+                (WxKind::Text, 0x1000_2000, 0x0000_5000),
+                (WxKind::Ram, 0x1000_7000, 0x003f_9000),
+            ]
+        );
+        // Contiguous and strictly non-overlapping.
+        let mut cursor = ram_base;
+        for &(_, base, len) in &ops {
+            assert_eq!(base, cursor);
+            cursor += len;
+        }
+        assert_eq!(cursor, ram_base + ram_len);
+    }
+
+    #[test]
+    fn map_ram_wx_rounds_subpage_text_and_handles_2m_straddle() {
+        let ram_base = 0x1000_0000;
+        let ram_len = 0x0040_0000;
+        // Straddles the 2 MiB boundary at 0x1020_0000 with unaligned edges.
+        let ops = record_wx(ram_base, ram_len, Some((0x101f_f100, 0x2e00))).unwrap();
+        assert_eq!(
+            ops,
+            vec![
+                (WxKind::Ram, 0x1000_0000, 0x001f_f000),
+                (WxKind::Text, 0x101f_f000, 0x0000_3000),
+                (WxKind::Ram, 0x1020_2000, 0x001f_e000),
+            ]
+        );
+    }
+
+    #[test]
+    fn map_ram_wx_handles_edges_and_rejects_invalid_ranges() {
+        let ram_base = 0x1000_0000;
+        let ram_len = 0x0020_0000;
+        assert_eq!(
+            record_wx(ram_base, ram_len, Some((ram_base, 0x4000))).unwrap(),
+            vec![
+                (WxKind::Text, ram_base, 0x4000),
+                (WxKind::Ram, ram_base + 0x4000, ram_len - 0x4000),
+            ]
+        );
+        assert_eq!(
+            record_wx(ram_base, ram_len, Some((ram_base + ram_len - 0x2000, 0x2000))).unwrap(),
+            vec![
+                (WxKind::Ram, ram_base, ram_len - 0x2000),
+                (WxKind::Text, ram_base + ram_len - 0x2000, 0x2000),
+            ]
+        );
+        assert_eq!(
+            record_wx(ram_base, ram_len, Some((ram_base, ram_len))).unwrap(),
+            vec![(WxKind::Text, ram_base, ram_len)]
+        );
+        assert_eq!(record_wx(ram_base, ram_len, Some((ram_base, 0))), Err(Errno::EINVAL));
+        assert_eq!(
+            record_wx(ram_base, ram_len, Some((ram_base - PAGE_SIZE, PAGE_SIZE))),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            record_wx(ram_base, ram_len, Some((ram_base + ram_len, PAGE_SIZE))),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            record_wx(ram_base, ram_len, Some((usize::MAX - 0x100, 0x200))),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            record_wx(ram_base + 1, ram_len, Some((ram_base + PAGE_SIZE, PAGE_SIZE))),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            record_wx(ram_base, ram_len, None).unwrap(),
+            vec![(WxKind::Ram, ram_base, ram_len)]
+        );
     }
 }

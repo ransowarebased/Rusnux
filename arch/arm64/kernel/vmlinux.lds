@@ -12,6 +12,7 @@ SECTIONS
     __image_start = .;
 
     .head : ALIGN(4096) {
+        __text_start = .;
         KEEP(*(.head))
     }
 
@@ -20,6 +21,8 @@ SECTIONS
         KEEP(*(.text.vectors))
         *(.text .text.*)
     }
+    . = ALIGN(4096);
+    __text_end = .;
 
     .rodata : ALIGN(4096) {
         *(.rodata .rodata.*)

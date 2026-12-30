@@ -643,6 +643,12 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
         self.map_range(base, base, size, PageFlags::kernel_rwx())
     }
 
+    /// Identity-maps normal write-back kernel code (`.text`) as read-only and
+    /// executable (`RX`, `UXN = 1`, `PXN = 0`).
+    pub fn identity_map_text(&mut self, base: usize, size: usize) -> Result<(), MmuError> {
+        self.map_range(base, base, size, PageFlags::kernel_rx())
+    }
+
     /// Identity-maps Device-nGnRnE MMIO register space (`RW`, non-exec).
     pub fn identity_map_mmio(&mut self, base: usize, size: usize) -> Result<(), MmuError> {
         self.map_range(base, base, size, PageFlags::mmio())

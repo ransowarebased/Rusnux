@@ -1204,6 +1204,11 @@ pub mod mmu {
             Err(MmuError::Unsupported)
         }
 
+        /// Identity-maps a kernel code (`.text`) window as read-only and executable (stub returns `Err(MmuError::Unsupported)`).
+        pub fn identity_map_text(&mut self, _base: usize, _size: usize) -> Result<(), MmuError> {
+            Err(MmuError::Unsupported)
+        }
+
         /// Maps a single page (stub returns `Err(MmuError::Unsupported)`).
         pub fn map_page(
             &mut self,
