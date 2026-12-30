@@ -68,8 +68,8 @@ impl FutexQueue {
 /// Computes the futex wait-queue key for `uaddr` and `op`.
 ///
 /// Private futexes (`FUTEX_PRIVATE_FLAG`) are namespaced by `(pid << 48) | uaddr`.
-/// Shared futexes translate `uaddr` to its physical address via `AT S1E0R` when
-/// EL0 mode is active, falling back to `uaddr` otherwise.
+/// Shared futexes translate `uaddr` to its physical address in an active
+/// userspace syscall, falling back to `uaddr` when translation is unavailable.
 pub(crate) fn futex_key(rt: &KernelSyscallRuntime, uaddr: usize, op: u32) -> u64 {
     if FutexOp::new(op).is_private() {
         (rt.pid << 48) | ((uaddr as u64) & 0x0000_FFFF_FFFF_FFFF)

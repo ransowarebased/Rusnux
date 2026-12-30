@@ -15,52 +15,15 @@ use alloc::vec::Vec;
 use rusnux_arch::IrqSafeSpinLock;
 use rusnux_linux_compat::errno::Errno;
 
+pub use raw_mmap::UserPagePool;
 pub(crate) use raw_mmap::{
     copy_from_phys_page, copy_to_phys_page, finish_shared_map_hw, map_page_cb, map_shared_page_hw,
     zero_phys_page, zero_phys_range,
 };
-pub use raw_mmap::UserPagePool;
 
-pub(super) fn sys_brk(rt: &mut KernelSyscallRuntime, brk: usize) -> Result<usize, Errno> {
-    raw_mmap::sys_brk(rt, brk)
-}
-
-pub(super) fn sys_mmap(
-    rt: &mut KernelSyscallRuntime,
-    addr: usize,
-    len: usize,
-    prot: u32,
-    flags: u32,
-    fd: i32,
-    offset: usize,
-) -> Result<usize, Errno> {
-    raw_mmap::sys_mmap(rt, addr, len, prot, flags, fd, offset)
-}
-
-pub(super) fn sys_munmap(
-    rt: &mut KernelSyscallRuntime,
-    addr: usize,
-    len: usize,
-) -> Result<usize, Errno> {
-    raw_mmap::sys_munmap(rt, addr, len)
-}
-
-pub(super) fn sys_mprotect(
-    rt: &mut KernelSyscallRuntime,
-    addr: usize,
-    len: usize,
-    prot: u32,
-) -> Result<usize, Errno> {
-    raw_mprotect::sys_mprotect(rt, addr, len, prot)
-}
-
-pub(super) fn sys_memfd_create(
-    rt: &mut KernelSyscallRuntime,
-    name: usize,
-    flags: u32,
-) -> Result<usize, Errno> {
-    raw_memfd::sys_memfd_create(rt, name, flags)
-}
+pub(crate) use raw_memfd::sys_memfd_create;
+pub(crate) use raw_mmap::{sys_brk, sys_mmap, sys_munmap};
+pub(crate) use raw_mprotect::sys_mprotect;
 
 impl MmapHost for KernelSyscallRuntime {
     fn brk_state(&self) -> (u64, u64, u64) {
@@ -86,10 +49,12 @@ impl MmapHost for KernelSyscallRuntime {
     }
 
     fn has_protected_overlap(&self, start: u64, end: u64) -> bool {
-        self.mm.lock().vmm.areas().iter().any(|a| {
-            a.overlaps(start, end)
-                && matches!(a.kind, VmKind::Kernel | VmKind::SharedMem)
-        })
+        self.mm
+            .lock()
+            .vmm
+            .areas()
+            .iter()
+            .any(|a| a.overlaps(start, end) && matches!(a.kind, VmKind::Kernel | VmKind::SharedMem))
     }
 
     fn find_free_gap(&self, aligned_len: u64) -> Option<u64> {
@@ -185,7 +150,7 @@ impl MmapHost for KernelSyscallRuntime {
     }
 
     fn dec_ashmem_map(&self, id: usize) {
-        if let Some(entry) = crate::file::ASHMEM.lock().get_mut(id) {
+        if let Some(entry) = crate::ashmem_file::ASHMEM.lock().get_mut(id) {
             entry.dec_map();
         }
     }
@@ -317,7 +282,7 @@ impl KernelSyscallRuntime {
             mm.brk_base = brk_base;
             mm.brk_cur = brk_base;
             mm.mmap_cursor = mmap_base;
-            mm.vmm = AddressSpace::new_va39();
+            mm.vmm = AddressSpace::new(rusnux_arch::mmu::USER_VA_LIMIT as u64);
         }
         self.exit_status = None;
     }
@@ -329,5 +294,23 @@ impl KernelSyscallRuntime {
         vma: &mut VmArea,
     ) -> Result<(), Errno> {
         raw_mmap::generic_file_mmap(self, file, request, vma)
+    }
+}
+
+impl rusnux_mm::mremap::MremapHost for KernelSyscallRuntime {
+    fn mmap_anon(&mut self, len: usize, prot: u32, flags: u32) -> Result<usize, Errno> {
+        sys_mmap(self, 0, len, prot, flags, -1, 0)
+    }
+
+    fn munmap(&mut self, addr: usize, len: usize) -> Result<usize, Errno> {
+        sys_munmap(self, addr, len)
+    }
+
+    fn copy_from_user(&self, src: usize, dst: &mut [u8]) -> Result<(), Errno> {
+        uaccess::copy_from_user(src, dst)
+    }
+
+    fn copy_to_user(&self, dst: usize, src: &[u8]) -> Result<(), Errno> {
+        uaccess::copy_to_user(dst, src)
     }
 }

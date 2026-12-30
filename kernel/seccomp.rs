@@ -1,6 +1,6 @@
 //! `seccomp(2)`, the classic BPF validator, interpreter and filter stack.
 //!
-//! All structures and constants match the AArch64 Linux `seccomp_data` /
+//! All structures and constants match the Linux `seccomp_data` /
 //! `sock_filter` binary ABI using a clean-room, zero-`unsafe`, `#![no_std]`
 //! implementation. No `unsafe` code.
 
@@ -99,7 +99,7 @@ impl KernelSyscallRuntime {
                 };
                 let data = SeccompData {
                     nr: nr as i32,
-                    arch: AUDIT_ARCH_AARCH64,
+                    arch: AUDIT_ARCH,
                     instruction_pointer: 0,
                     args: [
                         args[0] as u64,
@@ -160,14 +160,9 @@ impl KernelSyscallRuntime {
 
 // Classic BPF machine.
 
-/// AArch64 ELF machine architecture id (`EM_AARCH64`).
-pub const EM_AARCH64: u32 = 183;
-/// Audit architecture flag for 64-bit targets.
-pub const AUDIT_ARCH_64BIT: u32 = 0x8000_0000;
-/// Audit architecture flag for little-endian targets.
-pub const AUDIT_ARCH_LE: u32 = 0x4000_0000;
-/// Audit architecture identifier for little-endian AArch64 (`0xC000_00B7`).
-pub const AUDIT_ARCH_AARCH64: u32 = EM_AARCH64 | AUDIT_ARCH_64BIT | AUDIT_ARCH_LE;
+pub use rusnux_arch::abi::{
+    AUDIT_ARCH, AUDIT_ARCH_64BIT, AUDIT_ARCH_AARCH64, AUDIT_ARCH_LE, EM_AARCH64,
+};
 
 /// Exact byte length of [`SeccompData`].
 pub const SECCOMP_DATA_LEN: usize = 64;
@@ -339,7 +334,7 @@ pub const fn seccomp_action_rank(ret: u32) -> i32 {
 pub struct SeccompData {
     /// System call number (offset 0).
     pub nr: i32,
-    /// Audit architecture identifier (offset 4; [`AUDIT_ARCH_AARCH64`] on ARM64).
+    /// Audit architecture identifier (offset 4; [`AUDIT_ARCH`] for the active ABI).
     pub arch: u32,
     /// CPU instruction pointer at syscall entry (offset 8).
     pub instruction_pointer: u64,
@@ -961,8 +956,8 @@ pub fn selftest_seccomp() -> bool {
     let policy = [
         // [0] A = data.arch
         SockFilter::stmt(BPF_LD | BPF_W | BPF_ABS, offset_of!(SeccompData, arch) as u32),
-        // [1] if A == AUDIT_ARCH_AARCH64 goto +1 ([3]) else goto +0 ([2])
-        SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
+        // [1] if A == AUDIT_ARCH goto +1 ([3]) else goto +0 ([2])
+        SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH, 1, 0),
         // [2] return KILL_PROCESS on wrong arch
         SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
         // [3] A = data.nr
@@ -988,28 +983,28 @@ pub fn selftest_seccomp() -> bool {
         args,
     };
 
-    if eval_program(&policy, &mk(AUDIT_ARCH_AARCH64, SYS_READ as i32, [0; 6]))
+    if eval_program(&policy, &mk(AUDIT_ARCH, SYS_READ as i32, [0; 6]))
         != Ok(SECCOMP_RET_ALLOW)
     {
         return false;
     }
-    if eval_program(&policy, &mk(AUDIT_ARCH_AARCH64, SYS_WRITE as i32, [0; 6]))
+    if eval_program(&policy, &mk(AUDIT_ARCH, SYS_WRITE as i32, [0; 6]))
         != Ok(SECCOMP_RET_ALLOW)
     {
         return false;
     }
-    if eval_program(&policy, &mk(AUDIT_ARCH_AARCH64, SYS_PTRACE as i32, [0; 6]))
+    if eval_program(&policy, &mk(AUDIT_ARCH, SYS_PTRACE as i32, [0; 6]))
         != Ok(seccomp_ret_errno(EPERM))
     {
         return false;
     }
-    if eval_program(&policy, &mk(AUDIT_ARCH_AARCH64, SYS_UNKNOWN as i32, [0; 6]))
+    if eval_program(&policy, &mk(AUDIT_ARCH, SYS_UNKNOWN as i32, [0; 6]))
         != Ok(SECCOMP_RET_KILL_THREAD)
     {
         return false;
     }
-    // Non-AArch64 architecture (e.g. x86_64 = 0xC000_003E) must fail closed.
-    if eval_program(&policy, &mk(0xC000_003E, SYS_READ as i32, [0; 6]))
+    // A different architecture must fail closed.
+    if eval_program(&policy, &mk(AUDIT_ARCH ^ 1, SYS_READ as i32, [0; 6]))
         != Ok(SECCOMP_RET_KILL_PROCESS)
     {
         return false;
@@ -1047,7 +1042,7 @@ pub fn selftest_seccomp() -> bool {
         SockFilter::stmt(BPF_ALU | BPF_ADD | BPF_X, 0), // A = 80
         SockFilter::stmt(BPF_RET | BPF_A, 0),
     ];
-    if eval_program(&alu_prog, &mk(AUDIT_ARCH_AARCH64, 0, [0; 6])) != Ok(80) {
+    if eval_program(&alu_prog, &mk(AUDIT_ARCH, 0, [0; 6])) != Ok(80) {
         return false;
     }
 
@@ -1073,7 +1068,7 @@ pub fn selftest_seccomp() -> bool {
         SockFilter::stmt(BPF_ALU | BPF_MOD | BPF_K, 50),
         SockFilter::stmt(BPF_RET | BPF_A, 0),
     ];
-    if eval_program(&jmp_prog, &mk(AUDIT_ARCH_AARCH64, 0, [0x1234_5678, 0, 0, 0, 0, 0])) != Ok(10) {
+    if eval_program(&jmp_prog, &mk(AUDIT_ARCH, 0, [0x1234_5678, 0, 0, 0, 0, 0])) != Ok(10) {
         return false;
     }
 
@@ -1084,7 +1079,7 @@ pub fn selftest_seccomp() -> bool {
         SockFilter::stmt(BPF_ALU | BPF_DIV | BPF_X, 0),
         SockFilter::stmt(BPF_RET | BPF_A, 0),
     ];
-    if eval_program(&div_zero_x, &mk(AUDIT_ARCH_AARCH64, 0, [0; 6])) != Err(SeccompError::DivByZero)
+    if eval_program(&div_zero_x, &mk(AUDIT_ARCH, 0, [0; 6])) != Err(SeccompError::DivByZero)
     {
         return false;
     }
@@ -1097,7 +1092,7 @@ pub fn selftest_seccomp() -> bool {
     let f_kill_thread = [SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_THREAD)];
     let f_kill_proc = [SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS)];
 
-    let sample = mk(AUDIT_ARCH_AARCH64, SYS_READ as i32, [0; 6]);
+    let sample = mk(AUDIT_ARCH, SYS_READ as i32, [0; 6]);
     if stack.evaluate(&sample) != SECCOMP_RET_ALLOW {
         return false;
     }

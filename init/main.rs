@@ -219,7 +219,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         if timer::frequency_hz() == 0 {
             panic!("unavailable architectural counter");
         }
-        let smp = watchdog::start(&psci, boot.cpu_id());
+        let smp = platform::start_watchdog(&psci, boot.cpu_id());
         let ready = watchdog::ready();
         if plat.supervised_boot {
             if !ready {

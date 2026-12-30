@@ -8,7 +8,10 @@ use crate::vfs::procfs;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use rusnux_arch::{exceptions::TrapFrame, sysreg, IrqSafeSpinLock};
+use rusnux_arch::{
+    exceptions::{CloneArgs, TrapFrame},
+    processor, IrqSafeSpinLock,
+};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::SigAltStack;
 
@@ -379,7 +382,7 @@ impl KernelSyscallRuntime {
     }
 }
 
-// Linux AArch64 clone(2) flags.
+// Linux clone(2) flags.
 const CSIGNAL_MASK: usize = 0xff;
 const CLONE_VM: usize = 0x0000_0100;
 const CLONE_FS: usize = 0x0000_0200;
@@ -399,15 +402,16 @@ impl RunQueue {
         frame: &mut TrapFrame,
     ) -> Result<isize, Errno> {
         rt.mac_self("fork")?;
-        let args = frame.svc_args();
         if self.tasks.len() >= MAX_TASKS {
             return Err(Errno::EAGAIN);
         }
-        let flags = args[0];
-        let stack = args[1];
-        let ptid = args[2];
-        let tls = args[3];
-        let ctid = args[4];
+        let CloneArgs {
+            flags,
+            stack,
+            parent_tid: ptid,
+            child_tid: ctid,
+            tls,
+        } = frame.clone_args();
         if (flags & CLONE_THREAD) != 0 {
             return Err(Errno::EAGAIN);
         }
@@ -434,13 +438,13 @@ impl RunQueue {
         if is_vfork {
             let parent_idx = self.active_idx;
             let mut parent_frame = *frame;
-            let parent_tls = sysreg::read_tpidr_el0();
+            let parent_tls = processor::get_user_tls();
             let base = self.active_mem.base;
             // SAFETY: vfork shares the active Space and MmStruct with the parent until execve or _exit.
             let parent_state = unsafe { rt.fork_process_with_flags(base, base, flags) };
             let child_pid = rt.pid;
             let parent_pid = rt.ppid;
-            parent_frame.x[0] = child_pid;
+            parent_frame.set_return_val(child_pid as isize);
             let parent_ns = rt.ns.pid;
             procfs::fork_process(child_pid, parent_pid);
             // Cannot fail: check_new_process() already validated the flags.
@@ -456,10 +460,10 @@ impl RunQueue {
             }
             if (flags & CLONE_SETTLS) != 0 {
                 // SAFETY: Child explicitly requested a new TLS base.
-                unsafe { sysreg::write_tpidr_el0(tls as u64) };
+                unsafe { processor::set_user_tls(tls as u64) };
             }
             if stack != 0 {
-                frame.sp_el0 = stack as u64;
+                frame.set_user_stack_pointer(stack);
             }
 
             // Park parent waiting for child execve/_exit.
@@ -483,7 +487,7 @@ impl RunQueue {
                     None,
                 );
 
-                let child_sid = sched.spawn("vfork-child", 0, frame.sp_el0 as usize);
+                let child_sid = sched.spawn("vfork-child", 0, frame.user_stack_pointer());
                 if let Some(task) = sched.get_mut(child_sid) {
                     task.creds.security.sid = rt.cred.security.sid;
                 }
@@ -504,7 +508,7 @@ impl RunQueue {
                     parent_pid,
                     child_sid,
                     *frame,
-                    sysreg::read_tpidr_el0(),
+                    processor::get_user_tls(),
                     TaskState::Running,
                 )
             });
@@ -537,15 +541,15 @@ impl RunQueue {
         let child_tls = if (flags & CLONE_SETTLS) != 0 {
             tls as u64
         } else {
-            sysreg::read_tpidr_el0()
+            processor::get_user_tls()
         };
         let mut child_frame = *frame;
         if stack != 0 {
-            child_frame.sp_el0 = stack as u64;
+            child_frame.set_user_stack_pointer(stack);
         }
-        child_frame.x[0] = 0;
+        child_frame.set_return_val(0);
 
-        // Swap parent back into the active runtime and reactivate parent's TTBR0.
+        // Swap parent back into the active runtime and reactivate the parent's address space.
         rt.swap_process_state(&mut other_state);
         self.active_mem.activate()?;
         if (flags & CLONE_PARENT_SETTID) != 0 && ptid != 0 {
@@ -554,7 +558,7 @@ impl RunQueue {
 
         let child_sid = {
             let mut sched = crate::task::SCHEDULER.lock();
-            let child_sid = sched.spawn("fork-child", 0, child_frame.sp_el0 as usize);
+            let child_sid = sched.spawn("fork-child", 0, child_frame.user_stack_pointer());
             if let Some(task) = sched.get_mut(child_sid) {
                 task.creds.security.sid = rt.cred.security.sid;
             }

@@ -40,7 +40,7 @@ pub(crate) enum SignalDisposition {
     Terminate(u32),
     /// Stop the process due to `sig`.
     Stop(u32),
-    /// Invoke a userspace signal handler via an AArch64 `sigframe`.
+    /// Invoke a userspace signal handler via a signal frame.
     Handle {
         /// Handler entry virtual address.
         handler: usize,
@@ -227,16 +227,16 @@ pub(super) fn sys_rt_sigsuspend(
         return Err(Errno::EINVAL);
     }
     let new_mask: u64 = uaccess::read_user_val::<u64>(mask)? & !UNBLOCKABLE_MASK;
-    // Not `unwind_on_exit`: the SVC entry clears it for the whole dispatch.
-    let el0 = usermode::is_user_mode_active();
-    if el0 {
+    // Syscall entry temporarily clears `unwind_on_exit` during dispatch.
+    let in_user_mode = usermode::is_user_mode_active();
+    if in_user_mode {
         // The temporary mask stays until the signal is delivered on the way out.
         rt.sig_suspend_saved = Some(rt.sig_mask);
         rt.sig_mask = new_mask;
     }
     let deliverable = rt.sig_pending & !new_mask;
     if deliverable == 0
-        && el0
+        && in_user_mode
         && (crate::task::SCHEDULER.lock().has_runnable_other(rt.tid) || task::has_other_runnable_task(rt.tid))
     {
         task::request_block(task::WaitRequest {
@@ -365,7 +365,7 @@ fn is_ignored_default_signal(sig: i32) -> bool {
 }
 
 impl RunQueue {
-    /// Delivers pending unmasked signals to the active task before returning to EL0.
+    /// Delivers pending unmasked signals to the active task before returning to userspace.
     /// Returns `Some(exit_code)` only if PID 1 itself is terminated by a fatal signal.
     pub(crate) fn maybe_deliver_signal(
         &mut self,
@@ -458,7 +458,7 @@ impl RunQueue {
                 {
                     return Ok(0);
                 }
-                return Ok(frame.x[0] as isize);
+                return Ok(frame.return_val());
             }
             rt.add_sig_pending(sig as u32);
             return Ok(0);

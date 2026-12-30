@@ -1,13 +1,10 @@
-//! EL0 user-pointer validation and bounce-buffered copy helpers.
+//! User-pointer validation and bounce-buffered copy helpers.
 //!
-//! When executing in EL0 syscall context (`usermode::is_user_mode_active()`),
-//! every target address range is checked for non-null, overflow safety, VA39
-//! canonical user bounds (`< USER_VA_LIMIT`), and per-page EL0 read/write
-//! mapping permissions via `mmu::user_page_ok` before access.
+//! In an active userspace syscall, check address ranges for non-null, overflow,
+//! the architecture's user address limit, and per-page access permissions.
 //!
-//! When invoked from EL1 self-tests (`!is_user_mode_active()`), null and
-//! overflow checks are still enforced, while hardware EL0 page-table checks
-//! are skipped so tests may pass EL1 stack, static, or heap buffers.
+//! Kernel self-tests still check for null and overflow and may pass kernel
+//! stack, static, or heap buffers.
 
 use crate::KernelSyscallRuntime;
 use alloc::string::String;
@@ -20,7 +17,7 @@ use rusnux_linux_compat::errno::Errno;
 
 /// Validates that `[addr, addr + len)` does not wrap, is non-null when
 /// `len > 0`, and (while user mode is active) lies within `USER_VA_LIMIT` with
-/// every spanned 4 KiB page accessible for user read (`write = false`) or user
+/// every spanned page accessible for user read (`write = false`) or user
 /// write (`write = true`).
 pub(super) fn validate_user_range(addr: usize, len: usize, write: bool) -> Result<(), Errno> {
     if len == 0 {
@@ -114,7 +111,7 @@ pub(super) fn read_user_u32_volatile(src: usize) -> Result<u32, Errno> {
 }
 
 /// Copies up to `dst.len()` bytes of a NUL-terminated string from `src` into
-/// `dst`, checking each newly entered 4 KiB page so short strings near a page
+/// `dst`, checking each newly entered page so short strings near a page
 /// boundary never trigger a spurious `EFAULT`.
 ///
 /// Returns the number of bytes copied before the NUL terminator (or `dst.len()`
@@ -126,11 +123,11 @@ pub(super) fn copy_cstr_bytes_from_user(src: usize, dst: &mut [u8]) -> Result<us
     if src == 0 {
         return Err(Errno::EFAULT);
     }
-    let check_el0 = usermode::is_user_mode_active();
+    let check_mappings = usermode::is_user_mode_active();
     let mut last_checked_page: Option<usize> = None;
     for (i, slot) in dst.iter_mut().enumerate() {
         let addr = src.checked_add(i).ok_or(Errno::EFAULT)?;
-        if check_el0 {
+        if check_mappings {
             if addr >= USER_VA_LIMIT {
                 return Err(Errno::EFAULT);
             }
@@ -143,7 +140,7 @@ pub(super) fn copy_cstr_bytes_from_user(src: usize, dst: &mut [u8]) -> Result<us
             }
         }
         // SAFETY: `addr` is non-null, did not wrap, and (in user mode) its
-        // containing 4 KiB page passed `mmu::user_page_ok`.
+        // containing page passed `mmu::user_page_ok`.
         let b = unsafe { core::ptr::read_volatile(addr as *const u8) };
         if b == 0 {
             return Ok(i);
@@ -154,17 +151,17 @@ pub(super) fn copy_cstr_bytes_from_user(src: usize, dst: &mut [u8]) -> Result<us
 }
 
 /// Reads a NUL-terminated UTF-8 string of at most `max_len` bytes (excluding
-/// the terminator) from user address `src`, validating each entered 4 KiB page.
+/// the terminator) from user address `src`, validating each entered page.
 pub(super) fn copy_cstr_from_user(src: usize, max_len: usize) -> Result<String, Errno> {
     if src == 0 {
         return Err(Errno::EFAULT);
     }
-    let check_el0 = usermode::is_user_mode_active();
+    let check_mappings = usermode::is_user_mode_active();
     let mut last_checked_page: Option<usize> = None;
     let mut bytes = Vec::new();
     for i in 0..max_len {
         let addr = src.checked_add(i).ok_or(Errno::EFAULT)?;
-        if check_el0 {
+        if check_mappings {
             if addr >= USER_VA_LIMIT {
                 return Err(Errno::EFAULT);
             }
@@ -177,7 +174,7 @@ pub(super) fn copy_cstr_from_user(src: usize, max_len: usize) -> Result<String, 
             }
         }
         // SAFETY: `addr` is non-null, did not wrap, and (in user mode) its
-        // containing 4 KiB page passed `mmu::user_page_ok`.
+        // containing page passed `mmu::user_page_ok`.
         let b = unsafe { core::ptr::read_volatile(addr as *const u8) };
         if b == 0 {
             return core::str::from_utf8(&bytes)

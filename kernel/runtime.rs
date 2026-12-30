@@ -69,10 +69,7 @@ pub(crate) const SS_DISABLE: i32 = 2;
 pub const MAX_SECCOMP_FILTERS: usize = 8;
 /// Maximum instructions per seccomp filter installed into the runtime.
 pub const MAX_SECCOMP_INSNS: usize = 64;
-/// Maximum number of concurrent `/dev/ashmem` instances per runtime.
-pub const MAX_ASHMEM: usize = 8;
-/// Maximum byte size permitted for an in-kernel ashmem backing buffer.
-pub const MAX_ASHMEM_BACKING_SIZE: usize = 64 * 1024;
+pub use rusnux_drv_android::ashmem::{MAX_ASHMEM, MAX_ASHMEM_BACKING_SIZE};
 
 // Capability numbers, as in `include/uapi/linux/capability.h`.
 pub(crate) const CAP_CHOWN: u32 = 0;
@@ -158,11 +155,17 @@ pub struct MmStruct {
     pub(crate) fallback_pool: UserPagePool,
 }
 
+impl Default for MmStruct {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MmStruct {
     /// Creates an empty address space with default break and mmap cursors.
     pub const fn new() -> Self {
         Self {
-            vmm: AddressSpace::new_va39(),
+            vmm: AddressSpace::new(rusnux_arch::mmu::USER_VA_LIMIT as u64),
             brk_base: DEFAULT_USER_BRK_BASE,
             brk_cur: DEFAULT_USER_BRK_BASE,
             mmap_cursor: DEFAULT_USER_MMAP_BASE,
@@ -221,7 +224,7 @@ pub(crate) struct SignalStruct {
     pub(crate) itimers: [ItimerVal; 3],
 }
 
-/// Active task descriptor and subsystem pointers serving Linux AArch64 syscalls
+/// Active task descriptor and subsystem pointers serving Linux ABI syscalls
 /// (Linux `struct task_struct`).
 ///
 /// The lightweight [`Task`] entry in `SCHEDULER` mirrors this task's identity
@@ -427,4 +430,9 @@ impl Default for KernelSyscallRuntime {
     fn default() -> Self {
         Self::new()
     }
+}
+
+impl rusnux_linux::fs::FileContext for KernelSyscallRuntime {
+    type VmArea = crate::mm::vmm::VmArea;
+    type PageFlags = crate::arch::mmu::PageFlags;
 }

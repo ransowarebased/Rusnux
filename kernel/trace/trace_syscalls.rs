@@ -19,7 +19,7 @@ pub(crate) static TRACE: Global<Box<SyscallTraceBuffer>> =
 /// Compact syscall trace record kept in the kernel trace buffer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyscallTraceEntry {
-    /// AArch64 syscall number (`x8`).
+    /// Syscall number from the active ABI.
     pub nr: u32,
     /// First argument (`x0`).
     pub arg0: u64,

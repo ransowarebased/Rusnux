@@ -32,8 +32,6 @@ pub struct PlatformInfo {
 pub struct PlatformOps {
     /// Returns static platform capability flags.
     pub info: fn() -> PlatformInfo,
-    /// Returns target CPU MPIDRs for early SMP recovery bring-up.
-    pub cpu_mpidrs: fn() -> &'static [u64],
     /// Services the early console transport (lock-free or bounded poll).
     pub poll_console: fn(),
     /// Reloads the platform hardware watchdog, if present.
@@ -76,11 +74,6 @@ fn ops() -> Option<&'static PlatformOps> {
 /// Returns static platform capabilities for the bound machine.
 pub fn info() -> PlatformInfo {
     ops().map_or_else(PlatformInfo::default, |o| (o.info)())
-}
-
-/// Returns target CPU MPIDRs for early SMP recovery bring-up.
-pub fn cpu_mpidrs() -> &'static [u64] {
-    ops().map_or(&[], |o| (o.cpu_mpidrs)())
 }
 
 /// Services the early console transport, if a platform is registered.

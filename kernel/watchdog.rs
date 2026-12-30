@@ -7,10 +7,8 @@ use rusnux_arch::{
     boot::park_cpu,
     exceptions::TrapFrame,
     irq::{self, IrqHooks},
-    irqflags,
-    psci::PsciClient,
-    smp::{self, mpidr_affinity_key, BootSignal, SmpReport},
-    sysreg, timer, usermode,
+    smp::BootSignal,
+    timer, usermode,
 };
 
 /// Timeout frame capture hooks registered by the EL0 process runner.
@@ -87,25 +85,15 @@ fn worker(cpu: usize, _: u64) -> ! {
     park_cpu()
 }
 
-/// Establish a first heartbeat before CPU_ON so startup is covered too.
-pub fn start(psci: &PsciClient, boot: u64) -> SmpReport {
+/// Arm supervision before secondary CPUs start and return their worker.
+pub fn prepare(mut secondary_ids: impl Iterator<Item = usize>) -> fn(usize, u64) -> ! {
     install_irq_hooks();
-    let has_buttons = platform_ops::info().has_button_observer;
-    let cpus = platform_ops::cpu_mpidrs();
-    let mut ids = cpus
-        .iter()
-        .take(smp::MAX_CPUS)
-        .enumerate()
-        .filter(|(_, id)| mpidr_affinity_key(**id) != mpidr_affinity_key(boot))
-        .map(|(i, _)| i);
-    TIME_CPU.store(ids.next().unwrap_or(NO_CPU), Ordering::Release);
-    if has_buttons {
-        KEY_CPU.store(ids.next().unwrap_or(NO_CPU), Ordering::Release);
+    TIME_CPU.store(secondary_ids.next().unwrap_or(NO_CPU), Ordering::Release);
+    if platform_ops::info().has_button_observer {
+        KEY_CPU.store(secondary_ids.next().unwrap_or(NO_CPU), Ordering::Release);
     }
     PRIMARY.publish(timer::ticks());
-    smp::set_secondary_vbar(sysreg::read_vbar_el1());
-    smp::register_secondary_entry(worker);
-    smp::bring_up_secondaries(psci, boot, cpus, 20_000, timer::delay_us)
+    worker
 }
 
 /// Returns `true` when the supervisor CPU heartbeat is advancing.
@@ -240,7 +228,7 @@ pub fn check_tick(valid: bool, from_user: bool, probing: bool) -> u8 {
 pub fn abort_tick(frame: &mut TrapFrame, reason: u8, probing: bool, from_user: bool) {
     EL0_ABORT_REASON.store(reason, Ordering::Release);
     if probing {
-        frame.spsr |= irqflags::daif::I;
+        frame.mask_return_irq();
     }
     if from_user {
         if let Some(h) = frame_hooks() {

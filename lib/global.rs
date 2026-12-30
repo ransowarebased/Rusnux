@@ -22,7 +22,7 @@
 //!    - `RO_FS` (`fs/ext4/file.rs`)
 //!    - `PIPES` (`fs/pipe.rs`) — drop before calling `wake_pipe_waiters`
 //!    - `MEMFDS` (`mm/memfd.rs`)
-//!    - `ASHMEM` (`fs/file.rs`)
+//!    - `ASHMEM` (`drivers/android/ashmem.rs`)
 //!    - `EVENTFDS` (`fs/eventfd.rs`)
 //!    - `UNIX_SOCKS` (`net/unix/af_unix.rs`) — drop before dropping drained FDs
 //!    - `NETLINK_SOCKS` (`net/socket.rs`)

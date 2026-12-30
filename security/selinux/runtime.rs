@@ -1,166 +1,16 @@
-//! Kernel runtime adapters for external driver and security crates
-//! (`rusnux-tty`, `rusnux-ashmem`, `rusnux-security`).
+//! SELinux host adapters for the kernel syscall runtime.
 
 use crate::file_table::File;
 use crate::namespace::vfs_to_errno;
 use crate::selinux_hooks::{self as hooks, MacHost, Object, ObjectSecurity};
 use crate::selinuxfs::{self, SelinuxFsHost};
 use crate::vfs::{NodeKind, VfsError};
-use crate::{uaccess, KernelSyscallRuntime, MAX_ASHMEM_BACKING_SIZE};
+use crate::{uaccess, KernelSyscallRuntime};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use rusnux_arch::mmu::PageFlags;
-use rusnux_arch::usermode;
-use rusnux_drv_android::ashmem::ashmem_file::AshmemFileHost;
-use rusnux_drv_android::ashmem::{AshmemPin, AshmemRuntimeTable};
-use rusnux_lib::global::Global;
 use rusnux_linux_compat::errno::Errno;
-use rusnux_linux_compat::types::Stat;
 use rusnux_security::selinux::TaskSecurity;
-use rusnux_tty::TtyHost;
-
-impl TtyHost for KernelSyscallRuntime {
-    fn user_mode_active(&self) -> bool {
-        usermode::is_user_mode_active()
-    }
-
-    fn session_id(&self) -> u64 {
-        self.signal.lock().sid
-    }
-
-    fn vfs_node_rdev(&self, path: &str) -> Option<(NodeKind, u64)> {
-        self.vfs
-            .as_ref()
-            .and_then(|vfs| vfs.stat(path).ok())
-            .map(|st| (st.kind, st.rdev))
-    }
-
-    fn tty_stat(&self, fd: i32, stat: &mut Stat) {
-        if let Some(vst) = self.vfs.as_ref().and_then(|v| v.stat("/dev/console").ok()) {
-            stat.st_ino = vst.ino;
-            stat.st_mode = 0o020_000 | (vst.mode & 0o7777);
-            stat.st_rdev = vst.rdev;
-        } else {
-            stat.st_ino = (fd + 1) as u64;
-            stat.st_mode = 0o020_666; // S_IFCHR | 0666
-            stat.st_rdev = 0x0501; // /dev/console (5, 1)
-        }
-    }
-
-    fn read_user_bytes(&self, addr: usize, dst: &mut [u8]) -> Result<(), Errno> {
-        uaccess::copy_from_user(addr, dst)
-    }
-
-    fn write_user_bytes(&self, addr: usize, src: &[u8]) -> Result<(), Errno> {
-        uaccess::copy_to_user(addr, src)
-    }
-
-    fn read_to_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        one_shot: bool,
-        mut fill: impl FnMut(&mut Self, &mut [u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno> {
-        crate::read_write::read_to_user(buf, count, one_shot, |chunk| fill(self, chunk))
-    }
-
-    fn write_from_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        mut sink: impl FnMut(&mut Self, &[u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno> {
-        crate::read_write::write_from_user(buf, count, |chunk| sink(self, chunk))
-    }
-}
-
-impl AshmemFileHost for KernelSyscallRuntime {
-    fn ashmem_table(&self) -> &'static Global<AshmemRuntimeTable> {
-        &crate::file::ASHMEM
-    }
-
-    fn max_backing_size(&self) -> usize {
-        MAX_ASHMEM_BACKING_SIZE
-    }
-
-    fn ashmem_rdev(&self) -> u64 {
-        crate::vfs::ASHMEM_CHAR_RDEV
-    }
-
-    fn euid(&self) -> u32 {
-        self.cred.euid
-    }
-
-    fn fd_install(&mut self, file: Arc<File>, fd_flags: i32) -> Result<i32, Errno> {
-        KernelSyscallRuntime::fd_install(self, file, fd_flags)
-    }
-
-    fn read_to_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        mut fill: impl FnMut(&mut Self, &mut [u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno> {
-        crate::read_write::read_to_user(buf, count, false, |chunk| fill(self, chunk))
-    }
-
-    fn write_from_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        mut sink: impl FnMut(&mut Self, &[u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno> {
-        crate::read_write::write_from_user(buf, count, |chunk| sink(self, chunk))
-    }
-
-    fn generic_file_llseek(
-        &mut self,
-        file: &File,
-        offset: isize,
-        whence: i32,
-        size: impl FnOnce(&mut Self) -> Result<isize, Errno>,
-    ) -> Result<usize, Errno> {
-        crate::read_write::generic_file_llseek(file, offset, whence, || size(self))
-    }
-
-    fn copy_cstr_from_user(&self, addr: usize, dst: &mut [u8]) -> Result<usize, Errno> {
-        uaccess::copy_cstr_bytes_from_user(addr, dst)
-    }
-
-    fn copy_to_user(&self, dst: usize, src: &[u8]) -> Result<(), Errno> {
-        uaccess::copy_to_user(dst, src)
-    }
-
-    fn read_pin_from_user(&self, addr: usize) -> Result<AshmemPin, Errno> {
-        uaccess::read_user_val::<AshmemPin>(addr)
-    }
-
-    fn zero_phys_page(&self, pa: u64) {
-        crate::mmap::zero_phys_page(pa);
-    }
-
-    fn copy_from_phys_page(&self, pa: u64, off: usize, dst: &mut [u8]) {
-        crate::mmap::copy_from_phys_page(pa, off, dst);
-    }
-
-    fn copy_to_phys_page(&self, pa: u64, off: usize, src: &[u8]) {
-        crate::mmap::copy_to_phys_page(pa, off, src);
-    }
-
-    fn map_shared_page(&self, page_va: usize, pa: usize, flags: &PageFlags) -> Result<(), Errno> {
-        crate::mmap::map_shared_page_hw(crate::mmap::map_page_cb(), page_va, pa, *flags)
-    }
-
-    fn finish_shared_map(&self, flags: &PageFlags) {
-        crate::mmap::finish_shared_map_hw(crate::mmap::map_page_cb(), flags.executable);
-    }
-
-    fn path_security(&mut self, path: &str, follow: bool) -> Result<Option<(u32, &'static str)>, Errno> {
-        KernelSyscallRuntime::path_security(self, path, follow)
-    }
-}
 
 impl MacHost for KernelSyscallRuntime {
     fn current_security(&self) -> &TaskSecurity {
@@ -427,20 +277,5 @@ impl KernelSyscallRuntime {
     }
     pub(super) fn stat_selinuxfs(&mut self, rel: &str) -> Result<(u32, usize), Errno> {
         selinuxfs::stat_selinuxfs(self, rel)
-    }
-}
-
-impl rusnux_drv_android::binder::rust_binder_main::BinderSecurity for KernelSyscallRuntime {
-    fn mac_binder_context_mgr(&mut self) -> Result<(), Errno> {
-        hooks::mac_binder_context_mgr(self)
-    }
-    fn mac_binder_transaction(
-        &mut self,
-        target: u32,
-        call: bool,
-        transfer: bool,
-        fds: &[i32],
-    ) -> Result<(), Errno> {
-        hooks::mac_binder_transaction(self, target, call, transfer, fds)
     }
 }

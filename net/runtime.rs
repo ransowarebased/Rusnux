@@ -13,7 +13,11 @@ use rusnux_net::af_unix::UnixSocketTable;
 use rusnux_net::inet::InetAddr;
 use rusnux_net::socket::{self as raw, net_to_errno, NetHost, SocketLabel};
 
-pub(crate) use raw::{INET_SOCKS, NETLINK_SOCKS};
+pub(crate) use raw::{
+    sys_accept4, sys_bind, sys_connect, sys_getpeername, sys_getsockname, sys_getsockopt,
+    sys_listen, sys_recvfrom, sys_recvmsg, sys_sendmsg, sys_sendto, sys_setsockopt, sys_shutdown,
+    sys_socket, sys_socketpair, INET_SOCKS, NETLINK_SOCKS,
+};
 
 /// Global `AF_UNIX` socket table. Drop the guard before dropping drained FDs.
 pub(crate) static UNIX_SOCKS: Global<UnixSocketTable<FileRef>> = Global::new(UnixSocketTable::new);
@@ -40,7 +44,7 @@ impl NetHost for KernelSyscallRuntime {
     }
 
     fn close_fd(&mut self, fd: i32) -> Result<(), Errno> {
-        KernelSyscallRuntime::close_fd(self, fd).map(|_| ())
+        KernelSyscallRuntime::close_fd(self, fd)
     }
 
     fn with_file<R>(
@@ -182,135 +186,4 @@ impl NetHost for KernelSyscallRuntime {
             .get(&id)
             .map_or(0, |m| m.cookie)
     }
-}
-
-pub(super) fn sys_accept4(
-    rt: &mut KernelSyscallRuntime,
-    sockfd: i32,
-    addr: usize,
-    addrlen: usize,
-    flags: i32,
-) -> Result<usize, Errno> {
-    raw::sys_accept4(rt, sockfd, addr, addrlen, flags)
-}
-pub(super) fn sys_bind(
-    rt: &mut KernelSyscallRuntime,
-    sockfd: i32,
-    addr: usize,
-    addrlen: u32,
-) -> Result<usize, Errno> {
-    raw::sys_bind(rt, sockfd, addr, addrlen)
-}
-pub(super) fn sys_connect(
-    rt: &mut KernelSyscallRuntime,
-    sockfd: i32,
-    addr: usize,
-    addrlen: u32,
-) -> Result<usize, Errno> {
-    raw::sys_connect(rt, sockfd, addr, addrlen)
-}
-pub(super) fn sys_getpeername(
-    rt: &mut KernelSyscallRuntime,
-    sockfd: i32,
-    addr: usize,
-    addrlen: usize,
-) -> Result<usize, Errno> {
-    raw::sys_getpeername(rt, sockfd, addr, addrlen)
-}
-pub(super) fn sys_getsockname(
-    rt: &mut KernelSyscallRuntime,
-    sockfd: i32,
-    addr: usize,
-    addrlen: usize,
-) -> Result<usize, Errno> {
-    raw::sys_getsockname(rt, sockfd, addr, addrlen)
-}
-pub(super) fn sys_getsockopt(
-    rt: &mut KernelSyscallRuntime,
-    sockfd: i32,
-    level: i32,
-    optname: i32,
-    optval: usize,
-    optlen: usize,
-) -> Result<usize, Errno> {
-    raw::sys_getsockopt(rt, sockfd, level, optname, optval, optlen)
-}
-pub(super) fn sys_listen(
-    rt: &mut KernelSyscallRuntime,
-    sockfd: i32,
-    backlog: i32,
-) -> Result<usize, Errno> {
-    raw::sys_listen(rt, sockfd, backlog)
-}
-pub(super) fn sys_recvfrom(
-    rt: &mut KernelSyscallRuntime,
-    sockfd: i32,
-    buf: usize,
-    len: usize,
-    flags: i32,
-    src_addr: usize,
-    addrlen: usize,
-) -> Result<usize, Errno> {
-    raw::sys_recvfrom(rt, sockfd, buf, len, flags, src_addr, addrlen)
-}
-pub(super) fn sys_recvmsg(
-    rt: &mut KernelSyscallRuntime,
-    sockfd: i32,
-    msg: usize,
-    flags: i32,
-) -> Result<usize, Errno> {
-    raw::sys_recvmsg(rt, sockfd, msg, flags)
-}
-pub(super) fn sys_sendmsg(
-    rt: &mut KernelSyscallRuntime,
-    sockfd: i32,
-    msg: usize,
-    flags: i32,
-) -> Result<usize, Errno> {
-    raw::sys_sendmsg(rt, sockfd, msg, flags)
-}
-pub(super) fn sys_sendto(
-    rt: &mut KernelSyscallRuntime,
-    sockfd: i32,
-    buf: usize,
-    len: usize,
-    flags: i32,
-    dest_addr: usize,
-    addrlen: u32,
-) -> Result<usize, Errno> {
-    raw::sys_sendto(rt, sockfd, buf, len, flags, dest_addr, addrlen)
-}
-pub(super) fn sys_setsockopt(
-    rt: &mut KernelSyscallRuntime,
-    sockfd: i32,
-    level: i32,
-    optname: i32,
-    optval: usize,
-    optlen: u32,
-) -> Result<usize, Errno> {
-    raw::sys_setsockopt(rt, sockfd, level, optname, optval, optlen)
-}
-pub(super) fn sys_shutdown(
-    rt: &mut KernelSyscallRuntime,
-    sockfd: i32,
-    how: i32,
-) -> Result<usize, Errno> {
-    raw::sys_shutdown(rt, sockfd, how)
-}
-pub(super) fn sys_socket(
-    rt: &mut KernelSyscallRuntime,
-    domain: i32,
-    ty: i32,
-    protocol: i32,
-) -> Result<usize, Errno> {
-    raw::sys_socket(rt, domain, ty, protocol)
-}
-pub(super) fn sys_socketpair(
-    rt: &mut KernelSyscallRuntime,
-    domain: i32,
-    ty: i32,
-    protocol: i32,
-    sv: usize,
-) -> Result<usize, Errno> {
-    raw::sys_socketpair(rt, domain, ty, protocol, sv)
 }

@@ -22,6 +22,30 @@ pub struct CharDriver<C> {
 
 /// Runtime services available to mapped character devices.
 pub trait DeviceContext: FileContext {
+    /// Copies bytes produced by `fill` to userspace memory at `buf`.
+    fn read_to_user(
+        &mut self,
+        buf: usize,
+        count: usize,
+        fill: impl FnMut(&mut Self, &mut [u8]) -> Result<usize, Errno>,
+    ) -> Result<usize, Errno>;
+    /// Copies bytes from userspace memory at `buf` into `sink`.
+    fn write_from_user(
+        &mut self,
+        buf: usize,
+        count: usize,
+        sink: impl FnMut(&mut Self, &[u8]) -> Result<usize, Errno>,
+    ) -> Result<usize, Errno>;
+    /// Generic `llseek(2)` helper using `size` for `SEEK_END`.
+    fn generic_file_llseek(
+        &mut self,
+        file: &File<Self>,
+        offset: isize,
+        whence: i32,
+        size: impl FnOnce(&mut Self) -> Result<isize, Errno>,
+    ) -> Result<usize, Errno>;
+    /// Copies a NUL-terminated C string from user memory into `dst`, returning its length.
+    fn copy_cstr_from_user(&self, addr: usize, dst: &mut [u8]) -> Result<usize, Errno>;
     /// Calling process TGID (`pid`).
     fn pid(&self) -> i32;
     /// Calling thread ID (`tid`).
@@ -85,4 +109,11 @@ pub trait DeviceContext: FileContext {
         path: &str,
         follow: bool,
     ) -> Result<Option<(u32, &'static str)>, Errno>;
+}
+
+/// Encodes `major:minor` as a userspace `dev_t`.
+pub const fn mkdev(major: u32, minor: u32) -> u64 {
+    ((minor & 0xff) as u64)
+        | (((major & 0xfff) as u64) << 8)
+        | (((minor & !0xff) as u64) << 12)
 }

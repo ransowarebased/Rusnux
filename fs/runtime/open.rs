@@ -7,7 +7,7 @@ use super::vfs_file::VfsFile;
 use super::{KernelSyscallRuntime, AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use crate::ext4_file::Ext4File;
 use crate::fs::Path;
-use crate::vfs::char_dev::chrdev;
+use crate::vfs::char_dev::device_ops;
 use crate::vfs::{NodeKind, VfsError, ASHMEM_CHAR_RDEV};
 use alloc::string::String;
 use rusnux_linux_compat::dispatch::SyscallHandler;
@@ -96,12 +96,7 @@ pub(super) fn sys_openat(
                     if st.kind == NodeKind::CharDevice && st.rdev == ASHMEM_CHAR_RDEV {
                         return crate::ashmem_file::open_ashmem(rt, fd_flags, status_flags);
                     }
-                    let has_driver = match st.kind {
-                        NodeKind::CharDevice => chrdev(st.rdev).is_some(),
-                        NodeKind::BlockDevice => false,
-                        _ => true,
-                    };
-                    if !has_driver {
+                    if device_ops(&st).is_err() {
                         return Err(Errno::ENXIO);
                     }
                 }

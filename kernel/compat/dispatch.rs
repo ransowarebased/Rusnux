@@ -1,9 +1,9 @@
-//! Decode AArch64 syscall arguments and return Linux ABI results.
+//! Decode syscall arguments from the selected UAPI and return Linux ABI results.
 
 pub use rusnux_linux::syscalls::*;
 use rusnux_uapi::syscall_nr::*;
 
-/// Dispatch an AArch64 Linux syscall (`x8 = nr`, `x0..x5 = args`).
+/// Dispatch a syscall after the architecture has extracted its number and arguments.
 ///
 /// Always returns a Linux-ABI `isize` (`>= 0` on success, `-errno` on error).
 pub fn dispatch_syscall<H: SyscallHandler + ?Sized>(

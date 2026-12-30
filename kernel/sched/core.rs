@@ -7,11 +7,11 @@ use crate::wait::{apply_wakeup_result, wake_hook, wake_tid_hook};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rusnux_arch::{exceptions::TrapFrame, sysreg, timer, usermode};
+use rusnux_arch::{
+    exceptions::{SyscallRestart, TrapFrame},
+    processor, timer, usermode, IrqSafeSpinLock, TaskContext,
+};
 use rusnux_linux_compat::errno::Errno;
-
-use rusnux_arch::IrqSafeSpinLock;
-use rusnux_arch::TaskContext;
 
 use crate::cgroupfs::CGROUPS;
 use crate::global::Global;
@@ -42,7 +42,7 @@ static WAIT_MAILBOX: IrqSafeSpinLock<WaitMailbox> = IrqSafeSpinLock::new(WaitMai
     runnable_hook: None,
 });
 
-/// Records a pending block request for the EL0 trap boundary to honor.
+/// Records a pending block request for the userspace trap boundary to honor.
 pub fn request_block(req: WaitRequest) {
     WAIT_MAILBOX.lock().pending_block = Some(req);
 }
@@ -72,7 +72,7 @@ pub fn register_runnable_hook(hook: RunnableHookFn) {
     WAIT_MAILBOX.lock().runnable_hook = Some(hook);
 }
 
-/// Returns `true` if the registered EL0 runner hook reports another runnable task.
+/// Returns `true` if the registered userspace runner hook reports another runnable task.
 pub fn has_other_runnable_task(current: TaskId) -> bool {
     let hook = WAIT_MAILBOX.lock().runnable_hook;
     hook.is_some_and(|f| f(current))
@@ -128,7 +128,7 @@ pub fn wake_pipe_waiters(id: usize, write: bool) -> usize {
 }
 
 impl Task {
-    /// Constructs a new `Ready` task with root credentials and an empty VA39 address space.
+    /// Constructs a new `Ready` task with root credentials and an empty user address space.
     pub fn new(
         id: TaskId,
         name: &str,
@@ -149,7 +149,7 @@ impl Task {
             priority: 120,
             creds: Creds::root(),
             ctx: TaskContext::new(entry_addr, kernel_stack_top),
-            vmm: AddressSpace::new_va39(),
+            vmm: AddressSpace::new(rusnux_arch::mmu::USER_VA_LIMIT as u64),
             ticks_used: 0,
             timeslice_left: DEFAULT_TIMESLICE_TICKS,
             exit_code: 0,
@@ -471,10 +471,10 @@ impl Default for Scheduler {
     }
 }
 
-// Each EL0 task owns a saved frame. The running task lends its runtime
+// Each userspace task owns a saved frame. The running task lends its runtime
 // and address space to the boot CPU until the next context switch.
 pub(crate) const MAX_TASKS: usize = 16;
-pub(crate) const EL0_TIMESLICE_TICKS: u32 = 2;
+pub(crate) const USER_TIMESLICE_TICKS: u32 = 2;
 
 pub(crate) struct UserTask {
     pub(crate) pid: u64,
@@ -493,8 +493,7 @@ pub(crate) struct UserTask {
     pub(crate) state: TaskState,
     pub(crate) wait_reason: WaitReason,
     pub(crate) wakeup_deadline_ns: Option<u64>,
-    pub(crate) blocked_orig_x0: u64,
-    pub(crate) blocked_orig_elr: u64,
+    pub(crate) blocked_syscall: SyscallRestart,
     pub(crate) blocked_initial_ret: isize,
     pub(crate) pending_kill: bool,
     pub(crate) vfork_waiting: bool,
@@ -520,20 +519,6 @@ pub(crate) static SCHEDULER: Global<Scheduler> = Global::new(Scheduler::new);
 pub(crate) static RUN_QUEUE: IrqSafeSpinLock<Option<RunQueue>> = IrqSafeSpinLock::new(None);
 /// Lock-free count of `Ready` tasks other than the currently executing task.
 static READY_OTHER_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-fn empty_trap_frame() -> TrapFrame {
-    TrapFrame {
-        x: [0; 31],
-        sp_el0: 0,
-        elr: 0,
-        spsr: usermode::SPSR_EL0T_MASKED,
-        esr: 0,
-        far: 0,
-        q: [0; 32],
-        fpcr: 0,
-        fpsr: 0,
-    }
-}
 
 fn runnable_hook(_current: u64) -> bool {
     READY_OTHER_COUNT.load(Ordering::Acquire) > 0
@@ -561,8 +546,7 @@ impl UserTask {
             state,
             wait_reason: WaitReason::None,
             wakeup_deadline_ns: None,
-            blocked_orig_x0: 0,
-            blocked_orig_elr: 0,
+            blocked_syscall: SyscallRestart::default(),
             blocked_initial_ret: 0,
             pending_kill: false,
             vfork_waiting: false,
@@ -582,7 +566,7 @@ pub struct InitImage {
 }
 
 impl InitImage {
-    /// Publish PID 1 and return the initial EL0 program counter and stack pointer.
+    /// Publish PID 1 and return the initial userspace program counter and stack pointer.
     pub fn start(self, trace: bool, preempt_enabled: bool) -> (u64, u64) {
         register_wake_hook(wake_hook);
         register_wake_tid_hook(wake_tid_hook);
@@ -591,7 +575,7 @@ impl InitImage {
             1,
             0,
             self.sched_id,
-            empty_trap_frame(),
+            TrapFrame::empty_user(),
             0,
             TaskState::Running,
         );
@@ -726,7 +710,7 @@ impl RunQueue {
         // Save outgoing task's TrapFrame, TLS, Space, and runtime state.
         self.active_mem.sync_tables();
         self.tasks[prev].frame = *frame;
-        self.tasks[prev].tls = sysreg::read_tpidr_el0();
+        self.tasks[prev].tls = processor::get_user_tls();
         let prev_mem = core::mem::replace(&mut self.active_mem, next_mem);
         if !self.tasks[prev].vfork_waiting {
             self.tasks[prev].memory = Some(prev_mem);
@@ -740,9 +724,9 @@ impl RunQueue {
         // Activate incoming task's Space, TLS, and TrapFrame.
         self.active_mem
             .activate()
-            .expect("activate incoming task TTBR0");
+            .expect("activate incoming task address space");
         // SAFETY: Restore the incoming task's saved TLS pointer alongside its address space.
-        unsafe { sysreg::write_tpidr_el0(self.tasks[next].tls) };
+        unsafe { processor::set_user_tls(self.tasks[next].tls) };
         *frame = self.tasks[next].frame;
         self.tasks[next].state = TaskState::Running;
         self.active_idx = next;
@@ -779,16 +763,14 @@ impl RunQueue {
         rt: &mut KernelSyscallRuntime,
         frame: &mut TrapFrame,
         req: WaitRequest,
-        orig_x0: u64,
-        orig_elr: u64,
+        syscall: SyscallRestart,
         initial_ret: isize,
     ) {
         let cur = self.active_idx;
         let cur_sid = self.tasks[cur].sched_id;
         self.tasks[cur].wait_reason = req.reason;
         self.tasks[cur].wakeup_deadline_ns = req.deadline_ns;
-        self.tasks[cur].blocked_orig_x0 = orig_x0;
-        self.tasks[cur].blocked_orig_elr = orig_elr;
+        self.tasks[cur].blocked_syscall = syscall;
         self.tasks[cur].blocked_initial_ret = initial_ret;
         self.tasks[cur].woke_by_timeout = false;
         self.tasks[cur].woke_by_signal = false;
@@ -837,7 +819,7 @@ impl RunQueue {
     }
 }
 
-/// Called from `traps::on_irq` on a preemptive EL0 virtual timer tick.
+/// Called on a timer tick that can preempt userspace.
 ///
 /// Uses `try_lock()` so an IRQ can never deadlock if a lock is contended.
 pub fn on_timer_tick(frame: &mut TrapFrame) {

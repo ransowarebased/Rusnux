@@ -96,16 +96,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusnux-ashmem"
-version = "0.1.0"
-dependencies = [
- "rusnux-lib",
- "rusnux-linux",
- "rusnux-mm",
- "rusnux-uapi",
-]
-
-[[package]]
 name = "rusnux-asm"
 version = "0.1.0"
 
@@ -212,7 +202,7 @@ dependencies = [
 name = "rusnux-drv-android"
 version = "0.1.0"
 dependencies = [
- "rusnux-ashmem",
+ "rusnux-lib",
  "rusnux-linux",
  "rusnux-locking",
  "rusnux-mm",

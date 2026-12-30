@@ -1,5 +1,7 @@
 //! Kernel-only probes for the boot self-test suite.
 
+use crate::ashmem_file::ASHMEM;
+
 /// Gives a boot self-test subsystem globals of its own. The live state returns
 /// when the guard is dropped.
 pub fn isolate_subsystems() -> impl Sized {
@@ -19,7 +21,7 @@ pub fn isolate_subsystems() -> impl Sized {
         (
             crate::pipe::PIPES.park(),
             crate::mm::memfd::MEMFDS.park(),
-            crate::file::ASHMEM.park(),
+            ASHMEM.park(),
             crate::eventfd::EVENTFDS.park(),
             crate::af_unix::UNIX_SOCKS.park(),
             crate::socket::NETLINK_SOCKS.park(),
@@ -54,15 +56,12 @@ pub fn ashmem_id(rt: &KernelSyscallRuntime, fd: i32) -> Option<usize> {
 
 /// Check whether an ashmem entry is live and how many mappings it has.
 pub fn ashmem_map_count(id: usize) -> Option<usize> {
-    crate::file::ASHMEM
-        .lock()
-        .get(id)
-        .map(|entry| entry.map_count())
+    ASHMEM.lock().get(id).map(|entry| entry.map_count())
 }
 
 /// Reclaim one unpinned page if the shrinker reports a candidate.
 pub fn reclaim_ashmem() -> bool {
-    let mut table = crate::file::ASHMEM.lock();
+    let mut table = ASHMEM.lock();
     table.count_reclaimable_pages() > 0
         && table.shrink_unpinned(1, crate::mm::pmm::pmm_free_frame) > 0
 }

@@ -6,14 +6,14 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["rusnux-ashmem/alloc"]
+alloc = ["dep:rusnux-lib", "dep:rusnux-mm", "dep:rusnux-locking"]
 
 [dependencies]
-rusnux-ashmem = { path = "../staging/android" }
+rusnux-lib = { path = "../../lib", features = ["global"], optional = true }
 rusnux-uapi = { path = "../../include/uapi" }
 rusnux-linux = { path = "../../include/linux", features = ["alloc"] }
-rusnux-locking = { path = "../../kernel/locking" }
-rusnux-mm = { path = "../../mm" }
+rusnux-locking = { path = "../../kernel/locking", optional = true }
+rusnux-mm = { path = "../../mm", optional = true }
 
 [lib]
 path = "lib.rs"

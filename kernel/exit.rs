@@ -8,7 +8,7 @@ use crate::task::{RunQueue, TaskState, WaitReason, RUN_QUEUE};
 use crate::vfs::procfs;
 use crate::wait::apply_wakeup_result;
 use rusnux_arch::usermode;
-use rusnux_arch::{exceptions::TrapFrame, sysreg, timer};
+use rusnux_arch::{exceptions::TrapFrame, processor, timer};
 use rusnux_linux_compat::errno::Errno;
 
 fn on_process_exit(rt: &mut KernelSyscallRuntime, status: i32) {
@@ -43,7 +43,7 @@ pub(super) fn sys_exit(rt: &mut KernelSyscallRuntime, status: i32) -> Result<usi
     on_process_exit(rt, status);
     if rt.unwind_on_exit && usermode::is_user_mode_active() {
         // SAFETY: `is_user_mode_active()` is true, indicating an active
-        // `enter_user_mode` frame on this CPU to unwind back into EL1.
+        // `enter_user_mode` frame on this CPU to unwind back into kernel mode.
         unsafe { usermode::exit_user_mode(status) };
     }
     Ok(0)
@@ -53,7 +53,7 @@ pub(super) fn sys_exit_group(rt: &mut KernelSyscallRuntime, status: i32) -> Resu
     on_process_exit(rt, status);
     if rt.unwind_on_exit && usermode::is_user_mode_active() {
         // SAFETY: `is_user_mode_active()` is true, indicating an active
-        // `enter_user_mode` frame on this CPU to unwind back into EL1.
+        // `enter_user_mode` frame on this CPU to unwind back into kernel mode.
         unsafe { usermode::exit_user_mode(status) };
     }
     Ok(0)
@@ -262,9 +262,9 @@ impl RunQueue {
         rt.exit_status = None;
         self.active_mem
             .activate()
-            .expect("activate next task TTBR0");
+            .expect("activate next task address space");
         // SAFETY: Restore the next task's saved TLS pointer.
-        unsafe { sysreg::write_tpidr_el0(self.tasks[next_idx].tls) };
+        unsafe { processor::set_user_tls(self.tasks[next_idx].tls) };
         *frame = self.tasks[next_idx].frame;
         self.tasks[next_idx].state = TaskState::Running;
         self.active_idx = next_idx;
@@ -284,7 +284,7 @@ impl RunQueue {
     }
 }
 
-/// Terminate a faulting EL0 child and resume a ready task if possible.
+/// Terminate a faulting child and resume a ready task if possible.
 pub fn child_fault(frame: &mut TrapFrame) -> bool {
     let mut lock = RUNTIME.lock();
     if let (Some(rt), Some(runner)) = (lock.as_mut(), RUN_QUEUE.lock().as_mut()) {

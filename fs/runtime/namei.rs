@@ -163,7 +163,7 @@ impl KernelSyscallRuntime {
             .vfs
             .as_ref()
             .ok_or(Errno::ENOENT)?
-            .stat(&path)
+            .stat(path)
             .map_err(vfs_to_errno)?;
         if stat.kind != NodeKind::Directory {
             return Err(Errno::ENOTDIR);

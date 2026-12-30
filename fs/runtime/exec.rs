@@ -1,13 +1,13 @@
 use super::{uaccess, ExecveHookFn, KernelSyscallRuntime, FD_CLOEXEC};
 use crate::global::Global;
 use crate::runtime::RUNTIME;
-use crate::task::{InitImage, RunQueue, TaskState, WaitReason, EL0_TIMESLICE_TICKS};
+use crate::task::{InitImage, RunQueue, TaskState, WaitReason, USER_TIMESLICE_TICKS};
 use crate::user_mm::{Space, UserLayout};
 use crate::vfs::{procfs, Vfs};
 use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
-use rusnux_arch::{exceptions::TrapFrame, processor, usermode};
+use rusnux_arch::{exceptions::TrapFrame, processor};
 use rusnux_linux_compat::errno::Errno;
 
 pub use rusnux_fs::exec::ExecArgs;
@@ -130,7 +130,7 @@ fn exec_random() -> [u8; 16] {
 ///
 /// # Safety
 /// Only the boot CPU may call this once, using validated RAM and device
-/// windows that keep the kernel mapped across the TTBR0 switch.
+/// windows that keep the kernel mapped across the address space switch.
 pub unsafe fn prepare_init(
     layout: UserLayout,
     vfs: Vfs,
@@ -162,7 +162,7 @@ pub unsafe fn prepare_init(
         memory.install(rt, exec_path, &loaded);
         let id = {
             let mut sched = crate::task::SCHEDULER.lock();
-            sched.set_timeslice(EL0_TIMESLICE_TICKS);
+            sched.set_timeslice(USER_TIMESLICE_TICKS);
             let id = sched.spawn(
                 exec_path,
                 loaded.image.entry as usize,
@@ -190,7 +190,7 @@ impl RunQueue {
         rt: &mut KernelSyscallRuntime,
         frame: &mut TrapFrame,
     ) -> Result<isize, Errno> {
-        let a = rt.exec_args(frame.svc_args())?;
+        let a = rt.exec_args(frame.syscall_args())?;
         let next_sid = rt.mac_exec(&rt.absolute(&a.path))?;
         let vfs = rt.vfs.as_ref().ok_or(Errno::ENOENT)?;
         let bytes = read_executable(vfs, &rt.absolute(&a.path))?;
@@ -245,17 +245,11 @@ impl RunQueue {
         self.tasks[self.active_idx].tls = 0;
         // SAFETY: A successful exec starts without the old image's TLS.
         unsafe { processor::set_user_tls(0) };
-        frame.x.fill(0);
-        frame.q.fill(0);
-        frame.fpcr = 0;
-        frame.fpsr = 0;
-        frame.elr = image.image.entry;
-        frame.sp_el0 = image.image.stack_top;
-        frame.spsr = if self.preempt_enabled {
-            usermode::SPSR_EL0T_IRQ_UNMASKED
-        } else {
-            usermode::SPSR_EL0T_MASKED
-        };
+        frame.reset_for_exec(
+            image.image.entry,
+            image.image.stack_top,
+            self.preempt_enabled,
+        );
         Ok(0)
     }
 }

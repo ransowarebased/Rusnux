@@ -1,4 +1,4 @@
-//! Character device registry and syscall runtime services.
+//! Kernel runtime services for mapped character devices.
 use crate::device::{device_add, Device};
 use crate::file_table::File;
 use crate::task::{request_block, WaitReason, WaitRequest};
@@ -35,6 +35,38 @@ pub fn exit_devices(pid: i32) {
 }
 
 impl DeviceContext for KernelSyscallRuntime {
+    fn read_to_user(
+        &mut self,
+        buf: usize,
+        count: usize,
+        mut fill: impl FnMut(&mut Self, &mut [u8]) -> Result<usize, Errno>,
+    ) -> Result<usize, Errno> {
+        crate::read_write::read_to_user(buf, count, false, |chunk| fill(self, chunk))
+    }
+
+    fn write_from_user(
+        &mut self,
+        buf: usize,
+        count: usize,
+        mut sink: impl FnMut(&mut Self, &[u8]) -> Result<usize, Errno>,
+    ) -> Result<usize, Errno> {
+        crate::read_write::write_from_user(buf, count, |chunk| sink(self, chunk))
+    }
+
+    fn generic_file_llseek(
+        &mut self,
+        file: &File,
+        offset: isize,
+        whence: i32,
+        size: impl FnOnce(&mut Self) -> Result<isize, Errno>,
+    ) -> Result<usize, Errno> {
+        crate::read_write::generic_file_llseek(file, offset, whence, || size(self))
+    }
+
+    fn copy_cstr_from_user(&self, addr: usize, dst: &mut [u8]) -> Result<usize, Errno> {
+        uaccess::copy_cstr_bytes_from_user(addr, dst)
+    }
+
     fn pid(&self) -> i32 {
         self.pid as i32
     }

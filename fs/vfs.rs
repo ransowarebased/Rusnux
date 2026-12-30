@@ -16,22 +16,13 @@ pub use rusnux_linux::vfs::*;
 pub use sysfs::SysFs;
 pub use tmpfs::TmpFs;
 
-/// Character device number of `/dev/ashmem` (misc major 10, minor 4).
-pub const ASHMEM_CHAR_RDEV: u64 = char_dev::mkdev(10, 4);
-
 /// Driver for the node at `rel` when it is a device special file.
 fn device_ops(fs: &dyn Filesystem, rel: &str) -> Result<Option<Arc<dyn FileOps>>, VfsError> {
     // A failing lookup is reported by the filesystem's own operation.
     let Ok(st) = fs.lookup(rel) else {
         return Ok(None);
     };
-    match st.kind {
-        NodeKind::CharDevice => char_dev::chrdev(st.rdev)
-            .map(Some)
-            .ok_or(VfsError::NoDevice),
-        NodeKind::BlockDevice => Err(VfsError::NoDevice),
-        _ => Ok(None),
-    }
+    char_dev::device_ops(&st)
 }
 
 /// Entry binding an absolute mount path to a mounted [`Filesystem`].

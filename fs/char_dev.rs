@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 
 use rusnux_arch::IrqSafeSpinLock;
 
-use super::{FileOps, VfsError};
+use super::{FileOps, NodeKind, Stat, VfsError};
 
 /// A character node known at build time.
 #[derive(Clone, Copy, Debug)]
@@ -38,12 +38,7 @@ impl CharNode {
 static CHRDEVS: IrqSafeSpinLock<BTreeMap<u64, Arc<dyn FileOps>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
-/// Encodes `major:minor` as a userspace `dev_t`.
-pub const fn mkdev(major: u32, minor: u32) -> u64 {
-    ((minor & 0xff) as u64)
-        | (((major & 0xfff) as u64) << 8)
-        | (((minor & !0xff) as u64) << 12)
-}
+pub use rusnux_linux::char_dev::mkdev;
 
 /// Major number of an encoded `dev_t`.
 pub const fn major(dev: u64) -> u32 {
@@ -73,4 +68,13 @@ pub fn unregister_chrdev(rdev: u64) {
 /// Returns the driver bound to `rdev`, without holding the registry lock.
 pub fn chrdev(rdev: u64) -> Option<Arc<dyn FileOps>> {
     CHRDEVS.lock().get(&rdev).cloned()
+}
+
+/// Looks up operations for a device node. Other nodes use their filesystem's operations.
+pub fn device_ops(stat: &Stat) -> Result<Option<Arc<dyn FileOps>>, VfsError> {
+    match stat.kind {
+        NodeKind::CharDevice => chrdev(stat.rdev).map(Some).ok_or(VfsError::NoDevice),
+        NodeKind::BlockDevice => Err(VfsError::NoDevice),
+        _ => Ok(None),
+    }
 }

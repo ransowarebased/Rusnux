@@ -25,6 +25,8 @@ use rusnux_arch_x86 as backend;
 )))]
 use rusnux_asm_generic as backend;
 
+pub mod abi;
+
 pub use backend::{
     arch_timer, barrier, boot, cacheflush, context, cputype, exceptions, gic, io, irq, irqflags,
     mmu, once, page, power, processor, psci, psci_ctl, smccc, smp, spinlock, sync, sysreg, timer,

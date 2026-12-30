@@ -1,4 +1,4 @@
-//! Blocking, timeout and wakeup handling for the boot CPU's EL0 tasks.
+//! Blocking, timeout and wakeup handling for the boot CPU's userspace tasks.
 use crate::runtime::{KernelSyscallRuntime, ParentState};
 use crate::task::{RunQueue, TaskState, UserTask, WaitReason, RUN_QUEUE};
 use rusnux_arch::exceptions::TrapFrame;
@@ -123,16 +123,14 @@ pub(crate) fn apply_wakeup_result(task: &mut UserTask, frame: &mut TrapFrame) {
             } else if timed_out {
                 frame.set_return_val(0);
             } else {
-                frame.elr = task.blocked_orig_elr.wrapping_sub(4);
-                frame.x[0] = task.blocked_orig_x0;
+                task.blocked_syscall.restore(frame);
             }
         }
         WaitReason::WaitChild { .. } | WaitReason::Pipe { .. } => {
             if signaled {
                 frame.set_return_val(Errno::EINTR.as_isize());
             } else {
-                frame.elr = task.blocked_orig_elr.wrapping_sub(4);
-                frame.x[0] = task.blocked_orig_x0;
+                task.blocked_syscall.restore(frame);
             }
         }
         WaitReason::Device(_) => {

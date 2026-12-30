@@ -154,57 +154,9 @@ pub(super) fn sys_newfstatat(
             return rt.sys_fstat(dirfd, statbuf);
         }
     }
-    let path = rt.resolve_at(dirfd, pathname)?;
-    let mut st = AbiStat {
-        st_nlink: 1,
-        st_blksize: 4096,
-        ..AbiStat::default()
-    };
-    if let Some((driver, instance_id)) = crate::char_dev::lookup(&path) {
-        (driver.getattr)(instance_id, &mut st);
-        uaccess::write_user_val(statbuf, st)?;
-        return Ok(0);
-    }
-    if let Some(node) = selinuxfs_rel(&path) {
-        let (mode, size) = rt.stat_selinuxfs(node)?;
-        st.st_ino = selinuxfs_ino(node);
-        st.st_mode = mode;
-        st.st_size = size as i64;
-        uaccess::write_user_val(statbuf, st)?;
-        return Ok(0);
-    }
-    if (flags & AT_SYMLINK_NOFOLLOW) == 0 {
-        if let Some(id) = crate::nsproxy::ns_file_id(rt, &path) {
-            st.st_ino = u64::from(id?);
-            st.st_mode = 0o100_444;
-            uaccess::write_user_val(statbuf, st)?;
-            return Ok(0);
-        }
-    }
-    rt.mac_path(&path, (flags & AT_SYMLINK_NOFOLLOW) == 0, &["getattr"])?;
-    if let Some(ref vfs) = rt.vfs {
-        let vst_res = if (flags & AT_SYMLINK_NOFOLLOW) != 0 {
-            vfs.lstat(&path)
-        } else {
-            vfs.stat(&path)
-        };
-        if let Ok(vst) = vst_res {
-            fill_vfs_stat(&mut st, &vst);
-            uaccess::write_user_val(statbuf, st)?;
-            return Ok(0);
-        }
-    }
-    if let Some(ref mut backend) = *crate::ext4_file::RO_FS.lock() {
-        if let Some(size) = backend.stat_size(&path) {
-            st.st_ino = 8000;
-            st.st_mode = 0o100_644;
-            st.st_size = size as i64;
-            st.st_blocks = size.div_ceil(512) as i64;
-            uaccess::write_user_val(statbuf, st)?;
-            return Ok(0);
-        }
-    }
-    Err(Errno::ENOENT)
+    let st = rt.stat_path_kernel(dirfd, pathname, flags)?;
+    uaccess::write_user_val(statbuf, st)?;
+    Ok(0)
 }
 
 pub(super) fn sys_fstat(

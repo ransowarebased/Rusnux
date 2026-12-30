@@ -34,7 +34,7 @@ rusnux-cgroup = { path = "cgroup" }
 rusnux-printk = { path = "printk" }
 
 [lib]
-path = "lib.rs"
+path = "../rusnux.rs"
 
 [lints]
 workspace = true

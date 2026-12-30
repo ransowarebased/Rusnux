@@ -1,4 +1,4 @@
-//! SVC dispatch and work pending on return to an EL0 process.
+//! Syscall dispatch and work pending on return to userspace.
 use crate::entry::SyscallEntry;
 use crate::log_info;
 use crate::nsproxy;
@@ -9,14 +9,13 @@ use rusnux_arch::{exceptions::TrapFrame, timer};
 use rusnux_linux_compat::{errno::Errno, syscall_nr::*};
 
 /// Handle a syscall that may replace the active trap frame. Return None when
-/// there is no EL0 queue, so the normal ABI dispatcher can service the call.
-pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Option<isize> {
+/// there is no userspace run queue, so the normal ABI dispatcher can service the call.
+pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Option<isize> {
     let mut lock = RUN_QUEUE.lock();
     let runner = lock.as_mut()?;
-    let orig_x0 = frame.x[0];
-    let orig_elr = frame.elr;
-    let nr = frame.svc_nr();
-    let mut args = frame.svc_args();
+    let syscall = frame.syscall_restart();
+    let nr = frame.syscall_number();
+    let mut args = frame.syscall_args();
     let pid = rt.pid;
     let pidns = rt.ns.pid;
     crate::vfs::procfs::set_caller(pid);
@@ -116,7 +115,7 @@ pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opti
             return Some(result);
         }
         let _ = runner.maybe_deliver_signal(rt, frame);
-        return Some(frame.x[0] as isize);
+        return Some(frame.return_val());
     }
 
     if let Some(req) = pending_block {
@@ -124,12 +123,12 @@ pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opti
             let err = Errno::EINTR.as_isize();
             frame.set_return_val(err);
             let _ = runner.maybe_deliver_signal(rt, frame);
-            return Some(frame.x[0] as isize);
+            return Some(frame.return_val());
         }
-        runner.wait_and_switch(rt, frame, req, orig_x0, orig_elr, result);
+        runner.wait_and_switch(rt, frame, req, syscall, result);
         let _ = runner.maybe_deliver_signal(rt, frame);
         runner.enforce_cgroup(rt, frame);
-        return Some(frame.x[0] as isize);
+        return Some(frame.return_val());
     }
 
     // Normal syscall completion: update return value only if kill_call/execve didn't already switch.
@@ -151,7 +150,7 @@ pub fn el0_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opti
     runner.pump_wakeups(rt, timer::uptime_ns());
     let _ = runner.maybe_deliver_signal(rt, frame);
     runner.enforce_cgroup(rt, frame);
-    Some(frame.x[0] as isize)
+    Some(frame.return_val())
 }
 
 // Finishes a call that `seccomp` kept from its handler.
@@ -174,7 +173,7 @@ fn refuse_syscall(
                 .finish_current_task(rt, frame, sig, Some(128 + sig))
                 .is_some()
             {
-                return frame.x[0] as isize;
+                return frame.return_val();
             }
         }
         SyscallEntry::Skip(ret) => {
@@ -186,7 +185,7 @@ fn refuse_syscall(
     // Delivers the SIGSYS of `SECCOMP_RET_TRAP`.
     let _ = runner.maybe_deliver_signal(rt, frame);
     runner.enforce_cgroup(rt, frame);
-    frame.x[0] as isize
+    frame.return_val()
 }
 
 // Rewrites pid arguments given in a child pid namespace into global ids.

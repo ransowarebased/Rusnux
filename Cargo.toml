@@ -37,7 +37,6 @@ members = [
     "drivers/of",
     "drivers/rpmsg",
     "drivers/soc/qcom",
-    "drivers/staging/android",
     "drivers/tty",
     "drivers/tty/serial",
     "drivers/usb",

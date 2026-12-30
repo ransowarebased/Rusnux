@@ -1,4 +1,4 @@
-//! Shared entry and exit hooks for ordinary calls and EL0 frame replacement.
+//! Shared entry and exit hooks for ordinary calls and userspace frame replacement.
 //!
 //! `seccomp` is applied here, once, before any handler is chosen. Handlers
 //! never check it.
@@ -30,7 +30,7 @@ const MAX_ERRNO: u32 = 4095;
 pub enum SyscallEntry {
     /// Run the handler.
     Run,
-    /// Do not run the handler; return this value in `x0`.
+    /// Skip the handler and return this value to the caller.
     Skip(isize),
     /// Do not run the handler; the process dies with this signal.
     Kill(u32),
@@ -57,7 +57,7 @@ impl KernelSyscallRuntime {
             }
             SECCOMP_RET_TRAP => {
                 self.force_signal(SIGSYS);
-                // The registers are rolled back: `x0` keeps the first argument.
+                // Preserve the first argument as the return value.
                 SyscallEntry::Skip(args[0] as isize)
             }
             // No tracer or notification listener can be attached.

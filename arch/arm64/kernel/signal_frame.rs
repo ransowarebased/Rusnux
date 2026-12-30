@@ -1,10 +1,12 @@
-//! Userspace signal frames and `rt_sigreturn`.
+//! AArch64 userspace signal frames and `rt_sigreturn`.
 use crate::runtime::KernelSyscallRuntime;
 use rusnux_arch::mmu::{self, PAGE_SIZE, USER_VA_LIMIT};
 use rusnux_arch::{exceptions::TrapFrame, processor};
 use rusnux_linux_compat::errno::Errno;
 
 const SIGFRAME_MAGIC: u64 = 0x5255_534E_5853_4947;
+// Asserted by the vDSO linker script.
+const VDSO_SIGRETURN_OFFSET: u64 = 0x400;
 
 /// Saved userspace signal trampoline frame pushed onto the user stack before invoking a handler.
 #[repr(C, align(16))]
@@ -100,7 +102,7 @@ pub(crate) fn setup_rt_frame(
             .areas()
             .iter()
             .find(|a| a.label() == "[vdso]")
-            .map_or(0, |a| a.start + 0x400)
+            .map_or(0, |a| a.start + VDSO_SIGRETURN_OFFSET)
     };
     frame.elr = handler as u64;
 
@@ -120,5 +122,5 @@ pub(crate) fn rt_sigreturn(
     unsafe { processor::set_user_tls(sf.tls) };
     rt.set_sig_mask(sf.prev_mask);
 
-    Ok(frame.x[0] as isize)
+    Ok(frame.return_val())
 }

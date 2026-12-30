@@ -1369,6 +1369,20 @@ pub mod processor {
 
 /// Generic trap frame and exception source definitions.
 pub mod exceptions {
+    /// Decoded arguments to the legacy `clone` syscall.
+    pub struct CloneArgs {
+        /// Shared resources, thread options, and the child exit signal.
+        pub flags: usize,
+        /// User stack pointer for the child.
+        pub stack: usize,
+        /// Address where the child TID is written in the parent.
+        pub parent_tid: usize,
+        /// Address where the TID is written or cleared in the child.
+        pub child_tid: usize,
+        /// Thread-local storage pointer for the child.
+        pub tls: usize,
+    }
+
     /// Exception vector source slot.
     #[repr(u32)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1448,15 +1462,85 @@ pub mod exceptions {
     }
 
     impl TrapFrame {
+        /// Creates an empty frame for a userspace task.
+        pub const fn empty_user() -> Self {
+            Self {
+                x: [0; 31],
+                sp_el0: 0,
+                elr: 0,
+                spsr: super::usermode::SPSR_EL0T_MASKED,
+                esr: 0,
+                far: 0,
+                q: [0; 32],
+                fpcr: 0,
+                fpsr: 0,
+            }
+        }
+
+        /// Prepares a successful `exec` to enter the new userspace image.
+        pub fn reset_for_exec(&mut self, entry: u64, stack_top: u64, preempt: bool) {
+            self.x.fill(0);
+            self.q.fill(0);
+            self.fpcr = 0;
+            self.fpsr = 0;
+            self.elr = entry;
+            self.sp_el0 = stack_top;
+            self.spsr = if preempt {
+                super::usermode::SPSR_EL0T_IRQ_UNMASKED
+            } else {
+                super::usermode::SPSR_EL0T_MASKED
+            };
+        }
+
+        /// Returns the saved userspace stack pointer.
+        pub const fn user_stack_pointer(&self) -> usize {
+            self.sp_el0 as usize
+        }
+
+        /// Updates the stack pointer used when returning to userspace.
+        pub fn set_user_stack_pointer(&mut self, stack_top: usize) {
+            self.sp_el0 = stack_top as u64;
+        }
+
+        /// Masks IRQ delivery after restoring this frame.
+        pub fn mask_return_irq(&mut self) {
+            self.spsr |= super::irqflags::daif::I;
+        }
+
+        /// Reads the syscall return value from the frame.
+        pub const fn return_val(&self) -> isize {
+            self.x[0] as isize
+        }
+
+        /// Captures the state needed to retry the emulated system call.
+        pub const fn syscall_restart(&self) -> SyscallRestart {
+            SyscallRestart {
+                arg0: self.x[0],
+                pc: self.elr.wrapping_sub(4),
+            }
+        }
+
         /// Returns syscall number (`x8`).
         #[inline]
         pub const fn svc_nr(&self) -> usize {
+            self.syscall_number()
+        }
+
+        /// Reads the syscall number from the frame.
+        #[inline]
+        pub const fn syscall_number(&self) -> usize {
             self.x[8] as usize
         }
 
         /// Returns syscall arguments `x0..x5`.
         #[inline]
         pub fn svc_args(&self) -> [usize; 6] {
+            self.syscall_args()
+        }
+
+        /// Reads the syscall arguments from the frame.
+        #[inline]
+        pub const fn syscall_args(&self) -> [usize; 6] {
             [
                 self.x[0] as usize,
                 self.x[1] as usize,
@@ -1467,10 +1551,37 @@ pub mod exceptions {
             ]
         }
 
+        /// Decodes `clone` arguments in the ABI mirrored by the fallback frame.
+        pub const fn clone_args(&self) -> CloneArgs {
+            let [flags, stack, parent_tid, tls, child_tid, _] = self.syscall_args();
+            CloneArgs {
+                flags,
+                stack,
+                parent_tid,
+                child_tid,
+                tls,
+            }
+        }
+
         /// Writes syscall return value into `x0`.
         #[inline]
         pub fn set_return_val(&mut self, val: isize) {
             self.x[0] = val as u64;
+        }
+    }
+
+    /// State needed to restart an emulated syscall after blocking.
+    #[derive(Clone, Copy, Default)]
+    pub struct SyscallRestart {
+        arg0: u64,
+        pc: u64,
+    }
+
+    impl SyscallRestart {
+        /// Restores the first argument and resumes at the syscall instruction.
+        pub fn restore(self, frame: &mut TrapFrame) {
+            frame.x[0] = self.arg0;
+            frame.elr = self.pc;
         }
     }
 
@@ -1688,6 +1799,9 @@ pub mod smp {
 
     /// Sets secondary exception vector base (no-op fallback).
     pub fn set_secondary_vbar(_vbar_addr: usize) {}
+
+    /// Uses the boot CPU's exception vectors for subsequently started CPUs (host no-op).
+    pub fn inherit_secondary_exception_vectors() {}
 
     /// Registers a secondary CPU entry callback (no-op fallback).
     pub fn register_secondary_entry(_entry: SecondaryEntryFn) {}

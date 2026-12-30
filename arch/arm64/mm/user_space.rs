@@ -1,4 +1,4 @@
-//! Private user page-table roots for the single-core initramfs process runner.
+//! Private ARM64 user page-table roots for the single-core initramfs process runner.
 //! Keep pages in a bounded contiguous arena so fork can rebase its own tables.
 use crate::mm::pmm::PMM;
 use crate::runtime::{self, DynamicLoadPlan, KernelSyscallRuntime, LoadedDynamicUserImage};
@@ -119,14 +119,14 @@ fn protect(va: usize, flags: PageFlags) -> Result<bool, ()> {
     )
 }
 
-pub(super) struct Space {
-    pub(super) base: usize,
+pub(crate) struct Space {
+    pub(crate) base: usize,
     tables: usize,
     heap: usize,
 }
 
 impl Space {
-    pub(super) fn allocate(layout: &UserLayout) -> Result<Self, Errno> {
+    pub(crate) fn allocate(layout: &UserLayout) -> Result<Self, Errno> {
         let base = PMM
             .lock()
             .alloc_contiguous(SIZE / PAGE_SIZE)
@@ -142,7 +142,7 @@ impl Space {
         })
     }
 
-    pub(super) fn load(
+    pub(crate) fn load(
         &mut self,
         layout: &UserLayout,
         plan: &DynamicLoadPlan<'_>,
@@ -183,7 +183,7 @@ impl Space {
         Ok(img)
     }
 
-    pub(super) fn install(
+    pub(crate) fn install(
         &self,
         rt: &mut KernelSyscallRuntime,
         path: &str,
@@ -206,13 +206,13 @@ impl Space {
 
     /// Unmaps a single 4 KiB L3 user page from this address space.
     #[allow(dead_code)]
-    pub(super) fn unmap(&self, va: usize) -> Result<Option<usize>, ()> {
+    pub(crate) fn unmap(&self, va: usize) -> Result<Option<usize>, ()> {
         unmap_at(self.base, self.tables, va)
     }
 
     /// Updates permissions on an existing 4 KiB L3 user page in this address space.
     #[allow(dead_code)]
-    pub(super) fn protect(&self, va: usize, writable: bool, executable: bool) -> Result<bool, ()> {
+    pub(crate) fn protect(&self, va: usize, writable: bool, executable: bool) -> Result<bool, ()> {
         protect_at(
             self.base,
             self.tables,
@@ -225,7 +225,7 @@ impl Space {
         )
     }
 
-    pub(super) fn copy_to(&mut self, child: &mut Self, used_end: usize) {
+    pub(crate) fn copy_to(&mut self, child: &mut Self, used_end: usize) {
         self.tables = USED.load(Ordering::Acquire);
         child.tables = self.tables;
         child.heap = child.base + (self.heap - self.base);
@@ -259,13 +259,13 @@ impl Space {
 
     /// Captures the current page-table count from `USED` when this `Space` is active,
     /// preventing context switches from resetting allocations made via `map()`.
-    pub(super) fn sync_tables(&mut self) {
+    pub(crate) fn sync_tables(&mut self) {
         if ROOT_PT_PA.load(Ordering::Acquire) == self.base {
             self.tables = USED.load(Ordering::Acquire);
         }
     }
 
-    pub(super) fn activate(&self) -> Result<(), Errno> {
+    pub(crate) fn activate(&self) -> Result<(), Errno> {
         // SAFETY: Every constructed root has identical kernel RAM and MMIO mappings.
         if !unsafe { mmu::activate_user_root(self.base) } {
             return Err(Errno::EIO);

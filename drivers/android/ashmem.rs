@@ -1,4 +1,3 @@
-#![no_std]
 //! Android `ashmem` (`/dev/ashmem`) ABI constants, partial-range pin/unpin state tracker,
 //! ioctl dispatcher, multi-region table, optional backing-slice helpers, and (with the
 //! `alloc` feature) page-backed runtime entries with global LRU shrinker support.
@@ -10,18 +9,12 @@
 //! Shrinker scan callbacks must use `try_lock` (bailing out immediately on contention)
 //! and must never allocate pages or trigger nested reclaim while holding the global LRU lock.
 
-#[cfg(feature = "alloc")]
-extern crate alloc;
-
 use rusnux_uapi::asm_generic::ioctl::{io, ior, iow};
 
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
-
-#[cfg(feature = "alloc")]
-pub mod ashmem_file;
 
 /// Page size in bytes used for ashmem range validation and page-backed storage (4 KiB).
 pub const ASHMEM_PAGE_SIZE: usize = 4096;
@@ -1411,10 +1404,9 @@ impl AshmemRuntimeTable {
                     }
                 }
                 if let (Some(first), Some(last)) = (first_evicted, last_evicted) {
-                    let _ = entry.region.mark_range_purged(
-                        first * ASHMEM_PAGE_SIZE,
-                        (last + 1) * ASHMEM_PAGE_SIZE,
-                    );
+                    let _ = entry
+                        .region
+                        .mark_range_purged(first * ASHMEM_PAGE_SIZE, (last + 1) * ASHMEM_PAGE_SIZE);
                 }
             }
         }
@@ -1821,8 +1813,20 @@ fn selftest_ashmem_runtime_table() -> bool {
     }
 
     // Unpin id1[0..4096] (oldest LRU), then id2[0..4096] (newer LRU).
-    if rt.unpin(id1, AshmemPin { offset: 0, len: 4096 }) != Ok(ASHMEM_NOT_PURGED)
-        || rt.unpin(id2, AshmemPin { offset: 0, len: 4096 }) != Ok(ASHMEM_NOT_PURGED)
+    if rt.unpin(
+        id1,
+        AshmemPin {
+            offset: 0,
+            len: 4096,
+        },
+    ) != Ok(ASHMEM_NOT_PURGED)
+        || rt.unpin(
+            id2,
+            AshmemPin {
+                offset: 0,
+                len: 4096,
+            },
+        ) != Ok(ASHMEM_NOT_PURGED)
     {
         return false;
     }
@@ -1861,16 +1865,42 @@ fn selftest_ashmem_runtime_table() -> bool {
             return false;
         }
     }
-    if rt.pin(id1, AshmemPin { offset: 0, len: 4096 }) != Ok(ASHMEM_WAS_PURGED) {
+    if rt.pin(
+        id1,
+        AshmemPin {
+            offset: 0,
+            len: 4096,
+        },
+    ) != Ok(ASHMEM_WAS_PURGED)
+    {
         return false;
     }
-    if rt.pin(id2, AshmemPin { offset: 0, len: 4096 }) != Ok(ASHMEM_NOT_PURGED) {
+    if rt.pin(
+        id2,
+        AshmemPin {
+            offset: 0,
+            len: 4096,
+        },
+    ) != Ok(ASHMEM_NOT_PURGED)
+    {
         return false;
     }
 
     // Unpin both remaining allocated pages and purge globally.
-    if rt.unpin(id1, AshmemPin { offset: 4096, len: 4096 }) != Ok(ASHMEM_NOT_PURGED)
-        || rt.unpin(id2, AshmemPin { offset: 0, len: 4096 }) != Ok(ASHMEM_NOT_PURGED)
+    if rt.unpin(
+        id1,
+        AshmemPin {
+            offset: 4096,
+            len: 4096,
+        },
+    ) != Ok(ASHMEM_NOT_PURGED)
+        || rt.unpin(
+            id2,
+            AshmemPin {
+                offset: 0,
+                len: 4096,
+            },
+        ) != Ok(ASHMEM_NOT_PURGED)
     {
         return false;
     }
@@ -1894,4 +1924,328 @@ fn selftest_ashmem_runtime_table() -> bool {
         true
     });
     c1 && c2 && rt.open_count() == 0
+}
+
+/// Maximum number of concurrent `/dev/ashmem` instances per runtime.
+pub const MAX_ASHMEM: usize = 8;
+/// Maximum byte size permitted for an in-kernel ashmem backing buffer.
+pub const MAX_ASHMEM_BACKING_SIZE: usize = 64 * 1024;
+/// Character device number of `/dev/ashmem` (misc major 10, minor 4).
+pub const ASHMEM_CHAR_RDEV: u64 = rusnux_linux::char_dev::mkdev(10, 4);
+
+/// File operations and global region state for `/dev/ashmem`.
+#[cfg(feature = "alloc")]
+pub mod ashmem_file {
+    use super::*;
+
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use rusnux_lib::global::Global;
+    use rusnux_linux::char_dev::DeviceContext;
+    use rusnux_linux::fs::{File, FileOperations, MmapRequest};
+    use rusnux_mm::pmm::{pmm_alloc_frame_reclaim, pmm_free_frame};
+    use rusnux_mm::vmm::{VmArea, VmKind, VmProt};
+    use rusnux_mm::{align_up, PAGE_SIZE};
+    use rusnux_uapi::errno::Errno;
+    use rusnux_uapi::types::{MmapProt, Stat};
+
+    /// Maps an [`AshmemError`] to its Linux `errno`.
+    pub fn ashmem_to_errno(err: AshmemError) -> Errno {
+        match err {
+            AshmemError::UnsupportedIoctl => Errno::ENOTTY,
+            AshmemError::TableFull => Errno::EMFILE,
+            AshmemError::RangeTableFull | AshmemError::NoMemory => Errno::ENOMEM,
+            AshmemError::NotFound => Errno::EBADF,
+            AshmemError::AlreadySized
+            | AshmemError::NotSized
+            | AshmemError::InvalidRange
+            | AshmemError::InvalidProtMask
+            | AshmemError::InvalidArg
+            | AshmemError::NameTooLong
+            | AshmemError::NoBacking => Errno::EINVAL,
+        }
+    }
+
+    /// Global `/dev/ashmem` runtime region table.
+    pub static ASHMEM: Global<AshmemRuntimeTable> =
+        Global::new(|| AshmemRuntimeTable::new(MAX_ASHMEM));
+
+    /// An open `/dev/ashmem` region descriptor.
+    pub struct AshmemFile {
+        /// Index into the kernel's [`AshmemRuntimeTable`].
+        pub id: usize,
+    }
+
+    /// `/dev/ashmem` gives every open its own region.
+    pub fn open_ashmem<C: DeviceContext<VmArea = VmArea>>(
+        cx: &mut C,
+        fd_flags: i32,
+        status_flags: i32,
+    ) -> Result<usize, Errno> {
+        let id = ASHMEM.lock().create().map_err(ashmem_to_errno)?;
+        let file = Arc::new(File::new(Box::new(AshmemFile { id }), None, status_flags));
+        cx.fd_install(file, fd_flags).map(|fd| fd as usize)
+    }
+
+    impl<C: DeviceContext<VmArea = VmArea>> FileOperations<C> for AshmemFile {
+        fn read(
+            &self,
+            file: &File<C>,
+            cx: &mut C,
+            buf: usize,
+            count: usize,
+        ) -> Result<usize, Errno> {
+            cx.read_to_user(buf, count, |cx, chunk| self.read_iter(file, cx, chunk))
+        }
+
+        fn write(
+            &self,
+            file: &File<C>,
+            cx: &mut C,
+            buf: usize,
+            count: usize,
+        ) -> Result<usize, Errno> {
+            cx.write_from_user(buf, count, |cx, chunk| self.write_iter(file, cx, chunk))
+        }
+
+        fn read_iter(&self, file: &File<C>, cx: &mut C, out: &mut [u8]) -> Result<usize, Errno> {
+            let off = file.pos() as usize;
+            let ashmem = ASHMEM.lock();
+            let entry = ashmem.get(self.id).ok_or(Errno::EBADF)?;
+            let n = entry
+                .read_at(off, out, |pa, o, dst| cx.copy_from_phys_page(pa, o, dst))
+                .map_err(ashmem_to_errno)?;
+            file.advance(n);
+            Ok(n)
+        }
+
+        fn write_iter(&self, file: &File<C>, cx: &mut C, data: &[u8]) -> Result<usize, Errno> {
+            let off = file.pos() as usize;
+            let cap_limit = MAX_ASHMEM_BACKING_SIZE;
+            let mut ashmem = ASHMEM.lock();
+            let entry = ashmem.get_mut(self.id).ok_or(Errno::EBADF)?;
+            let region_size = entry.region.size();
+            if region_size == 0 || off >= region_size {
+                return Err(Errno::EINVAL);
+            }
+            let cap = region_size.min(cap_limit);
+            if off >= cap {
+                return Err(Errno::ENOSPC);
+            }
+            let max_n = data.len().min(cap - off);
+            let n = entry
+                .write_at(
+                    off,
+                    &data[..max_n],
+                    pmm_alloc_frame_reclaim,
+                    |pa| cx.zero_phys_page(pa),
+                    |pa, o, src| cx.copy_to_phys_page(pa, o, src),
+                )
+                .map_err(ashmem_to_errno)?;
+            file.advance(n);
+            Ok(n)
+        }
+
+        fn llseek(
+            &self,
+            file: &File<C>,
+            cx: &mut C,
+            offset: isize,
+            whence: i32,
+        ) -> Result<usize, Errno> {
+            cx.generic_file_llseek(file, offset, whence, |_| {
+                let size = ASHMEM
+                    .lock()
+                    .get(self.id)
+                    .ok_or(Errno::EBADF)?
+                    .region
+                    .size();
+                Ok(size as isize)
+            })
+        }
+
+        fn unlocked_ioctl(
+            &self,
+            _file: &File<C>,
+            cx: &mut C,
+            cmd: u32,
+            arg: usize,
+        ) -> Result<usize, Errno> {
+            let id = self.id;
+            let table = &ASHMEM;
+            match cmd {
+                ASHMEM_PURGE_ALL_CACHES => {
+                    if cx.euid() != 0 {
+                        return Err(Errno::EPERM);
+                    }
+                    Ok(table.lock().purge_all_with(pmm_free_frame))
+                }
+                ASHMEM_SET_NAME => {
+                    if arg == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    let mut buf = [0u8; ASHMEM_NAME_LEN];
+                    let len = cx.copy_cstr_from_user(arg, &mut buf)?;
+                    table
+                        .lock()
+                        .ioctl(id, cmd, &mut AshmemIoctlArg::Name(&buf[..len]))
+                        .map(|v| v as usize)
+                        .map_err(ashmem_to_errno)
+                }
+                ASHMEM_GET_NAME => {
+                    if arg == 0 {
+                        return Err(Errno::EFAULT);
+                    }
+                    let mut buf = [0u8; ASHMEM_NAME_LEN];
+                    let ret = table
+                        .lock()
+                        .ioctl(id, cmd, &mut AshmemIoctlArg::NameOut(&mut buf))
+                        .map_err(ashmem_to_errno)?;
+                    cx.copy_to_user(arg, &buf)?;
+                    Ok(ret as usize)
+                }
+                ASHMEM_SET_SIZE => {
+                    // Android passes size by value in `arg`, not as a pointer.
+                    table
+                        .lock()
+                        .ioctl(id, cmd, &mut AshmemIoctlArg::Size(arg))
+                        .map(|v| v as usize)
+                        .map_err(ashmem_to_errno)
+                }
+                ASHMEM_GET_SIZE => table
+                    .lock()
+                    .ioctl(id, cmd, &mut AshmemIoctlArg::None)
+                    .map(|v| v as usize)
+                    .map_err(ashmem_to_errno),
+                ASHMEM_SET_PROT_MASK => {
+                    // Android passes protection mask by value in `arg`, not as a pointer.
+                    table
+                        .lock()
+                        .ioctl(id, cmd, &mut AshmemIoctlArg::ProtMask(arg))
+                        .map(|v| v as usize)
+                        .map_err(ashmem_to_errno)
+                }
+                ASHMEM_GET_PROT_MASK => table
+                    .lock()
+                    .ioctl(id, cmd, &mut AshmemIoctlArg::None)
+                    .map(|v| v as usize)
+                    .map_err(ashmem_to_errno),
+                ASHMEM_PIN | ASHMEM_UNPIN | ASHMEM_GET_PIN_STATUS => {
+                    let pin = if arg == 0 {
+                        if cmd == ASHMEM_GET_PIN_STATUS {
+                            AshmemPin { offset: 0, len: 0 }
+                        } else {
+                            return Err(Errno::EFAULT);
+                        }
+                    } else {
+                        let mut bytes = [0u8; 8];
+                        cx.copy_from_user(arg, &mut bytes)?;
+                        let [a, b, c, d, e, f, g, h] = bytes;
+                        AshmemPin {
+                            offset: u32::from_ne_bytes([a, b, c, d]),
+                            len: u32::from_ne_bytes([e, f, g, h]),
+                        }
+                    };
+                    table
+                        .lock()
+                        .ioctl(id, cmd, &mut AshmemIoctlArg::Pin(pin))
+                        .map(|v| v as usize)
+                        .map_err(ashmem_to_errno)
+                }
+                _ => Err(Errno::ENOTTY),
+            }
+        }
+
+        fn mmap(
+            &self,
+            _file: &File<C>,
+            cx: &mut C,
+            request: &MmapRequest<C::PageFlags>,
+            vma: &mut VmArea,
+        ) -> Result<(), Errno> {
+            let page_size = PAGE_SIZE as usize;
+            let num_pages = (request.len as usize) / page_size;
+            let mut ashmem = ASHMEM.lock();
+            let entry = ashmem.get_mut(self.id).ok_or(Errno::EBADF)?;
+            let region_size = entry.region.size();
+            if region_size == 0 {
+                return Err(Errno::EINVAL);
+            }
+            let page_aligned_size = align_up(region_size as u64, PAGE_SIZE);
+            let file_end = (request.offset as u64)
+                .checked_add(request.len)
+                .ok_or(Errno::EINVAL)?;
+            if file_end > page_aligned_size {
+                return Err(Errno::EINVAL);
+            }
+            let prot_mask = entry.region.prot_mask() as u32;
+            let req_rwx = request.prot & (MmapProt::READ | MmapProt::WRITE | MmapProt::EXEC);
+            if (req_rwx & !prot_mask) != 0 {
+                return Err(Errno::EACCES);
+            }
+            let start_page = request.offset / page_size;
+            for p in 0..num_pages {
+                let page_va = (request.va as usize) + p * page_size;
+                let page_idx = start_page + p;
+                let shared_pa = entry
+                    .ensure_page(page_idx, pmm_alloc_frame_reclaim, |pa| {
+                        cx.zero_phys_page(pa)
+                    })
+                    .map_err(ashmem_to_errno)? as usize;
+                cx.map_shared_page(page_va, shared_pa, &request.flags)?;
+            }
+            entry.inc_map();
+            cx.finish_shared_map(request.prot & MmapProt::EXEC != 0);
+
+            if (prot_mask & MmapProt::READ) != 0 {
+                vma.prot = vma.prot.union(VmProt::MAY_READ);
+            }
+            if (prot_mask & MmapProt::WRITE) != 0 {
+                vma.prot = vma.prot.union(VmProt::MAY_WRITE);
+            }
+            if (prot_mask & MmapProt::EXEC) != 0 {
+                vma.prot = vma.prot.union(VmProt::MAY_EXEC);
+            }
+            vma.kind = VmKind::SharedMem;
+            vma.ashmem_id = Some(self.id);
+            vma.prot_mask = prot_mask;
+            let label = b"/dev/ashmem";
+            vma.name.fill(0);
+            vma.name[..label.len()].copy_from_slice(label);
+            vma.name_len = label.len();
+            Ok(())
+        }
+
+        fn getattr(
+            &self,
+            _file: &File<C>,
+            _cx: &mut C,
+            _fd: i32,
+            stat: &mut Stat,
+        ) -> Result<(), Errno> {
+            stat.st_ino = 6000 + self.id as u64;
+            stat.st_mode = 0o020_666; // S_IFCHR | 0666
+            stat.st_rdev = ASHMEM_CHAR_RDEV;
+            stat.st_size = ASHMEM
+                .lock()
+                .get(self.id)
+                .ok_or(Errno::EBADF)?
+                .region
+                .size() as i64;
+            Ok(())
+        }
+
+        fn security(
+            &self,
+            _file: &File<C>,
+            cx: &mut C,
+        ) -> Result<Option<(u32, &'static str)>, Errno> {
+            cx.path_security("/dev/ashmem", false)
+        }
+
+        fn release(&self, _file: &File<C>, _cx: &mut C, _put: &mut Vec<Arc<File<C>>>) {
+            let _ = ASHMEM.lock().close_with(self.id, pmm_free_frame);
+        }
+    }
 }

@@ -24,74 +24,6 @@ macro_rules! forward {
     };
 }
 
-impl rusnux_linux::fs::FileContext for KernelSyscallRuntime {
-    type VmArea = crate::mm::vmm::VmArea;
-    type PageFlags = crate::arch::mmu::PageFlags;
-}
-
-impl rusnux_fs::ext4_file::Ext4FileHost for KernelSyscallRuntime {
-    fn read_to_user(
-        &mut self,
-        buf: usize,
-        count: usize,
-        mut fill: impl FnMut(&mut Self, &mut [u8]) -> Result<usize, Errno>,
-    ) -> Result<usize, Errno> {
-        super::read_write::read_to_user(buf, count, false, |chunk| fill(self, chunk))
-    }
-
-    fn generic_file_llseek(
-        &mut self,
-        file: &super::file_table::File,
-        offset: isize,
-        whence: i32,
-        size: impl FnOnce(&mut Self) -> Result<isize, Errno>,
-    ) -> Result<usize, Errno> {
-        super::read_write::generic_file_llseek(file, offset, whence, || size(self))
-    }
-
-    fn generic_file_mmap(
-        &mut self,
-        file: &super::file_table::File,
-        request: &crate::fs::MmapRequest,
-        vma: &mut crate::mm::vmm::VmArea,
-    ) -> Result<(), Errno> {
-        KernelSyscallRuntime::generic_file_mmap(self, file, request, vma)
-    }
-
-    fn path_security(&mut self, path: &str, follow: bool) -> Result<Option<(u32, &'static str)>, Errno> {
-        KernelSyscallRuntime::path_security(self, path, follow)
-    }
-}
-
-impl rusnux_mm::mremap::MremapHost for KernelSyscallRuntime {
-    fn mmap_anon(&mut self, len: usize, prot: u32, flags: u32) -> Result<usize, Errno> {
-        self.sys_mmap(0, len, prot, flags, -1, 0)
-    }
-
-    fn munmap(&mut self, addr: usize, len: usize) -> Result<usize, Errno> {
-        self.sys_munmap(addr, len)
-    }
-
-    fn copy_from_user(&self, src: usize, dst: &mut [u8]) -> Result<(), Errno> {
-        uaccess::copy_from_user(src, dst)
-    }
-
-    fn copy_to_user(&self, dst: usize, src: &[u8]) -> Result<(), Errno> {
-        uaccess::copy_to_user(dst, src)
-    }
-}
-
-fn fd_is_open(rt: &KernelSyscallRuntime, fd: i32) -> bool {
-    fd >= 0
-        && rt
-            .files
-            .lock()
-            .fds
-            .get(fd as usize)
-            .and_then(Option::as_ref)
-            .is_some()
-}
-
 impl SyscallHandler for KernelSyscallRuntime {
     fn on_syscall_enter(&mut self, event: SyscallTraceEvent) -> Option<isize> {
         match self.enter_syscall(event.nr, event.args) {
@@ -129,15 +61,15 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_flock(&mut self, fd: i32, operation: i32) -> Result<usize, Errno> {
-        rusnux_fs::locks::sys_flock(fd_is_open(self, fd), operation)
+        rusnux_fs::locks::sys_flock(crate::file::fd_is_open(self, fd), operation)
     }
 
     fn sys_fdatasync(&mut self, fd: i32) -> Result<usize, Errno> {
-        rusnux_fs::sync::sys_fdatasync(fd_is_open(self, fd))
+        rusnux_fs::sync::sys_fdatasync(crate::file::fd_is_open(self, fd))
     }
 
     fn sys_fsync(&mut self, fd: i32) -> Result<usize, Errno> {
-        rusnux_fs::sync::sys_fsync(fd_is_open(self, fd))
+        rusnux_fs::sync::sys_fsync(crate::file::fd_is_open(self, fd))
     }
 
     fn sys_sync(&mut self) -> Result<usize, Errno> {
@@ -145,11 +77,11 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_syncfs(&mut self, fd: i32) -> Result<usize, Errno> {
-        rusnux_fs::sync::sys_syncfs(fd_is_open(self, fd))
+        rusnux_fs::sync::sys_syncfs(crate::file::fd_is_open(self, fd))
     }
 
     fn sys_fadvise64(&mut self, fd: i32, offset: isize, len: isize, advice: i32) -> Result<usize, Errno> {
-        rusnux_mm::fadvise::sys_fadvise64(fd_is_open(self, fd), offset, len, advice)
+        rusnux_mm::fadvise::sys_fadvise64(crate::file::fd_is_open(self, fd), offset, len, advice)
     }
 
     fn sys_madvise(&mut self, addr: usize, len: usize, advice: i32) -> Result<usize, Errno> {
@@ -188,7 +120,7 @@ impl SyscallHandler for KernelSyscallRuntime {
     }
 
     fn sys_readahead(&mut self, fd: i32, offset: isize, count: usize) -> Result<usize, Errno> {
-        rusnux_mm::readahead::sys_readahead(fd_is_open(self, fd), offset, count)
+        rusnux_mm::readahead::sys_readahead(crate::file::fd_is_open(self, fd), offset, count)
     }
 
     forward! {

@@ -1,16 +1,21 @@
 //! The descriptor table, as in Linux `fs/file.c`: numbers naming open files,
 //! each with its own close-on-exec flag.
 use super::file_table::FileRef;
-use super::{KernelSyscallRuntime, FD_CLOEXEC, MAX_ASHMEM, O_CLOEXEC};
-use crate::global::Global;
-use rusnux_drv_android::ashmem::AshmemRuntimeTable;
+use super::{KernelSyscallRuntime, FD_CLOEXEC, O_CLOEXEC};
 use rusnux_linux_compat::errno::Errno;
 
-/// Global `/dev/ashmem` runtime region table.
-pub(crate) static ASHMEM: Global<AshmemRuntimeTable> =
-    Global::new(|| AshmemRuntimeTable::new(MAX_ASHMEM));
-
 pub(super) type FdEntry = rusnux_fs::file::FdEntry<FileRef>;
+
+pub(crate) fn fd_is_open(rt: &KernelSyscallRuntime, fd: i32) -> bool {
+    fd >= 0
+        && rt
+            .files
+            .lock()
+            .fds
+            .get(fd as usize)
+            .is_some_and(Option::is_some)
+}
+
 pub(super) fn sys_close_range(
     rt: &mut KernelSyscallRuntime,
     first: u32,

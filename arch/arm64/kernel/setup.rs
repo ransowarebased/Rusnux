@@ -41,7 +41,6 @@ fn for_each_non_cacheable_dyn(f: &mut dyn FnMut(usize, usize)) {
 
 static PLATFORM_OPS: PlatformOps = PlatformOps {
     info,
-    cpu_mpidrs,
     poll_console,
     pet_hw_watchdog,
     arm_hw_watchdog,
@@ -666,4 +665,21 @@ pub fn try_record_panic(message: &str) {
     }
     #[cfg(not(feature = "mach-qemu-virt"))]
     let _ = message;
+}
+
+/// Select secondary CPUs by affinity and launch the recovery workers via PSCI.
+pub fn start_watchdog(psci: &PsciClient, boot: u64) -> rusnux_arch_aarch64::smp::SmpReport {
+    use rusnux_arch_aarch64::{smp::{self, mpidr_affinity_key}, timer};
+
+    let cpus = cpu_mpidrs();
+    let ids = cpus
+        .iter()
+        .take(smp::MAX_CPUS)
+        .enumerate()
+        .filter(|(_, id)| mpidr_affinity_key(**id) != mpidr_affinity_key(boot))
+        .map(|(i, _)| i);
+    let worker = rusnux_kernel_core::watchdog::prepare(ids);
+    smp::inherit_secondary_exception_vectors();
+    smp::register_secondary_entry(worker);
+    smp::bring_up_secondaries(psci, boot, cpus, 20_000, timer::delay_us)
 }

@@ -263,6 +263,11 @@ pub fn set_secondary_vbar(vbar_addr: usize) {
     );
 }
 
+/// Uses the boot CPU's exception vectors for subsequently started CPUs.
+pub fn inherit_secondary_exception_vectors() {
+    set_secondary_vbar(crate::sysreg::read_vbar_el1());
+}
+
 /// Returns the base address of secondary CPU `cpu_idx`'s `.bss` stack.
 #[inline]
 pub fn secondary_stack_base(cpu_idx: usize) -> Option<usize> {
