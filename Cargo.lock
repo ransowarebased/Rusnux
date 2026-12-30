@@ -34,6 +34,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-ahci"
+version = "0.1.0"
+dependencies = [
+ "rusnux-block",
+]
+
+[[package]]
 name = "rusnux-arch"
 version = "0.1.0"
 dependencies = [

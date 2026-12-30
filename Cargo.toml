@@ -15,6 +15,7 @@ members = [
     "block",
     "drivers",
     "drivers/android",
+    "drivers/ata",
     "drivers/base",
     "drivers/block",
     "drivers/char",
