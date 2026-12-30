@@ -26,6 +26,7 @@ members = [
     "drivers/md",
     "drivers/mmc",
     "drivers/net",
+    "drivers/of",
     "drivers/remoteproc",
     "drivers/tty/serial",
     "drivers/usb",

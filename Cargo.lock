@@ -23,6 +23,7 @@ dependencies = [
  "rusnux-ipc",
  "rusnux-kernel-core",
  "rusnux-linux-compat",
+ "rusnux-of",
  "rusnux-security",
 ]
 
@@ -275,6 +276,7 @@ dependencies = [
  "rusnux-linux-compat",
  "rusnux-mm",
  "rusnux-net",
+ "rusnux-of",
  "rusnux-security",
  "rusnux-uapi",
 ]
@@ -315,6 +317,10 @@ dependencies = [
 
 [[package]]
 name = "rusnux-net"
+version = "0.1.0"
+
+[[package]]
+name = "rusnux-of"
 version = "0.1.0"
 
 [[package]]

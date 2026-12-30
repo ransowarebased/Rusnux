@@ -56,6 +56,7 @@ rusnux-drv-gpu = { path = "../drivers/gpu", optional = true }
 rusnux-drv-audio = { path = "../sound/soc/qcom", optional = true }
 rusnux-drv-modem = { path = "../drivers/remoteproc", optional = true }
 rusnux-drv-usb = { path = "../drivers/usb", optional = true }
+rusnux-of = { path = "../drivers/of" }
 rusnux-board-qemu-virt = { path = "../arch/arm64/boards/qemu-virt", optional = true }
 rusnux-board-sm6125-ginkgo = { path = "../arch/arm64/boards/sm6125-ginkgo", optional = true }
 

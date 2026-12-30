@@ -17,8 +17,7 @@ pub mod elf;
 mod binfmt_script;
 #[path = "../drivers/base/core.rs"]
 pub mod device;
-#[path = "../drivers/of/fdt.rs"]
-pub mod fdt;
+pub use rusnux_of::fdt;
 #[path = "../drivers/of/kobj.rs"]
 pub mod of_kobj;
 #[path = "printk/printk.rs"]

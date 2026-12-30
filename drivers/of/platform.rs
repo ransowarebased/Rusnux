@@ -7,12 +7,16 @@ use super::fdt::Fdt;
 
 /// Matched firmware machine description.
 #[derive(Debug)]
-pub(crate) enum Machine<B = ()> {
+pub enum Machine<B = ()> {
     /// Generic virtual machine matching `linux,dummy-virt` with PL011 + GICv2/v3.
     Virt {
+        /// Physical base address of the PL011 UART.
         uart: usize,
+        /// Physical base address of the GIC distributor.
         dist: usize,
+        /// Physical base address of the GIC CPU interface (v2) or redistributor (v3).
         cpu: usize,
+        /// `true` for GICv3, `false` for GICv2.
         v3: bool,
     },
     /// Board-specific machine descriptor produced by a registered board probe.
@@ -21,7 +25,7 @@ pub(crate) enum Machine<B = ()> {
 
 impl<B> Machine<B> {
     /// Matches a generic `linux,dummy-virt` tree or delegates to `probe_board`.
-    pub(crate) fn discover_with(
+    pub fn discover_with(
         tree: &Fdt<'_>,
         probe_board: impl FnOnce(&Fdt<'_>) -> Option<B>,
     ) -> Option<Self> {

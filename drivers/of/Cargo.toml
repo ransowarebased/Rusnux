@@ -1,0 +1,12 @@
+[package]
+name = "rusnux-of"
+version = "0.1.0"
+edition = "2021"
+description = "Flattened Device Tree parser and platform discovery (Linux drivers/of)"
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

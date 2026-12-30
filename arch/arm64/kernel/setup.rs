@@ -10,8 +10,7 @@ use rusnux_arch_aarch64::psci::PsciClient;
 use rusnux_arch_aarch64::{cacheflush, sysreg};
 use rusnux_kernel_core::fdt;
 
-#[path = "../../../drivers/of/platform.rs"]
-mod matching;
+use rusnux_of::platform as matching;
 
 #[cfg(feature = "board-sm6125-ginkgo")]
 use rusnux_board_sm6125_ginkgo as phone;
