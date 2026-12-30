@@ -6,6 +6,15 @@
 
 extern crate alloc;
 
+// Each filesystem source keeps its reusable operations and task bindings
+// together. Only the latter need the crate that owns KernelSyscallRuntime.
+macro_rules! shared_operations {
+    ($($item:item)*) => { $($item)* };
+}
+macro_rules! task_operations {
+    ($($tokens:tt)*) => {};
+}
+
 pub mod binfmt_elf;
 pub mod binfmt_script;
 pub use rusnux_lib::crypto::{aes, modes, sha1, sha256};

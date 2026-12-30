@@ -36,7 +36,7 @@ the services that their syscall handlers need from the calling task.
 | `arch/arm64/` | `kernel/` (head, entry, traps, irq, process, signal, sys, syscall, smp, setup, devtree, vDSO), `mm/`, `include/asm/`, `boards/` |
 | `block/` | block device trait, `ioprio`, `partitions/efi` |
 | `drivers/` | `android/` (Binder, ashmem), `dma-buf/ion/`, `base/`, `block/brd`, `char/`, `clk/`, `clocksource/`, `crypto/msm/`, `firmware/`, `gpu/{msm,drm/msm}/`, `i2c/busses/`, `iio/`, `input/`, `iommu/`, `irqchip/`, `md/`, `misc/`, `mmc/{core,host}/`, `net/` (including `wireless/qcom/qcacld-3.0/`), `of/`, `phy/qualcomm/`, `power/supply/`, `rpmsg/`, `rtc/`, `soc/qcom/`, `spmi/`, `tty/`, `usb/{dwc3,gadget}/`, `video/{backlight,fbdev}/`, `watchdog/` |
-| `fs/` | VFS, syscall adapters in `runtime/`, `proc/`, `sysfs/`, `ext4/`, `f2fs/`, `crypto/`, `pstore/` |
+| `fs/` | VFS and syscall handlers, `proc/`, `sysfs/`, `ext4/`, `f2fs/`, `crypto/`, `pstore/` |
 | `include/` | `linux/` (kernel-internal interfaces), `uapi/` (userspace ABI) |
 | `init/` | entry point, root discovery, initramfs, first process |
 | `kernel/` | `sched/`, `time/`, `futex/`, `locking/`, `printk/`, `trace/`, `entry/`, `bpf/`, `cgroup/` and core services (fork, exit, signal, sys, seccomp, nsproxy) |
@@ -62,7 +62,7 @@ the services that their syscall handlers need from the calling task.
 | SELinux policy server, AVC and selinuxfs | [security/selinux](../security/selinux), policy parsing in [ss](../security/selinux/ss) |
 | SELinux task and inode hooks, xattrs and tests | [hooks.rs](../security/selinux/hooks.rs), [xattr.rs](../fs/xattr.rs), [selinuxfs_vfs.rs](../security/selinux/selinuxfs_vfs.rs), [policy and unit tests](../tools/testing/selftests/selinux), [syscall tests](../tools/testing/selftests/syscalls/selinux.rs), [EL0 enforcement proof](../tools/testing/run-selinux.ps1) |
 | Device Tree and ARM64 setup | [devtree.rs](../arch/arm64/kernel/devtree.rs), [setup.rs](../arch/arm64/kernel/setup.rs), [board code](../arch/arm64/boards), [vmlinux.lds](../arch/arm64/kernel/vmlinux.lds) |
-| Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/runtime/exec.rs](../fs/runtime/exec.rs), [fs/exec.rs](../fs/exec.rs), [user_space.rs](../arch/arm64/mm/user_space.rs) |
+| Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/exec.rs](../fs/exec.rs), [user_space.rs](../arch/arm64/mm/user_space.rs) |
 | Tasks, scheduling and waits | [kernel/sched/core.rs](../kernel/sched/core.rs), [kernel/sched/wait.rs](../kernel/sched/wait.rs), [kernel/cred.rs](../kernel/cred.rs), [kernel/printk](../kernel/printk) |
 | Page allocation, heap, process address spaces | [mm](../mm) |
 | Linux syscall numbers, layouts and dispatch | [unistd.rs](../include/uapi/asm-generic/unistd.rs), [include/uapi](../include/uapi), [include/linux/syscalls.rs](../include/linux/syscalls.rs) |
@@ -88,12 +88,12 @@ Calls such as `clone`, `execve`, `wait4` and `rt_sigreturn` can switch or
 replace the saved frame. For a `read`, the [ABI dispatcher](../kernel/compat/dispatch.rs)
 decodes the syscall number in `x8` and arguments in `x0..x5`. The
 [runtime binding](../kernel/syscalls.rs) forwards the typed arguments
-to [fs/runtime/read_write.rs](../fs/runtime/read_write.rs), which uses the transfer helpers in [fs/read_write.rs](../fs/read_write.rs).
+to the syscall handler and transfer helpers in [fs/read_write.rs](../fs/read_write.rs).
 
 | Operation | Implementation |
 | --- | --- |
 | Identity, resource limits, groups, capabilities | [kernel/sys.rs](../kernel/sys.rs), [groups.rs](../kernel/groups.rs), [capability.rs](../kernel/capability.rs) |
-| Process creation, image replacement, exit and wait | [kernel/fork.rs](../kernel/fork.rs), [fs/runtime/exec.rs](../fs/runtime/exec.rs), [fs/exec.rs](../fs/exec.rs), [kernel/exit.rs](../kernel/exit.rs) |
+| Process creation, image replacement, exit and wait | [kernel/fork.rs](../kernel/fork.rs), [fs/exec.rs](../fs/exec.rs), [kernel/exit.rs](../kernel/exit.rs) |
 | Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), [signal frames](../arch/arm64/kernel/signal_frame.rs), [futex](../kernel/futex/) |
 | Clocks, sleep and interval timers | [posix-timers.rs](../kernel/time/posix-timers.rs), [hrtimer.rs](../kernel/time/hrtimer.rs), [itimer.rs](../kernel/time/itimer.rs) |
 | Syscall filters and tracing | [kernel/seccomp.rs](../kernel/seccomp.rs), [kernel/trace/trace_syscalls.rs](../kernel/trace/trace_syscalls.rs) |
@@ -158,7 +158,7 @@ For an initramfs boot, `run_init_process` in [init/main.rs](../init/main.rs)
 starts `rdinit=` or the first available init candidate as PID 1. The [scheduler](../kernel/sched/core.rs)
 tracks up to 16 EL0 tasks on the boot CPU. A private [address space](../arch/arm64/mm/user_space.rs)
 uses a 16 MiB arena with its own translation tables. A `vfork` child borrows
-the parent's address space until exec or exit. [execve](../fs/runtime/exec.rs)
+the parent's address space until exec or exit. [execve](../fs/exec.rs)
 uses the VFS to borrow immutable executable bytes or read the file, resolves
 [script interpreters](../fs/binfmt_script.rs) up to four levels deep and
 loads AArch64 ET_EXEC or ET_DYN images. PID 1 and execve share this path.
@@ -239,7 +239,7 @@ Qualcomm hardware watchdog driver.
 
   `rust_binder_main.rs` supplies the Binderfs lookup, open, inode metadata,
   unmap and process-exit operations. The static registry in
-  [fs/runtime/char_dev.rs](../fs/runtime/char_dev.rs) dispatches these through
+  [fs/char_dev.rs](../fs/char_dev.rs) dispatches these through
   [CharDriver](../include/linux/char_dev.rs). Waits and mapped regions use
   a driver major and an instance ID. The driver sets the mapping permission
   ceiling and the memory manager enforces it. Binder-specific access checks

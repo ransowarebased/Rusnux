@@ -44,14 +44,17 @@ kernel, userspace and recovery paths.
   [Runtime state](../kernel/runtime.rs) belongs to the kernel. [PID 1 setup](../init/init_task.rs)
   installs the mount namespace chosen by the boot profile.
 - [Filesystem modules](../fs/lib.rs) own descriptor operations, pipe and event
-  state, pathname handling, executable resolution and procfs. The adapters in
-  [fs/runtime/](../fs/runtime/) connect those
-  operations to task state, user memory, scheduling and security hooks.
+  state, pathname handling, executable resolution and procfs. Each operation and its syscall handler
+  live in the same source file. [fs/lib.rs](../fs/lib.rs) selects
+  `shared_operations!` for the library. [rusnux.rs](../rusnux.rs) selects
+  `task_operations!` for access to descriptors, user memory and security hooks.
+  The kernel uses the library's types and tables through `rusnux_fs` so both
+  sides share a single instance of each global.
   For example, `DescriptorHost` lets `fcntl` and `ioctl` use the current
   descriptor table without a Cargo dependency from the filesystem to the kernel.
 - [ELF loading](../fs/elf_load.rs) accepts the vDSO image from the caller.
   The [architecture build](../arch/build.rs) supplies the image. The kernel switches address spaces in
-  [the exec adapter](../fs/runtime/exec.rs).
+  [the exec adapter](../fs/exec.rs).
 - [Boot selftests](../tools/testing/selftests/lib.rs) depend on the kernel.
   With `selftests` enabled, [kernel/selftest.rs](../kernel/selftest.rs)
   provides controlled access to state needed by these checks.
