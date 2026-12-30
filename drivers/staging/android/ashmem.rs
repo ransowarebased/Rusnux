@@ -1,3 +1,4 @@
+#![no_std]
 //! Android `ashmem` (`/dev/ashmem`) ABI constants, partial-range pin/unpin state tracker,
 //! ioctl dispatcher, multi-region table, optional backing-slice helpers, and (with the
 //! `alloc` feature) page-backed runtime entries with global LRU shrinker support.
@@ -9,7 +10,10 @@
 //! Shrinker scan callbacks must use `try_lock` (bailing out immediately on contention)
 //! and must never allocate pages or trigger nested reclaim while holding the global LRU lock.
 
-use crate::ioctl::{io, ior, iow};
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+use rusnux_uapi::asm_generic::ioctl::{io, ior, iow};
 
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;

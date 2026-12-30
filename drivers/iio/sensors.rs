@@ -1,6 +1,7 @@
+#![no_std]
 //! Generic I2C sensor traits and register-level helpers (acyclic: no bus crate dep).
 
-use crate::InputError;
+pub use rusnux_linux::input::InputError;
 
 /// Hardware-agnostic I2C register access trait passed by the board or test harness.
 pub trait I2cRegOps {

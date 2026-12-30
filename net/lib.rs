@@ -12,8 +12,7 @@ extern crate alloc;
 
 #[path = "ipv4/af_inet.rs"]
 pub mod inet;
-#[path = "../drivers/net/loopback.rs"]
-pub mod loopback;
+pub use rusnux_drv_net::loopback;
 #[path = "core/rtnetlink.rs"]
 pub mod rtnetlink;
 #[path = "core/skbuff.rs"]

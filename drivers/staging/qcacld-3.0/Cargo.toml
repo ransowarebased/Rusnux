@@ -1,0 +1,12 @@
+[package]
+name = "rusnux-qcacld"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Clean-room no_std qca_cld3 WLAN scaffold"
+
+[lib]
+path = "core/hdd/src/wlan_hdd_main.rs"
+
+[lints]
+workspace = true

@@ -1,3 +1,4 @@
+#![no_std]
 //! Qualcomm `qca_cld3` WLAN driver scaffold (`wlan_msa_region@53300000`).
 //!
 //! Corresponds to the out-of-tree `wlan` (`7335936` bytes) module observed on stock `ginkgo`.

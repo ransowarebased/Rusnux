@@ -23,7 +23,8 @@ pub mod ramoops;
 #[cfg(target_arch = "aarch64")]
 #[path = "vfs.rs"]
 pub mod vfs;
-pub use rusnux_block::{ramdisk, BlockDevice, StorageError};
+pub use rusnux_block::{BlockDevice, StorageError};
+pub use rusnux_drv_brd as ramdisk;
 pub use rusnux_dm::verity;
 
 pub use ext4::{

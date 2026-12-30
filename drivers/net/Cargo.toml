@@ -3,7 +3,15 @@ name = "rusnux-drv-net"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
-description = "Clean-room no_std Qualcomm IPA/GSI offload and WLAN hardware driver scaffolds"
+description = "Loopback interface and optional Qualcomm IPA/GSI offload & WLAN driver scaffolds"
+
+[features]
+default = []
+qcom = ["dep:rusnux-qcacld"]
+
+[dependencies]
+rusnux-linux = { path = "../../include/linux" }
+rusnux-qcacld = { path = "../staging/qcacld-3.0", optional = true }
 
 [lib]
 path = "lib.rs"

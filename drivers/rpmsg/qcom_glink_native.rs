@@ -1,3 +1,4 @@
+#![no_std]
 //! GLINK channel and SMD packet framing descriptors.
 
 /// Lifecycle state of a Qualcomm GLINK logical channel.

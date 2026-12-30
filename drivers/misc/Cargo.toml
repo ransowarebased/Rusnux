@@ -1,0 +1,16 @@
+[package]
+name = "rusnux-misc-qseecom"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Qualcomm QSEECOM ioctl ABI and buffer pool descriptor (Linux drivers/misc/qseecom)"
+
+[dependencies]
+rusnux-drv-psci = { path = "../firmware", features = ["qcom"] }
+rusnux-uapi = { path = "../../include/uapi" }
+
+[lib]
+path = "qseecom.rs"
+
+[lints]
+workspace = true

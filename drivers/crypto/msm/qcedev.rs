@@ -1,3 +1,4 @@
+#![no_std]
 //! Qualcomm Crypto Engine (`/dev/qce`) descriptor and command structs.
 //!
 //! Used by Keymaster, Gatekeeper, and FBE inline encryption integration.

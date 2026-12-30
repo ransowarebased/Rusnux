@@ -1,8 +1,9 @@
+#![no_std]
 //! Qualcomm QSEECOM (`/dev/qseecom`) ioctl ABI and shared buffer pool descriptor.
 //!
 //! Targets `46d00000.qseecom` and `qseecom_region@5e400000` on SM6125 (`ginkgo`).
 
-use rusnux_drv_android::ioctl::{io, ior, iow, iowr};
+use rusnux_uapi::asm_generic::ioctl::{io, ior, iow, iowr};
 
 /// Ioctl type (magic) byte for `/dev/qseecom` requests.
 pub const QSEECOM_IOC_MAGIC: u8 = 0x97;
@@ -357,7 +358,7 @@ pub unsafe fn probe_qseecom_region_inspect(
 pub fn selftest_qseecom_scm() -> bool {
     use core::cell::Cell;
 
-    use crate::scm::{
+    use rusnux_drv_psci::qcom_scm::{
         probe_scm_readonly, scm_args, scm_call_id, scm_fn_id, scm_std_fn_id, ScmArgType, ScmClient,
         SmcCall, SmcFn, SmcResult, OWNER_SIP, SCM_INFO_IS_CALL_AVAIL, SCM_PIL_PAS_AUTH_AND_RESET,
         SCM_PIL_PAS_INIT_IMAGE, SCM_PIL_PAS_IS_SUPPORTED, SCM_PIL_PAS_MEM_SETUP,

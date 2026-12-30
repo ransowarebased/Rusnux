@@ -1,0 +1,12 @@
+[package]
+name = "rusnux-rpmsg"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Qualcomm GLINK and SMD packet framing descriptors (Linux drivers/rpmsg)"
+
+[lib]
+path = "qcom_glink_native.rs"
+
+[lints]
+workspace = true

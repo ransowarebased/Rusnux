@@ -10,8 +10,7 @@ pub mod pil;
 #[path = "qmi_encdec.rs"]
 pub mod qmi;
 pub mod smcinvoke;
-#[path = "../../rpmsg/qcom_glink_native.rs"]
-pub mod transport;
+pub use rusnux_rpmsg as transport;
 
 pub use pil::{
     PilError, PilSocProfile, PilState, SubsystemDesc, SubsystemId, SubsystemPil, SM6125_SUBSYSTEMS,

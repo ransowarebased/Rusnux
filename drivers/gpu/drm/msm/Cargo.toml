@@ -1,0 +1,18 @@
+[package]
+name = "rusnux-drm-msm"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Qualcomm MSM DSI host and SDE/DPU display scanout drivers (Linux drivers/gpu/drm/msm)"
+
+[dependencies]
+rusnux-lib = { path = "../../../../lib" }
+
+[dev-dependencies]
+rusnux-lib = { path = "../../../../lib", features = ["testing"] }
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

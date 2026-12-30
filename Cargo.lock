@@ -47,6 +47,13 @@ name = "rusnux-arm-smccc"
 version = "0.1.0"
 
 [[package]]
+name = "rusnux-ashmem"
+version = "0.1.0"
+dependencies = [
+ "rusnux-uapi",
+]
+
+[[package]]
 name = "rusnux-asm"
 version = "0.1.0"
 
@@ -107,10 +114,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-crypto-msm"
+version = "0.1.0"
+
+[[package]]
 name = "rusnux-dm"
 version = "0.1.0"
 dependencies = [
  "rusnux-block",
+ "rusnux-drv-brd",
  "rusnux-lib",
 ]
 
@@ -130,9 +142,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-drm-msm"
+version = "0.1.0"
+dependencies = [
+ "rusnux-lib",
+]
+
+[[package]]
 name = "rusnux-drv-android"
 version = "0.1.0"
 dependencies = [
+ "rusnux-ashmem",
  "rusnux-uapi",
 ]
 
@@ -157,6 +177,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-drv-brd"
+version = "0.1.0"
+dependencies = [
+ "rusnux-block",
+]
+
+[[package]]
 name = "rusnux-drv-clocksource"
 version = "0.1.0"
 dependencies = [
@@ -171,6 +198,7 @@ version = "0.1.0"
 name = "rusnux-drv-display"
 version = "0.1.0"
 dependencies = [
+ "rusnux-drm-msm",
  "rusnux-lib",
 ]
 
@@ -187,6 +215,10 @@ dependencies = [
 [[package]]
 name = "rusnux-drv-input"
 version = "0.1.0"
+dependencies = [
+ "rusnux-iio",
+ "rusnux-linux",
+]
 
 [[package]]
 name = "rusnux-drv-iommu"
@@ -212,10 +244,17 @@ dependencies = [
 [[package]]
 name = "rusnux-drv-modem"
 version = "0.1.0"
+dependencies = [
+ "rusnux-rpmsg",
+]
 
 [[package]]
 name = "rusnux-drv-net"
 version = "0.1.0"
+dependencies = [
+ "rusnux-linux",
+ "rusnux-qcacld",
+]
 
 [[package]]
 name = "rusnux-drv-psci"
@@ -236,9 +275,11 @@ dependencies = [
 name = "rusnux-drv-trustzone"
 version = "0.1.0"
 dependencies = [
+ "rusnux-crypto-msm",
  "rusnux-drv-android",
  "rusnux-drv-modem",
  "rusnux-drv-psci",
+ "rusnux-misc-qseecom",
 ]
 
 [[package]]
@@ -252,10 +293,18 @@ dependencies = [
  "rusnux-arch-aarch64",
  "rusnux-block",
  "rusnux-dm",
+ "rusnux-drv-brd",
  "rusnux-drv-console",
  "rusnux-lib",
  "rusnux-of",
  "rusnux-uapi",
+]
+
+[[package]]
+name = "rusnux-iio"
+version = "0.1.0"
+dependencies = [
+ "rusnux-linux",
 ]
 
 [[package]]
@@ -311,6 +360,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-misc-qseecom"
+version = "0.1.0"
+dependencies = [
+ "rusnux-drv-psci",
+ "rusnux-uapi",
+]
+
+[[package]]
 name = "rusnux-mm"
 version = "0.1.0"
 dependencies = [
@@ -320,6 +377,10 @@ dependencies = [
 [[package]]
 name = "rusnux-net"
 version = "0.1.0"
+dependencies = [
+ "rusnux-drv-net",
+ "rusnux-linux",
+]
 
 [[package]]
 name = "rusnux-of"
@@ -332,6 +393,14 @@ dependencies = [
  "rusnux-arch-aarch64",
  "rusnux-linux",
 ]
+
+[[package]]
+name = "rusnux-qcacld"
+version = "0.1.0"
+
+[[package]]
+name = "rusnux-rpmsg"
+version = "0.1.0"
 
 [[package]]
 name = "rusnux-security"

@@ -1,7 +1,7 @@
 //! Minimal clean-room loopback interface (`lo`) metadata, address helpers, and
 //! Linux `SIOCGIF*` `struct ifreq` ioctl handlers (`#![no_std]`).
 
-use super::netbuf::NetError;
+use rusnux_linux::net_error::NetError;
 
 /// Interface index assigned to the loopback device (`lo`).
 pub const LOOPBACK_IFINDEX: u32 = 1;

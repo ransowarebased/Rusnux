@@ -6,6 +6,7 @@ license.workspace = true
 description = "Generic linear framebuffer, 8x8 boot console, backlight traits, and Qualcomm MDSS/SDE DPU layer"
 
 [dependencies]
+rusnux-drm-msm = { path = "../gpu/drm/msm" }
 rusnux-lib = { path = "../../lib" }
 
 [dev-dependencies]

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license.workspace = true
 
+[dependencies]
+rusnux-drv-net = { path = "../drivers/net" }
+rusnux-linux = { path = "../include/linux" }
+
 [lib]
 path = "lib.rs"
 

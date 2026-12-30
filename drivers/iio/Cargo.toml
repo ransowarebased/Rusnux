@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-iio"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Generic I2C sensor traits and register helpers (Linux drivers/iio)"
+
+[dependencies]
+rusnux-linux = { path = "../../include/linux" }
+
+[lib]
+path = "sensors.rs"
+
+[lints]
+workspace = true

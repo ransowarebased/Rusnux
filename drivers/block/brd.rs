@@ -1,6 +1,7 @@
+#![no_std]
 //! In-memory `BlockDevice` implementations for GPT/ext4/f2fs self-tests.
 
-use crate::{BlockDevice, StorageError};
+use rusnux_block::{BlockDevice, StorageError};
 
 /// Read-write in-memory [`BlockDevice`] backed by a caller-supplied mutable byte slice.
 pub struct RamBlockDevice<'a> {

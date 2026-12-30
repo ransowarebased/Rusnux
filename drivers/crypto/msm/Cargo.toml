@@ -1,0 +1,12 @@
+[package]
+name = "rusnux-crypto-msm"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Qualcomm Crypto Engine descriptor structs (Linux drivers/crypto/msm)"
+
+[lib]
+path = "qcedev.rs"
+
+[lints]
+workspace = true

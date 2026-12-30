@@ -6,9 +6,10 @@ license.workspace = true
 
 [features]
 default = []
-alloc = []
+alloc = ["rusnux-ashmem/alloc"]
 
 [dependencies]
+rusnux-ashmem = { path = "../staging/android" }
 rusnux-uapi = { path = "../../include/uapi" }
 
 [lib]

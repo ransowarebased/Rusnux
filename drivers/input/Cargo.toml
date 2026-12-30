@@ -5,6 +5,10 @@ edition = "2021"
 license.workspace = true
 description = "Generic evdev-compatible input, touchscreen, sensor, GPIO key, and haptic frameworks"
 
+[dependencies]
+rusnux-iio = { path = "../iio" }
+rusnux-linux = { path = "../../include/linux" }
+
 [lib]
 name = "rusnux_drv_input"
 path = "lib.rs"

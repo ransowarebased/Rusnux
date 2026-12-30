@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-drv-brd"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "In-memory BlockDevice implementations (Linux drivers/block/brd)"
+
+[dependencies]
+rusnux-block = { path = "../../block" }
+
+[lib]
+path = "brd.rs"
+
+[lints]
+workspace = true

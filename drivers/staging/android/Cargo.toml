@@ -1,0 +1,19 @@
+[package]
+name = "rusnux-ashmem"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Android ashmem shared memory ABI and allocator (Linux drivers/staging/android)"
+
+[features]
+default = []
+alloc = []
+
+[dependencies]
+rusnux-uapi = { path = "../../../include/uapi" }
+
+[lib]
+path = "ashmem.rs"
+
+[lints]
+workspace = true

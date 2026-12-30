@@ -5,6 +5,9 @@ edition = "2021"
 license.workspace = true
 description = "Clean-room no_std Qualcomm remoteproc PIL, QMI/QMUX, GLINK/SMD framing, and RIL bridge"
 
+[dependencies]
+rusnux-rpmsg = { path = "../../rpmsg" }
+
 [lib]
 path = "lib.rs"
 
