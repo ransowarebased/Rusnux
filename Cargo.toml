@@ -12,6 +12,7 @@ members = [
     "arch/arm64/boards/sm6125-ginkgo",
     "block",
     "drivers/bus",
+    "drivers/char",
     "drivers/soc/qcom",
     "drivers/i2c",
     "drivers/rtc",

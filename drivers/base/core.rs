@@ -18,8 +18,7 @@ pub use crate::vfs::char_dev::CharNode;
 use crate::vfs::devtmpfs::DevTmpFs;
 use crate::vfs::{sysfs, NodeKind, VfsError};
 
-#[path = "../char/mem.rs"]
-pub mod mem;
+pub use rusnux_char::mem;
 
 /// Uevents kept while waiting for delivery; older ones are dropped.
 const MAX_PENDING_UEVENTS: usize = 64;
