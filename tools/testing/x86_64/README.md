@@ -1,5 +1,7 @@
 # x86-64 TrixiePup regression tests
 
+For the phase 5 disk-backed shell, see [Storage and persistence](storage.md). The steps below cover the earlier RAM-only profile.
+
 This suite runs the original ELF files in ring 3 after Rusnux exits UEFI boot services. The Rust kernel harness is built separately from ARM64. Linux is not booted in this VM. File inputs come from the local TrixiePup64-Wayland-2606-260701 ISO. Keep the resulting test image local.
 
 ## Run from the Rusnux directory
