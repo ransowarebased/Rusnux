@@ -73,6 +73,7 @@ pub fn report_early_devices() {
             qce.bam_spi_irq
         );
     }
+    super::graphics::run_requested_checks();
     if r.watchdog.is_none() {
         return;
     }

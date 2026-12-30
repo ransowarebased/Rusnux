@@ -155,7 +155,10 @@ def run(exe, folder, stock):
 
     data = (stock / "work/stock_boot/dtb").read_bytes()
     blob = dt.split_concatenated_dtbs(data)[8][2]
-    verify(blob, "timer_ppis=Some((19, 18))", "emmc=disabled", "mmio=13 buffers=2",
+    verify(blob, "timer_ppis=Some((19, 18))", "emmc=disabled", "mmio=17 buffers=2",
+           "sde=0x5e00000 top=0x1000 ctl0=0x2000 sspp=[5000, 25000, 27000] vig=0x1 "
+           "intf=[6b000, 6b800] dsi=0x2",
+           "gpu=0x5900000 smmu=0x59a0000 gpucc=0x5990000",
            "usb=0x4e00000 irq=255 phy=0x1613000 clamp=0x3cb250",
            "watchdog=0xf017000 size=0x1000", "pshold=0x440b000 size=0x4")
     tree = dt.parse_fdt(blob)[2]
@@ -164,7 +167,7 @@ def run(exe, folder, stock):
     path = tree.find_path("/__symbols__").get_str("sdhc_1")
     fragment = overlay.find_path("/__fixups__").get_str("sdhc_1").split(":")[0]
     tree.find_path(path).props["status"] = overlay.find_path(fragment + "/__overlay__").props["status"]
-    verify(encode(tree), "emmc=0x4744000 cmdq=0x4745000 irq=348", "mmio=15 buffers=2")
+    verify(encode(tree), "emmc=0x4744000 cmdq=0x4745000 irq=348", "mmio=19 buffers=2")
     tree.find_path(path).props["interrupts"] = cells(0, 423, 4, 0, 352, 0)
     tree.find_path("/soc").props["ranges"] = cells(0, 1, 0, 0xffffffff)
     verify(encode(tree), "emmc=0x104744000 cmdq=0x104745000 irq=423",

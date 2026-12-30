@@ -18,9 +18,7 @@ pub enum RingBufferError {
 
 /// Manages software `wptr` / `rptr` tracking for an Adreno CP ringbuffer.
 ///
-/// Register offsets are supplied via [`crate::kgsl::AdrenoProfile`] (`cp_rb_rptr_offset`,
-/// `cp_rb_rptr_addr_lo`, `cp_rb_rptr_addr_hi`).
-/// TODO(re): confirm `CP_RB_BASE`, `CP_RB_BASE_HI`, `CP_RB_CNTL`, and `CP_RB_WPTR` offsets.
+/// The hardware side lives in [`crate::a6xx::CommandProcessor`].
 pub struct CpRingBuffer {
     base_gpu_addr: u64,
     size_dwords: usize,

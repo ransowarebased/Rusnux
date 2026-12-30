@@ -40,6 +40,24 @@ fn main() {
                 r.spmi.core.base, r.spmi.channels.base, r.spmi.observer.base, r.spmi.config.base
             );
             println!("timer_ppis={:?}", r.timer_ppis);
+            if let Some(d) = r.display {
+                println!(
+                    "sde={:#x} top={:#x} ctl0={:#x} sspp={:x?} vig={:#x} intf={:x?} dsi={:#x}",
+                    d.mdp.base,
+                    d.top,
+                    d.ctl.values[0],
+                    &d.sspp.values[..d.sspp.len],
+                    d.vig_mask,
+                    &d.intf.values[..d.intf.len],
+                    d.dsi_mask
+                );
+            }
+            if let Some(g) = r.gpu {
+                println!(
+                    "gpu={:#x} smmu={:#x} gpucc={:#x}",
+                    g.regs.base, g.smmu.base, g.gpucc.base
+                );
+            }
             for window in r.mmio() {
                 println!("io={:#x} size={:#x}", window.base, window.size);
             }

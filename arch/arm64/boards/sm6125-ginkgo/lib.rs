@@ -6,6 +6,7 @@
 
 extern crate alloc;
 pub mod boot;
+mod graphics;
 pub mod peripherals;
 pub mod resources;
 #[path = "../../../../drivers/watchdog/qcom-wdt.rs"]

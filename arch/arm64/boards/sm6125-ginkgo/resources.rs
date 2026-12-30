@@ -27,6 +27,32 @@ pub(crate) struct Usb {
     pub(crate) clamp: MemRange,
 }
 
+/// Block offsets copied from one `qcom,sde-*-off` property.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Offsets {
+    pub(crate) values: [u32; 8],
+    pub(crate) len: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Display {
+    pub(crate) mdp: MemRange,
+    pub(crate) top: u32,
+    pub(crate) ctl: Offsets,
+    pub(crate) mixer: Offsets,
+    pub(crate) sspp: Offsets,
+    pub(crate) vig_mask: u32,
+    pub(crate) intf: Offsets,
+    pub(crate) dsi_mask: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Gpu {
+    pub(crate) regs: MemRange,
+    pub(crate) smmu: MemRange,
+    pub(crate) gpucc: MemRange,
+}
+
 /// Owned, immutable snapshot. Only compatible and enabled nodes enter the snapshot.
 #[derive(Debug, Clone)]
 pub struct Resources {
@@ -42,6 +68,11 @@ pub struct Resources {
     pub(crate) pshold: Option<MemRange>,
     pub(crate) usb: Option<Usb>,
     pub(crate) splash: Option<MemRange>,
+    pub(crate) display: Option<Display>,
+    pub(crate) gpu: Option<Gpu>,
+    // Opt-in bring-up checks requested on the command line.
+    pub(crate) display_takeover: bool,
+    pub(crate) gpu_probe: bool,
     pub(crate) ramoops: Option<MemRange>,
     // Metadata only. No direct access to the secure engine during boot.
     pub(crate) qce: Option<(MemRange, MemRange, u32)>,
@@ -74,6 +105,43 @@ fn spmi(d: Device<'_, '_>) -> Option<Spmi> {
         channels: checked(d.named_reg("chnls", 1)?, 0x2000000)?,
         observer: checked(d.named_reg("obsrvr", 2)?, 0x10000)?,
         config: checked(d.named_reg("cnfg", 4)?, 0xf00)?,
+    })
+}
+
+fn offsets(n: FdtNode<'_>, name: &str) -> Option<Offsets> {
+    let raw = n.property(name)?.value;
+    let mut out = Offsets::default();
+    for cell in raw.chunks_exact(4).take(out.values.len()) {
+        out.values[out.len] = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]);
+        out.len += 1;
+    }
+    (out.len != 0).then_some(out)
+}
+
+/// Bit `n` set when the `n`th string of a string-list property is `wanted`.
+fn matching(n: FdtNode<'_>, name: &str, wanted: &str) -> Option<u32> {
+    let raw = n.property(name)?.value;
+    Some(
+        raw.split(|&b| b == 0)
+            .take(8)
+            .enumerate()
+            .filter(|(_, s)| *s == wanted.as_bytes())
+            .fold(0, |mask, (i, _)| mask | (1 << i)),
+    )
+}
+
+fn sde(d: Device<'_, '_>) -> Option<Display> {
+    let n = d.node;
+    let mdp = checked(d.named_reg("mdp_phys", 0)?, 0x1000)?;
+    Some(Display {
+        mdp,
+        top: n.u32_prop("qcom,sde-off")?,
+        ctl: offsets(n, "qcom,sde-ctl-off")?,
+        mixer: offsets(n, "qcom,sde-mixer-off")?,
+        sspp: offsets(n, "qcom,sde-sspp-off")?,
+        vig_mask: matching(n, "qcom,sde-sspp-type", "vig")?,
+        intf: offsets(n, "qcom,sde-intf-off")?,
+        dsi_mask: matching(n, "qcom,sde-intf-type", "dsi")?,
     })
 }
 
@@ -151,6 +219,7 @@ impl Resources {
         let (mut uart, mut watchdog, mut pshold) = (None, None, None);
         let (mut splash, mut ramoops, mut qsee) = (None, None, None);
         let mut cpus = Vec::new();
+        let (mut display, mut gpu_regs, mut gpu_smmu, mut gpucc) = (None, None, None, None);
         tree.devices(|d| {
             let n = d.node;
             let first = |min| checked(d.reg(0)?, min);
@@ -207,6 +276,16 @@ impl Resources {
                 if gcc.is_some() && n.u32_prop("#clock-cells") == Some(1) {
                     irq.gcc = phandle(n);
                 }
+            } else if n.is_compatible("qcom,sde-kms") {
+                display = sde(d);
+            } else if n.is_compatible("qcom,kgsl-3d0") {
+                gpu_regs = d
+                    .named_reg("kgsl_3d0_reg_memory", 0)
+                    .and_then(|r| checked(r, 0x3000));
+            } else if n.is_compatible("qcom,kgsl-smmu-v2") {
+                gpu_smmu = first(0x10000);
+            } else if n.is_compatible("qcom,gpucc-trinket") {
+                gpucc = first(0x5004);
             } else if n.is_compatible("qcom,msm-geni-console") {
                 uart = first(0x4000);
             } else if n.is_compatible("qcom,msm-watchdog") {
@@ -285,6 +364,14 @@ impl Resources {
         if ambiguous {
             emmc = None;
         }
+        let gpu = match (gpu_regs, gpu_smmu, gpucc) {
+            (Some(regs), Some(smmu), Some(gpucc)) => Some(Gpu { regs, smmu, gpucc }),
+            _ => None,
+        };
+        let requested = |arg: &str| {
+            tree.chosen_bootargs()
+                .is_some_and(|line| line.split_ascii_whitespace().any(|a| a == arg))
+        };
         let resources = Self {
             dist,
             redist,
@@ -299,6 +386,10 @@ impl Resources {
             usb,
             splash,
             ramoops,
+            display,
+            gpu,
+            display_takeover: requested("rusnux.display=takeover"),
+            gpu_probe: requested("rusnux.gpu=probe"),
             qce,
             qsee,
             cpus,
@@ -341,6 +432,10 @@ impl Resources {
             self.usb.map(|u| u.wrapper),
             self.usb.map(|u| u.phy),
             self.usb.map(|u| u.clamp),
+            self.display.map(|d| d.mdp),
+            self.gpu.map(|g| g.regs),
+            self.gpu.map(|g| g.smmu),
+            self.gpu.map(|g| g.gpucc),
         ]
         .into_iter()
         .flatten()

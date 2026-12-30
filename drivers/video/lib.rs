@@ -1,11 +1,18 @@
 #![no_std]
 //! Display controllers, framebuffer console and backlight support.
 
+#[cfg(test)]
+extern crate std;
+
 pub mod backlight;
+#[path = "msm/dsi.rs"]
+pub mod dsi;
 pub mod fb_console;
 pub mod font8x8;
 #[path = "msm/mdss_sde.rs"]
 pub mod mdss_sde;
+#[path = "../../lib/regio.rs"]
+pub mod regio;
 pub mod simplefb;
 
 pub use backlight::{
@@ -14,10 +21,11 @@ pub use backlight::{
 
 pub use fb_console::{DirtyBand, FbConsole};
 pub use font8x8::{glyph_8x8, FONT_8X8, FONT_HEIGHT, FONT_WIDTH};
+pub use dsi::{DmaBuffer, DsiError, DsiHost, PanelCommand, PanelCommands};
 pub use mdss_sde::{
-    DisplayController, DsiPanelTiming, MdssSde, SdeCtlDesc, SdeError, SdeMixerDesc,
-    SdePipeFormat, SdePlaneDesc, SM6125_MDSS_BASE_PLACEHOLDER,
+    ActivePipeline, BlockList, DpuCatalog, PipeClass, Scanout, SdeError, MAX_BLOCKS,
 };
+pub use regio::{Mmio, RegisterIo};
 pub use simplefb::{FbInfo, SimpleFb};
 
 /// Pixel encoding format of a linear framebuffer.

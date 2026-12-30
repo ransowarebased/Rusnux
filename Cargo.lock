@@ -52,6 +52,7 @@ dependencies = [
  "rusnux-drv-bus",
  "rusnux-drv-console",
  "rusnux-drv-display",
+ "rusnux-drv-gpu",
  "rusnux-drv-input",
  "rusnux-drv-ipc",
  "rusnux-drv-storage",

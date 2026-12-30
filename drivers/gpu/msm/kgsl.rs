@@ -44,12 +44,10 @@ pub struct AdrenoProfile {
     pub ubwc_mode: u32,
     /// Idle timeout before power collapse, in milliseconds.
     pub idle_timeout_ms: u32,
-    /// Byte offset of `CP_RB_RPTR` register (`dword 0x808`).
-    pub cp_rb_rptr_offset: u32,
-    /// Byte offset of `CP_RB_RPTR_ADDR_LO` register (`dword 0x830`).
-    pub cp_rb_rptr_addr_lo: u32,
-    /// Byte offset of `CP_RB_RPTR_ADDR_HI` register (`dword 0x831`).
-    pub cp_rb_rptr_addr_hi: u32,
+    /// Numeric GPU model reported as `gpu_id`.
+    pub gpu_id: u32,
+    /// On-chip graphics memory size in bytes.
+    pub gmem_bytes: u64,
 }
 
 impl AdrenoProfile {
@@ -64,9 +62,9 @@ impl AdrenoProfile {
             highest_bank_bit: 14,
             ubwc_mode: 1,
             idle_timeout_ms: 80,
-            cp_rb_rptr_offset: 0x2020,
-            cp_rb_rptr_addr_lo: 0x20c0,
-            cp_rb_rptr_addr_hi: 0x20c4,
+            gpu_id: 610,
+            // TODO(re): confirm GMEM size on SM6125.
+            gmem_bytes: 0x2_1000,
         }
     }
 }
@@ -136,6 +134,9 @@ pub const IOCTL_KGSL_DEVICE_GETPROPERTY: u32 =
 /// Ioctl command to wait for a context timestamp to retire ([`KgslDeviceWaitTimestampCtxtid`]).
 pub const IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID: u32 =
     iow::<KgslDeviceWaitTimestampCtxtid>(KGSL_IOC_TYPE, 0x07);
+/// Ioctl command to read a context timestamp (`context_id`, `type`, `timestamp`).
+pub const IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID: u32 =
+    iowr::<[u32; 3]>(KGSL_IOC_TYPE, 0x16);
 /// Ioctl command to create a GPU draw context ([`KgslDrawctxtCreate`]).
 pub const IOCTL_KGSL_DRAWCTXT_CREATE: u32 = iowr::<KgslDrawctxtCreate>(KGSL_IOC_TYPE, 0x13);
 /// Ioctl command to destroy a GPU draw context ([`KgslDrawctxtDestroy`]).
@@ -143,7 +144,7 @@ pub const IOCTL_KGSL_DRAWCTXT_DESTROY: u32 = iow::<KgslDrawctxtDestroy>(KGSL_IOC
 /// Ioctl command to allocate GPU memory by address ([`KgslGpumemAlloc`]).
 pub const IOCTL_KGSL_GPUMEM_ALLOC: u32 = iowr::<KgslGpumemAlloc>(KGSL_IOC_TYPE, 0x2f);
 /// Ioctl command to free GPU memory by GPU virtual address ([`KgslGpumemFree`]).
-pub const IOCTL_KGSL_GPUMEM_FREE: u32 = iow::<KgslGpumemFree>(KGSL_IOC_TYPE, 0x30);
+pub const IOCTL_KGSL_SHAREDMEM_FREE: u32 = iow::<KgslGpumemFree>(KGSL_IOC_TYPE, 0x21);
 /// Ioctl command to register a timestamp completion event ([`KgslTimestampEvent`]).
 pub const IOCTL_KGSL_TIMESTAMP_EVENT: u32 = iowr::<KgslTimestampEvent>(KGSL_IOC_TYPE, 0x33);
 /// Ioctl command to allocate GPU memory returning an object ID ([`KgslGpumemAllocId`]).
@@ -231,7 +232,7 @@ pub struct KgslGpumemAlloc {
     pub flags: u32,
 }
 
-/// ABI payload for [`IOCTL_KGSL_GPUMEM_FREE`].
+/// ABI payload for [`IOCTL_KGSL_SHAREDMEM_FREE`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KgslGpumemFree {
