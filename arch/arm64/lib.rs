@@ -11,41 +11,22 @@ pub mod boot;
 pub mod context;
 #[path = "kernel/exceptions.rs"]
 pub mod exceptions;
-#[path = "../../drivers/irqchip/irq-gic-common.rs"]
-pub mod gic;
+pub use rusnux_drv_irqchip as gic;
 #[path = "mm/mmu.rs"]
 pub mod mmu;
 pub use rusnux_lib::once;
-#[path = "../../drivers/firmware/psci/psci.rs"]
-pub mod psci;
-#[path = "kernel/smccc-call.rs"]
-pub mod smccc;
+pub use rusnux_arm_smccc as smccc;
+pub use rusnux_drv_psci as psci;
 #[path = "kernel/smp.rs"]
 pub mod smp;
-#[path = "../../kernel/locking/spinlock.rs"]
-pub mod spinlock;
+pub use rusnux_locking as spinlock;
 
 /// Synchronization primitives exposed through the original architecture API.
 pub mod sync {
     pub use crate::once::Once;
     pub use crate::spinlock::{IrqSafeSpinLock, IrqSafeSpinLockGuard, SpinLock, SpinLockGuard};
 }
-#[path = "include/asm/arch_timer.rs"]
-pub mod arch_timer;
-#[path = "include/asm/barrier.rs"]
-pub mod barrier;
-#[path = "include/asm/cacheflush.rs"]
-pub mod cacheflush;
-#[path = "include/asm/cputype.rs"]
-pub mod cputype;
-#[path = "include/asm/io.rs"]
-pub mod io;
-#[path = "include/asm/irqflags.rs"]
-pub mod irqflags;
-#[path = "include/asm/sysreg.rs"]
-pub mod sysreg;
-#[path = "include/asm/tlbflush.rs"]
-pub mod tlbflush;
+pub use rusnux_asm::{arch_timer, barrier, cacheflush, cputype, io, irqflags, sysreg, tlbflush};
 
 /// Original register helper paths for out-of-tree users of this crate.
 pub mod sysregs {
@@ -55,8 +36,7 @@ pub mod sysregs {
         tlbflush::*,
     };
 }
-#[path = "../../drivers/clocksource/arm_arch_timer.rs"]
-pub mod timer;
+pub use rusnux_drv_clocksource as timer;
 #[path = "kernel/usermode.rs"]
 pub mod usermode;
 

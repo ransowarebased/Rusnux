@@ -1,0 +1,12 @@
+[package]
+name = "rusnux-arm-smccc"
+version = "0.1.0"
+edition = "2021"
+description = "ARM SMCCC smc/hvc firmware calls (Linux arch/arm64/kernel/smccc-call.S)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "smccc-call.rs"
+
+[lints]
+workspace = true

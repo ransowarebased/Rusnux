@@ -18,7 +18,7 @@
 //! Required Rust hook when `boot-stub` is enabled:
 //! - `#[no_mangle] pub extern "Rust" fn kernel_entry(boot: rusnux_arch_aarch64::BootInfo) -> !`
 
-use crate::{barrier, cputype, sysreg};
+use crate::{cputype, sysreg};
 
 /// Standard ARM64 `Image` magic (`"ARM\x64"` little-endian).
 pub const IMAGE_MAGIC: u32 = 0x644d_5241;
@@ -65,13 +65,7 @@ impl BootInfo {
     }
 }
 
-/// Low-power infinite parking loop for secondary or halted CPUs.
-#[inline(always)]
-pub fn park_cpu() -> ! {
-    loop {
-        barrier::wfe();
-    }
-}
+pub use crate::barrier::park_cpu;
 
 /// Rust trampoline invoked by `_start` after BSS is zeroed and stack is live.
 #[cfg(feature = "boot-stub")]

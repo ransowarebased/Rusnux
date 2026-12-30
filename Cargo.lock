@@ -30,8 +30,22 @@ dependencies = [
 name = "rusnux-arch-aarch64"
 version = "0.1.0"
 dependencies = [
+ "rusnux-arm-smccc",
+ "rusnux-asm",
+ "rusnux-drv-clocksource",
+ "rusnux-drv-irqchip",
+ "rusnux-drv-psci",
  "rusnux-lib",
+ "rusnux-locking",
 ]
+
+[[package]]
+name = "rusnux-arm-smccc"
+version = "0.1.0"
+
+[[package]]
+name = "rusnux-asm"
+version = "0.1.0"
 
 [[package]]
 name = "rusnux-block"
@@ -85,6 +99,13 @@ name = "rusnux-drv-bus"
 version = "0.1.0"
 
 [[package]]
+name = "rusnux-drv-clocksource"
+version = "0.1.0"
+dependencies = [
+ "rusnux-asm",
+]
+
+[[package]]
 name = "rusnux-drv-console"
 version = "0.1.0"
 
@@ -115,12 +136,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusnux-drv-irqchip"
+version = "0.1.0"
+dependencies = [
+ "rusnux-asm",
+]
+
+[[package]]
 name = "rusnux-drv-modem"
 version = "0.1.0"
 
 [[package]]
 name = "rusnux-drv-net"
 version = "0.1.0"
+
+[[package]]
+name = "rusnux-drv-psci"
+version = "0.1.0"
+dependencies = [
+ "rusnux-arm-smccc",
+ "rusnux-asm",
+]
 
 [[package]]
 name = "rusnux-drv-storage"
@@ -176,6 +212,13 @@ version = "0.1.0"
 [[package]]
 name = "rusnux-linux-compat"
 version = "0.1.0"
+
+[[package]]
+name = "rusnux-locking"
+version = "0.1.0"
+dependencies = [
+ "rusnux-asm",
+]
 
 [[package]]
 name = "rusnux-mm"

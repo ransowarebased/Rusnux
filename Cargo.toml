@@ -2,6 +2,12 @@
 resolver = "2"
 members = [
     "arch/arm64",
+    "arch/arm64/include/asm",
+    "arch/arm64/kernel",
+    "drivers/clocksource",
+    "drivers/firmware/psci",
+    "drivers/irqchip",
+    "kernel/locking",
     "arch/arm64/boards/qemu-virt",
     "arch/arm64/boards/sm6125-ginkgo",
     "block",

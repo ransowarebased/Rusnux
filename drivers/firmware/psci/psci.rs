@@ -1,5 +1,7 @@
+#![no_std]
 //! PSCI firmware interface, CPU power operations and system reset.
-pub use crate::smccc::{hvc_call, smc_call, smccc_call, Conduit, SmcccResult};
+pub use rusnux_arm_smccc::{hvc_call, smc_call, smccc_call, Conduit, SmcccResult};
+use rusnux_asm::barrier::park_cpu;
 
 /// Standard PSCI function IDs (SMC32 / SMC64).
 pub mod fid {
@@ -137,18 +139,18 @@ impl PsciClient {
     /// Powers off the calling CPU (`PSCI_CPU_OFF`).
     pub fn cpu_off(&self) -> ! {
         let _ = smccc_call(self.conduit, fid::PSCI_CPU_OFF, [0; 6]);
-        crate::boot::park_cpu()
+        park_cpu()
     }
 
     /// Powers off the entire system (`PSCI_SYSTEM_OFF`).
     pub fn system_off(&self) -> ! {
         let _ = smccc_call(self.conduit, fid::PSCI_SYSTEM_OFF, [0; 6]);
-        crate::boot::park_cpu()
+        park_cpu()
     }
 
     /// Resets the entire system (`PSCI_SYSTEM_RESET`).
     pub fn system_reset(&self) -> ! {
         let _ = smccc_call(self.conduit, fid::PSCI_SYSTEM_RESET, [0; 6]);
-        crate::boot::park_cpu()
+        park_cpu()
     }
 }

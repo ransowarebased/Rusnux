@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-locking"
+version = "0.1.0"
+edition = "2021"
+description = "Spinlocks and interrupt-safe guards (Linux kernel/locking)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "spinlock.rs"
+
+[dependencies]
+rusnux-asm = { path = "../../arch/arm64/include/asm" }
+
+[lints]
+workspace = true

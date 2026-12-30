@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-drv-clocksource"
+version = "0.1.0"
+edition = "2021"
+description = "ARMv8 architected timer (Linux drivers/clocksource)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+path = "arm_arch_timer.rs"
+
+[dependencies]
+rusnux-asm = { path = "../../arch/arm64/include/asm" }
+
+[lints]
+workspace = true
