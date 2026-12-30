@@ -25,12 +25,18 @@ as a unified multiplatform image (default) or without vendor/board crates:
 
 ## Source map
 
+[rusnux.rs](../rusnux.rs) is the integration crate root. It registers task-bound
+modules from each subsystem and exports the [kernel API](../kernel/lib.rs).
+The [architecture runtime](../arch/runtime.rs) owns signal frames and user page
+tables. [Memory](../mm/runtime.rs) and [network](../net/runtime.rs) implement
+the services that their syscall handlers need from the calling task.
+
 | Directory | Contents |
 | --- | --- |
 | `arch/arm64/` | `kernel/` (head, entry, traps, irq, process, signal, sys, syscall, smp, setup, devtree, vDSO), `mm/`, `include/asm/`, `boards/` |
 | `block/` | block device trait, `ioprio`, `partitions/efi` |
-| `drivers/` | `android/` (Binder), `base/`, `block/brd`, `char/`, `clk/`, `clocksource/`, `crypto/msm/`, `firmware/`, `gpu/{msm,drm/msm}/`, `i2c/busses/`, `iio/`, `input/`, `iommu/`, `irqchip/`, `md/`, `misc/`, `mmc/{core,host}/`, `net/`, `of/`, `phy/qualcomm/`, `power/supply/`, `rpmsg/`, `rtc/`, `soc/qcom/`, `spmi/`, `staging/{android,qcacld-3.0}/`, `tty/`, `usb/{dwc3,gadget}/`, `video/{backlight,fbdev}/`, `watchdog/` |
-| `fs/` | VFS and syscall files, `proc/`, `sysfs/`, `ext4/`, `f2fs/`, `crypto/`, `pstore/` |
+| `drivers/` | `android/` (Binder, ashmem), `dma-buf/ion/`, `base/`, `block/brd`, `char/`, `clk/`, `clocksource/`, `crypto/msm/`, `firmware/`, `gpu/{msm,drm/msm}/`, `i2c/busses/`, `iio/`, `input/`, `iommu/`, `irqchip/`, `md/`, `misc/`, `mmc/{core,host}/`, `net/` (including `wireless/qcom/qcacld-3.0/`), `of/`, `phy/qualcomm/`, `power/supply/`, `rpmsg/`, `rtc/`, `soc/qcom/`, `spmi/`, `tty/`, `usb/{dwc3,gadget}/`, `video/{backlight,fbdev}/`, `watchdog/` |
+| `fs/` | VFS, syscall adapters in `runtime/`, `proc/`, `sysfs/`, `ext4/`, `f2fs/`, `crypto/`, `pstore/` |
 | `include/` | `linux/` (kernel-internal interfaces), `uapi/` (userspace ABI) |
 | `init/` | entry point, root discovery, initramfs, first process |
 | `kernel/` | `sched/`, `time/`, `futex/`, `locking/`, `printk/`, `trace/`, `entry/`, `bpf/`, `cgroup/` and core services (fork, exit, signal, sys, seccomp, nsproxy) |
@@ -56,7 +62,7 @@ as a unified multiplatform image (default) or without vendor/board crates:
 | SELinux policy server, AVC and selinuxfs | [security/selinux](../security/selinux), policy parsing in [ss](../security/selinux/ss) |
 | SELinux task and inode hooks, xattrs and tests | [hooks.rs](../security/selinux/hooks.rs), [xattr.rs](../fs/xattr.rs), [selinuxfs_vfs.rs](../security/selinux/selinuxfs_vfs.rs), [policy and unit tests](../tools/testing/selftests/selinux), [syscall tests](../tools/testing/selftests/syscalls/selinux.rs), [EL0 enforcement proof](../tools/testing/run-selinux.ps1) |
 | Device Tree and ARM64 setup | [devtree.rs](../arch/arm64/kernel/devtree.rs), [setup.rs](../arch/arm64/kernel/setup.rs), [board code](../arch/arm64/boards), [vmlinux.lds](../arch/arm64/kernel/vmlinux.lds) |
-| Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [kernel/fs/exec.rs](../kernel/fs/exec.rs), [fs/exec.rs](../fs/exec.rs), [user_mm.rs](../kernel/user_mm.rs) |
+| Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/runtime/exec.rs](../fs/runtime/exec.rs), [fs/exec.rs](../fs/exec.rs), [user_space.rs](../arch/arm64/mm/user_space.rs) |
 | Tasks, scheduling and waits | [kernel/sched/core.rs](../kernel/sched/core.rs), [kernel/sched/wait.rs](../kernel/sched/wait.rs), [kernel/cred.rs](../kernel/cred.rs), [kernel/printk](../kernel/printk) |
 | Page allocation, heap, process address spaces | [mm](../mm) |
 | Linux syscall numbers, layouts and dispatch | [unistd.rs](../include/uapi/asm-generic/unistd.rs), [include/uapi](../include/uapi), [include/linux/syscalls.rs](../include/linux/syscalls.rs) |
@@ -68,27 +74,27 @@ as a unified multiplatform image (default) or without vendor/board crates:
 | SDHCI hardware and Qualcomm extensions | [sdhci.rs](../drivers/mmc/host/sdhci.rs), [sdhci-msm.rs](../drivers/mmc/host/sdhci-msm.rs) |
 | Filesystems, pstore and virtual nodes | [fs/vfs.rs](../fs/vfs.rs), [fs/namespace.rs](../fs/namespace.rs), [mm/shmem.rs](../mm/shmem.rs), [fs/pstore/ram.rs](../fs/pstore/ram.rs), [fs/proc](../fs/proc), [fs/sysfs](../fs/sysfs), [fs/ext4](../fs/ext4), [fs/f2fs](../fs/f2fs) |
 | Driver model, devtmpfs, character devices and uevents | [drivers/base](../drivers/base), [fs/char_dev.rs](../fs/char_dev.rs), [drivers/char/mem.rs](../drivers/char/mem.rs), [drivers/of/kobj.rs](../drivers/of/kobj.rs) |
-| Android IPC and buffer sharing | [drivers/android](../drivers/android), [drivers/android/binder](../drivers/android/binder), [drivers/staging/android](../drivers/staging/android) |
+| Android IPC and buffer sharing | [drivers/android](../drivers/android), [drivers/android/binder](../drivers/android/binder), [ashmem](../drivers/android/ashmem.rs), [ION](../drivers/dma-buf/ion) |
 | Qualcomm GPU, display and audio | [drivers/gpu/msm](../drivers/gpu/msm), [drivers/gpu/drm/msm](../drivers/gpu/drm/msm), [drivers/iommu](../drivers/iommu), [sound/soc/qcom](../sound/soc/qcom), [adsprpc.rs](../drivers/char/adsprpc.rs) |
-| Qualcomm firmware, remote processors and networking | [drivers/firmware](../drivers/firmware), [drivers/soc/qcom](../drivers/soc/qcom), [drivers/net/ipa](../drivers/net/ipa), [qcacld-3.0](../drivers/staging/qcacld-3.0) |
+| Qualcomm firmware, remote processors and networking | [drivers/firmware](../drivers/firmware), [drivers/soc/qcom](../drivers/soc/qcom), [drivers/net/ipa](../drivers/net/ipa), [qcacld-3.0](../drivers/net/wireless/qcom/qcacld-3.0) |
 | ABI contracts and board docs | [Documentation/ABI](ABI/README), [Documentation/boards/sm6125-ginkgo](boards/sm6125-ginkgo/ginkgo-dt-map.md) |
 | Kernel self-checks and EL0 tests | [init/selftests.rs](../init/selftests.rs), [init_smoke.rs](../init/init_smoke.rs), [tools/testing/selftests](../tools/testing/selftests) |
 
 ## System calls
 
 The [ARM64 trap handler](../arch/arm64/kernel/traps.rs) passes the saved
-registers to [el0.rs](../kernel/entry/el0.rs).
+registers to [user.rs](../kernel/entry/user.rs).
 Calls such as `clone`, `execve`, `wait4` and `rt_sigreturn` can switch or
 replace the saved frame. For a `read`, the [ABI dispatcher](../kernel/compat/dispatch.rs)
 decodes the syscall number in `x8` and arguments in `x0..x5`. The
 [runtime binding](../kernel/syscalls.rs) forwards the typed arguments
-to [kernel/fs/read_write.rs](../kernel/fs/read_write.rs), which uses the transfer helpers in [fs/read_write.rs](../fs/read_write.rs).
+to [fs/runtime/read_write.rs](../fs/runtime/read_write.rs), which uses the transfer helpers in [fs/read_write.rs](../fs/read_write.rs).
 
 | Operation | Implementation |
 | --- | --- |
 | Identity, resource limits, groups, capabilities | [kernel/sys.rs](../kernel/sys.rs), [groups.rs](../kernel/groups.rs), [capability.rs](../kernel/capability.rs) |
-| Process creation, image replacement, exit and wait | [kernel/fork.rs](../kernel/fork.rs), [kernel/fs/exec.rs](../kernel/fs/exec.rs), [fs/exec.rs](../fs/exec.rs), [kernel/exit.rs](../kernel/exit.rs) |
-| Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), [signal frames](../kernel/signal_frame.rs), [futex](../kernel/futex/) |
+| Process creation, image replacement, exit and wait | [kernel/fork.rs](../kernel/fork.rs), [fs/runtime/exec.rs](../fs/runtime/exec.rs), [fs/exec.rs](../fs/exec.rs), [kernel/exit.rs](../kernel/exit.rs) |
+| Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), [signal frames](../arch/arm64/kernel/signal_frame.rs), [futex](../kernel/futex/) |
 | Clocks, sleep and interval timers | [posix-timers.rs](../kernel/time/posix-timers.rs), [hrtimer.rs](../kernel/time/hrtimer.rs), [itimer.rs](../kernel/time/itimer.rs) |
 | Syscall filters and tracing | [kernel/seccomp.rs](../kernel/seccomp.rs), [kernel/trace/trace_syscalls.rs](../kernel/trace/trace_syscalls.rs) |
 | Namespaces, cgroups and BPF | [nsproxy.rs](../kernel/nsproxy.rs), [kernel/cgroup](../kernel/cgroup), [kernel/bpf](../kernel/bpf) |
@@ -98,7 +104,7 @@ to [kernel/fs/read_write.rs](../kernel/fs/read_write.rs), which uses the transfe
 | Polling and notifications | [fs/select.rs](../fs/select.rs), [eventpoll.rs](../fs/eventpoll.rs), [eventfd.rs](../fs/eventfd.rs) |
 | Mappings, protection and anonymous files | [mm/mmap.rs](../mm/mmap.rs), [mprotect.rs](../mm/mprotect.rs), [memfd.rs](../mm/memfd.rs) |
 | Socket operations and UNIX endpoints | [net/socket.rs](../net/socket.rs), [net/unix/af_unix.rs](../net/unix/af_unix.rs) |
-| User pointer validation and copy helpers | [kernel/uaccess.rs](../kernel/uaccess.rs) |
+| User pointer validation and copy helpers | [lib/usercopy.rs](../lib/usercopy.rs) |
 
 Linux's [ARM64 mmap entry](https://github.com/torvalds/linux/blob/v4.14/arch/arm64/kernel/sys.c#L28)
 converts a byte offset before calling the generic memory code. Rusnux keeps
@@ -150,9 +156,9 @@ via `SdhciProfile::msm_v5_emmc`. Reads still use polling and PIO.
 
 For an initramfs boot, `run_init_process` in [init/main.rs](../init/main.rs)
 starts `rdinit=` or the first available init candidate as PID 1. The [scheduler](../kernel/sched/core.rs)
-tracks up to 16 EL0 tasks on the boot CPU. A private [address space](../kernel/user_mm.rs)
+tracks up to 16 EL0 tasks on the boot CPU. A private [address space](../arch/arm64/mm/user_space.rs)
 uses a 16 MiB arena with its own translation tables. A `vfork` child borrows
-the parent's address space until exec or exit. [execve](../kernel/fs/exec.rs)
+the parent's address space until exec or exit. [execve](../fs/runtime/exec.rs)
 uses the VFS to borrow immutable executable bytes or read the file, resolves
 [script interpreters](../fs/binfmt_script.rs) up to four levels deep and
 loads AArch64 ET_EXEC or ET_DYN images. PID 1 and execve share this path.
@@ -233,11 +239,11 @@ Qualcomm hardware watchdog driver.
 
   `rust_binder_main.rs` supplies the Binderfs lookup, open, inode metadata,
   unmap and process-exit operations. The static registry in
-  [kernel/fs/char_dev.rs](../kernel/fs/char_dev.rs) dispatches these through
+  [fs/runtime/char_dev.rs](../fs/runtime/char_dev.rs) dispatches these through
   [CharDriver](../include/linux/char_dev.rs). Waits and mapped regions use
   a driver major and an instance ID. The driver sets the mapping permission
   ceiling and the memory manager enforces it. Binder-specific access checks
-  go through the security hooks in [kernel/security.rs](../kernel/security.rs).
+  go through the security hooks in [drivers/android/binder/security.rs](../drivers/android/binder/security.rs).
 
   The shared Binder wire format lives under
   [include/uapi/linux/android](../include/uapi/linux/android). For Android
@@ -256,7 +262,7 @@ Qualcomm hardware watchdog driver.
   `sm6125_ion_profile()`) live in
   [arch/arm64/boards/sm6125-ginkgo/peripherals.rs](../arch/arm64/boards/sm6125-ginkgo/peripherals.rs)
   rather than in generic drivers (`drivers/video/`, `drivers/input/`,
-  `drivers/staging/android/ion/ion.rs`, `sound/soc/qcom/`). Generic ABI interface
+  `drivers/dma-buf/ion/ion.rs`, `sound/soc/qcom/`). Generic ABI interface
   definitions live in [Documentation/ABI/](ABI/README); see the
   [compatibility matrix](android-compat-matrix.md) and
   [SM6125/ginkgo MIUI profile](boards/sm6125-ginkgo/miui-v12.5.2-profile.md)
@@ -345,14 +351,14 @@ file that only exists because Rust needs a module or crate root.
 | Rusnux path | Linux path | Why it differs |
 | --- | --- | --- |
 | `*/lib.rs`, `*/mod.rs`, `Cargo.toml` | `Makefile`, `Kconfig` | Index. `drivers/lib.rs` also holds the I2C and SPI traits (see below). |
-| `kernel/build.rs`, `init/build.rs` | `Makefile` | Cargo build scripts (vDSO, linker flags). |
+| `arch/build.rs`, `init/build.rs` | `Makefile` | Cargo build scripts (vDSO, linker flags). |
 | `arch/arm64/boards/` | `drivers/` plus `arch/arm64/boot/dts/` | Board code, to become drivers and device tree. |
 | `arch/arm64/kernel/head.rs`, `entry.rs` | `head.S`, `entry.S` | Assembly lives in `global_asm!` next to its Rust callers. |
 | `arch/arm64/include/asm/processor.rs` | `include/asm/processor.h` | Holds `cpu_context` and the switch routine, which Linux keeps in `entry.S`. |
 | `arch/arm64/kernel/devtree.rs` | `arch/arm/kernel/devtree.c` | arm64 does machine matching in `setup.c`; kept apart because `tools/testing/check-dtb.rs` compiles it alone. |
 | `arch/arm64/kernel/usermode.rs` | `entry.S` (`ret_to_user`) | First entry to EL0. |
 | `arch/arm64/mm/paging.rs` | `arch/arm64/mm/mmu.c` (`paging_init`) | `mmu.rs` belongs to the HAL crate, this to the kernel image. |
-| `kernel/user_mm.rs` | `arch/arm64/mm/{pgd,context}.c` | Private EL0 address spaces over a fixed arena (uses `rusnux-arch` MMU helpers). |
+| `arch/arm64/mm/user_space.rs` | `arch/arm64/mm/{pgd,context}.c` | Private EL0 address spaces over a fixed arena (uses `rusnux-arch` MMU helpers). |
 | `lib/global.rs` | none | Resettable global container (`Global<T>`) with documented lock order for boot self-test isolation. |
 | `lib/regio.rs` | none (closest: `drivers/base/regmap/`) | MMIO access trait shared by the GPU and display crates. |
 | `include/linux/console.rs` | `include/linux/console.h` | Also holds the registry (see below). |
@@ -370,7 +376,7 @@ file that only exists because Rust needs a module or crate root.
 | `fs/vfs.rs` | several `fs/*.c` and `include/linux/fs.h` | See below. |
 | `fs/elf_load.rs` | `fs/binfmt_elf.c` | Mapping half of the ELF loader; `binfmt_elf.rs` parses and is in another module. |
 | `fs/proc/attr.rs` | `fs/proc/base.c` | `/proc/<pid>/attr` part. |
-| `drivers/staging/android/ashmem_file.rs` | `drivers/staging/android/ashmem.c` | `file_operations` half of `ashmem.rs`, compiled in `rusnux-kernel-core`. |
+| `drivers/android/ashmem.rs` | `drivers/staging/android/ashmem.c` | Region state, file operations and runtime table in `rusnux-drv-android`. |
 | `net/ipv4/af_inet_file.rs` | `net/ipv4/af_inet.c` | `file_operations` half of `af_inet.rs`, compiled in `rusnux-kernel-core`. |
 | `net/netlink/af_netlink_file.rs` | `net/netlink/af_netlink.c` | `file_operations` half of `af_netlink.rs`, compiled in `rusnux-kernel-core`. |
 | `security/selinux/selinuxfs_vfs.rs` | `security/selinux/selinuxfs.c` | VFS half of the same file; `selinuxfs.rs` is compiled by the security crate, which has no VFS. |
@@ -422,9 +428,9 @@ within their owning directory trees.
 
 ### UAPI and headers
 
-- `drivers/staging/android/ashmem.rs`: ioctl ABI ->
+- `drivers/android/ashmem.rs`: ioctl ABI ->
   `drivers/staging/android/uapi/ashmem.h`.
-- `drivers/staging/android/ion/ion.rs`: ioctl ABI ->
+- `drivers/dma-buf/ion/ion.rs`: ioctl ABI ->
   `drivers/staging/android/uapi/ion.h`; dma-buf sync ->
   `include/uapi/linux/dma-buf.h`.
 - `include/uapi/linux/types.rs`: `utsname`, `time`, `stat`, `mman`, `futex` and

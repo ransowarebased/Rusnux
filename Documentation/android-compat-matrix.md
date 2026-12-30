@@ -65,8 +65,8 @@
 | Component | Stock / Hardware Fact | Status | Source Crate / Path | Verification Method |
 |---|---|---|---|---|
 | Binder / HwBinder / VndBinder (`binderfs`) | `/dev/binder`, `/dev/hwbinder`, `/dev/vndbinder` symlinks → `/dev/binderfs/*`; protocol 8, magic `b'b'`. Pure-Rust `no_std` modular engine implements `range_alloc`, `allocation`, `page_range`, `thread` (looper & call stack), `node/` (refs & death notifications), `transaction` (`BC_TRANSACTION_SG`/`BC_REPLY_SG` + callback-decoupled `BINDER_TYPE_FD`/`BINDER_TYPE_FDA` translation), `deferred_close`, `freeze` (`BINDER_FREEZE`/`BINDER_GET_FROZEN_INFO`, `BR_FROZEN_REPLY`), `binderfs` (`BINDER_CTL_ADD`), `stats`, and `debug` summary, with `BINDER_FREEZE`/`BINDER_GET_FROZEN_INFO`/`BINDER_CTL_ADD` wired in `fs/ioctl.rs`. Pending full multi-process VM/scheduler wiring: blocking scheduler wakeups, zero-copy physical page sharing across `TTBR0`, and real `fs/` FD-table `dup` callback. | `Implemented` (modular `no_std` engine + ioctls) / `Scaffold` (multi-process VM/scheduler wiring) | `drivers/android/binder/`, `drivers/android/binder/rust_binder_main.rs`, `include/uapi/linux/android/binder.rs`, `fs/ioctl.rs` | `selftest_binder` (all modules) + `test_devfs_binderfs_separation()` + QEMU `BINDER_VERSION` / round-trip test |
-| `ashmem` (`/dev/ashmem`) | `crw-rw-rw- root:root`, magic `0x77` (`__ASHMEMIOC`), pin/unpin/purge | `Scaffold` | `drivers/staging/android/ashmem.rs` | QEMU userspace mmap + pin/unpin test |
-| ION / `dma-buf` (`/dev/ion`) | `crw-rw-r-- system:system`, magic `b'I'`, generic `IonHeapProfile::new(name, heaps)`; SM6125 heaps (`SM6125_ION_HEAPS`, `ION_FLAG_CP_*`, `sm6125_ion_profile()`) isolated in board code | `Scaffold` | `drivers/staging/android/ion/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | QEMU alloc/share test; on-device secure heap check |
+| `ashmem` (`/dev/ashmem`) | `crw-rw-rw- root:root`, magic `0x77` (`__ASHMEMIOC`), pin/unpin/purge | `Scaffold` | `drivers/android/ashmem.rs` | QEMU userspace mmap + pin/unpin test |
+| ION / `dma-buf` (`/dev/ion`) | `crw-rw-r-- system:system`, magic `b'I'`, generic `IonHeapProfile::new(name, heaps)`; SM6125 heaps (`SM6125_ION_HEAPS`, `ION_FLAG_CP_*`, `sm6125_ion_profile()`) isolated in board code | `Scaffold` | `drivers/dma-buf/ion/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | QEMU alloc/share test; on-device secure heap check |
 | `memfd_create` & Unix domain sockets | Used by Android 11 Framework, `logd`, `lmkd`, Zygote | `Needs RE / HardwareBringup` | `mm/shmem.rs`, `net/socket.rs`, `net/unix/af_unix.rs` | Bionic socket/memfd test |
 
 ---
@@ -106,7 +106,7 @@
 | Continuous splash framebuffer | `cont_splash_region@5c000000`, 1080×2340 linear FB (`SimpleFb` + 8×8 `FbConsole`) | `Scaffold` | `drivers/video/`, `arch/arm64/boards/sm6125-ginkgo/peripherals.rs` | `fastboot boot` visible kernel log on Redmi Note 8 screen |
 | MDSS / SDE / DPU DRM | `msmdrm_smmu`, `sde_smmu`, `dfps_data_region@5cf00000`, `disp_rdump_region@5c000000` | `Needs RE / HardwareBringup` | `drivers/gpu/drm/msm/` | `parse_dtb.py` + IDA 9.5 (`sde_kms`) |
 | Adreno 610 KGSL (`/dev/kgsl-3d0`) | `crw-rw-rw- system:system`, magic `0x09`, `gpu_region@57515000`, `59a0000.kgsl-smmu`, `soc:qcom,kgsl-hyp` | `Scaffold` | `drivers/gpu/msm/`, `drivers/iommu/arm-smmu.rs` | IDA 9.5 (`kgsl`) + SMMU/GMU bring-up on device |
-| SurfaceFlinger / HWC / Vulkan | Requires `KGSL` + `ION` + `sync_file` fences + DRM/SDE vsync | `Needs RE / HardwareBringup` | `drivers/gpu/msm/`, `drivers/gpu/drm/msm/`, `drivers/staging/android/ion/` | Run Android `hwcomposer` + `surfaceflinger` |
+| SurfaceFlinger / HWC / Vulkan | Requires `KGSL` + `ION` + `sync_file` fences + DRM/SDE vsync | `Needs RE / HardwareBringup` | `drivers/gpu/msm/`, `drivers/gpu/drm/msm/`, `drivers/dma-buf/ion/` | Run Android `hwcomposer` + `surfaceflinger` |
 
 ---
 
@@ -130,7 +130,7 @@
 |---|---|---|---|---|
 | Core sockets & `AF_NETLINK` | Required by `netd`, `ueventd`, `wpa_supplicant`, `init` | `Scaffold` | `net/socket.rs`, `net/netlink/` | Host/QEMU netlink message codec test |
 | IPA / GSI offload | `ips_fw_region@57500000`, `ipa_gsi_region@57510000`, `soc:ipa_smmu_{ap,uc,wlan}` | `Scaffold` | `drivers/net/ipa/` | `parse_dtb.py` + IDA 9.5 |
-| WLAN (`qca_cld3` / `wlan.ko`) | Out-of-tree `wlan` (`7335936` bytes), `wlan_msa_region@53300000`; generic `nl80211` belongs in `net/wireless/` and `wpa_supplicant`/Wi-Fi HAL live in userspace (vendor-crate `Nl80211Cmd` removed; see `Rusnux OS`) | `Scaffold` / `Needs RE / HardwareBringup` | `drivers/staging/qcacld-3.0/` | IDA 9.5 RE of stock `wlan.ko` |
+| WLAN (`qca_cld3` / `wlan.ko`) | Out-of-tree `wlan` (`7335936` bytes), `wlan_msa_region@53300000`; generic `nl80211` belongs in `net/wireless/` and `wpa_supplicant`/Wi-Fi HAL live in userspace (vendor-crate `Nl80211Cmd` removed; see `Rusnux OS`) | `Scaffold` / `Needs RE / HardwareBringup` | `drivers/net/wireless/qcom/qcacld-3.0/` | IDA 9.5 RE of stock `wlan.ko` |
 | Bluetooth | Dedicated `bluetooth` partition, UART/slimbus HCI | `Needs RE / HardwareBringup` | *(not yet created)* | `parse_dtb.py` + vendor BT HAL |
 | Modem / PIL / QMI / GLINK | `modem_region@4b000000`, baseband `NICOBAR_GEN_PACK`, `subsys-pil-tz`, `/dev/diag` (`vendor_qti_diag`); `RilBridge`/`RilError` removed (RIL/`rild` belongs in userspace; see `Rusnux OS`) | `Scaffold` | `drivers/soc/qcom/` | IDA 9.5 (`subsys-pil-tz`, `diag`) + SCM PIL auth |
 

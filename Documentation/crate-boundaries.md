@@ -1,8 +1,11 @@
 # Crate boundaries and dependency graph
 
-Each crate owns its Rust modules. Dependencies between crates go through Cargo.
-A module may use `#[path]` for a file below its own directory, for example
-`kernel/sched/core.rs`. No Rust module declaration reaches into a parent directory.
+Reusable subsystem crates depend on one another through Cargo. The
+`rusnux-kernel-core` manifest points to [rusnux.rs](../rusnux.rs) at the
+workspace root. It compiles the task-specific implementations beside their
+respective subsystems. This keeps Rust trait implementations in the crate
+that owns `KernelSyscallRuntime` and avoids a dependency from each driver
+back to the kernel. Module paths descend from the crate root.
 
 ## Main dependency paths
 
@@ -42,13 +45,13 @@ kernel, userspace and recovery paths.
   installs the mount namespace chosen by the boot profile.
 - [Filesystem modules](../fs/lib.rs) own descriptor operations, pipe and event
   state, pathname handling, executable resolution and procfs. The adapters in
-  [kernel/fs.rs](../kernel/fs.rs) and [kernel/fs/](../kernel/fs/) connect those
+  [fs/runtime/](../fs/runtime/) connect those
   operations to task state, user memory, scheduling and security hooks.
   For example, `DescriptorHost` lets `fcntl` and `ioctl` use the current
   descriptor table without a Cargo dependency from the filesystem to the kernel.
 - [ELF loading](../fs/elf_load.rs) accepts the vDSO image from the caller.
-  The kernel owns the build output and switches address spaces in
-  [the exec adapter](../kernel/fs/exec.rs).
+  The [architecture build](../arch/build.rs) supplies the image. The kernel switches address spaces in
+  [the exec adapter](../fs/runtime/exec.rs).
 - [Boot selftests](../tools/testing/selftests/lib.rs) depend on the kernel.
   With `selftests` enabled, [kernel/selftest.rs](../kernel/selftest.rs)
   provides controlled access to state needed by these checks.

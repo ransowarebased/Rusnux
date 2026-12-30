@@ -58,13 +58,14 @@ rusnux/
 ├── arch/arm64/               # Generic ARM64 HAL, kernel/, mm/, include/asm/, and boards/
 ├── block/                    # BlockDevice, ioprio, partitions/efi
 ├── drivers/                  # Generic frameworks + isolated vendor subdirs:
-│   ├── android/              # Generic Android kernel drivers (binder)
+│   ├── android/              # Android Binder and ashmem
 │   ├── base/                 # Driver core, devtmpfs
 │   ├── block/                # RAM disk (brd)
 │   ├── char/                 # mem, random, adsprpc
 │   ├── clk/                  # Clock core + qcom/ controllers
 │   ├── clocksource/          # ARM arch timer
 │   ├── crypto/msm/           # Qualcomm Crypto Engine (qcedev)
+│   ├── dma-buf/ion/          # ION buffer allocator
 │   ├── firmware/             # PSCI, qcom_scm, qcom/tz_log
 │   ├── gpu/                  # msm/ (Adreno KGSL / GMU) and drm/msm/ (SDE / DSI)
 │   ├── i2c/busses/           # I2C bus drivers
@@ -75,7 +76,7 @@ rusnux/
 │   ├── md/                   # dm-verity
 │   ├── misc/                 # qseecom
 │   ├── mmc/                  # MMC core and SDHCI hosts
-│   ├── net/                  # loopback, ipa/
+│   ├── net/                  # loopback, ipa/, wireless/qcom/qcacld-3.0/
 │   ├── of/                   # FDT, address translation, kobj
 │   ├── phy/qualcomm/         # Qualcomm USB PHY
 │   ├── power/supply/         # Power supply core
@@ -83,7 +84,6 @@ rusnux/
 │   ├── rtc/                  # RTC class
 │   ├── soc/qcom/             # Qualcomm SMEM, PIL, QMI, smcinvoke, APR
 │   ├── spmi/                 # SPMI bus and PMIC arbiter
-│   ├── staging/              # android/ (ashmem, ion/), qcacld-3.0/ (WLAN)
 │   ├── tty/                  # tty_io, serial/
 │   ├── usb/                  # dwc3/, gadget/
 │   ├── video/                # backlight/, fbdev/
