@@ -11,6 +11,7 @@ path = "lib.rs"
 rusnux-block = { path = "../block" }
 rusnux-dm = { path = "../drivers/md" }
 rusnux-lib = { path = "../lib" }
+rusnux-uapi = { path = "../include/uapi" }
 rusnux-drv-console = { path = "../drivers/tty/serial" }
 
 [lints]

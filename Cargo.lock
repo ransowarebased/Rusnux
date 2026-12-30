@@ -256,6 +256,7 @@ dependencies = [
  "rusnux-dm",
  "rusnux-drv-console",
  "rusnux-lib",
+ "rusnux-uapi",
 ]
 
 [[package]]

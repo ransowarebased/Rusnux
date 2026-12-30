@@ -4,6 +4,10 @@
 //! Zero hardware register code — hardware block drivers (e.g. `drivers/mmc/host` SDHCI,
 //! future NVMe/UFS/virtio-blk) implement [`BlockDevice`].
 
+extern crate alloc;
+
+pub mod binfmt_elf;
+pub mod binfmt_script;
 pub use rusnux_lib::crypto::{aes, modes, sha1, sha256};
 pub mod ext4;
 #[path = "ext4/selftest.rs"]

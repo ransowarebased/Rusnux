@@ -11,10 +11,8 @@ extern crate alloc;
 
 pub use rusnux_linux::{console, kprint, kprintln};
 mod cred;
-#[path = "../fs/binfmt_elf.rs"]
-pub mod elf;
-#[path = "../fs/binfmt_script.rs"]
-mod binfmt_script;
+pub use rusnux_fs::binfmt_elf as elf;
+use rusnux_fs::binfmt_script;
 #[path = "../drivers/base/core.rs"]
 pub mod device;
 pub use rusnux_of::fdt;
