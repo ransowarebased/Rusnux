@@ -145,6 +145,7 @@ fn check_file(rt: &mut KernelSyscallRuntime) -> Result<bool, Errno> {
 
 /// Load the test policy, label a tmpfs tree and enforce it.
 pub fn selftest_selinux_hooks() -> bool {
+    let _isolated = crate::init_task::isolate_subsystems();
     let mut rt = Box::new(KernelSyscallRuntime::new());
     rt.unwind_on_exit = false;
     let mut vfs = init_vfs_mounts();

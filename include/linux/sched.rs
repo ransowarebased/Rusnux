@@ -5,13 +5,11 @@
 use rusnux_ipc::ashmem::{AshmemError, AshmemRuntimeTable};
 use crate::eventfd::EventFdState;
 use crate::file::FdEntry;
-use crate::futex::FutexQueue;
 use crate::itimer::ItimerVal;
 use crate::memfd::MemfdTable;
 use crate::mm::vmm::AddressSpace;
 use crate::task::Scheduler;
 pub use crate::task::{WaitReason, WaitRequest};
-use crate::trace::SyscallTraceBuffer;
 use crate::tty_io::{KernelTermios, WinSize};
 use crate::vfs::Vfs;
 use alloc::boxed::Box;
@@ -129,7 +127,7 @@ pub(crate) const MAX_ACCEPT_QUEUE: usize = 4;
 /// into the active user page table.
 pub type MapPageFn = fn(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()>;
 
-type ExecveHookFn = fn(path: &str) -> Result<i32, Errno>;
+pub(crate) type ExecveHookFn = fn(path: &str) -> Result<i32, Errno>;
 
 pub(crate) struct PosixState {
     pub(crate) suid: u32,
@@ -202,23 +200,14 @@ pub struct KernelSyscallRuntime {
     pub security: rusnux_security::selinux::TaskSecurity,
     /// SELinux labels of sockets and memfds, shared by all tasks.
     pub(crate) objects: crate::selinux_hooks::ObjectLabels,
-    /// Total number of syscalls observed via `on_syscall_enter`.
-    pub syscall_count: u64,
     /// Total number of syscalls blocked by `seccomp`.
     pub seccomp_denials: u64,
-    /// Number of online CPUs reported by `sched_getaffinity` (default `8`).
-    pub cpu_count: usize,
-    /// When `true`, callers (such as `arch/arm64/kernel/traps.rs::on_svc`) should record
-    /// dispatched syscalls via [`Self::record_syscall_trace`]. Default `false`.
-    pub trace_enabled: bool,
     /// Path reported by `readlinkat("/proc/self/exe", ...)`.
     pub(crate) exec_path: String,
     /// Process file-mode creation mask (`umask`).
     pub(crate) umask: u32,
     /// Process execution domain (`personality`).
     pub(crate) personality: u32,
-    /// Lazily allocated compact syscall trace ring (keeps stack/base struct tiny).
-    pub(crate) trace: Option<Box<SyscallTraceBuffer>>,
     pub(crate) comm: [u8; 16],
     pub(crate) dumpable: usize,
     pub(crate) no_new_privs: bool,
@@ -234,14 +223,10 @@ pub struct KernelSyscallRuntime {
     pub(crate) unix_socks: UnixSocketTable,
     pub(crate) netlink_socks: NetlinkSocketTable,
     pub(crate) inet_socks: InetSocketTable,
-    pub(crate) futex_waiters: FutexQueue,
-    pub(crate) map_page_cb: Option<MapPageFn>,
     pub(crate) fallback_pool: UserPagePool,
     pub(crate) serial_shell: bool,
     pub(crate) cwd: String,
     pub(crate) zombies: Vec<(u64, i32)>,
-    pub(crate) next_child_pid: u64,
-    pub(crate) execve_hook: Option<ExecveHookFn>,
     pub(crate) posix: Box<PosixState>,
     /// Namespaces of the active process.
     pub(crate) ns: crate::nsproxy::NsProxy,

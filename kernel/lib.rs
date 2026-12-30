@@ -71,6 +71,8 @@ use mm::align_up as align_up_u64;
 
 #[path = "../init/init_task.rs"]
 mod init_task;
+#[path = "../lib/global.rs"]
+mod global;
 #[path = "../lib/kfifo.rs"]
 mod kfifo;
 use kfifo::ByteRing;

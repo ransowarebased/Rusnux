@@ -2,6 +2,7 @@ use super::ashmem_to_errno;
 use super::file::FdKind;
 use super::namespace::vfs_to_errno;
 use super::{align_up_u64, uaccess, KernelSyscallRuntime, MapPageFn};
+use crate::global::Global;
 use crate::mm::pmm::{pmm_alloc_frame_reclaim, pmm_free_frame, PMM};
 use crate::mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 use alloc::vec::Vec;
@@ -16,6 +17,7 @@ type UnmapPageFn = fn(va: usize) -> Result<Option<usize>, ()>;
 /// Callback invoked when `mprotect` needs to update L3 user PTE permissions.
 type ProtectPageFn = fn(va: usize, flags: PageFlags) -> Result<bool, ()>;
 
+pub(crate) static MAP_PAGE_CB: Global<Option<MapPageFn>> = Global::new(|| None);
 static UNMAP_PAGE_CB: IrqSafeSpinLock<Option<UnmapPageFn>> = IrqSafeSpinLock::new(None);
 static PROTECT_PAGE_CB: IrqSafeSpinLock<Option<ProtectPageFn>> = IrqSafeSpinLock::new(None);
 
@@ -275,7 +277,8 @@ pub(super) fn sys_mmap(
     };
     let mut ashmem_meta: Option<(usize, u32)> = None;
     let mut binder_meta: Option<u32> = None;
-    let reserve = mflags.is_anonymous() && prot == 0 && rt.map_page_cb.is_some();
+    let map_cb = map_page_cb();
+    let reserve = mflags.is_anonymous() && prot == 0 && map_cb.is_some();
     if reserve {
         // Anonymous guard regions and linker address reservations consume no frames.
         if mflags.is_fixed() {
@@ -317,10 +320,10 @@ pub(super) fn sys_mmap(
                 let shared_pa = entry
                     .ensure_page(page_idx, pmm_alloc_frame_reclaim, zero_phys_page)
                     .map_err(ashmem_to_errno)? as usize;
-                map_shared_page_hw(rt.map_page_cb, page_va, shared_pa, map_flags)?;
+                map_shared_page_hw(map_page_cb(), page_va, shared_pa, map_flags)?;
             }
             entry.inc_map();
-            finish_shared_map_hw(rt.map_page_cb, map_flags.executable);
+            finish_shared_map_hw(map_page_cb(), map_flags.executable);
             ashmem_meta = Some((*id, prot_mask));
         } else if let FdKind::Binder { instance_id, .. } = &kind {
             if mprot.contains(MmapProt::WRITE) || mprot.contains(MmapProt::EXEC) {
@@ -347,7 +350,7 @@ pub(super) fn sys_mmap(
                 zero_phys_page(pa);
                 let page_va = (va as usize) + p * PAGE_SIZE;
                 if let Err(e) =
-                    map_shared_page_hw(rt.map_page_cb, page_va, pa as usize, binder_flags)
+                    map_shared_page_hw(map_page_cb(), page_va, pa as usize, binder_flags)
                 {
                     let _ = pmm_free_frame(pa);
                     for allocated in new_pas {
@@ -386,7 +389,7 @@ pub(super) fn sys_mmap(
                     return Err(e);
                 }
             }
-            finish_shared_map_hw(rt.map_page_cb, false);
+            finish_shared_map_hw(map_page_cb(), false);
             binder_meta = Some(*instance_id);
         } else {
             if !matches!(
@@ -400,7 +403,7 @@ pub(super) fn sys_mmap(
                 let file_off = (offset as u64)
                     .checked_add((p * PAGE_SIZE) as u64)
                     .ok_or(Errno::EINVAL)?;
-                let target_pa = if rt.map_page_cb.is_some() {
+                let target_pa = if map_page_cb().is_some() {
                     rt.alloc_backing_page().ok_or(Errno::ENOMEM)?
                 } else {
                     uaccess::validate_user_range(page_va, PAGE_SIZE, true)?;
@@ -427,12 +430,12 @@ pub(super) fn sys_mmap(
                 if copied < PAGE_SIZE {
                     dst[copied..].fill(0);
                 }
-                if let Some(cb) = rt.map_page_cb {
+                if let Some(cb) = map_page_cb() {
                     rusnux_arch_aarch64::cacheflush::clean_inv_dcache_range(target_pa, PAGE_SIZE);
                     cb(page_va, target_pa, map_flags).map_err(|()| Errno::ENOMEM)?;
                 }
             }
-            if rt.map_page_cb.is_some() {
+            if map_page_cb().is_some() {
                 if map_flags.executable {
                     rusnux_arch_aarch64::cacheflush::icache_inv_all();
                 }
@@ -562,6 +565,11 @@ pub(super) fn sys_munmap(
     Ok(0)
 }
 
+/// The callback installed by [`KernelSyscallRuntime::set_map_page_cb`].
+pub(super) fn map_page_cb() -> Option<MapPageFn> {
+    *MAP_PAGE_CB.lock()
+}
+
 impl KernelSyscallRuntime {
     /// Returns the high-water physical address of the active user page pool.
     pub fn pool_next_pa(&self) -> usize {
@@ -570,7 +578,7 @@ impl KernelSyscallRuntime {
 
     /// Registers a callback that maps newly allocated 4 KiB pages into the active page table.
     pub fn set_map_page_cb(&mut self, cb: MapPageFn) {
-        self.map_page_cb = Some(cb);
+        *MAP_PAGE_CB.lock() = Some(cb);
     }
 
     /// Registers a callback that unmaps a 4 KiB L3 user page from the active page table.
@@ -627,7 +635,7 @@ impl KernelSyscallRuntime {
     ) -> Result<(), Errno> {
         let mut va = start_va as usize;
         while va < end_va as usize {
-            let pa = match self.map_page_cb {
+            let pa = match map_page_cb() {
                 Some(_) => self.alloc_backing_page().ok_or(Errno::ENOMEM)?,
                 None => {
                     uaccess::validate_user_range(va, PAGE_SIZE, true)?;
@@ -638,7 +646,7 @@ impl KernelSyscallRuntime {
                     va
                 }
             };
-            if let Some(cb) = self.map_page_cb {
+            if let Some(cb) = map_page_cb() {
                 cb(va, pa, flags).map_err(|()| Errno::ENOMEM)?;
             }
             va += PAGE_SIZE;

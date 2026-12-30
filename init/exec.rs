@@ -186,7 +186,7 @@ pub(super) fn run_init_process<D: BlockDevice + Send + 'static>(
         );
         rt.unwind_on_exit = true;
         rt.reset_trace();
-        rt.trace_enabled = true;
+        rt.set_trace_enabled(true);
     }
     // SAFETY: The image and stack are mapped and the runtime lock has been released.
     let (rc, reason, cpacr) = unsafe { process::run(&loaded, root_pa) };
@@ -207,7 +207,7 @@ fn finish(rc: i32, abort_reason: u8, cpacr_el1: u64) {
     {
         let mut guard = RUNTIME.lock();
         if let Some(ref mut rt) = *guard {
-            rt.trace_enabled = false;
+            rt.set_trace_enabled(false);
             let sum = rt.trace_summary();
             log_info!(
                 "el0-init",

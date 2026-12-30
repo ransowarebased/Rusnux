@@ -1,6 +1,7 @@
 //! Shared entry and exit hooks for ordinary calls and EL0 frame replacement.
 
 use super::{KernelSyscallRuntime, SECCOMP_MODE_DISABLED};
+use core::sync::atomic::{AtomicU64, Ordering};
 use rusnux_arch_aarch64::usermode;
 use rusnux_linux_compat::dispatch::SyscallTraceEvent;
 use rusnux_linux_compat::errno::Errno;
@@ -10,9 +11,16 @@ use rusnux_security::seccomp::{
     SECCOMP_RET_TRACE, SECCOMP_RET_TRAP, SECCOMP_RET_USER_NOTIF,
 };
 
+static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Number of syscalls entered since boot.
+pub(crate) fn syscall_count() -> u64 {
+    SYSCALL_COUNT.load(Ordering::Relaxed)
+}
+
 impl KernelSyscallRuntime {
     pub(super) fn enter_syscall(&mut self, event: SyscallTraceEvent) {
-        self.syscall_count = self.syscall_count.saturating_add(1);
+        SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
         self.seccomp_blocked = None;
         if self.seccomp_mode != SECCOMP_MODE_DISABLED {
             let verdict = self.evaluate_seccomp(event.nr, event.args);

@@ -75,6 +75,7 @@ impl SelfTestSummary {
 /// If `dtb_ptr` is provided and points to a valid FDT, the FDT self-test
 /// validates that real device tree; otherwise it validates an embedded minimal FDT.
 pub fn run_selftests(dtb_ptr: Option<usize>) -> SelfTestSummary {
+    let _isolated = crate::init_task::isolate_subsystems();
     let results = [
         test_heap_coalescing(),
         test_pmm_reserved(),

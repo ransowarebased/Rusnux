@@ -2,7 +2,6 @@
 
 use rusnux_ipc::ashmem::AshmemRuntimeTable;
 use crate::file::{FdEntry, FdKind};
-use crate::futex::FutexQueue;
 use crate::itimer::ItimerVal;
 use crate::memfd::MemfdTable;
 use crate::mm::vmm::AddressSpace;
@@ -68,6 +67,18 @@ impl PosixState {
     }
 }
 
+/// Gives a boot self-test subsystem globals of its own. The live state returns
+/// when the guard is dropped.
+pub(crate) fn isolate_subsystems() -> impl Sized {
+    (
+        crate::futex::FUTEX_QUEUE.park(),
+        crate::trace::TRACE.park(),
+        crate::fork::NEXT_PID.park(),
+        crate::exec::EXECVE_HOOK.park(),
+        crate::mmap::MAP_PAGE_CB.park(),
+    )
+}
+
 impl KernelSyscallRuntime {
     /// Creates a new runtime for PID 1 (`init`) with stdin/stdout/stderr open.
     pub fn new() -> Self {
@@ -104,14 +115,10 @@ impl KernelSyscallRuntime {
                 crate::cred::Creds::root().selinux_sid,
             ),
             objects: Default::default(),
-            syscall_count: 0,
             seccomp_denials: 0,
-            cpu_count: DEFAULT_CPU_COUNT,
-            trace_enabled: false,
             exec_path: String::from("/init"),
             umask: 0o022,
             personality: 0,
-            trace: None,
             comm,
             dumpable: 1,
             no_new_privs: false,
@@ -126,14 +133,10 @@ impl KernelSyscallRuntime {
             unix_socks: UnixSocketTable::new(),
             netlink_socks: NetlinkSocketTable::new(),
             inet_socks: InetSocketTable::new(),
-            futex_waiters: FutexQueue::new(),
-            map_page_cb: None,
             fallback_pool: UserPagePool::empty(),
             serial_shell: false,
             cwd: String::from("/"),
             zombies: Vec::new(),
-            next_child_pid: 2,
-            execve_hook: None,
             posix: Box::new(PosixState::new()),
             ns: crate::nsproxy::NsProxy::INIT,
             namespaces: crate::nsproxy::NsTables::new(),

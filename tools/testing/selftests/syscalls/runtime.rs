@@ -35,6 +35,7 @@ use rusnux_security::seccomp::{SockFilter, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO}
 /// `socketpair` bidirectional echo, `bind`/`listen`/`connect`/`accept4`, `getrandom`,
 /// `prctl` (`PR_SET_NAME`/`PR_GET_NAME`/`PR_SET_NO_NEW_PRIVS`/`PR_SET_VMA`), and `brk`.
 pub fn selftest_runtime_android() -> bool {
+    let _isolated = crate::init_task::isolate_subsystems();
     let mut rt = Box::new(KernelSyscallRuntime::new());
     rt.unwind_on_exit = false;
 
@@ -248,6 +249,7 @@ pub fn selftest_runtime_android() -> bool {
 /// - `sys_seccomp` (`GET_ACTION_AVAIL`, `SET_MODE_FILTER`, `SET_MODE_STRICT`)
 /// - Pluggable [`ReadOnlyFsBackend`] (`O_RDONLY` open/stat/read/lseek, write `EROFS`)
 pub fn selftest_runtime_phase2() -> bool {
+    let _isolated = crate::init_task::isolate_subsystems();
     use rusnux_ipc::ashmem::{ASHMEM_IS_PINNED, ASHMEM_IS_UNPINNED, ASHMEM_NOT_PURGED};
     use rusnux_ipc::binder::{BC_ENTER_LOOPER, BINDER_CURRENT_PROTOCOL_VERSION};
     use rusnux_linux_compat::dispatch::dispatch_syscall;
@@ -1227,6 +1229,7 @@ pub fn selftest_runtime_phase2() -> bool {
 /// - `madvise`, `rt_sigaction`, `rt_sigprocmask`, `sigaltstack`, `capget`, `getrlimit`, `prlimit64`
 /// - `umask` and `personality` via `sys_unhandled`
 pub fn selftest_runtime_phase3() -> bool {
+    let _isolated = crate::init_task::isolate_subsystems();
     use rusnux_linux_compat::syscall_nr::{SYS_GETPID, SYS_PERSONALITY, SYS_UMASK};
     use rusnux_linux_compat::types::KernelSigAction;
 

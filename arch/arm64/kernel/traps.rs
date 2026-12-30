@@ -94,7 +94,7 @@ pub(super) fn on_svc(frame: &mut TrapFrame) -> isize {
             // SAFETY: The active EL0 process requested exit and all runtime locks are released.
             unsafe { usermode::exit_user_mode(status) };
         }
-        if rt.trace_enabled {
+        if rt.trace_enabled() {
             rt.record_syscall_trace(nr, args, r);
         }
         drop(guard);

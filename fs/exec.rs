@@ -1,5 +1,6 @@
 use super::namespace::vfs_to_errno;
-use super::{uaccess, KernelSyscallRuntime, FD_CLOEXEC};
+use super::{uaccess, ExecveHookFn, KernelSyscallRuntime, FD_CLOEXEC};
+use crate::global::Global;
 use crate::binfmt_script::parse_shebang;
 use crate::elf::Elf64Image;
 use crate::runtime::{DynamicLoadPlan, DEFAULT_EXE_LOAD_BIAS, RUNTIME};
@@ -54,7 +55,8 @@ pub(super) fn sys_execve(
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     let path = rt.read_cstr(filename, 256)?;
-    if let Some(hook) = rt.execve_hook {
+    let hook = *EXECVE_HOOK.lock();
+    if let Some(hook) = hook {
         let next_sid = rt.mac_exec(&rt.absolute(&path))?;
         let code = hook(&path)?;
         rt.security.exec(next_sid);
@@ -118,9 +120,11 @@ impl KernelSyscallRuntime {
 
     /// Registers an optional `execve` handler for launching follow-up binaries.
     pub fn set_execve_hook(&mut self, hook: fn(path: &str) -> Result<i32, Errno>) {
-        self.execve_hook = Some(hook);
+        *EXECVE_HOOK.lock() = Some(hook);
     }
 }
+
+pub(crate) static EXECVE_HOOK: Global<Option<ExecveHookFn>> = Global::new(|| None);
 
 fn read_owned(vfs: &Vfs, path: &str) -> Result<Vec<u8>, Errno> {
     const MAX_EXEC_BYTES: u64 = 4 * 1024 * 1024;

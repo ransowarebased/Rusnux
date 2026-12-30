@@ -3,6 +3,7 @@ use super::file::FdEntry;
 use super::{
     nsproxy, uaccess, KernelSyscallRuntime, UserPagePool, MAX_SECCOMP_FILTERS, MAX_SECCOMP_INSNS,
 };
+use crate::global::Global;
 use crate::itimer::ItimerVal;
 use crate::mm::vmm::AddressSpace;
 use crate::task::{RunQueue, TaskState, UserTask, WaitReason, MAX_TASKS};
@@ -14,6 +15,16 @@ use rusnux_arch_aarch64::{exceptions::TrapFrame, sysreg};
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::SigAltStack;
 use rusnux_security::seccomp::SeccompFilterStack;
+
+/// Next process id to hand out; 1 is the initial process.
+pub(crate) static NEXT_PID: Global<u64> = Global::new(|| 2);
+
+fn alloc_pid() -> u64 {
+    let mut next = NEXT_PID.lock();
+    let pid = *next;
+    *next += 1;
+    pid
+}
 
 #[derive(Clone)]
 struct Identity {
@@ -121,8 +132,7 @@ pub(super) fn sys_clone(
 ) -> Result<usize, Errno> {
     rt.seccomp_guard()?;
     rt.mac_self("fork")?;
-    let child_pid = rt.next_child_pid;
-    rt.next_child_pid += 1;
+    let child_pid = alloc_pid();
     let child_sid = rt.scheduler.spawn("clone-child", 0, stack);
     if let Some(task) = rt.scheduler.get_mut(child_sid) {
         task.creds.selinux_sid = rt.security.sid;
@@ -225,9 +235,8 @@ impl KernelSyscallRuntime {
         };
         self.namespaces.get_proxy(self.ns);
         self.ppid = self.pid;
-        self.pid = self.next_child_pid;
+        self.pid = alloc_pid();
         self.tid = self.pid;
-        self.next_child_pid += 1;
         self.clear_child_tid = 0;
         self.exit_status = None;
         // Pending signals are not inherited across fork(2).

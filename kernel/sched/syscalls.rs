@@ -127,7 +127,7 @@ pub(super) fn sys_sched_getaffinity(
     if mask == 0 {
         return Err(Errno::EFAULT);
     }
-    let ncpus = rt.cpu_count.clamp(1, 64);
+    let ncpus = crate::runtime::DEFAULT_CPU_COUNT.clamp(1, 64);
     let cpu_mask: u64 = if ncpus >= 64 {
         u64::MAX
     } else {

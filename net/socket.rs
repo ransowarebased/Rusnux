@@ -85,7 +85,7 @@ pub(super) fn sys_socket(
                 .create(domain as u16, sock_type, protocol)
                 .map_err(net_to_errno)?;
             rt.objects.insert((INET_OBJECT, id), label);
-            let cookie = rt.syscall_count;
+            let cookie = crate::entry::syscall_count();
             rt.init_inet_meta(id, cookie);
             if nonblock {
                 let _ = rt.inet_socks.set_nonblock(id, true);
@@ -341,7 +341,7 @@ pub(super) fn sys_accept4(
                     let _ = rt.write_sockaddr_inet(addr, addrlen, ia);
                 }
             }
-            let cookie = rt.syscall_count;
+            let cookie = crate::entry::syscall_count();
             rt.init_inet_meta(conn_id, cookie);
             match rt.alloc_fd_from(0, FdKind::InetSock { id: conn_id }, fd_flags, status_flags) {
                 Ok(fd) => Ok(fd as usize),
