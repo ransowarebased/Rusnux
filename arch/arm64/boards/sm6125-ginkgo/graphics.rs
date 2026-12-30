@@ -2,50 +2,15 @@
 //!
 //! `rusnux.display=takeover` adopts the bootloader's splash pipeline and waits
 //! for one vsync. `rusnux.gpu=probe` powers the GPU and reads its ID registers.
-//! Neither has been run on hardware yet, so the default boot does neither.
+//! The hardware sequences live in `drivers/gpu/`; this module only wires the
+//! board's DT-discovered MMIO windows into them.
 
 use super::hardware;
 use super::resources::{Display, Offsets};
 use rusnux_arch_aarch64::timer;
-use rusnux_drv_display::{BlockList, DpuCatalog, PipeClass, Scanout, MAX_BLOCKS};
-use rusnux_drv_gpu::{
-    power_on, AdrenoProfile, ArmSmmu, Branch, GmuStateMachine, Mmio, PowerProfile, RegisterIo,
-};
+use rusnux_drv_display::{probe_splash_takeover, BlockList, DpuCatalog, PipeClass, MAX_BLOCKS};
+use rusnux_drv_gpu::{probe_gpu, AdrenoProfile, Mmio, SM6125_GPU_POWER};
 use rusnux_kernel_core::{log_info, log_warn};
-
-const fn branch(cbcr: usize) -> Branch {
-    Branch {
-        cbcr,
-        halt_check: true,
-    }
-}
-
-/// GPU power domain of SM6125.
-///
-/// CBCR offsets were read from the `clk_branch` tables of the stock `Image`;
-/// GDSC offsets come from the `qcom,gdsc` nodes of DTB 8.
-const SM6125_GPU_POWER: PowerProfile = PowerProfile {
-    gcc: &[
-        branch(0x36004), // gcc_gpu_cfg_ahb_clk
-        branch(0x71154), // gcc_bimc_gpu_axi_clk
-        branch(0x3600C), // gcc_gpu_memnoc_gfx_clk
-        branch(0x36018), // gcc_gpu_snoc_dvm_gfx_clk
-    ],
-    cx_gdsc: 0x106C,
-    cx: &[
-        branch(0x1078), // gpu_cc_ahb_clk
-        branch(0x107C), // gpu_cc_crc_ahb_clk
-        branch(0x109C), // gpu_cc_cxo_clk
-        branch(0x1098), // gpu_cc_cx_gmu_clk
-        branch(0x10A4), // gpu_cc_cx_gfx3d_clk
-        Branch {
-            cbcr: 0x5000, // gpu_cc_hlos1_vote_gpu_smmu_clk
-            halt_check: false,
-        },
-    ],
-    gx_gdsc: 0x100C,
-    gx: &[branch(0x1054)], // gpu_cc_gx_gfx3d_clk
-};
 
 fn pause() {
     timer::delay_us(10);
@@ -88,14 +53,14 @@ fn display_takeover() {
     let io = unsafe {
         rusnux_drv_display::Mmio::new(display.mdp.base as usize, display.mdp.size as usize)
     };
-    let mut scanout = match Scanout::take_over(io, catalog(&display)) {
-        Ok(scanout) => scanout,
+    // 50 ms covers three frames at 60 Hz.
+    let (p, vsync) = match probe_splash_takeover(io, catalog(&display), 5_000, pause) {
+        Ok(res) => res,
         Err(error) => {
             log_warn!("display", "splash takeover failed: {:?}", error);
             return;
         }
     };
-    let p = scanout.pipeline();
     log_info!(
         "display",
         "{}x{} stride={} bpp={} ctl={} intf={} pipe={} addr={:#x}",
@@ -108,9 +73,6 @@ fn display_takeover() {
         p.pipe,
         p.address
     );
-    // 50 ms covers three frames at 60 Hz.
-    let vsync = scanout.wait_vblank(5_000, pause);
-    scanout.disable_vblank();
     log_info!("display", "vsync={:?}", vsync);
 }
 
@@ -130,23 +92,26 @@ fn gpu_probe() {
             Mmio::new(gpu.regs.base as usize, gpu.regs.size as usize),
         )
     };
-    let mut gmu = GmuStateMachine::from_profile(&AdrenoProfile::a610());
-    if let Err(error) = power_on(
+    let report = match probe_gpu(
         &mut gcc,
         &mut gpucc,
+        smmu,
+        &regs,
         &SM6125_GPU_POWER,
-        &mut gmu,
+        &AdrenoProfile::a610(),
         pause,
     ) {
-        log_warn!("gpu", "power-on failed: {:?}", error);
-        return;
-    }
-    match ArmSmmu::probe(smmu) {
-        Ok(smmu) => log_info!("gpu", "SMMU context banks={}", smmu.context_banks()),
+        Ok(report) => report,
+        Err(error) => {
+            log_warn!("gpu", "power-on failed: {:?}", error);
+            return;
+        }
+    };
+    match report.smmu_context_banks {
+        Ok(banks) => log_info!("gpu", "SMMU context banks={}", banks),
         Err(error) => log_warn!("gpu", "SMMU probe failed: {:?}", error),
     }
-    // RBBM_STATUS, dword 0x210.
-    log_info!("gpu", "powered, RBBM_STATUS={:#010x}", regs.read(0x210 * 4));
+    log_info!("gpu", "powered, RBBM_STATUS={:#010x}", report.rbbm_status);
 }
 
 /// Runs whichever checks the boot arguments asked for.

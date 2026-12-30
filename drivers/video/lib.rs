@@ -6,6 +6,8 @@ extern crate std;
 
 #[path = "backlight/backlight.rs"]
 pub mod backlight;
+#[path = "backlight/qcom_wled.rs"]
+pub mod qcom_wled;
 pub use rusnux_drm_msm::dsi;
 pub use rusnux_lib::fonts::font_8x8 as font8x8;
 pub use rusnux_drm_msm::mdss_sde;
@@ -18,7 +20,8 @@ pub use backlight::{
 pub use font8x8::{glyph_8x8, FONT_8X8, FONT_HEIGHT, FONT_WIDTH};
 pub use dsi::{DmaBuffer, DsiError, DsiHost, PanelCommand, PanelCommands};
 pub use mdss_sde::{
-    ActivePipeline, BlockList, DpuCatalog, PipeClass, Scanout, SdeError, MAX_BLOCKS,
+    probe_splash_takeover, ActivePipeline, BlockList, DpuCatalog, PipeClass, Scanout, SdeError,
+    MAX_BLOCKS,
 };
 pub use regio::{Mmio, RegisterIo};
 

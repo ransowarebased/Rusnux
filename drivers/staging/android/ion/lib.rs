@@ -7,5 +7,6 @@ pub mod ion;
 
 pub use ion::{
     DmaBufSync, IonAllocationData, IonError, IonFdData, IonHandleData, IonHeapData,
-    IonHeapDescriptor, IonHeapProfile, IonHeapQuery, IonHeapType,
+    IonHeapDescriptor, IonHeapProfile, IonHeapQuery, IonHeapType, ION_FLAG_CP_CAMERA,
+    ION_FLAG_CP_NON_PIXEL, ION_FLAG_CP_PIXEL, ION_FLAG_CP_SEC_DISPLAY, ION_FLAG_CP_TRUSTED_VM,
 };

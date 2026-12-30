@@ -42,6 +42,16 @@ pub const DMA_BUF_SYNC_END: u64 = 1 << 2;
 
 /// Requests a cacheable CPU mapping for the allocated buffer.
 pub const ION_FLAG_CACHED: u32 = 1 << 0;
+/// Qualcomm vendor content-protection flag for trusted VM buffers.
+pub const ION_FLAG_CP_TRUSTED_VM: u32 = 1 << 15;
+/// Qualcomm vendor content-protection flag for protected video pixel buffers.
+pub const ION_FLAG_CP_PIXEL: u32 = 1 << 17;
+/// Qualcomm vendor content-protection flag for protected non-pixel buffers (bitstreams, metadata).
+pub const ION_FLAG_CP_NON_PIXEL: u32 = 1 << 18;
+/// Qualcomm vendor content-protection flag for camera buffers.
+pub const ION_FLAG_CP_CAMERA: u32 = 1 << 19;
+/// Qualcomm vendor content-protection flag for secure display buffers.
+pub const ION_FLAG_CP_SEC_DISPLAY: u32 = 1 << 25;
 /// Requests allocation from a secure/protected heap.
 pub const ION_FLAG_SECURE: u32 = 1 << 31;
 

@@ -342,6 +342,21 @@ impl<IO: RegisterIo> Scanout<IO> {
     }
 }
 
+/// Adopts the running continuous-splash pipeline, checks for one vsync, and
+/// disables the vsync interrupt afterwards.
+pub fn probe_splash_takeover<IO: RegisterIo>(
+    io: IO,
+    catalog: DpuCatalog,
+    tries: u32,
+    pause: fn(),
+) -> Result<(ActivePipeline, Result<u64, SdeError>), SdeError> {
+    let mut scanout = Scanout::take_over(io, catalog)?;
+    let pipeline = scanout.pipeline();
+    let vsync = scanout.wait_vblank(tries, pause);
+    scanout.disable_vblank();
+    Ok((pipeline, vsync))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

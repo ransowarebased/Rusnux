@@ -4,7 +4,7 @@
 //! generic display, input, and haptic drivers.
 
 use rusnux_drv_audio::{AudioCodecDesc, CodecBus};
-use rusnux_drv_display::{FbInfo, PixelFormat, WledProfile};
+use rusnux_drv_display::{FbInfo, PixelFormat};
 use rusnux_drivers::gpio_keys::{GpioKeyDesc, GpioKeys};
 use rusnux_drv_input::{KeyCode, TouchDescriptor, TouchVariant, VibratorBackend, VibratorDesc};
 use rusnux_drv_ion::{IonHeapDescriptor, IonHeapProfile, IonHeapType};
@@ -25,19 +25,6 @@ pub const fn ginkgo_splash_info(base: usize) -> FbInfo {
         PixelFormat::Xrgb8888,
     )
 }
-
-/// Placeholder PMI632 WLED profile for SM6125 (`ginkgo`).
-// TODO(re): verify on SM6125 — confirm PMI632 WLED SID, sink base address,
-// and register offsets from stock_boot/dtb and pmi632-wled driver.
-pub const PMI632_WLED_PROFILE_STUB: WledProfile = WledProfile {
-    name: "pmi632-wled",
-    sid: 3,
-    sink_base_addr: 0xD800,
-    max_brightness: 4095,
-    mod_en_offset: 0x46,
-    brightness_lsb_offset: 0x4E,
-    brightness_msb_offset: 0x4F,
-};
 
 /// Physical buttons on Redmi Note 8 (`ginkgo`), verified from stock DTB #8,
 /// DTBO #14, and `stock_boot/Image`:
@@ -220,17 +207,6 @@ pub const GINKGO_AUDIO_CODECS: &[AudioCodecDesc] = &[
         i2c_or_mmio_addr: None,
     },
 ];
-
-/// Qualcomm content-protection flag for trusted VM buffers.
-pub const ION_FLAG_CP_TRUSTED_VM: u32 = 1 << 15;
-/// Qualcomm content-protection flag for protected video pixel buffers.
-pub const ION_FLAG_CP_PIXEL: u32 = 1 << 17;
-/// Qualcomm content-protection flag for protected non-pixel buffers (bitstreams, metadata).
-pub const ION_FLAG_CP_NON_PIXEL: u32 = 1 << 18;
-/// Qualcomm content-protection flag for camera buffers.
-pub const ION_FLAG_CP_CAMERA: u32 = 1 << 19;
-/// Qualcomm content-protection flag for secure display buffers.
-pub const ION_FLAG_CP_SEC_DISPLAY: u32 = 1 << 25;
 
 /// Verified vendor ION heap descriptors for SM6125 (`ginkgo`, DTB #8 & `work/stock_boot/Image`).
 pub const SM6125_ION_HEAPS: &[IonHeapDescriptor] = &[

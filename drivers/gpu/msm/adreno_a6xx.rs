@@ -15,7 +15,8 @@ const fn reg(dword: usize) -> usize {
 const RBBM_INT_CLEAR_CMD: usize = reg(0x037);
 const RBBM_INT_0_MASK: usize = reg(0x038);
 const RBBM_INT_0_STATUS: usize = reg(0x201);
-const RBBM_STATUS: usize = reg(0x210);
+/// Status register dword offset for the GPU front end and blocks (`RBBM_STATUS`).
+pub const RBBM_STATUS: usize = reg(0x210);
 const CP_RB_BASE: usize = reg(0x800);
 const CP_RB_CNTL: usize = reg(0x802);
 const CP_RB_RPTR_ADDR: usize = reg(0x804);

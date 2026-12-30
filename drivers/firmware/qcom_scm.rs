@@ -2,6 +2,32 @@
 //!
 //! Decoupled from `rusnux-arch-aarch64` via the [`SmcFn`] trait to avoid circular dependencies.
 
+/// Default SMCCC transport backed by `rusnux_arm_smccc::smc_call`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ArmSmcccTransport;
+
+impl SmcFn for ArmSmcccTransport {
+    fn invoke(&self, call: SmcCall) -> SmcResult {
+        let r = crate::smc_call(
+            u64::from(call.fn_id),
+            [
+                u64::from(call.arg_info),
+                call.args[0],
+                call.args[1],
+                call.args[2],
+                call.args[3],
+                call.args[4],
+            ],
+        );
+        SmcResult {
+            a0: r.x0,
+            a1: r.x1,
+            a2: r.x2,
+            a3: r.x3,
+        }
+    }
+}
+
 /// SMCCC fast-call indicator bit (bit 31).
 pub const SMCCC_FAST_CALL: u32 = 1 << 31;
 /// SMCCC 64-bit calling convention selector bit (bit 30).

@@ -1,13 +1,79 @@
 //! Power sequencing for a GPU behind the GMU wrapper: CX and GX GDSCs plus
 //! branch clocks. Register offsets are SoC data supplied by the board.
 
+use crate::a6xx::RBBM_STATUS;
 use crate::gmu::{GmuError, GmuStateMachine};
+use crate::kgsl::AdrenoProfile;
 use crate::regio::RegisterIo;
+use crate::smmu::{ArmSmmu, SmmuError};
 
 const GDSC_SW_COLLAPSE: u32 = 1 << 0;
 const GDSC_PWR_ON: u32 = 1 << 31;
 const CBCR_ENABLE: u32 = 1 << 0;
 const CBCR_CLK_OFF: u32 = 1 << 31;
+
+const fn branch(cbcr: usize) -> Branch {
+    Branch {
+        cbcr,
+        halt_check: true,
+    }
+}
+
+/// GPU power domain description for Qualcomm SM6125 (`trinket`).
+///
+/// CBCR offsets come from the `clk_branch` tables of the stock `Image`;
+/// GDSC offsets come from the `qcom,gdsc` nodes of DTB 8.
+pub const SM6125_GPU_POWER: PowerProfile = PowerProfile {
+    gcc: &[
+        branch(0x36004), // gcc_gpu_cfg_ahb_clk
+        branch(0x71154), // gcc_bimc_gpu_axi_clk
+        branch(0x3600C), // gcc_gpu_memnoc_gfx_clk
+        branch(0x36018), // gcc_gpu_snoc_dvm_gfx_clk
+    ],
+    cx_gdsc: 0x106C,
+    cx: &[
+        branch(0x1078), // gpu_cc_ahb_clk
+        branch(0x107C), // gpu_cc_crc_ahb_clk
+        branch(0x109C), // gpu_cc_cxo_clk
+        branch(0x1098), // gpu_cc_cx_gmu_clk
+        branch(0x10A4), // gpu_cc_cx_gfx3d_clk
+        Branch {
+            cbcr: 0x5000, // gpu_cc_hlos1_vote_gpu_smmu_clk
+            halt_check: false,
+        },
+    ],
+    gx_gdsc: 0x100C,
+    gx: &[branch(0x1054)], // gpu_cc_gx_gfx3d_clk
+};
+
+/// Result of an opt-in GPU power-on and register/SMMU probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuProbeReport {
+    /// Number of SMMU context banks discovered, or the probe error.
+    pub smmu_context_banks: Result<usize, SmmuError>,
+    /// Value read from `RBBM_STATUS` immediately after power-on.
+    pub rbbm_status: u32,
+}
+
+/// Powers on the GPU, probes its SMMU, and reads `RBBM_STATUS`.
+pub fn probe_gpu<G: RegisterIo, C: RegisterIo, S: RegisterIo, R: RegisterIo>(
+    gcc: &mut G,
+    gpucc: &mut C,
+    smmu: S,
+    regs: &R,
+    power: &PowerProfile,
+    adreno: &AdrenoProfile,
+    pause: fn(),
+) -> Result<GpuProbeReport, PowerError> {
+    let mut gmu = GmuStateMachine::from_profile(adreno);
+    power_on(gcc, gpucc, power, &mut gmu, pause)?;
+    let smmu_context_banks = ArmSmmu::probe(smmu).map(|s| s.context_banks());
+    let rbbm_status = regs.read(RBBM_STATUS);
+    Ok(GpuProbeReport {
+        smmu_context_banks,
+        rbbm_status,
+    })
+}
 
 /// A branch clock control register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

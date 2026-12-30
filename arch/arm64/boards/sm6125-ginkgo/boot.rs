@@ -2,11 +2,11 @@
 
 use super::hardware;
 pub use super::poll_usb_console as poll_console;
-use rusnux_arch_aarch64::{smccc, timer};
+use rusnux_arch_aarch64::timer;
 use rusnux_drivers::{gpio_keys, qcom_wdt, sdhci_msm, spmi_pmic_arb};
 use rusnux_drv_storage::SdhciHost;
 use rusnux_drv_trustzone::qseecom::probe_qseecom_region;
-use rusnux_drv_trustzone::scm::{probe_scm_readonly, ScmClient, SmcCall, SmcFn, SmcResult};
+use rusnux_drv_trustzone::scm::{probe_scm_readonly, ArmSmcccTransport, ScmClient};
 use rusnux_kernel_core::log_info;
 
 /// MMIO windows actually bound by the enabled devices.
@@ -170,32 +170,8 @@ pub unsafe fn probe_platform() {
     probe_scm_and_qseecom_readonly();
 }
 
-struct GinkgoSmc;
-
-impl SmcFn for GinkgoSmc {
-    fn invoke(&self, call: SmcCall) -> SmcResult {
-        let r = smccc::smc_call(
-            u64::from(call.fn_id),
-            [
-                u64::from(call.arg_info),
-                call.args[0],
-                call.args[1],
-                call.args[2],
-                call.args[3],
-                call.args[4],
-            ],
-        );
-        SmcResult {
-            a0: r.x0,
-            a1: r.x1,
-            a2: r.x2,
-            a3: r.x3,
-        }
-    }
-}
-
 fn probe_scm_and_qseecom_readonly() {
-    let scm = ScmClient::new(GinkgoSmc);
+    let scm = ScmClient::new(ArmSmcccTransport);
     let smc64 = scm.is_smc64_supported();
     let sr = probe_scm_readonly(&scm);
     log_info!(
