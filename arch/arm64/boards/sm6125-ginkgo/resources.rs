@@ -1,9 +1,17 @@
-//! SM6125 resources resolved from the firmware tree. This pass performs no I/O.
+//! Early MMIO and reserved-memory snapshot for SM6125 (`ginkgo`).
+//!
+//! Collects only the register windows and reserved buffers needed to build the
+//! pre-driver 39-bit identity page table. Generic GICv3/timer/CPU parsing lives
+//! in `drivers/of/`; driver-specific catalog/probe logic lives under `drivers/`.
 
 use alloc::vec::Vec;
-use rusnux_of::fdt::{address::Device, Fdt, FdtNode, MemRange};
+use rusnux_drv_display::DpuCatalog;
+use rusnux_drv_gpu::{GpuWindows, GPUCC_MIN_SIZE, KGSL_REG_MIN_SIZE, KGSL_SMMU_MIN_SIZE};
+use rusnux_of::fdt::{address::Device, Fdt, MemRange};
 
-/// Translated eMMC controller resources.
+const ADDR_BITS: u32 = 39;
+
+/// Translated eMMC controller resources used for early MMIO mapping and logging.
 #[derive(Debug, Clone, Copy)]
 pub struct Emmc {
     /// SDHCI host register window.
@@ -27,63 +35,27 @@ pub struct Spmi {
     pub config: MemRange,
 }
 
-/// Translated USB controller and PHY resources.
+/// Translated USB wrapper and PHY windows mapped before `dwc3_qcom` probes.
 #[derive(Debug, Clone, Copy)]
 pub struct Usb {
-    /// DWC3 core register window.
-    pub core: MemRange,
-    /// QSCRATCH wrapper register window.
+    /// QSCRATCH wrapper register window (encloses the DWC3 core).
     pub wrapper: MemRange,
-    /// USB interrupt SPI number.
-    pub irq: u32,
     /// QUSB2 PHY register window.
     pub phy: MemRange,
     /// PHY clamp/reset register window.
     pub clamp: MemRange,
 }
 
-/// Block offsets copied from one `qcom,sde-*-off` property.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Offsets {
-    /// Decoded big-endian offset values.
-    pub values: [u32; 8],
-    /// Number of valid entries in `values`.
-    pub len: usize,
-}
-
-/// Translated display controller metadata.
+/// Translated display controller window and decoded DPU catalog.
 #[derive(Debug, Clone, Copy)]
 pub struct Display {
     /// MDP/SDE register window.
     pub mdp: MemRange,
-    /// Top block offset.
-    pub top: u32,
-    /// CTL block offsets.
-    pub ctl: Offsets,
-    /// Layer mixer block offsets.
-    pub mixer: Offsets,
-    /// Source pipe block offsets.
-    pub sspp: Offsets,
-    /// Bitmask of VIG pipes.
-    pub vig_mask: u32,
-    /// Interface block offsets.
-    pub intf: Offsets,
-    /// Bitmask of DSI interfaces.
-    pub dsi_mask: u32,
+    /// Catalog decoded by `drivers/gpu/drm/msm/sde/sde_kms.rs`.
+    pub catalog: DpuCatalog,
 }
 
-/// Translated GPU and SMMU resources.
-#[derive(Debug, Clone, Copy)]
-pub struct Gpu {
-    /// KGSL register window.
-    pub regs: MemRange,
-    /// GPU SMMU register window.
-    pub smmu: MemRange,
-    /// GPU clock controller register window.
-    pub gpucc: MemRange,
-}
-
-/// Owned, immutable snapshot. Only compatible and enabled nodes enter the snapshot.
+/// Owned, immutable snapshot of enabled SM6125 hardware windows.
 #[derive(Debug, Clone)]
 pub struct Resources {
     /// GIC distributor window.
@@ -106,23 +78,21 @@ pub struct Resources {
     pub watchdog: Option<MemRange>,
     /// `PS_HOLD` reset register window.
     pub pshold: Option<MemRange>,
-    /// USB controller and PHY resources.
+    /// USB wrapper and PHY resources.
     pub usb: Option<Usb>,
     /// Continuous-splash framebuffer reservation.
     pub splash: Option<MemRange>,
-    /// SDE/DPU display metadata.
+    /// SDE/DPU display window and catalog.
     pub display: Option<Display>,
-    /// Adreno GPU and SMMU metadata.
-    pub gpu: Option<Gpu>,
-    // Opt-in bring-up checks requested on the command line.
-    /// Enable display takeover bring-up probe.
+    /// Adreno GPU, SMMU, and GPUCC windows.
+    pub gpu: Option<GpuWindows>,
+    /// Enable opt-in display takeover bring-up check.
     pub display_takeover: bool,
-    /// Enable GPU bring-up probe.
+    /// Enable opt-in GPU bring-up check.
     pub gpu_probe: bool,
     /// Persistent `ramoops` reservation.
     pub ramoops: Option<MemRange>,
-    // Metadata only. No direct access to the secure engine during boot.
-    /// QCE engine, BAM, and SPI metadata.
+    /// QCE engine, BAM, and SPI metadata (no direct access during boot).
     pub qce: Option<(MemRange, MemRange, u32)>,
     /// QSEECOM reserved-memory window and `no-map` flag.
     pub qsee: Option<(MemRange, bool)>,
@@ -130,106 +100,44 @@ pub struct Resources {
     pub cpus: Vec<u64>,
 }
 
-// All current ARM64 device mappings use 39-bit identity addresses.
-#[inline]
-fn checked(r: MemRange, minimum: u64) -> Option<MemRange> {
-    r.checked_mmio(minimum, 39)
+fn ranges_overlap(a: MemRange, b: MemRange) -> bool {
+    a.base < b.base + b.size && b.base < a.base + a.size
 }
 
-fn spmi(d: Device<'_, '_>) -> Option<Spmi> {
-    // The polled observer and button paths implement v5 EE 0.
+fn resolve_spmi(d: Device<'_, '_>) -> Option<Spmi> {
     if d.node.u32_prop("qcom,ee") != Some(0) {
         return None;
     }
     Some(Spmi {
-        core: checked(d.named_reg("core", 0)?, 0x1100)?,
-        channels: checked(d.named_reg("chnls", 1)?, 0x2000000)?,
-        observer: checked(d.named_reg("obsrvr", 2)?, 0x10000)?,
-        config: checked(d.named_reg("cnfg", 4)?, 0xf00)?,
+        core: d.checked_named_reg("core", 0, 0x1100, ADDR_BITS)?,
+        channels: d.checked_named_reg("chnls", 1, 0x200_0000, ADDR_BITS)?,
+        observer: d.checked_named_reg("obsrvr", 2, 0x10000, ADDR_BITS)?,
+        config: d.checked_named_reg("cnfg", 4, 0xf00, ADDR_BITS)?,
     })
 }
 
-fn offsets(n: FdtNode<'_>, name: &str) -> Option<Offsets> {
-    let mut out = Offsets::default();
-    out.len = n.read_u32_array(name, &mut out.values)?;
-    Some(out)
-}
-
-fn sde(d: Device<'_, '_>) -> Option<Display> {
+fn resolve_display(d: Device<'_, '_>) -> Option<Display> {
     let n = d.node;
-    let mdp = checked(d.named_reg("mdp_phys", 0)?, 0x1000)?;
-    Some(Display {
-        mdp,
-        top: n.u32_prop("qcom,sde-off")?,
-        ctl: offsets(n, "qcom,sde-ctl-off")?,
-        mixer: offsets(n, "qcom,sde-mixer-off")?,
-        sspp: offsets(n, "qcom,sde-sspp-off")?,
-        vig_mask: n.str_list_mask("qcom,sde-sspp-type", "vig")? & 0xff,
-        intf: offsets(n, "qcom,sde-intf-off")?,
-        dsi_mask: n.str_list_mask("qcom,sde-intf-type", "dsi")? & 0xff,
-    })
+    let mdp = d.checked_named_reg("mdp_phys", 0, 0x1000, ADDR_BITS)?;
+    let catalog = DpuCatalog::from_raw(
+        n.u32_prop("qcom,sde-off")?,
+        n.property("qcom,sde-ctl-off")?.value,
+        n.property("qcom,sde-mixer-off")?.value,
+        n.property("qcom,sde-sspp-off")?.value,
+        n.property("qcom,sde-sspp-type")?.value,
+        n.property("qcom,sde-intf-off")?.value,
+        n.property("qcom,sde-intf-type")?.value,
+    )?;
+    Some(Display { mdp, catalog })
 }
 
-#[derive(Default)]
-struct Controllers {
-    gic: Option<u32>,
-    wake: Option<(u32, u32)>,
-    gcc: Option<u32>,
-}
-
-impl Controllers {
-    fn spi(&self, d: Device<'_, '_>, name: &str) -> Option<u32> {
-        let (parent, num) = d.spi(name)?;
-        let gic = self.gic?;
-        (parent == gic || self.wake == Some((parent, gic))).then_some(num)
-    }
-
-    fn emmc(&self, d: Device<'_, '_>) -> Option<Emmc> {
-        let n = d.node;
-        if !(n.has_property("non-removable") || n.has_property("qcom,nonremovable"))
-            || n.u32_prop("bus-width")
-                .or_else(|| n.u32_prop("qcom,bus-width"))
-                != Some(8)
-        {
-            return None;
-        }
-        // SM6125 SDCC1 interface and core clocks must both belong to the active GCC.
-        let gcc = self.gcc?;
-        for name in ["iface", "core"] {
-            let id = n
-                .property("clock-names")?
-                .value
-                .split(|b| *b == 0)
-                .position(|s| {
-                    s == name.as_bytes() || s.strip_suffix(b"_clk") == Some(name.as_bytes())
-                })?;
-            let clock = n.property("clocks")?.value.chunks_exact(8).nth(id)?;
-            if clock[..4] != gcc.to_be_bytes() {
-                return None;
-            }
-        }
-        let host = checked(
-            d.named_reg("hc_mem", 0).or_else(|| d.named_reg("hc", 0))?,
-            0x38c,
-        )?;
-        let queue = checked(
-            d.named_reg("cmdq_mem", 1)
-                .or_else(|| d.named_reg("cqhci", 1))?,
-            12,
-        )?;
-        if host.base < queue.base + queue.size && queue.base < host.base + host.size {
-            return None;
-        }
-        Some(Emmc {
-            host,
-            queue,
-            irq: self.spi(d, "hc_irq")?,
-        })
-    }
+fn resolve_spi(d: Device<'_, '_>, name: &str, gic: u32, wake: Option<(u32, u32)>) -> Option<u32> {
+    let (parent, num) = d.spi(name)?;
+    (parent == gic || wake == Some((parent, gic))).then_some(num)
 }
 
 impl Resources {
-    /// Resolve all MMIO used by the board and the optional, non-removable SDCC1.
+    /// Resolves validated MMIO and reserved-memory windows for SM6125/`ginkgo`.
     pub fn discover(tree: &Fdt<'_>) -> Option<Self> {
         let root = tree.find_node("/")?;
         let vendor =
@@ -238,149 +146,110 @@ impl Resources {
         if !vendor && !upstream {
             return None;
         }
-        let mut irq = Controllers::default();
-        let (mut gic, mut arb, mut gcc, mut phy) = (None, None, None, None);
-        let mut timer_ppis = None;
+
+        let (dist, redist, stride, gic_phandle) = tree.gic_v3_resources(ADDR_BITS)?;
+        let gic_id = gic_phandle?;
+        let mut cpus = Vec::new();
+        tree.for_each_psci_cpu(|mpidr| {
+            if !cpus.contains(&mpidr) {
+                cpus.push(mpidr);
+            }
+        });
+
+        let (mut wake, mut arb, mut gcc, mut phy) = (None, None, None, None);
         let (mut uart, mut watchdog, mut pshold) = (None, None, None);
         let (mut splash, mut ramoops, mut qsee) = (None, None, None);
-        let mut cpus = Vec::new();
         let (mut display, mut gpu_regs, mut gpu_smmu, mut gpucc) = (None, None, None, None);
+
         tree.devices(|d| {
             let n = d.node;
-            let first = |min| checked(d.reg(0)?, min);
-            if n.depth == 2
-                && d.parent().name == "cpus"
-                && n.str_prop("device_type") == Some("cpu")
-                && n.str_prop("enable-method") == Some("psci")
-            {
-                let mut reg = [MemRange::default()];
-                if n.read_reg(d.parent().address_cells(), 0, &mut reg) == 1
-                    && !cpus.contains(&reg[0].base)
-                {
-                    cpus.push(reg[0].base);
-                }
-            } else if n.depth == 2 && d.parent().name == "reserved-memory" {
+            if n.depth == 2 && d.parent().name == "reserved-memory" {
                 let name = n.name.split('@').next().unwrap_or("");
                 if n.is_compatible("ramoops") {
-                    ramoops = first(4096);
+                    ramoops = d.checked_reg(0, 4096, ADDR_BITS);
                 } else if name == "cont_splash_region" {
-                    splash = first(4096);
+                    splash = d.checked_reg(0, 4096, ADDR_BITS);
                 } else if name == "qseecom_region" {
-                    qsee = first(1).map(|r| (r, n.has_property("no-map")));
-                }
-            } else if n.is_compatible("arm,gic-v3")
-                && n.has_property("interrupt-controller")
-                && n.interrupt_cells() == Some(3)
-            {
-                let stride = if n.has_property("redistributor-stride") {
-                    n.u64_prop("redistributor-stride")
-                } else {
-                    Some(0x20000)
-                };
-                let Some(stride) = stride.filter(|s| *s >= 0x20000 && s.is_multiple_of(0x10000))
-                else {
-                    return;
-                };
-                let Some(min) = stride.checked_mul(7).and_then(|s| s.checked_add(0x20000)) else {
-                    return;
-                };
-                if let (Some(dist), Some(redist)) =
-                    (first(0x10000), d.reg(1).and_then(|r| checked(r, min)))
-                {
-                    if dist.base.is_multiple_of(0x10000) && redist.base.is_multiple_of(0x10000) {
-                        gic = Some((dist, redist, stride as usize));
-                        irq.gic = n.phandle();
-                    }
+                    qsee = d.checked_reg(0, 1, ADDR_BITS).map(|r| (r, n.has_property("no-map")));
                 }
             } else if n.is_compatible("qcom,mpm-gic") && n.interrupt_cells() == Some(3) {
-                irq.wake = n.phandle().zip(n.u32_prop("interrupt-parent"));
+                wake = n.phandle().zip(n.u32_prop("interrupt-parent"));
             } else if n.is_compatible("qcom,spmi-pmic-arb") {
-                arb = spmi(d);
+                arb = resolve_spmi(d);
             } else if n.is_compatible("qcom,gcc-trinket") || n.is_compatible("qcom,gcc-sm6125") {
-                gcc = first(0x38010);
-                if gcc.is_some() && n.u32_prop("#clock-cells") == Some(1) {
-                    irq.gcc = n.phandle();
-                }
+                gcc = d.checked_reg(0, 0x38010, ADDR_BITS);
             } else if n.is_compatible("qcom,sde-kms") {
-                display = sde(d);
+                display = resolve_display(d);
             } else if n.is_compatible("qcom,kgsl-3d0") {
-                gpu_regs = d
-                    .named_reg("kgsl_3d0_reg_memory", 0)
-                    .and_then(|r| checked(r, 0x3000));
+                gpu_regs = d.checked_named_reg("kgsl_3d0_reg_memory", 0, KGSL_REG_MIN_SIZE, ADDR_BITS);
             } else if n.is_compatible("qcom,kgsl-smmu-v2") {
-                gpu_smmu = first(0x10000);
+                gpu_smmu = d.checked_reg(0, KGSL_SMMU_MIN_SIZE, ADDR_BITS);
             } else if n.is_compatible("qcom,gpucc-trinket") {
-                gpucc = first(0x5004);
+                gpucc = d.checked_reg(0, GPUCC_MIN_SIZE, ADDR_BITS);
             } else if n.is_compatible("qcom,msm-geni-console") {
-                uart = first(0x4000);
+                uart = d.checked_reg(0, 0x4000, ADDR_BITS);
             } else if n.is_compatible("qcom,msm-watchdog") {
-                watchdog = first(0x18);
+                watchdog = d.checked_reg(0, 0x18, ADDR_BITS);
             } else if n.is_compatible("qcom,pshold") {
-                pshold = d.named_reg("pshold-base", 0).and_then(|r| checked(r, 4));
+                pshold = d.checked_named_reg("pshold-base", 0, 4, ADDR_BITS);
             } else if n.is_compatible("qcom,qusb2phy") {
                 phy = n
                     .phandle()
-                    .zip(
-                        d.named_reg("qusb_phy_base", 0)
-                            .and_then(|r| checked(r, 0xfc)),
-                    )
-                    .zip(
-                        d.named_reg("tcsr_clamp_dig_n_1p8", 1)
-                            .and_then(|r| checked(r, 4)),
-                    );
+                    .zip(d.checked_named_reg("qusb_phy_base", 0, 0xfc, ADDR_BITS))
+                    .zip(d.checked_named_reg("tcsr_clamp_dig_n_1p8", 1, 4, ADDR_BITS));
             }
         });
-        let (dist, redist, stride) = gic?;
-        let mut emmc = None;
-        let mut ambiguous = false;
-        let mut qce = None;
-        let mut usb = None;
-        // Resolve suppliers before consumers, independent of node ordering.
+
+        let timer_ppis = tree.armv8_timer_ppis(gic_id, wake);
+        let (mut emmc, mut ambiguous, mut qce, mut usb) = (None, false, None, None);
+
         tree.devices(|d| {
             let n = d.node;
-            if n.is_compatible("arm,armv8-timer") {
-                if let (Some((p, pt)), Some((v, vt)), Some(gic)) = (d.ppi(1), d.ppi(2), irq.gic) {
-                    if pt != vt && p == v && (p == gic || irq.wake == Some((p, gic))) {
-                        timer_ppis = Some((vt, pt));
-                    }
+            if n.is_compatible("qcom,qcedev") {
+                if let (Some(engine), Some(bam), Some(spi)) = (
+                    d.checked_named_reg("crypto-base", 0, 4, ADDR_BITS),
+                    d.checked_named_reg("crypto-bam-base", 1, 4, ADDR_BITS),
+                    resolve_spi(d, "bam", gic_id, wake),
+                ) {
+                    qce = Some((engine, bam, spi));
                 }
-            } else if n.is_compatible("qcom,qcedev") {
-                let Some(engine) = d.named_reg("crypto-base", 0).and_then(|r| checked(r, 4)) else {
-                    return;
-                };
-                let Some(bam) = d
-                    .named_reg("crypto-bam-base", 1)
-                    .and_then(|r| checked(r, 4))
-                else {
-                    return;
-                };
-                qce = irq.spi(d, "bam").map(|spi| (engine, bam, spi));
             } else if n.is_compatible("qcom,sdhci-msm-v5") {
-                if let Some(card) = irq.emmc(d) {
-                    ambiguous |= emmc.replace(card).is_some();
+                let non_rem = n.has_property("non-removable") || n.has_property("qcom,nonremovable");
+                let width8 = n.u32_prop("bus-width").or_else(|| n.u32_prop("qcom,bus-width")) == Some(8);
+                if !non_rem || !width8 {
+                    return;
                 }
-            } else if n.is_compatible("snps,dwc3") && d.parent().is_compatible("qcom,dwc-usb3-msm")
-            {
+                let (Some(host), Some(queue), Some(irq)) = (
+                    d.checked_named_reg("hc_mem", 0, 0x38c, ADDR_BITS)
+                        .or_else(|| d.checked_named_reg("hc", 0, 0x38c, ADDR_BITS)),
+                    d.checked_named_reg("cmdq_mem", 1, 12, ADDR_BITS)
+                        .or_else(|| d.checked_named_reg("cqhci", 1, 12, ADDR_BITS)),
+                    resolve_spi(d, "hc_irq", gic_id, wake),
+                ) else {
+                    return;
+                };
+                if !ranges_overlap(host, queue) {
+                    ambiguous |= emmc.replace(Emmc { host, queue, irq }).is_some();
+                }
+            } else if n.is_compatible("snps,dwc3") && d.parent().is_compatible("qcom,dwc-usb3-msm") {
                 let Some(((id, phy), clamp)) = phy else {
                     return;
                 };
                 if n.u32_prop("usb-phy") != Some(id) || gcc.is_none() {
                     return;
                 }
-                let Some(wrapper) = d.parent_reg(0).and_then(|r| checked(r, 0xf882c)) else {
+                let (Some(wrapper), Some(core)) = (
+                    d.parent_reg(0).and_then(|r| r.checked_mmio(0xf882c, ADDR_BITS)),
+                    d.checked_reg(0, 0xcd00, ADDR_BITS),
+                ) else {
                     return;
                 };
-                let Some(core) = d.reg(0).and_then(|r| checked(r, 0xcd00)) else {
-                    return;
-                };
-                if core.base != wrapper.base || core.size > wrapper.size {
-                    return;
-                }
-                if let Some(irq) = irq.spi(d, "dwc_usb3") {
+                if core.base == wrapper.base
+                    && core.size <= wrapper.size
+                    && resolve_spi(d, "dwc_usb3", gic_id, wake).is_some()
+                {
                     usb = Some(Usb {
-                        core,
                         wrapper,
-                        irq,
                         phy,
                         clamp,
                     });
@@ -390,14 +259,16 @@ impl Resources {
         if ambiguous {
             emmc = None;
         }
+
         let gpu = match (gpu_regs, gpu_smmu, gpucc) {
-            (Some(regs), Some(smmu), Some(gpucc)) => Some(Gpu { regs, smmu, gpucc }),
+            (Some(r), Some(s), Some(c)) => Some(GpuWindows {
+                regs: (r.base, r.size),
+                smmu: (s.base, s.size),
+                gpucc: (c.base, c.size),
+            }),
             _ => None,
         };
-        let requested = |arg: &str| {
-            tree.chosen_bootargs()
-                .is_some_and(|line| line.split_ascii_whitespace().any(|a| a == arg))
-        };
+
         let resources = Self {
             dist,
             redist,
@@ -414,14 +285,14 @@ impl Resources {
             ramoops,
             display,
             gpu,
-            display_takeover: requested("rusnux.display=takeover"),
-            gpu_probe: requested("rusnux.gpu=probe"),
+            display_takeover: tree.bootarg_present("rusnux.display=takeover"),
+            gpu_probe: tree.bootarg_present("rusnux.gpu=probe"),
             qce,
             qsee,
             cpus,
         };
-        // Do not program two devices from the same aperture. USB core is a
-        // subwindow of its wrapper, so only the wrapper is listed by mmio().
+
+        // Reject overlapping apertures across MMIO, console buffers, and QSEECOM.
         let windows = || {
             resources
                 .mmio()
@@ -429,10 +300,7 @@ impl Resources {
                 .chain(resources.qsee.map(|q| q.0))
         };
         for (i, region) in windows().enumerate() {
-            if windows()
-                .take(i)
-                .any(|r| r.base < region.base + region.size && region.base < r.base + r.size)
-            {
+            if windows().take(i).any(|r| ranges_overlap(r, region)) {
                 return None;
             }
         }
@@ -459,9 +327,18 @@ impl Resources {
             self.usb.map(|u| u.phy),
             self.usb.map(|u| u.clamp),
             self.display.map(|d| d.mdp),
-            self.gpu.map(|g| g.regs),
-            self.gpu.map(|g| g.smmu),
-            self.gpu.map(|g| g.gpucc),
+            self.gpu.map(|g| MemRange {
+                base: g.regs.0,
+                size: g.regs.1,
+            }),
+            self.gpu.map(|g| MemRange {
+                base: g.smmu.0,
+                size: g.smmu.1,
+            }),
+            self.gpu.map(|g| MemRange {
+                base: g.gpucc.0,
+                size: g.gpucc.1,
+            }),
         ]
         .into_iter()
         .flatten()

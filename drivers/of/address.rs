@@ -124,9 +124,26 @@ impl<'a> Device<'a, '_> {
         translate(MemRange { base, size }, self.parents)
     }
 
+    /// Resolve an indexed reg tuple and validate minimum size, alignment, and address width.
+    pub fn checked_reg(self, index: usize, min_size: u64, addr_bits: u32) -> Option<MemRange> {
+        self.reg(index)?.checked_mmio(min_size, addr_bits)
+    }
+
     /// Match named registers in firmware order. Use the supplied index only for unnamed arrays.
     pub fn named_reg(self, name: &str, default: usize) -> Option<MemRange> {
         self.reg(self.index("reg-names", name, default)?)
+    }
+
+    /// Match named registers and validate minimum size, alignment, and address width.
+    pub fn checked_named_reg(
+        self,
+        name: &str,
+        default: usize,
+        min_size: u64,
+        addr_bits: u32,
+    ) -> Option<MemRange> {
+        self.named_reg(name, default)?
+            .checked_mmio(min_size, addr_bits)
     }
 
     fn index(self, key: &str, name: &str, default: usize) -> Option<usize> {

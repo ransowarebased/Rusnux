@@ -124,6 +124,50 @@ pub struct DpuCatalog {
 }
 
 impl DpuCatalog {
+    /// Decodes a [`DpuCatalog`] from raw big-endian `qcom,sde-*` device-tree property payloads.
+    pub fn from_raw(
+        top: u32,
+        ctl_cells: &[u8],
+        mixer_cells: &[u8],
+        sspp_cells: &[u8],
+        sspp_types: &[u8],
+        intf_cells: &[u8],
+        intf_types: &[u8],
+    ) -> Option<Self> {
+        fn parse_blocks(raw: &[u8]) -> Option<BlockList> {
+            let mut vals = [0u32; MAX_BLOCKS];
+            let mut len = 0usize;
+            for cell in raw.chunks_exact(4).take(MAX_BLOCKS) {
+                vals[len] = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]);
+                len += 1;
+            }
+            (len != 0).then(|| BlockList::new(&vals[..len]))
+        }
+        fn parse_mask(raw: &[u8], wanted: &[u8]) -> u32 {
+            raw.split(|&b| b == 0)
+                .take(MAX_BLOCKS)
+                .enumerate()
+                .filter(|(_, s)| *s == wanted)
+                .fold(0u32, |mask, (i, _)| mask | (1u32 << i))
+        }
+        let vig_mask = parse_mask(sspp_types, b"vig");
+        let mut sspp_class = [PipeClass::Dma; MAX_BLOCKS];
+        for (i, class) in sspp_class.iter_mut().enumerate() {
+            if vig_mask & (1u32 << i) != 0 {
+                *class = PipeClass::Vig;
+            }
+        }
+        Some(Self {
+            top: top as usize,
+            ctl: parse_blocks(ctl_cells)?,
+            mixer: parse_blocks(mixer_cells)?,
+            sspp: parse_blocks(sspp_cells)?,
+            sspp_class,
+            intf: parse_blocks(intf_cells)?,
+            dsi_intf_mask: parse_mask(intf_types, b"dsi"),
+        })
+    }
+
     /// Index of a pipe among the pipes of its own class (`VIG0`, `DMA1`, ...).
     fn class_index(&self, pipe: usize) -> u32 {
         let class = self.sspp_class[pipe];
@@ -449,5 +493,20 @@ mod tests {
         assert_eq!(scanout.wait_vblank(1, || {}), Ok(1));
         assert_eq!(scanout.io.read(0x1000 + TOP_INTR_EN), 1 << 27);
         assert_eq!(scanout.io.read(0x1000 + TOP_INTR_CLEAR), 1 << 27);
+    }
+
+    #[test]
+    fn decodes_catalog_from_raw_dt_cells() {
+        let decoded = DpuCatalog::from_raw(
+            0x1000,
+            &[0, 0, 0x20, 0x00, 0, 0, 0x22, 0x00],
+            &[0, 0x04, 0x50, 0x00, 0, 0x04, 0x60, 0x00],
+            &[0, 0, 0x50, 0x00, 0, 0x02, 0x50, 0x00, 0, 0x02, 0x70, 0x00],
+            b"vig\0dma\0dma\0",
+            &[0, 0x06, 0xb0, 0x00, 0, 0x06, 0xb8, 0x00],
+            b"none\0dsi\0",
+        )
+        .unwrap();
+        assert_eq!(decoded, catalog());
     }
 }

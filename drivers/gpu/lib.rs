@@ -38,7 +38,8 @@ pub use a6xx::{CommandProcessor, CpError, IndirectBuffer, RingMemory, RBBM_STATU
 pub use io_pgtable::{IoPageTable, Prot, TablePages};
 pub use kgsl_device::{GpuBackend, KgslDevice, SubmitError, UserFault, UserMemory};
 pub use power::{
-    power_on, probe_gpu, Branch, GpuProbeReport, PowerError, PowerProfile, SM6125_GPU_POWER,
+    power_on, probe_gpu, Branch, GpuProbeReport, GpuWindows, PowerError, PowerProfile,
+    GPUCC_MIN_SIZE, KGSL_REG_MIN_SIZE, KGSL_SMMU_MIN_SIZE, SM6125_GPU_POWER,
 };
 pub use regio::{Mmio, RegisterIo};
 pub use smmu::{ArmSmmu, ContextFault, SmmuError, Stream};

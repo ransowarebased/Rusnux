@@ -603,6 +603,94 @@ impl<'a> Fdt<'a> {
         count
     }
 
+    /// Returns `true` if `/chosen/bootargs` contains whitespace-delimited token `arg`.
+    pub fn bootarg_present(&'a self, arg: &str) -> bool {
+        self.chosen_bootargs()
+            .is_some_and(|line| line.split_ascii_whitespace().any(|a| a == arg))
+    }
+
+    /// Calls `visit` with the MPIDR value of each enabled `/cpus/cpu` node using `enable-method = "psci"`.
+    pub fn for_each_psci_cpu(&'a self, mut visit: impl FnMut(u64)) {
+        self.devices(|d| {
+            let n = d.node;
+            if n.depth == 2
+                && d.parent().name == "cpus"
+                && n.str_prop("device_type") == Some("cpu")
+                && n.str_prop("enable-method") == Some("psci")
+            {
+                let mut reg = [MemRange::default()];
+                if n.read_reg(d.parent().address_cells(), 0, &mut reg) == 1 {
+                    visit(reg[0].base);
+                }
+            }
+        });
+    }
+
+    /// Discovers a GICv3 node (`arm,gic-v3`), validating alignment, stride, and
+    /// redistributor coverage for at least 8 CPUs.
+    ///
+    /// Returns `(dist, redist, redist_stride, gic_phandle)`.
+    pub fn gic_v3_resources(
+        &'a self,
+        addr_bits: u32,
+    ) -> Option<(MemRange, MemRange, usize, Option<u32>)> {
+        let mut found = None;
+        self.devices(|d| {
+            let n = d.node;
+            if !n.is_compatible("arm,gic-v3")
+                || !n.has_property("interrupt-controller")
+                || n.interrupt_cells() != Some(3)
+            {
+                return;
+            }
+            let stride = if n.has_property("redistributor-stride") {
+                n.u64_prop("redistributor-stride")
+            } else {
+                Some(0x20000)
+            };
+            let Some(stride) = stride.filter(|s| *s >= 0x20000 && s.is_multiple_of(0x10000)) else {
+                return;
+            };
+            let Some(min_redist) = stride.checked_mul(7).and_then(|s| s.checked_add(0x20000))
+            else {
+                return;
+            };
+            if let (Some(dist), Some(redist)) = (
+                d.checked_reg(0, 0x10000, addr_bits),
+                d.checked_reg(1, min_redist, addr_bits),
+            ) {
+                if dist.base.is_multiple_of(0x10000) && redist.base.is_multiple_of(0x10000) {
+                    found = Some((dist, redist, stride as usize, n.phandle()));
+                }
+            }
+        });
+        found
+    }
+
+    /// Discovers virtual and non-secure physical timer PPIs from `arm,armv8-timer`,
+    /// accepting interrupts routed to `gic_phandle` or chained through `wake_parent`.
+    ///
+    /// Returns `(virtual_ppi, physical_ppi)`.
+    pub fn armv8_timer_ppis(
+        &'a self,
+        gic_phandle: u32,
+        wake_parent: Option<(u32, u32)>,
+    ) -> Option<(u32, u32)> {
+        let mut found = None;
+        self.devices(|d| {
+            if !d.node.is_compatible("arm,armv8-timer") {
+                return;
+            }
+            if let (Some((p, pt)), Some((v, vt))) = (d.ppi(1), d.ppi(2)) {
+                if pt != vt && p == v && (p == gic_phandle || wake_parent == Some((p, gic_phandle)))
+                {
+                    found = Some((vt, pt));
+                }
+            }
+        });
+        found
+    }
+
     /// Collects reserved memory regions from `/reserved-memory/*` and the FDT
     /// memory reservation map block.
     pub fn reserved_memory_regions(&'a self, out: &mut [ReservedMemRange<'a>]) -> usize {

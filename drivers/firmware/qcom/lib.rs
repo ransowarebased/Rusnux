@@ -36,3 +36,30 @@ pub use smcinvoke::{
     SMCINVOKE_IOCTL_SERVER_REQ,
 };
 pub use tzlog::{TzLogError, TzLogHeader, TzLogReader, TZ_LOG_BASE_ADDR};
+
+/// Outcome of the strictly read-only Qualcomm SCM and QSEECOM boot probe.
+#[derive(Clone, Copy, Debug)]
+pub struct PlatformTrustZoneReport {
+    /// Whether SMC64 calling convention is supported by firmware, if queried successfully.
+    pub smc64: Result<bool, ScmError>,
+    /// Read-only SCM capability and PAS support report.
+    pub scm: ScmProbeReport,
+    /// Optional read-only QSEECOM reserved-memory metadata report (never dereferences memory).
+    pub qseecom: Option<QseecomProbeReport>,
+}
+
+/// Runs strictly read-only SCM capability checks and optional QSEECOM metadata inspection.
+pub fn probe_platform_readonly<F: SmcFn>(
+    smc: F,
+    qsee_region: Option<(u64, u64)>,
+) -> PlatformTrustZoneReport {
+    let client = ScmClient::new(smc);
+    let smc64 = client.is_smc64_supported();
+    let scm = probe_scm_readonly(&client);
+    let qseecom = qsee_region.map(|(base, size)| probe_qseecom_region(base, size));
+    PlatformTrustZoneReport {
+        smc64,
+        scm,
+        qseecom,
+    }
+}

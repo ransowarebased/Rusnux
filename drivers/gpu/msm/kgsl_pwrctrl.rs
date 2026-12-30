@@ -19,6 +19,24 @@ const fn branch(cbcr: usize) -> Branch {
     }
 }
 
+/// Minimum MMIO aperture size required for the KGSL 3D register block.
+pub const KGSL_REG_MIN_SIZE: u64 = 0x3000;
+/// Minimum MMIO aperture size required for the GPU SMMU v2 block.
+pub const KGSL_SMMU_MIN_SIZE: u64 = 0x10000;
+/// Minimum MMIO aperture size required for the GPU clock controller (`gpucc`).
+pub const GPUCC_MIN_SIZE: u64 = 0x5004;
+
+/// Translated MMIO windows required to probe an Adreno GPU with SMMU and GPUCC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuWindows {
+    /// KGSL register window `(base, size)`.
+    pub regs: (u64, u64),
+    /// GPU SMMU register window `(base, size)`.
+    pub smmu: (u64, u64),
+    /// GPU clock controller register window `(base, size)`.
+    pub gpucc: (u64, u64),
+}
+
 /// GPU power domain description for Qualcomm SM6125 (`trinket`).
 ///
 /// CBCR offsets come from the `clk_branch` tables of the stock `Image`;

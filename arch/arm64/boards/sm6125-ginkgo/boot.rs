@@ -5,8 +5,8 @@ pub use super::poll_usb_console as poll_console;
 use rusnux_arch_aarch64::timer;
 use rusnux_drivers::{gpio_keys, qcom_wdt, sdhci_msm, spmi_pmic_arb};
 use rusnux_drv_storage::SdhciHost;
-use rusnux_drv_trustzone::qseecom::probe_qseecom_region;
-use rusnux_drv_trustzone::scm::{probe_scm_readonly, ArmSmcccTransport, ScmClient};
+use rusnux_drv_trustzone::probe_platform_readonly;
+use rusnux_drv_trustzone::scm::ArmSmcccTransport;
 use rusnux_kernel_core::log_info;
 
 /// MMIO windows actually bound by the enabled devices.
@@ -55,19 +55,12 @@ pub fn report_early_devices() {
         );
     }
     if let Some((engine, bam, irq)) = r.qce {
-        let qce = rusnux_drv_trustzone::QceProfile {
-            crypto_base: engine.base,
-            crypto_size: engine.size,
-            bam_base: bam.base,
-            bam_size: bam.size,
-            bam_spi_irq: irq,
-        };
         log_info!(
             "of",
             "QCE={:#x} BAM={:#x} SPI={}",
-            qce.crypto_base,
-            qce.bam_base,
-            qce.bam_spi_irq
+            engine.base,
+            bam.base,
+            irq
         );
     }
     super::graphics::run_requested_checks();
@@ -167,17 +160,13 @@ pub fn report_storage(host: &SdhciHost) {
 /// # Safety
 /// Run on the boot CPU with mapped device windows.
 pub unsafe fn probe_platform() {
-    probe_scm_and_qseecom_readonly();
-}
-
-fn probe_scm_and_qseecom_readonly() {
-    let scm = ScmClient::new(ArmSmcccTransport);
-    let smc64 = scm.is_smc64_supported();
-    let sr = probe_scm_readonly(&scm);
+    let qsee = hardware().qsee;
+    let report = probe_platform_readonly(ArmSmcccTransport, qsee.map(|(r, _)| (r.base, r.size)));
+    let sr = report.scm;
     log_info!(
         "scm",
         "s64={:?} info={} pas={} sup={} mask=0x{:x} err={} r0={} r1=0x{:x} r2=0x{:x}",
-        smc64,
+        report.smc64,
         u8::from(sr.info_avail_ok),
         u8::from(sr.pas_supported_call_avail),
         sr.pas_supported_count,
@@ -187,18 +176,14 @@ fn probe_scm_and_qseecom_readonly() {
         sr.last_pas_ret1,
         sr.last_pas_ret2
     );
-
-    // Report the live reservation without reading its contents.
-    let Some((region, no_map)) = hardware().qsee else {
-        return;
-    };
-    let qr = probe_qseecom_region(region.base, region.size);
-    log_info!(
-        "qseecom",
-        "base=0x{:x} size=0x{:x} no_map={} mem={}",
-        qr.base,
-        qr.size,
-        u8::from(no_map),
-        u8::from(qr.mem_inspected)
-    );
+    if let (Some(qr), Some((_, no_map))) = (report.qseecom, qsee) {
+        log_info!(
+            "qseecom",
+            "base=0x{:x} size=0x{:x} no_map={} mem={}",
+            qr.base,
+            qr.size,
+            u8::from(no_map),
+            u8::from(qr.mem_inspected)
+        );
+    }
 }
