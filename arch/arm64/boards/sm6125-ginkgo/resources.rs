@@ -130,19 +130,10 @@ pub struct Resources {
     pub cpus: Vec<u64>,
 }
 
-fn phandle(n: FdtNode<'_>) -> Option<u32> {
-    n.u32_prop("phandle")
-        .or_else(|| n.u32_prop("linux,phandle"))
-        .filter(|&p| p != 0 && p != u32::MAX)
-}
-
 // All current ARM64 device mappings use 39-bit identity addresses.
+#[inline]
 fn checked(r: MemRange, minimum: u64) -> Option<MemRange> {
-    (r.base != 0
-        && r.base.is_multiple_of(4)
-        && r.size >= minimum
-        && r.base.checked_add(r.size)? <= 1 << 39)
-        .then_some(r)
+    r.checked_mmio(minimum, 39)
 }
 
 fn spmi(d: Device<'_, '_>) -> Option<Spmi> {
@@ -159,25 +150,9 @@ fn spmi(d: Device<'_, '_>) -> Option<Spmi> {
 }
 
 fn offsets(n: FdtNode<'_>, name: &str) -> Option<Offsets> {
-    let raw = n.property(name)?.value;
     let mut out = Offsets::default();
-    for cell in raw.chunks_exact(4).take(out.values.len()) {
-        out.values[out.len] = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]);
-        out.len += 1;
-    }
-    (out.len != 0).then_some(out)
-}
-
-/// Bit `n` set when the `n`th string of a string-list property is `wanted`.
-fn matching(n: FdtNode<'_>, name: &str, wanted: &str) -> Option<u32> {
-    let raw = n.property(name)?.value;
-    Some(
-        raw.split(|&b| b == 0)
-            .take(8)
-            .enumerate()
-            .filter(|(_, s)| *s == wanted.as_bytes())
-            .fold(0, |mask, (i, _)| mask | (1 << i)),
-    )
+    out.len = n.read_u32_array(name, &mut out.values)?;
+    Some(out)
 }
 
 fn sde(d: Device<'_, '_>) -> Option<Display> {
@@ -189,9 +164,9 @@ fn sde(d: Device<'_, '_>) -> Option<Display> {
         ctl: offsets(n, "qcom,sde-ctl-off")?,
         mixer: offsets(n, "qcom,sde-mixer-off")?,
         sspp: offsets(n, "qcom,sde-sspp-off")?,
-        vig_mask: matching(n, "qcom,sde-sspp-type", "vig")?,
+        vig_mask: n.str_list_mask("qcom,sde-sspp-type", "vig")? & 0xff,
         intf: offsets(n, "qcom,sde-intf-off")?,
-        dsi_mask: matching(n, "qcom,sde-intf-type", "dsi")?,
+        dsi_mask: n.str_list_mask("qcom,sde-intf-type", "dsi")? & 0xff,
     })
 }
 
@@ -314,17 +289,17 @@ impl Resources {
                 {
                     if dist.base.is_multiple_of(0x10000) && redist.base.is_multiple_of(0x10000) {
                         gic = Some((dist, redist, stride as usize));
-                        irq.gic = phandle(n);
+                        irq.gic = n.phandle();
                     }
                 }
             } else if n.is_compatible("qcom,mpm-gic") && n.interrupt_cells() == Some(3) {
-                irq.wake = phandle(n).zip(n.u32_prop("interrupt-parent"));
+                irq.wake = n.phandle().zip(n.u32_prop("interrupt-parent"));
             } else if n.is_compatible("qcom,spmi-pmic-arb") {
                 arb = spmi(d);
             } else if n.is_compatible("qcom,gcc-trinket") || n.is_compatible("qcom,gcc-sm6125") {
                 gcc = first(0x38010);
                 if gcc.is_some() && n.u32_prop("#clock-cells") == Some(1) {
-                    irq.gcc = phandle(n);
+                    irq.gcc = n.phandle();
                 }
             } else if n.is_compatible("qcom,sde-kms") {
                 display = sde(d);
@@ -343,7 +318,8 @@ impl Resources {
             } else if n.is_compatible("qcom,pshold") {
                 pshold = d.named_reg("pshold-base", 0).and_then(|r| checked(r, 4));
             } else if n.is_compatible("qcom,qusb2phy") {
-                phy = phandle(n)
+                phy = n
+                    .phandle()
                     .zip(
                         d.named_reg("qusb_phy_base", 0)
                             .and_then(|r| checked(r, 0xfc)),

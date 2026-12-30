@@ -106,6 +106,52 @@ impl RamoopsConsole {
         self.initialized = true;
     }
 
+    /// Cleans the header and the last `len` bytes written starting at `prev_start`
+    /// out of the data cache so warm resets can observe them.
+    pub fn clean_written(&self, prev_start: usize, len: usize) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use rusnux_arch_aarch64::cacheflush;
+            if self.base == 0 || self.total_size <= RamoopsHeader::SIZE {
+                return;
+            }
+            cacheflush::clean_dcache_range(self.base, RamoopsHeader::SIZE.max(64));
+            if self.capacity == 0 || len == 0 {
+                return;
+            }
+            let data = self.data_base();
+            let written = len.min(self.capacity);
+            let off = prev_start % self.capacity;
+            let first = written.min(self.capacity - off);
+            cacheflush::clean_dcache_range(data + off, first);
+            if written > first {
+                cacheflush::clean_dcache_range(data, written - first);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = (prev_start, len);
+    }
+
+    /// Appends `s`, flushes ordering barriers, and cleans the touched cache lines.
+    pub fn write_str_clean(&mut self, s: &str) {
+        let prev_start = self.read_header().start as usize;
+        self.write_str(s);
+        self.flush();
+        self.clean_written(prev_start, s.len());
+    }
+
+    /// Flushes ordering barriers and cleans the ring header cache line.
+    pub fn flush_clean(&mut self) {
+        self.flush();
+        #[cfg(target_arch = "aarch64")]
+        if self.base != 0 {
+            rusnux_arch_aarch64::cacheflush::clean_dcache_range(
+                self.base,
+                RamoopsHeader::SIZE.max(64),
+            );
+        }
+    }
+
     /// Copy the live ring contents in chronological order into `out`.
     /// Returns the number of bytes copied.
     pub fn dump_to(&self, out: &mut [u8]) -> usize {

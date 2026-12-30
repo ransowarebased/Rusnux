@@ -24,20 +24,20 @@ use super::peripherals;
 use super::resources::Resources;
 use alloc::boxed::Box;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use rusnux_arch_aarch64::cputype::MidrInfo;
 use rusnux_arch_aarch64::gic::{GicV3, InterruptController};
 use rusnux_arch_aarch64::psci::{Conduit, PsciClient};
 use rusnux_arch_aarch64::smp::{self, CpuCluster};
-use rusnux_arch_aarch64::{barrier, cacheflush, sysreg, IrqSafeSpinLock};
+use rusnux_arch_aarch64::{barrier, sysreg, IrqSafeSpinLock};
 use rusnux_drivers::simplefb::{self, SimpleFb, BANNER_BAR_HEIGHT};
 use rusnux_drivers::{
     dwc3_qcom, fbcon, gpio_keys, msm_poweroff, qcom_geni_serial, qcom_wdt, StackBuf,
 };
 use rusnux_drv_console::ConsoleDriver;
 use rusnux_drv_display::{Color, Framebuffer};
-use rusnux_fs::ramoops::{RamoopsConsole, RamoopsHeader};
+use rusnux_fs::ramoops::RamoopsConsole;
 use rusnux_kernel_core::console;
 
 pub use gpio_keys::ButtonSnapshot;
@@ -65,6 +65,7 @@ const FBCON_SCALE: usize = 2;
 
 static HARDWARE: AtomicPtr<Resources> = AtomicPtr::new(core::ptr::null_mut());
 static RAMOOPS: IrqSafeSpinLock<Option<RamoopsConsole>> = IrqSafeSpinLock::new(None);
+static BUFFERS_MAPPED_NC: AtomicBool = AtomicBool::new(false);
 
 fn classify_kryo260(info: MidrInfo) -> CpuCluster {
     if info.implementer == QCOM_IMPLEMENTER && info.part_num == SM6125_KRYO260_LITTLE_PART {
@@ -116,42 +117,17 @@ pub fn read_buttons() -> Option<ButtonSnapshot> {
     gpio_keys::read_pmic_buttons()
 }
 
-/// Informs `simplefb` whether `cont_splash_region` is mapped `NormalNc`.
+/// Records whether firmware reserved console buffers (`splash`/`ramoops`) are mapped `NormalNc`.
 #[inline]
 pub fn set_fb_mapped_nc(mapped_nc: bool) {
+    BUFFERS_MAPPED_NC.store(mapped_nc, Ordering::Release);
     simplefb::set_fb_mapped_nc(mapped_nc);
 }
 
-fn clean_ramoops_written(base: usize, total_size: usize, prev_start: usize, len: usize) {
-    if base == 0 || total_size <= RamoopsHeader::SIZE {
-        return;
-    }
-    cacheflush::clean_dcache_range(base, RamoopsHeader::SIZE.max(64));
-    let cap = total_size.saturating_sub(RamoopsHeader::SIZE);
-    if cap == 0 || len == 0 {
-        return;
-    }
-    let data = base + RamoopsHeader::SIZE;
-    let written = len.min(cap);
-    let off = prev_start % cap;
-    let first = written.min(cap - off);
-    cacheflush::clean_dcache_range(data + off, first);
-    if written > first {
-        cacheflush::clean_dcache_range(data, written - first);
-    }
-}
-
-fn write_ramoops_and_clean(s: &str) {
-    if let Some(ref mut ramoops) = *RAMOOPS.lock() {
-        let prev_start = ramoops.read_header().start as usize;
-        ramoops.write_str(s);
-        ramoops.flush();
-        clean_ramoops_written(ramoops.base(), ramoops.total_size(), prev_start, s.len());
-    }
-}
-
 fn write_log_sinks(s: &str) {
-    write_ramoops_and_clean(s);
+    if let Some(ref mut ramoops) = *RAMOOPS.lock() {
+        ramoops.write_str_clean(s);
+    }
     fbcon::write_str(s);
 }
 
@@ -200,10 +176,7 @@ pub fn init_console(progress: fn()) {
         let mut r =
             unsafe { RamoopsConsole::new(region.base as usize, region.size as usize, true) };
         if r.init().is_ok() {
-            let prev_start = r.read_header().start as usize;
-            r.write_str(BOOT_MARKER);
-            r.flush();
-            clean_ramoops_written(r.base(), r.total_size(), prev_start, BOOT_MARKER.len());
+            r.write_str_clean(BOOT_MARKER);
             *RAMOOPS.lock() = Some(r);
         }
     }
@@ -246,8 +219,7 @@ pub fn poll_usb_console() {
 pub fn flush_persistent_logs() {
     flush_fbcon();
     if let Some(ref mut ramoops) = *RAMOOPS.lock() {
-        ramoops.flush();
-        cacheflush::clean_dcache_range(ramoops.base(), RamoopsHeader::SIZE.max(64));
+        ramoops.flush_clean();
     }
     poll_usb_console();
 }
@@ -269,7 +241,9 @@ pub fn read_hw_watchdog() -> (u32, u32, u32, u32) {
 
 /// Best-effort panic marker. Skips the ring on uncached secondaries and early boot.
 pub fn try_record_panic(message: &str) {
-    if sysreg::read_sctlr_el1() & sysreg::sctlr::M == 0 || !simplefb::is_fb_mapped_nc() {
+    if sysreg::read_sctlr_el1() & sysreg::sctlr::M == 0
+        || !BUFFERS_MAPPED_NC.load(Ordering::Acquire)
+    {
         return;
     }
     if let Some(mut guard) = RAMOOPS.try_lock() {

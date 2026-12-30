@@ -89,19 +89,13 @@ pub struct PlatformDriver {
 
 /// Returns the non-zero, non-sentinel phandle of `node`, if present.
 pub fn node_phandle(node: FdtNode<'_>) -> Option<u32> {
-    node.u32_prop("phandle")
-        .or_else(|| node.u32_prop("linux,phandle"))
-        .filter(|&p| p != 0 && p != u32::MAX)
+    node.phandle()
 }
 
 /// Validates that `range` is non-zero, 4-byte aligned, at least `minimum` bytes,
 /// and fits within the 39-bit identity-mapped address space.
 pub fn checked_mmio(range: MemRange, minimum: u64) -> Option<MemRange> {
-    (range.base != 0
-        && range.base.is_multiple_of(4)
-        && range.size >= minimum
-        && range.base.checked_add(range.size)? <= 1 << 39)
-        .then_some(range)
+    range.checked_mmio(minimum, 39)
 }
 
 /// Returns `true` if `node`'s `compatible` list contains any entry from `driver.of_match_table`.

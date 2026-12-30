@@ -42,6 +42,19 @@ pub struct MemRange {
     pub size: u64,
 }
 
+impl MemRange {
+    /// Validates that this range is non-zero, 4-byte aligned, at least `min_size`
+    /// bytes long, and fits within `addr_bits` of physical address space.
+    pub fn checked_mmio(self, min_size: u64, addr_bits: u32) -> Option<Self> {
+        let limit = 1u64.checked_shl(addr_bits)?;
+        (self.base != 0
+            && self.base.is_multiple_of(4)
+            && self.size >= min_size
+            && self.base.checked_add(self.size)? <= limit)
+            .then_some(self)
+    }
+}
+
 /// Reserved memory region parsed from `mem_rsvmap` or `/reserved-memory/*`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReservedMemRange<'a> {
@@ -195,6 +208,38 @@ impl<'a> FdtNode<'a> {
     /// Reads direct two-cell big-endian `u64` property `name`.
     pub fn u64_prop(&self, name: &str) -> Option<u64> {
         self.property(name)?.as_u64()
+    }
+
+    /// Returns the non-zero, non-sentinel phandle of this node, if present.
+    pub fn phandle(&self) -> Option<u32> {
+        self.u32_prop("phandle")
+            .or_else(|| self.u32_prop("linux,phandle"))
+            .filter(|&p| p != 0 && p != u32::MAX)
+    }
+
+    /// Reads up to `out.len()` big-endian `u32` cells from property `name`.
+    /// Returns `None` if the property is missing or has zero complete cells.
+    pub fn read_u32_array(&self, name: &str, out: &mut [u32]) -> Option<usize> {
+        let raw = self.property(name)?.value;
+        let mut count = 0usize;
+        for cell in raw.chunks_exact(4).take(out.len()) {
+            out[count] = u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]);
+            count += 1;
+        }
+        (count != 0).then_some(count)
+    }
+
+    /// Returns a bitmask with bit `n` set whenever the `n`th entry (up to 32)
+    /// of string-list property `name` equals `wanted`.
+    pub fn str_list_mask(&self, name: &str, wanted: &str) -> Option<u32> {
+        let raw = self.property(name)?.value;
+        Some(
+            raw.split(|&b| b == 0)
+                .take(32)
+                .enumerate()
+                .filter(|(_, s)| *s == wanted.as_bytes())
+                .fold(0u32, |mask, (i, _)| mask | (1u32 << i)),
+        )
     }
 
     /// Returns the first string in the node's `compatible` property, if present.
