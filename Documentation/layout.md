@@ -56,11 +56,11 @@ as a unified multiplatform image (default) or without vendor/board crates:
 | SELinux policy server, AVC and selinuxfs | [security/selinux](../security/selinux), policy parsing in [ss](../security/selinux/ss) |
 | SELinux task and inode hooks, xattrs and tests | [hooks.rs](../security/selinux/hooks.rs), [xattr.rs](../fs/xattr.rs), [selinuxfs_vfs.rs](../security/selinux/selinuxfs_vfs.rs), [policy and unit tests](../tools/testing/selftests/selinux), [syscall tests](../tools/testing/selftests/syscalls/selinux.rs), [EL0 enforcement proof](../tools/testing/run-selinux.ps1) |
 | Device Tree and ARM64 setup | [devtree.rs](../arch/arm64/kernel/devtree.rs), [setup.rs](../arch/arm64/kernel/setup.rs), [board code](../arch/arm64/boards), [vmlinux.lds](../arch/arm64/kernel/vmlinux.lds) |
-| Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/exec.rs](../fs/exec.rs), [user_mm.rs](../kernel/user_mm.rs) |
+| Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [kernel/fs/exec.rs](../kernel/fs/exec.rs), [fs/exec.rs](../fs/exec.rs), [user_mm.rs](../kernel/user_mm.rs) |
 | Tasks, scheduling and waits | [kernel/sched/core.rs](../kernel/sched/core.rs), [kernel/sched/wait.rs](../kernel/sched/wait.rs), [kernel/cred.rs](../kernel/cred.rs), [kernel/printk](../kernel/printk) |
 | Page allocation, heap, process address spaces | [mm](../mm) |
 | Linux syscall numbers, layouts and dispatch | [unistd.rs](../include/uapi/asm-generic/unistd.rs), [include/uapi](../include/uapi), [include/linux/syscalls.rs](../include/linux/syscalls.rs) |
-| Process state and syscall implementations | [include/linux/sched.rs](../include/linux/sched.rs), [kernel/syscalls.rs](../kernel/syscalls.rs), [subsystem map](#system-calls) |
+| Process state and syscall implementations | [kernel/runtime.rs](../kernel/runtime.rs), [include/linux/sched.rs](../include/linux/sched.rs), [kernel/syscalls.rs](../kernel/syscalls.rs), [subsystem map](#system-calls) |
 | Pipes and local sockets | [fs/pipe.rs](../fs/pipe.rs), [net/unix/af_unix.rs](../net/unix/af_unix.rs) |
 | File encryption and verified blocks | [fs/crypto](../fs/crypto), [lib/crypto](../lib/crypto), [dm-verity-target.rs](../drivers/md/dm-verity-target.rs) |
 | Block interface and GPT | [block](../block), [block/partitions/efi.rs](../block/partitions/efi.rs) |
@@ -82,12 +82,12 @@ Calls such as `clone`, `execve`, `wait4` and `rt_sigreturn` can switch or
 replace the saved frame. For a `read`, the [ABI dispatcher](../kernel/compat/dispatch.rs)
 decodes the syscall number in `x8` and arguments in `x0..x5`. The
 [runtime binding](../kernel/syscalls.rs) forwards the typed arguments
-to [fs/read_write.rs](../fs/read_write.rs).
+to [kernel/fs/read_write.rs](../kernel/fs/read_write.rs), which uses the transfer helpers in [fs/read_write.rs](../fs/read_write.rs).
 
 | Operation | Implementation |
 | --- | --- |
 | Identity, resource limits, groups, capabilities | [kernel/sys.rs](../kernel/sys.rs), [groups.rs](../kernel/groups.rs), [capability.rs](../kernel/capability.rs) |
-| Process creation, image replacement, exit and wait | [kernel/fork.rs](../kernel/fork.rs), [fs/exec.rs](../fs/exec.rs), [kernel/exit.rs](../kernel/exit.rs) |
+| Process creation, image replacement, exit and wait | [kernel/fork.rs](../kernel/fork.rs), [kernel/fs/exec.rs](../kernel/fs/exec.rs), [fs/exec.rs](../fs/exec.rs), [kernel/exit.rs](../kernel/exit.rs) |
 | Scheduling, signals and futexes | [kernel/sched/syscalls.rs](../kernel/sched/syscalls.rs), [signal.rs](../kernel/signal.rs), [signal frames](../kernel/signal_frame.rs), [futex](../kernel/futex/) |
 | Clocks, sleep and interval timers | [posix-timers.rs](../kernel/time/posix-timers.rs), [hrtimer.rs](../kernel/time/hrtimer.rs), [itimer.rs](../kernel/time/itimer.rs) |
 | Syscall filters and tracing | [kernel/seccomp.rs](../kernel/seccomp.rs), [kernel/trace/trace_syscalls.rs](../kernel/trace/trace_syscalls.rs) |
@@ -152,7 +152,7 @@ For an initramfs boot, `run_init_process` in [init/main.rs](../init/main.rs)
 starts `rdinit=` or the first available init candidate as PID 1. The [scheduler](../kernel/sched/core.rs)
 tracks up to 16 EL0 tasks on the boot CPU. A private [address space](../kernel/user_mm.rs)
 uses a 16 MiB arena with its own translation tables. A `vfork` child borrows
-the parent's address space until exec or exit. [execve](../fs/exec.rs)
+the parent's address space until exec or exit. [execve](../kernel/fs/exec.rs)
 uses the VFS to borrow immutable executable bytes or read the file, resolves
 [script interpreters](../fs/binfmt_script.rs) up to four levels deep and
 loads AArch64 ET_EXEC or ET_DYN images. PID 1 and execve share this path.
@@ -207,10 +207,11 @@ IRQ dispatch, the scheduler tick, EL0 supervision and reboot handling together.
 The [Ginkgo board](../arch/arm64/boards/sm6125-ginkgo/lib.rs) includes the
 Qualcomm hardware watchdog driver.
 
-- [kernel/lib.rs](../kernel/lib.rs) builds the VFS and ELF parser with the
-  core services and includes the syscall modules in `rusnux-kernel-core`.
-  [include/linux/sched.rs](../include/linux/sched.rs) (mounted as `runtime`)
-  owns process state. This lets the handlers access private state without
+- [kernel/lib.rs](../kernel/lib.rs) imports the VFS and ELF parser from
+  `rusnux-fs` and keeps task-specific syscall adapters in `rusnux-kernel-core`.
+  [include/linux/sched.rs](../include/linux/sched.rs) defines task IDs, states
+  and wait requests. [kernel/runtime.rs](../kernel/runtime.rs) owns process
+  state. This lets the handlers access private state without
   adding a dependency on the kernel crate to the filesystem, networking or
   memory crates.
 - [mm/lib.rs](../mm/lib.rs) supplies the same allocator to core and board code.
@@ -292,10 +293,11 @@ For a host-side DTB check, compile the matcher with a host Rust compiler.
 Pass the byte offset as a second argument for a concatenated DTB file.
 
 ```powershell
-rustc --edition 2021 tools/testing/check-dtb.rs -o target/check-dtb.exe
+cargo build --locked --manifest-path tools/testing/Cargo.toml --target x86_64-pc-windows-msvc
+$checker = "tools/testing/target/x86_64-pc-windows-msvc/debug/check-dtb.exe"
 qemu-system-aarch64 -M virt,dumpdtb=target/virt.dtb -cpu cortex-a53 -m 512M -nographic
-.\target\check-dtb.exe target/virt.dtb
-python tools/testing/test-device-tree.py target/check-dtb.exe
+& $checker target/virt.dtb
+python tools/testing/test-device-tree.py $checker
 ```
 
 The [host regression suite](../tools/testing/test-device-tree.py) also accepts
@@ -345,7 +347,7 @@ file that only exists because Rust needs a module or crate root.
 | `lib/global.rs` | none | Resettable global container (`Global<T>`) with documented lock order for boot self-test isolation. |
 | `lib/regio.rs` | none (closest: `drivers/base/regmap/`) | MMIO access trait shared by the GPU and display crates. |
 | `include/linux/console.rs` | `include/linux/console.h` | Also holds the registry (see below). |
-| `include/linux/sched.rs` | `include/linux/sched.h` | Also holds `KernelSyscallRuntime` (see below). |
+| `include/linux/sched.rs` | `include/linux/sched.h` | Shared task identities, states and wait requests. |
 | `drivers/android/binder/{ring,debug,selftest}.rs`, `node/ref_table.rs` | none | Fixed-capacity rings, state dumps and tests of the Rusnux engine. |
 | `drivers/iio/sensors.rs` | `drivers/iio/{accel,light,proximity}/` | One generic file for three sensor classes. |
 | `drivers/input/touchscreen/touch.rs` | `drivers/input/touchscreen/<chip>.c` | Generic event assembly, no chip driver yet. |
@@ -379,10 +381,9 @@ difference. Arrows give the Linux destination.
 
 ### Structure
 
-- `kernel/lib.rs` (`rusnux-kernel-core`) still compiles syscall-layer files of
-  `fs/`, `mm/`, `net/`, `drivers/` and `security/` through `#[path]` (see
-  [crate-boundaries.md](crate-boundaries.md)). `init/main.rs` does the same
-  with `arch/arm64/kernel/`, `arch/arm64/mm/` and `kernel/{reboot,watchdog,time}`.
+The [crate map](crate-boundaries.md) describes how Cargo dependencies and
+runtime adapters connect the kernel to other subsystems. Module paths stay
+within their owning directory trees.
 
 ### syscalls, fs, mm, kernel
 

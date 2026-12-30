@@ -1,162 +1,73 @@
-# Crate Boundaries and Dependency Graph
+# Crate boundaries and dependency graph
 
-This document records the integrated Cargo workspace DAG for Rusnux on `refactor/linux-1to1`, the subsystem crates extracted in Phase 5 and the Wave 2 cleanup, the cycle-breaking patterns used, and every remaining cross-directory `#[path]` directive along with the exact reason it stays or waits on a follow-up trait split.
+Each crate owns its Rust modules. Dependencies between crates go through Cargo.
+A module may use `#[path]` for a file below its own directory, for example
+`kernel/sched/core.rs`. No Rust module declaration reaches into a parent directory.
 
-## Design rules
+## Main dependency paths
 
-1. **Zero circular dependencies**: Shared types, error enums, and operation traits live in lower crates (primarily `include/linux` / `rusnux-linux` and `include/uapi` / `rusnux-uapi`). Higher crates register callbacks at init time rather than lower crates calling upward.
-2. **Facade re-exports**: Core crates keep existing public module paths (`rusnux_kernel_core::{fdt,vfs,device,log,rng,elf}`, `rusnux_arch_aarch64::*`, `rusnux_linux_compat::*`, `rusnux_drv_android::ioctl`, `rusnux_drv_trustzone::{scm,smcinvoke}`, `rusnux_drv_audio::{alsa,apr,fastrpc}`) so callers stay minimal and stable.
-3. **Zero file moves/renames for crate splits**: Linux v4.14 paths and filenames stay intact. Intra-crate `#[path]` directives pointing into a crate's own subdirectories are intentional where module names differ from Linux filenames.
-4. **Keep lean builds free of vendor crates**: `cargo check -p rusnux --target aarch64-unknown-none --no-default-features --features mach-qemu-virt` excludes `qcom-drivers` (`rusnux-drv-trustzone`, `rusnux-drv-gpu`, `rusnux-drv-modem`, `rusnux-drv-audio`) and gates Qcom modules (`rusnux-drv-psci/qcom`, `rusnux-char/qcom`) behind optional Cargo features.
-
-## Integrated workspace DAG
+An arrow points from a consumer to a dependency. The diagram shows selected
+edges. Use `cargo tree --locked -p rusnux` for the full graph of the current target.
 
 ```mermaid
 flowchart TD
-    uapi["rusnux-uapi (include/uapi: errno, ioctl, syscall_nr, types, linux/*, sound/asound)"]
-    lib["rusnux-lib (lib: once, kfifo, regio, crypto, fonts/font_8x8; optional global)"]
-    asm["rusnux-asm (arch/arm64/include/asm)"]
-    of["rusnux-of (drivers/of: fdt, address; optional alloc/kobj)"]
-
-    locking["rusnux-locking (kernel/locking)"]
-    smccc["rusnux-arm-smccc (arch/arm64/kernel)"]
-    psci["rusnux-drv-psci (drivers/firmware: psci; optional qcom/qcom_scm)"]
-    irqchip["rusnux-drv-irqchip (drivers/irqchip)"]
-    timer["rusnux-drv-clocksource (drivers/clocksource)"]
-
-    linux["rusnux-linux (include/linux: bus, console, socket, syscalls)"]
-    arch["rusnux-arch-aarch64 (arch/arm64)"]
-    compat["rusnux-linux-compat (kernel/compat)"]
-
-    printk["rusnux-printk (kernel/printk)"]
-    console["rusnux-drv-console (drivers/tty/serial)"]
-    block["rusnux-block (block)"]
-    dm["rusnux-dm (drivers/md)"]
-    fs["rusnux-fs (fs: binfmt_elf, binfmt_script, ext4, f2fs, fscrypt, ramoops, vfs)"]
-    char["rusnux-char (drivers/char: random, mem; optional qcom/adsprpc)"]
-    base["rusnux-drv-base (drivers/base: core, devtmpfs)"]
-
-    mm["rusnux-mm (mm)"]
-    net["rusnux-net (net)"]
-    android["rusnux-drv-android (drivers/android)"]
-    ion["rusnux-drv-ion (drivers/staging/android/ion)"]
-    security["rusnux-security (security)"]
-    bpf["rusnux-bpf (kernel/bpf)"]
-    cgroup["rusnux-cgroup (kernel/cgroup)"]
-
-    iommu["rusnux-drv-iommu (drivers/iommu)"]
-    storage["rusnux-drv-storage (drivers/mmc)"]
-    display["rusnux-drv-display (drivers/video)"]
-    input["rusnux-drv-input (drivers/input)"]
-    usb["rusnux-drv-usb (drivers/usb)"]
-    drvnet["rusnux-drv-net (drivers/net)"]
-    gpu["rusnux-drv-gpu (drivers/gpu)"]
-    modem["rusnux-drv-modem (drivers/soc/qcom: pil, qmi, apr, smcinvoke, transport)"]
-    tz["rusnux-drv-trustzone (drivers/firmware/qcom)"]
-    audio["rusnux-drv-audio (sound/soc/qcom)"]
-
-    kernel["rusnux-kernel-core (kernel)"]
-    drivers["rusnux-drivers (drivers: DT platform drivers + bus/clk/i2c/power/rtc/spmi/smem)"]
-    boards["board crates (qemu-virt, sm6125-ginkgo)"]
-    init["rusnux (init)"]
-
-    locking --> asm
-    lib -.->|feature: global| locking
-    psci --> smccc
-    psci --> asm
-    irqchip --> asm
-    timer --> asm
-    linux --> uapi
-    linux --> locking
-    arch --> asm
-    arch --> locking
-    arch --> psci
-    arch --> irqchip
-    arch --> timer
-    arch --> linux
-    arch --> uapi
-    compat --> arch
-    compat --> uapi
-
-    android --> uapi
-    bpf --> uapi
-    printk --> arch
-    printk --> linux
-    console --> linux
-    dm --> block
-    dm --> lib
-    fs --> block
-    fs --> dm
-    fs --> lib
-    fs --> of
-    fs --> uapi
-    fs --> console
+    init["rusnux (init)"] --> kernel["rusnux-kernel-core"]
+    init --> tests["rusnux-kernel-selftests"]
+    tests --> kernel
+    kernel --> fs["rusnux-fs"]
+    kernel --> net["rusnux-net"]
+    kernel --> mm["rusnux-mm"]
+    fs --> net
+    fs --> mm
+    fs --> block["rusnux-block"]
+    fs --> linux["rusnux-linux"]
+    fs --> uapi["rusnux-uapi"]
+    kernel --> arch["rusnux-arch"]
+    mm --> arch
     fs --> arch
-    char --> arch
-    char --> fs
-    char --> linux
-    char --> of
-    char --> printk
-    char -.->|feature: qcom| uapi
-    base --> arch
-    base --> char
-    base --> fs
-    base --> printk
-
-    gpu --> android
-    gpu --> iommu
-    gpu --> lib
-    gpu --> uapi
-    display --> lib
-    storage --> block
-    tz --> android
-    tz --> modem
-    tz --> psci
-    audio --> android
-    audio --> char
-    audio --> modem
-    audio --> uapi
-
-    kernel --> mm
-    kernel --> lib
-    kernel --> arch
-    kernel --> compat
-    kernel --> linux
-    kernel --> uapi
-    kernel --> android
-    kernel --> security
-    kernel --> fs
-    kernel --> char
-    kernel --> base
-    kernel --> net
-    kernel --> of
-    kernel --> printk
-    kernel --> bpf
-    kernel --> cgroup
-
-    drivers --> arch
-    drivers --> kernel
-    drivers --> linux
-    drivers --> fs
-    drivers --> console
-    drivers --> display
-    drivers --> input
-    drivers --> storage
-    drivers --> usb
-
-    init --> kernel
-    init --> arch
-    init --> fs
-    init --> of
-    init --> drivers
-    init --> boards
-    init -.->|features| gpu
-    init -.->|features| tz
-    init -.->|features| audio
-    init -.->|features| modem
+    arch --> arm["rusnux-arch-aarch64"]
+    arch --> x86["rusnux-arch-x86"]
+    arch --> host["rusnux-asm-generic"]
 ```
 
-## Extracted crates & Wave 2 cleanups
+[The architecture facade](../arch/lib.rs) selects one backend for the target.
+Generic code imports `rusnux_arch`. The Windows host uses the generic backend.
+The x86 UEFI boot test covers firmware handoff. ARM64 QEMU exercises the
+kernel, userspace and recovery paths.
+
+## Process and filesystem ownership
+
+- [Task interfaces](../include/linux/sched.rs) define shared task and wait types.
+  [Runtime state](../kernel/runtime.rs) belongs to the kernel. [PID 1 setup](../init/init_task.rs)
+  installs the mount namespace chosen by the boot profile.
+- [Filesystem modules](../fs/lib.rs) own descriptor operations, pipe and event
+  state, pathname handling, executable resolution and procfs. The adapters in
+  [kernel/fs.rs](../kernel/fs.rs) and [kernel/fs/](../kernel/fs/) connect those
+  operations to task state, user memory, scheduling and security hooks.
+  For example, `DescriptorHost` lets `fcntl` and `ioctl` use the current
+  descriptor table without a Cargo dependency from the filesystem to the kernel.
+- [ELF loading](../fs/elf_load.rs) accepts the vDSO image from the caller.
+  The kernel owns the build output and switches address spaces in
+  [the exec adapter](../kernel/fs/exec.rs).
+- [Boot selftests](../tools/testing/selftests/lib.rs) depend on the kernel.
+  With `selftests` enabled, [kernel/selftest.rs](../kernel/selftest.rs)
+  provides controlled access to state needed by these checks.
+
+## Verification
+
+Run these commands from the repository root. The two searches should print no matches.
+
+```powershell
+git grep -n -E '^\s*#\[path\s*=\s*"\.\./' -- '*.rs'
+git grep -n 'target_arch' -- '*.rs' '*Cargo.toml' ':!arch/**'
+cargo check --workspace --locked
+cargo check --locked -p rusnux --target aarch64-unknown-none --no-default-features --features mach-qemu-virt
+cargo test --locked --target x86_64-pc-windows-msvc -p rusnux-fs -p rusnux-net -p rusnux-lib -p rusnux-security -p rusnux-kernel-selftests --features rusnux-kernel-selftests/selftests
+```
+
+See [the source map](layout.md) for the boot and device-tree checks.
+
+## Historical crate extractions
 
 | Commit | Crate(s) | Directory | Notes & cycle-breaking pattern |
 | --- | --- | --- | --- |
@@ -176,51 +87,3 @@ flowchart TD
 | `969f4c7` | `rusnux-drv-psci`, `rusnux-drv-modem`, `rusnux-char` | `drivers/firmware`, `drivers/soc/qcom`, `drivers/char` | Moves `qcom_scm` (feature `qcom`), `smcinvoke`, `apr`, and `adsprpc` (feature `qcom`) to their owning crates (removes 4 cross-directory `#[path]` lines) |
 
 Wave 2 reduced `#[path]` lines containing `../` from **103** (`1866338`) to **92** (90 cross-directory directives below, plus 1 intra-crate sibling `net/netlink/af_netlink.rs:5` and 1 doc comment in `net/lib.rs:9`).
-
-## Remaining cross-directory `#[path]` directives (90)
-
-### 1. `kernel/lib.rs` (59 directives)
-
-Most modules in `kernel/lib.rs` still hit the Rust orphan rule because they contain `impl KernelSyscallRuntime` or `impl RunQueue` methods, or depend directly on `KernelSyscallRuntime`, `uaccess`, or `kernel/build.rs`'s `OUT_DIR/vdso.so`.
-
-| Category | Entries in `kernel/lib.rs` | Reason / follow-up plan |
-| --- | --- | --- |
-| Shared headers (`include/linux`) | `fs.rs`, `net.rs`, `sched.rs` | `net.rs` only needs `Errno` (can move into `rusnux-linux` directly); `fs.rs` references `VmArea`/`DirEntry`/`Stat`/`PageFlags`; `sched.rs` defines `KernelSyscallRuntime` (core runtime struct) |
-| Trivial / stub syscall files | `block/ioprio.rs`, `mm/{fadvise,madvise,mlock,mremap,msync,readahead}.rs`, `fs/{sync,locks}.rs`, `fs/ext4/file.rs` | No `impl KernelSyscallRuntime` field access; can move to owning crates as generic `fn<C>(_: &mut C, ...)` helpers |
-| Filesystem & VFS | `fs/proc/{base,namespaces,attr}.rs`, `fs/{d_path,elf_load,eventfd,eventpoll,exec,fcntl,file,file_table,vfs_file,ioctl,namei,namespace,open,pipe,read_write,readdir,select,stat,statfs,utimes,xattr}.rs` | Require `VfsHost`/`uaccess` traits in `include/linux`; `elf_load.rs` embeds `OUT_DIR/vdso.so` from `kernel/build.rs`; `fs/exec.rs` has `impl RunQueue`; `fs/proc/base.rs` reads `LoadedDynamicUserImage` and `PMM` |
-| Memory management | `mm/{mmap,mprotect,memfd}.rs` | Require `MmHost` trait (or moving `MmStruct` into `rusnux-mm`) |
-| Networking | `net/{socket.rs,unix/af_unix.rs,netlink/af_netlink_file.rs,ipv4/af_inet_file.rs,core/scm.rs}` | Require `NetHost` trait + `ProtoOps<C>`/`FileOperations<C>` in `include/linux` |
-| Security | `security/selinux/{hooks,selinuxfs_vfs}.rs` | Require `MacHost` trait in `include/linux` |
-| Drivers | `drivers/android/binder/rust_binder_main.rs`, `drivers/staging/android/ashmem_file.rs`, `drivers/tty/tty_io.rs` | Require `BinderHost`/`AshmemHost`/`TtyHost` traits in `include/linux` |
-| Arch & init glue | `kernel/entry/el0.rs`, `kernel/{signal_frame,syscalls,user_mm,uaccess}.rs`, `init/init_task.rs` | Direct `KernelSyscallRuntime` / `SyscallHandler` (`forward!`) / `RunQueue` bindings; moved under `kernel/` using `rusnux-arch` helpers |
-| Selftests | `tools/testing/selftests/{kernel.rs,syscalls/runtime.rs,syscalls/selinux.rs}` | Gated by `selftests` feature to test internal `rusnux-kernel-core` APIs |
-
-### 2. Early-boot cluster (`init/main.rs`, 11 directives)
-
-`setup.rs` imports optional `rusnux-board-*` crates (which already depend on `rusnux-arch-aarch64` and `rusnux-kernel-core`), pulling the other 10 files into `init/main.rs` via `crate::platform` and `crate::RUNTIME`.
-
-| Files | Follow-up plan |
-| --- | --- |
-| `arch/arm64/kernel/{setup,psci,irq,process,traps}.rs`, `arch/arm64/mm/{init,paging}.rs`, `kernel/{reboot,watchdog,time/tick-common}.rs`, `tools/testing/selftests/watchdog.rs` | 1. Inline the 4-line `SCTLR_EL1.C` clean check into `psci.rs` and register tick/watchdog callbacks in `irq.rs` (`rusnux-arch-aarch64`). 2. Introduce a `PlatformOps` hook table in `rusnux-kernel-core` to move `reboot`, `watchdog`, `mm/{init,paging}`, `process`, `traps`, and `watchdog` selftests out of `init/main.rs`. 3. Optionally move `setup.rs` (+ `devtree.rs`) into a dedicated `rusnux-platform` crate to reach 0 `#[path]` in `init/main.rs`. |
-
-### 3. Single-file vendor / coupling / layout exceptions (20 directives)
-
-| File | `#[path]` target | Why it stays |
-| --- | --- | --- |
-| `block/lib.rs:6` | `../drivers/block/brd.rs` | `rusnux-drivers` depends on `rusnux-kernel-core` -> `rusnux-fs` -> `rusnux-block`; moving here would create a cycle unless spawning a 1-file `rusnux-drv-block` crate |
-| `drivers/input/lib.rs:5` | `../iio/sensors.rs` | Same cycle with `rusnux-drivers` -> `rusnux-drv-input`; avoids a 1-file `rusnux-iio` crate |
-| `drivers/android/lib.rs:10` | `../staging/android/ashmem.rs` | Single-file staging driver; avoids a 1-file crate separate from `ion/` |
-| `drivers/firmware/qcom/lib.rs:10,12` | `../../crypto/msm/qcedev.rs`, `../../misc/qseecom.rs` | Single-file drivers in separate Linux directories; avoid 1-file crates |
-| `drivers/net/lib.rs:10` | `../staging/qcacld-3.0/core/hdd/src/wlan_hdd_main.rs` | Single-file staging scaffold; avoids a 1-file `rusnux-qcacld` crate |
-| `drivers/soc/qcom/lib.rs:13` | `../../rpmsg/qcom_glink_native.rs` | Single-file transport scaffold; avoids a 1-file `rusnux-rpmsg` crate |
-| `drivers/video/lib.rs:9,12` | `../gpu/drm/msm/dsi/dsi_host.rs`, `../gpu/drm/msm/sde/sde_kms.rs` | Moving into `rusnux-drv-gpu` would couple non-Qcom display (`selftests`) to optional `qcom-drivers` |
-| `net/lib.rs:15` | `../drivers/net/loopback.rs` | Used directly by `rusnux-net` (`rtnetlink`, `af_inet`); moving into `rusnux-drv-net` would couple generic networking to optional Qcom IPA/WLAN |
-| `fs/vfs.rs:7` | `../mm/shmem.rs` | Implements `fs/vfs.rs` traits (`Filesystem`, `Stat`, `NodeKind`, `VfsError`); moves to `rusnux-mm` once those traits lift into `include/linux/fs.rs` |
-| `fs/lib.rs:19` | `../tools/testing/selftests/filesystems/gpt.rs` | Mixes `rusnux_block::gpt` re-exports with `ext4`/`ramdisk` selftest helpers |
-| `security/selinux/mod.rs:10` | `../../tools/testing/selftests/selinux/selftest.rs` | Internal unit selftest using `use super::*;` on private items |
-| `tools/testing/check-dtb.rs:3,5,7` | `drivers/of/fdt.rs`, `arch/arm64/kernel/devtree.rs`, `arch/arm64/boards/sm6125-ginkgo/resources.rs` | Standalone host `rustc` binary built without Cargo |
-| `include/uapi/lib.rs:8,11,13,15` | `../asm-generic/{fcntl,ioctls,poll,termbits}.rs` | Mirrors upstream Linux `include/uapi/` vs `include/asm-generic/` layout |
-
-### 4. Intra-crate `#[path]` directives
-
-All other `#[path]` declarations (inside `drivers/lib.rs`, `arch/arm64/lib.rs`, `drivers/{iommu,irqchip,md,mmc,usb}/**`, `fs/{ext4/mod,lib,vfs}.rs`, `kernel/{cgroup,futex,printk}/**`, `mm/lib.rs`, `net/netlink/af_netlink.rs:5`, `security/selinux/mod.rs:{4,6,8,14}`, `tools/testing/selftests/kernel.rs`) point inside the same crate's own directory tree to preserve Linux v4.14 paths.
