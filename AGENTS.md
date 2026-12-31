@@ -24,10 +24,10 @@ Both ARM64 and x86-64 link `rusnux-kernel-core`, `rusnux-mm` (`GLOBAL_HEAP`,
 System calls, scheduler, `sigaltstack`, and `rseq` are shared under `kernel/`;
 architecture-specific entry, paging, signal frames, and firmware/device setup
 stay under `arch/arm64/` and `arch/x86/`. Both targets enforce W^X (`RO+X`
-`.text`, `RW+NX` RAM/data/stack/heap). ARM64 also maps its constants `RO+NX`
-(`arch/arm64/mm/paging.rs`) and reads the live tables back
-(`arch/arm64/mm/ptdump.rs`). x86-64 takes `.text` from the UEFI PE32+ headers
-(`arch/x86/boot/pe.rs`) and checks live `CR3`; its `.rdata` stays `RW+NX`.
+`.text`, `RO+NX` constants, `RW+NX` RAM/data/stack/heap) and read the live tables
+back. ARM64 does it in `arch/arm64/mm/paging.rs` and `ptdump.rs`. x86-64 takes
+`.text` and `.rdata` from the UEFI PE32+ headers (`arch/x86/boot/pe.rs`) and maps
+and checks them in `arch/x86/mm/init.rs`.
 State which architecture a change was verified on.
 
 ---

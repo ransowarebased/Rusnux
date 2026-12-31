@@ -1,16 +1,36 @@
 # x86-64 TrixiePup tests
 
-Both profiles run original x86-64 ELF programs in ring 3 after Rusnux exits
-UEFI boot services. Each uses a separate EFI build and a single virtual CPU.
+The disk-root and RAM-only profiles run original x86-64 ELF programs in ring 3
+after Rusnux exits UEFI boot services. Each profile uses a separate EFI build and a single virtual CPU.
 
 | Profile | Inputs and checks |
 | --- | --- |
 | [Disk root](storage.md) | Mount the reference ISO directly, start dash and test a writable overlay across three cold boots. QEMU also checks two failure cases. |
+| [ISO-free](#iso-free-suite) | Embed the ABI probe and a small shell stand-in, both assembled from this directory. CI runs this suite. |
 | [RAM-only](#ram-only-regression-suite) | Embed selected files in the EFI image and check 13 cases covering the ABI, dynamic linking, processes, pipes and signals. |
 
 For an interactive session with persistent files, follow the
 [VMware setup](storage.md#start-a-new-guest). Keep the ISO, extracted binaries
 and generated guest images local.
+
+## ISO-free suite
+
+This suite needs no external file, only Clang, ld.lld, Python and QEMU with
+EDK2/OVMF. It runs on Windows and Linux.
+
+~~~sh
+python tools/testing/test-x86_64.py --abi-only
+~~~
+
+[abi_cases.rs](abi_cases.rs) runs the ABI probe [abi.S](abi.S), then
+[prompt.S](prompt.S) with an argument to check argv, stdout and the exit status,
+and last as the shell. Dynamic linking, pipes and the original programs are only
+covered by the suites below.
+
+This script boots each suite twice: with `-cpu max` and with
+`-cpu max,-x2apic`. It checks the serial log for `x2APIC timer enabled` and
+`xAPIC timer enabled` respectively. QEMU emulates x2APIC since version 9.0; with
+an older one, both boots use xAPIC and the script says so.
 
 ## RAM-only regression suite
 
@@ -41,7 +61,7 @@ The first run checks the ISO digest and extracts the static BusyBox from initrd.
 
 | Origin | Program | Checked stdout | Exit |
 | --- | --- | --- | --- |
-| ABI probe | six syscalls, rseq abort, fork, preemption, SIGKILL, wait4, SIGUSR1 delivery on a sigaltstack stack and rt_sigreturn | empty | 0 |
+| ABI probe | six syscalls, rseq abort, fork, preemption, SIGKILL, wait4, SIGUSR1 delivery on a sigaltstack stack, rt_sigreturn, and nanosleep on an idle and on a busy CPU | empty | 0 |
 | initrd | busybox echo | static-ok | 0 |
 | initrd | busybox sh arithmetic | 42 | 7 |
 | main SFS | printf | glibc-42 | 0 |
@@ -82,8 +102,8 @@ Press Ctrl+C while cat waits. The shell should return to the prompt and accept e
 
 ## RAM-only scope and limits
 
-- Unified `BOOTX64.EFI` running on `rusnux-kernel-core`, `rusnux-mm` (`GLOBAL_HEAP`, `PMM`, `Space`, `UserLayout`), `rusnux-fs`, `rusnux-tty`, and `rusnux-arch`. Requires EFI identity mappings below 4 GiB, NX, xAPIC, and RDRAND. Extracts the PE32+ `.text` range via `EFI_LOADED_IMAGE_PROTOCOL` and verifies live-`CR3` W^X (`RO+X` `.text`, `RW+NX` data/stack/heap); `.rdata` stays `RW+NX`. Uses a 2 MiB kernel stack, a 48 MiB heap (`userspace`), and calibrated TSC on one CPU. Only use trusted programs.
-- Reuses 32 MiB `Space` arenas (recycled via `end_init_with_root` between sequential cases) with shared `kernel/sched/` preemption on xAPIC timer interrupts and syscall boundaries. Fork copies mapped pages. Clone and vfork support the shell and test cases. No general SMP or full POSIX threading semantics.
+- Unified `BOOTX64.EFI` running on `rusnux-kernel-core`, `rusnux-mm` (`GLOBAL_HEAP`, `PMM`, `Space`, `UserLayout`), `rusnux-fs`, `rusnux-tty`, and `rusnux-arch`. Requires EFI identity mappings below 4 GiB, NX, a local APIC, and RDRAND. Extracts the PE32+ `.text` and `.rdata` ranges via `EFI_LOADED_IMAGE_PROTOCOL` and verifies live-`CR3` W^X (`RO+X` `.text`, `RO+NX` `.rdata`, `RW+NX` data/stack/heap). Uses a 2 MiB kernel stack, a 48 MiB heap (`userspace`), and calibrated TSC on one CPU. Only use trusted programs.
+- Reuses 32 MiB `Space` arenas (recycled via `end_init_with_root` between sequential cases) with shared `kernel/sched/` preemption on APIC timer interrupts (x2APIC if the CPU has it, else xAPIC) and syscall boundaries. System calls run with interrupts enabled but are not preempted; the CPU halts while every task waits. Fork copies mapped pages. Clone and vfork support the shell and test cases. No general SMP or full POSIX threading semantics.
 - Shares `kernel/signal.rs` with ARM64 (`rt_sigaction`, `rt_sigprocmask`, `rt_sigsuspend`, `rt_sigreturn`, and `sigaltstack`). Handlers receive the x86-64 `rt_sigframe` on the user stack and need `SA_RESTORER`. Stop/resume job control remains incomplete.
 - `clock_gettime` uses UEFI wall-clock epoch and calibrated TSC deltas. `getrandom` / `AT_RANDOM` mix hardware `RDRAND` entropy (`archrandom`) into the ChaCha20 CSPRNG. `set_robust_list` / `get_robust_list` and `rseq` (32-byte registration, single-CPU IDs, preemption abort) run in `rusnux-kernel-core`.
 - The original GNU loader links the embedded libc. The program table in `cases.rs` supplies selected paths alongside `/dev` (`devtmpfs`). There is no disk VFS in this profile, no writable home, GUI, or networking. The 13-case runs (including `sigaltstack`, `get_robust_list`, and `rseq` in `abi.S`) pass with no unexpected `ENOSYS`.

@@ -65,8 +65,8 @@ The first two QEMU runs exercise the shell with GICv2 and GICv3. The last
 boots without an initramfs to run [init-smoke](init/init_smoke.rs).
 Look for `BusyBox serial regression PASSED` and `[SELFTEST] ALL PASSED (15/15)`.
 The BusyBox runs also require the `arm64 W^X verified` serial line: text is
-`RO+X`, constants `RO+NX`, and data, stack and heap `RW+NX`. On x86-64, `.text`
-is `RO+X` but `.rdata` stays `RW+NX`.
+`RO+X`, constants `RO+NX`, and data, stack and heap `RW+NX`. x86-64 maps and
+checks its image the same way.
 The [SELinux suite](tools/testing/selftests/selinux/README.md) also checks
 access decisions and audit records from userspace on both interrupt controllers.
 

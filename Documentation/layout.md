@@ -50,7 +50,7 @@ declare what their system calls need from the calling task as traits, and
 | --- | --- |
 | `arch/` | architecture facade (`lib.rs`, with the W^X RAM split), userspace ABI selection |
 | `arch/arm64/` | `kernel/` (head, entry, traps, irq, process, signal, sys, syscall, smp, setup, devtree, vDSO), `mm/`, `include/asm/`, `boards/` |
-| `arch/x86/` | `mod.rs` (`BOOTX64` crate root), `lib.rs` (HAL), `boot/` (the `BOOTX64` manifest, `main.rs`, `pe.rs`), `entry/` (`entry_64.rs`), `include/asm/` (`archrandom.rs`, `ptrace.rs` and CPU primitives), `kernel/` (unified runner, `apic/`, `irq.rs`, console, disk-root setup, signal frames, `arch_prctl`, TSC, reboot), `mm/` (`init.rs`, `pgtable.rs`), `pci/` |
+| `arch/x86/` | `mod.rs` (`BOOTX64` crate root), `lib.rs` (HAL), `boot/` (the `BOOTX64` manifest, `main.rs`, `pe.rs`), `entry/` (`entry_64.rs`), `include/asm/` (`apicdef.rs`, `archrandom.rs`, `ptrace.rs` and CPU primitives), `kernel/` (unified runner, `apic/`, `irq.rs`, console, disk-root setup, signal frames, `arch_prctl`, TSC, reboot), `mm/` (`init.rs`, `pgtable.rs`), `pci/` |
 | `block/` | block device trait, `bio` byte reads, `ioprio`, `partitions/efi` |
 | `drivers/` | `android/` (Binder, ashmem), `ata/` (AHCI), `dma-buf/ion/`, `base/`, `block/brd`, `char/`, `clk/`, `clocksource/`, `crypto/msm/`, `firmware/`, `gpu/{msm,drm/msm}/`, `i2c/busses/`, `iio/`, `input/`, `iommu/`, `irqchip/`, `md/`, `misc/`, `mmc/{core,host}/`, `net/` (including `wireless/qcom/qcacld-3.0/`), `of/`, `phy/qualcomm/`, `power/supply/`, `rpmsg/`, `rtc/`, `soc/qcom/`, `spmi/`, `tty/`, `usb/{dwc3,gadget}/`, `video/{backlight,fbdev}/`, `watchdog/` |
 | `fs/` | VFS and syscall handlers, `proc/`, `sysfs/`, `ext4/`, `f2fs/`, `isofs/`, `squashfs/`, `overlayfs/`, `crypto/`, `pstore/` |
@@ -70,7 +70,7 @@ declare what their system calls need from the calling task as traits, and
 | --- | --- |
 | x86-64 EFI entry, PE `.text` W^X and ring transitions | [mod.rs](../arch/x86/mod.rs), [boot/main.rs](../arch/x86/boot/main.rs), [boot/pe.rs](../arch/x86/boot/pe.rs), [boot/tty.rs](../arch/x86/boot/tty.rs), [entry_64.rs](../arch/x86/entry/entry_64.rs), [mm/init.rs](../arch/x86/mm/init.rs) |
 | x86-64 unified runner, console, signals and entropy | [kernel/mod.rs](../arch/x86/kernel/mod.rs), [console.rs](../arch/x86/kernel/console.rs), [signal_64.rs](../arch/x86/kernel/signal_64.rs), [process_64.rs](../arch/x86/kernel/process_64.rs), [archrandom.rs](../arch/x86/include/asm/archrandom.rs) |
-| x86-64 local APIC, timer tick and preemption | [apic.rs](../arch/x86/kernel/apic/apic.rs), [irq.rs](../arch/x86/kernel/irq.rs), [tick_common.rs](../kernel/time/tick_common.rs) |
+| x86-64 local APIC, timer tick and preemption | [apic/](../arch/x86/kernel/apic), [irq.rs](../arch/x86/kernel/irq.rs), [tick_common.rs](../kernel/time/tick_common.rs) |
 | x86-64 storage and root filesystem | [pci/direct.rs](../arch/x86/pci/direct.rs), [ahci.rs](../drivers/ata/ahci.rs), [bio.rs](../block/bio.rs), [isofs](../fs/isofs/inode.rs), [squashfs](../fs/squashfs/super.rs), [overlayfs](../fs/overlayfs/namei.rs), [setup.rs](../arch/x86/kernel/setup.rs) |
 | Boot sequence, exception setup, root discovery and first process | [init/main.rs](../init/main.rs), [traps.rs](../arch/arm64/kernel/traps.rs), [init/do_mounts.rs](../init/do_mounts.rs), [init/exec.rs](../init/exec.rs) |
 | Initial executable, ELF parsing and loading | [init/elf_files.rs](../init/elf_files.rs), [fs/binfmt_elf.rs](../fs/binfmt_elf.rs), [fs/elf_load.rs](../fs/elf_load.rs) |
@@ -150,20 +150,26 @@ signature in `forward!`. Add a regression case in
 ### x86-64
 
 The firmware loads [efi_main](../arch/x86/boot/main.rs), which sets up COM1,
-extracts the PE32+ `.text` range via [boot/pe.rs](../arch/x86/boot/pe.rs),
+extracts the PE32+ `.text` and `.rdata` ranges via [boot/pe.rs](../arch/x86/boot/pe.rs),
 takes the memory map and exits boot services. Without the `userspace` feature
 it stops there. With `userspace`, [mm/init.rs](../arch/x86/mm/init.rs)
 switches to a 2 MiB kernel stack, initializes `GLOBAL_HEAP` and `PMM`, builds
-a `UserLayout` (including real PE32+ `.text` and GOP framebuffer), activates
-boot `CR3`, and verifies live-`CR3` W^X (`RO+X` `.text`, `RW+NX`
-data/stack/heap). The PE sections after `.text`, `.rdata` included, stay
-`RW+NX`. The [unified runner](../arch/x86/kernel/mod.rs) registers
+a `UserLayout` (including real PE32+ `.text`, `.rdata` and GOP framebuffer),
+activates boot `CR3`, sets `CR0.WP`, and verifies live-`CR3` W^X on every page of
+`.text` (`RO+X`) and `.rdata` (`RO+NX`) and on a data, stack and heap page
+(`RW+NX`). The small `.eh_frame` and `.reloc` sections, unused after loading,
+stay `RW+NX`. The [unified runner](../arch/x86/kernel/mod.rs) registers
 [console.rs](../arch/x86/kernel/console.rs), installs the GDT, IDT and
 `SYSCALL` MSRs from [entry_64.rs](../arch/x86/entry/entry_64.rs), routes system
 calls to `do_syscall` and ring 3 faults to `child_fault`, and calibrates the
-[local APIC timer](../arch/x86/kernel/apic/apic.rs) against the TSC. Each
-process runs under the shared 10 ms [scheduler tick](../kernel/time/tick_common.rs),
-which [irq.rs](../arch/x86/kernel/irq.rs) dispatches. The RAM profile executes the
+[local APIC timer](../arch/x86/kernel/apic/apic.rs) against the TSC. The APIC runs in
+x2APIC mode if the CPU has it, else in xAPIC mode. Each process runs under the
+shared 10 ms [scheduler tick](../kernel/time/tick_common.rs), which
+[irq.rs](../arch/x86/kernel/irq.rs) dispatches. System calls run with interrupts
+enabled: a tick that interrupts one is handled on its return to ring 3, so the
+kernel itself is not preempted. While every task waits, `irq::idle_us` halts the
+CPU until a one-shot timer interrupt. Exception and interrupt handlers, and the
+kernel between processes, run with interrupts masked. The RAM profile executes the
 13 embedded cases via `prepare_init` / `end_init_with_root`. The `disk-root`
 profile [finds the AHCI controller](../arch/x86/pci/direct.rs),
 [mounts the SquashFS layers and save disk](../arch/x86/kernel/setup.rs)
@@ -477,9 +483,6 @@ difference. Arrows give the Linux destination.
 The [crate map](crate-boundaries.md) describes how Cargo dependencies and
 host traits connect the kernel to other subsystems. No module uses a `#[path]`
 attribute.
-
-- `arch/x86/mm/init.rs`: `.rdata` is `RW+NX`; ARM64 maps its constants `RO+NX`
-  (Linux `mark_rodata_ro`).
 
 ### syscalls, fs, mm, kernel
 
