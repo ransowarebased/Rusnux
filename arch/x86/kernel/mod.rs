@@ -462,6 +462,8 @@ pub(crate) fn run(screen: console::Screen, clock: Clock, layout: UserLayout, boo
         let mut proc_fs = rusnux_fs::procfs::ProcFs::new();
         proc_fs.set_version("Rusnux 0.1 (x86_64)\n");
         vfs.mount("/proc", Box::new(proc_fs)).expect("mount /proc");
+        vfs.mount("/dev", rusnux_kernel_core::vfs::devtmpfs::system_fs())
+            .expect("mount /dev");
         let _ = vfs.set_mount_opts("/", opts);
         let _ = vfs.set_mount_opts("/proc", "ro".to_string());
         rusnux_fs::procfs::update_mounts(vfs.format_mounts());
