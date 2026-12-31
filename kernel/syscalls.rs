@@ -291,6 +291,7 @@ impl SyscallHandler for KernelSyscallRuntime {
             _uaddr2: usize,
             _val3: u32,
         );
+        futex::sys_get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize);
         futex::sys_set_robust_list(head: usize, len: usize);
 
         groups::sys_getgroups(size: i32, list: usize);

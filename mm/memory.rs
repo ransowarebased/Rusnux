@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use rusnux_arch::mmu::{
     self, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
 };
-use rusnux_arch::{barrier, cacheflush, mmu_context, pgalloc, tlbflush};
+use rusnux_arch::{barrier, cacheflush, mmu_context, pgalloc, tlbflush, IrqSafeSpinLock};
 use rusnux_uapi::errno::Errno;
 
 /// Physical address of the active user page-table root, shared with the boot mappings.
@@ -58,6 +58,10 @@ const USER_MIN_VA: usize = if USER_BASE < PAGE_SIZE {
     USER_BASE
 };
 static USED: AtomicUsize = AtomicUsize::new(0);
+// Cached 32 MiB arenas returned by `Space::release_to_pmm`. Kept separate from
+// `PMM::free_stack` because `FREE_STACK_CAP` (1024 frames = 4 MiB) is smaller
+// than one arena and `alloc_contiguous` only bumps the cursor.
+static FREE_ARENAS: IrqSafeSpinLock<Vec<usize>> = IrqSafeSpinLock::new(Vec::new());
 
 /// Page tables taken from the prefix of an arena.
 pub struct Alloc {
@@ -163,21 +167,35 @@ pub struct Space {
 }
 
 impl Space {
-    /// Takes an arena from the frame allocator.
+    /// Takes an arena from the recycle pool when available, or from the frame allocator.
     pub fn allocate(layout: &UserLayout) -> Result<Self, Errno> {
+        let in_ram = |base: usize| -> bool {
+            let Some(arena_end) = base.checked_add(SIZE) else {
+                return false;
+            };
+            core::iter::once(&layout.ram)
+                .chain(&layout.extra_ram)
+                .any(|&(start, len)| {
+                    start
+                        .checked_add(len)
+                        .is_some_and(|end| base >= start && arena_end <= end)
+                })
+        };
+        if let Some(base) = {
+            let mut free = FREE_ARENAS.lock();
+            free.iter().position(|&b| in_ram(b)).map(|i| free.swap_remove(i))
+        } {
+            return Ok(Self {
+                base,
+                tables: 0,
+                heap: 0,
+            });
+        }
         let base = PMM
             .lock()
             .alloc_contiguous(SIZE / PAGE_SIZE)
             .ok_or(Errno::ENOMEM)? as usize;
-        let arena_end = base.checked_add(SIZE).ok_or(Errno::ENOMEM)?;
-        let in_ram = core::iter::once(&layout.ram)
-            .chain(&layout.extra_ram)
-            .any(|&(start, len)| {
-                start
-                    .checked_add(len)
-                    .is_some_and(|end| base >= start && arena_end <= end)
-            });
-        if !in_ram {
+        if !in_ram(base) {
             return Err(Errno::ENOMEM);
         }
         Ok(Self {
@@ -185,6 +203,20 @@ impl Space {
             tables: 0,
             heap: 0,
         })
+    }
+
+    /// Returns this inactive arena to the recycle pool for reuse by [`Self::allocate`].
+    ///
+    /// Does nothing if `self.base == 0` or if this arena is still the active
+    /// page-table root in [`ROOT_PT_PA`].
+    pub fn release_to_pmm(self) {
+        if self.base == 0 || ROOT_PT_PA.load(Ordering::Acquire) == self.base {
+            return;
+        }
+        let mut free = FREE_ARENAS.lock();
+        if !free.contains(&self.base) {
+            free.push(self.base);
+        }
     }
 
     /// Physical address of the arena, which is also its page-table root.
@@ -331,5 +363,38 @@ impl Space {
         ROOT_PT_PA.store(self.base, Ordering::Release);
         USED.store(self.tables, Ordering::Release);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_to_pmm_recycles_inactive_arena_and_skips_active_root() {
+        let layout = UserLayout::new((0x4000_0000, 0x4000_0000), Vec::new(), None);
+        let prev_root = ROOT_PT_PA.load(Ordering::Acquire);
+        let base = 0x4200_0000;
+
+        // Active root must never be recycled.
+        ROOT_PT_PA.store(base, Ordering::Release);
+        Space {
+            base,
+            tables: 0,
+            heap: 0,
+        }
+        .release_to_pmm();
+        assert!(!FREE_ARENAS.lock().contains(&base));
+
+        // Inactive arena is recycled and returned by the next matching allocate().
+        ROOT_PT_PA.store(prev_root, Ordering::Release);
+        Space {
+            base,
+            tables: 0,
+            heap: 0,
+        }
+        .release_to_pmm();
+        let reused = Space::allocate(&layout).expect("should reuse released arena");
+        assert_eq!(reused.base(), base);
     }
 }

@@ -39,6 +39,26 @@ pub(crate) fn sys_set_robust_list(
     Ok(0)
 }
 
+pub(crate) fn sys_get_robust_list(
+    rt: &mut KernelSyscallRuntime,
+    pid: i32,
+    head_ptr: usize,
+    len_ptr: usize,
+) -> Result<usize, Errno> {
+    if pid < 0 {
+        return Err(Errno::EINVAL);
+    }
+    if pid != 0 && pid as u64 != rt.tid && pid as u64 != rt.pid {
+        return Err(Errno::ESRCH);
+    }
+    if head_ptr == 0 || len_ptr == 0 {
+        return Err(Errno::EFAULT);
+    }
+    uaccess::write_user_val(head_ptr, rt.robust_list_head)?;
+    uaccess::write_user_val(len_ptr, rt.robust_list_len)?;
+    Ok(0)
+}
+
 pub(crate) fn sys_futex(
     rt: &mut KernelSyscallRuntime,
     uaddr: usize,
@@ -72,5 +92,36 @@ pub(crate) fn sys_futex(
             Ok(waitwake::wake(key, val3, val))
         }
         _ => Err(Errno::ENOSYS),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn robust_list_round_trip_and_validation() {
+        let mut rt = KernelSyscallRuntime::new();
+        assert_eq!(sys_set_robust_list(&mut rt, 0x40_1000, 16), Err(Errno::EINVAL));
+        assert_eq!(sys_set_robust_list(&mut rt, 0x40_1000, 24), Ok(0));
+
+        let mut head = 0usize;
+        let mut len = 0usize;
+        let head_ptr = core::ptr::addr_of_mut!(head) as usize;
+        let len_ptr = core::ptr::addr_of_mut!(len) as usize;
+
+        assert_eq!(sys_get_robust_list(&mut rt, -1, head_ptr, len_ptr), Err(Errno::EINVAL));
+        assert_eq!(sys_get_robust_list(&mut rt, 999, head_ptr, len_ptr), Err(Errno::ESRCH));
+        assert_eq!(sys_get_robust_list(&mut rt, 0, 0, len_ptr), Err(Errno::EFAULT));
+        assert_eq!(sys_get_robust_list(&mut rt, 0, head_ptr, 0), Err(Errno::EFAULT));
+
+        assert_eq!(sys_get_robust_list(&mut rt, 0, head_ptr, len_ptr), Ok(0));
+        assert_eq!((head, len), (0x40_1000, 24));
+
+        head = 0;
+        len = 0;
+        let pid = rt.pid as i32;
+        assert_eq!(sys_get_robust_list(&mut rt, pid, head_ptr, len_ptr), Ok(0));
+        assert_eq!((head, len), (0x40_1000, 24));
     }
 }

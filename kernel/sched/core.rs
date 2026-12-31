@@ -524,6 +524,77 @@ pub fn end_init() {
     *RUN_QUEUE.lock() = None;
 }
 
+/// Tear down PID 1 and all remaining run-queue tasks after switching back to
+/// `safe_root_pa`, recycling every inactive user arena for subsequent
+/// [`crate::prepare_init`] runs.
+///
+/// # Safety
+/// `safe_root_pa` must be a valid, active-kernel-mapping page-table root that
+/// remains mapped when switching off the exiting task's address space.
+pub unsafe fn end_init_with_root(safe_root_pa: usize) {
+    // SAFETY: Caller guarantees `safe_root_pa` maps the running kernel.
+    unsafe { usermode::set_user_ttbr0(safe_root_pa as u64, 0) };
+    rusnux_mm::memory::ROOT_PT_PA.store(safe_root_pa, core::sync::atomic::Ordering::Release);
+
+    let rq = RUN_QUEUE.lock().take();
+    if let Some(rq) = rq {
+        let mut cgroups = CGROUPS.lock();
+        for task in rq.tasks {
+            procfs::remove_process(task.pid);
+            cgroups.exit(task.pid);
+            exit_devices(task.pid as i32);
+            if task.pid != 1 {
+                nsproxy::reap_process(task.pid);
+            }
+            if let Some(mem) = task.memory {
+                mem.release_to_pmm();
+            }
+        }
+        drop(cgroups);
+        for spare in rq.spare {
+            spare.release_to_pmm();
+        }
+        rq.active_mem.release_to_pmm();
+    } else {
+        procfs::remove_process(1);
+    }
+
+    if let Some(rt) = RUNTIME.lock().as_mut() {
+        rt.close_process_fds();
+        let fresh = KernelSyscallRuntime::new();
+        rt.files = fresh.files;
+        rt.fs = fresh.fs;
+        rt.signal = fresh.signal;
+        rt.sighand = fresh.sighand;
+        rt.cred = fresh.cred;
+        rt.seccomp = fresh.seccomp;
+        rt.no_new_privs = false;
+        rt.exit_status = None;
+        rt.rseq_addr = 0;
+        rt.rseq_sig = 0;
+        rt.current_user_sp = 0;
+        rt.clear_child_tid = 0;
+        rt.robust_list_head = 0;
+        rt.robust_list_len = 0;
+        rt.sig_mask = 0;
+        rt.sig_pending = 0;
+        rt.sig_suspend_saved = None;
+        rt.poll_end_ns = None;
+        rt.sig_altstack = crate::signal::NO_ALTSTACK;
+        rt.zombies.clear();
+        rt.pid = 1;
+        rt.tid = 1;
+        rt.ppid = 0;
+    }
+
+    let mut sched = SCHEDULER.lock();
+    sched.tasks.clear();
+    sched.run_queue.clear();
+    sched.current_id = None;
+    sched.next_id = 1;
+    sched.need_resched = false;
+}
+
 fn wake_wait_child(parent: &mut UserTask, child_pid: u64) {
     if parent.vfork_waiting || !matches!(parent.state, TaskState::Blocked | TaskState::Sleeping) {
         return;
