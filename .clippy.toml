@@ -1,5 +1,5 @@
 # Check internal kernel code too, as in Linux. No Linux-only CStr extensions here.
 check-private-items = true
 msrv = "1.85.0"
-# Linux names some files after their directory, such as apic/apic.c.
-allow-private-module-inception = true
+cognitive-complexity-threshold = 20
+too-many-lines-threshold = 200

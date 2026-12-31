@@ -69,7 +69,7 @@ Users:       Android framework, ART, media/graphics IPC consumers.
 
 What:        /dev/ion
 Date:        December 2026
-Contact:     drivers/dma-buf/ion/ion.rs (subsystem: drivers/dma-buf)
+Contact:     drivers/dma-buf/ion/ion_core.rs (subsystem: drivers/dma-buf)
 Description: Character special device (S_IFCHR), typical mode 0664.
              Legacy Android ION buffer allocator exporting `dma-buf` file
              descriptors for graphics, camera, media, and secure heaps.

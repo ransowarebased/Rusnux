@@ -150,25 +150,27 @@ signature in `forward!`. Add a regression case in
 ### x86-64
 
 The firmware loads [efi_main](../arch/x86/boot/main.rs), which sets up COM1,
-extracts the PE32+ `.text` and `.rdata` ranges via [boot/pe.rs](../arch/x86/boot/pe.rs),
+extracts the PE32+ `.text` and `.data` ranges via [boot/pe.rs](../arch/x86/boot/pe.rs),
 takes the memory map and exits boot services. Without the `userspace` feature
 it stops there. With `userspace`, [mm/init.rs](../arch/x86/mm/init.rs)
 switches to a 2 MiB kernel stack, initializes `GLOBAL_HEAP` and `PMM`, builds
-a `UserLayout` (including real PE32+ `.text`, `.rdata` and GOP framebuffer),
+a `UserLayout` (including the real PE32+ sections and GOP framebuffer),
 activates boot `CR3`, sets `CR0.WP`, and verifies live-`CR3` W^X on every page of
-`.text` (`RO+X`) and `.rdata` (`RO+NX`) and on a data, stack and heap page
-(`RW+NX`). The small `.eh_frame` and `.reloc` sections, unused after loading,
-stay `RW+NX`. The [unified runner](../arch/x86/kernel/mod.rs) registers
+the image: `.text` is `RO+X`, `.data` `RW+NX`, and everything else (PE headers,
+`.rdata`, `.eh_frame`, `.reloc`) `RO+NX`. It also checks a stack and a heap page
+(`RW+NX`). The [unified runner](../arch/x86/kernel/mod.rs) registers
 [console.rs](../arch/x86/kernel/console.rs), installs the GDT, IDT and
 `SYSCALL` MSRs from [entry_64.rs](../arch/x86/entry/entry_64.rs), routes system
 calls to `do_syscall` and ring 3 faults to `child_fault`, and calibrates the
-[local APIC timer](../arch/x86/kernel/apic/apic.rs) against the TSC. The APIC runs in
+[local APIC timer](../arch/x86/kernel/apic/local_apic.rs) against the TSC. The APIC runs in
 x2APIC mode if the CPU has it, else in xAPIC mode. Each process runs under the
 shared 10 ms [scheduler tick](../kernel/time/tick_common.rs), which
 [irq.rs](../arch/x86/kernel/irq.rs) dispatches. System calls run with interrupts
 enabled: a tick that interrupts one is handled on its return to ring 3, so the
 kernel itself is not preempted. While every task waits, `irq::idle_us` halts the
-CPU until a one-shot timer interrupt. Exception and interrupt handlers, and the
+CPU until a one-shot timer interrupt. Ticks are due at fixed multiples of the
+period on the TSC clock, so these waits do not move them, and `irq::probe` checks
+that at boot. Exception and interrupt handlers, and the
 kernel between processes, run with interrupts masked. The RAM profile executes the
 13 embedded cases via `prepare_init` / `end_init_with_root`. The `disk-root`
 profile [finds the AHCI controller](../arch/x86/pci/direct.rs),
@@ -328,7 +330,7 @@ Qualcomm hardware watchdog driver.
   stub, audio codec table, and `SM6125_ION_HEAPS` / `sm6125_ion_profile()`) live in
   [arch/arm64/boards/sm6125-ginkgo/peripherals.rs](../arch/arm64/boards/sm6125-ginkgo/peripherals.rs)
   rather than in generic drivers (`drivers/video/`, `drivers/input/`,
-  `drivers/dma-buf/ion/ion.rs` — which still retains `ION_FLAG_CP_*` — and `sound/soc/qcom/`). Generic ABI interface
+  `drivers/dma-buf/ion/ion_core.rs` — which still retains `ION_FLAG_CP_*` — and `sound/soc/qcom/`). Generic ABI interface
   definitions live in [Documentation/ABI/](ABI/README); see the
   [compatibility matrix](android-compat-matrix.md) and
   [SM6125/ginkgo MIUI profile](boards/sm6125-ginkgo/miui-v12.5.2-profile.md)
@@ -428,7 +430,16 @@ file that only exists because Rust needs a module or crate root.
 
 | Rusnux path | Linux path | Why it differs |
 | --- | --- | --- |
-| `*/lib.rs`, `*/mod.rs`, `Cargo.toml` | `Makefile`, `Kconfig` | Index. `drivers/lib.rs` also holds the I2C and SPI traits (see below). |
+| `*/lib.rs`, `*/mod.rs`, `Cargo.toml` | `Makefile`, `Kconfig` | Index, unless listed below. `drivers/lib.rs` also holds the I2C and SPI traits (see below). |
+| `arch/x86/kernel/apic/local_apic.rs` | `apic.c` | A file does not repeat the name of its directory: Clippy rejects such modules (`module_inception`). The same holds for the next eight. |
+| `drivers/clk/clk_core.rs` | `clk.c` | As above. |
+| `drivers/dma-buf/ion/ion_core.rs` | `drivers/staging/android/ion/ion.c` | As above. |
+| `drivers/spmi/spmi_core.rs` | `spmi.c` | As above. |
+| `drivers/video/backlight/backlight_core.rs` | `backlight.c` | As above. |
+| `fs/crypto/fscrypt.rs` | `crypto.c` | As above. |
+| `kernel/cgroup/cgroup_core.rs` | `cgroup.c` | As above. |
+| `kernel/printk/lib.rs` | `printk.c` | As above; crate root. |
+| `kernel/time/time_syscalls.rs` | `time.c` | As above. |
 | `arch/build.rs`, `init/build.rs` | `Makefile` | Cargo build scripts (vDSO, linker flags). |
 | `arch/arm64/boards/` | `drivers/` plus `arch/arm64/boot/dts/` | Board code, to become drivers and device tree. |
 | `arch/arm64/kernel/head.rs`, `entry.rs` | `head.S`, `entry.S` | Assembly lives in `global_asm!` next to its Rust callers. |
@@ -482,7 +493,7 @@ difference. Arrows give the Linux destination.
 
 The [crate map](crate-boundaries.md) describes how Cargo dependencies and
 host traits connect the kernel to other subsystems. No module uses a `#[path]`
-attribute.
+attribute, and no file repeats the name of its directory.
 
 ### syscalls, fs, mm, kernel
 
@@ -493,7 +504,7 @@ attribute.
 - `fs/ext4/mod.rs`: -> `fs/ext4/{super,inode,namei,dir,balloc}.c`;
   `fs/ext4/file.rs` `ReadOnlyFsBackend` -> `include/linux/fs.h`.
 - `fs/binfmt_elf.rs`: ELF types -> `include/uapi/linux/elf.h`.
-- `fs/crypto/crypto.rs`: -> `fs/crypto/{keyinfo,fname}.c`.
+- `fs/crypto/fscrypt.rs`: -> `fs/crypto/{keyinfo,fname}.c`.
 - `fs/pstore/ram.rs`: persistent buffer -> `fs/pstore/ram_core.c`.
 - `security/selinux/selinuxfs_vfs.rs` + `selinuxfs.rs`: one file in Linux.
 - `include/linux/console.rs`: console registry -> `kernel/printk/printk.c`.
@@ -502,7 +513,7 @@ attribute.
   `include/uapi/linux/{seccomp,filter,audit}.h`.
 - `kernel/nsproxy.rs`: -> `kernel/{pid_namespace,utsname}.c`.
 - `kernel/bpf/map.rs`: -> `kernel/bpf/{hashtab,arraymap}.c`.
-- `kernel/cgroup/cgroup.rs`: cgroupfs -> `kernel/cgroup/cgroup-v1.c` in part;
+- `kernel/cgroup/cgroup_core.rs`: cgroupfs -> `kernel/cgroup/cgroup-v1.c` in part;
   controllers -> `kernel/cgroup/{pids,freezer}.c`, `kernel/sched/cpuacct.c`.
 - `kernel/runtime.rs`: task state -> `include/linux/sched.h`; descriptor, socket
   and device hooks -> the files that own the data.
@@ -518,7 +529,7 @@ attribute.
 
 - `drivers/android/ashmem.rs`: ioctl ABI ->
   `drivers/staging/android/uapi/ashmem.h`.
-- `drivers/dma-buf/ion/ion.rs`: ioctl ABI ->
+- `drivers/dma-buf/ion/ion_core.rs`: ioctl ABI ->
   `drivers/staging/android/uapi/ion.h`; dma-buf sync ->
   `include/uapi/linux/dma-buf.h`.
 - `include/uapi/linux/types.rs`: `utsname`, `time`, `stat`, `mman`, `futex` and
@@ -544,7 +555,7 @@ attribute.
 - `drivers/lib.rs`: `I2cBus` -> `include/linux/i2c.h`; `SpiBus` ->
   `include/linux/spi/spi.h`.
 - `drivers/video/lib.rs`: framebuffer traits -> `include/linux/fb.h`.
-  `video/backlight/backlight.rs`: WLED profile -> `qcom-wled.c`.
+  `video/backlight/backlight_core.rs`: WLED profile -> `qcom-wled.c`.
 - `drivers/gpu/drm/msm/dsi/dsi_host.rs`: panel command parsing -> downstream
   `msm/dsi-staging/dsi_panel.c`.
 - `drivers/gpu/lib.rs`: compiles the IOMMU drivers -> their own crate.

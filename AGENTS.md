@@ -25,9 +25,9 @@ System calls, scheduler, `sigaltstack`, and `rseq` are shared under `kernel/`;
 architecture-specific entry, paging, signal frames, and firmware/device setup
 stay under `arch/arm64/` and `arch/x86/`. Both targets enforce W^X (`RO+X`
 `.text`, `RO+NX` constants, `RW+NX` RAM/data/stack/heap) and read the live tables
-back. ARM64 does it in `arch/arm64/mm/paging.rs` and `ptdump.rs`. x86-64 takes
-`.text` and `.rdata` from the UEFI PE32+ headers (`arch/x86/boot/pe.rs`) and maps
-and checks them in `arch/x86/mm/init.rs`.
+back for every page of the kernel image. ARM64 does it in `arch/arm64/mm/paging.rs` and `ptdump.rs`. x86-64 takes
+`.text` and `.data` from the UEFI PE32+ headers (`arch/x86/boot/pe.rs`), and
+`arch/x86/mm/init.rs` maps the rest of the image `RO+NX`.
 State which architecture a change was verified on.
 
 ---
@@ -153,3 +153,4 @@ rusnux/
 4. **Keep architecture, vendor and board isolation clean**: Do not leak board names, vendor MMIO addresses, or distro-specific policy into generic core crates, `include/uapi/`, the `arch/arm64/` or `arch/x86/` core, or generic `Documentation/ABI/` files. Generic crates select the architecture through `rusnux-arch`, not through `target_arch`.
 5. **Always keep the build green**: `cargo check --workspace --locked`, `.\scripts\build.ps1` and `.\tools\testing\run-qemu.ps1` must pass before merging changes. A change to `arch/x86/` or to a crate it links must also build with `.\scripts\build-x86_64.ps1 -DiskRoot`, and run the x86-64 tests when their external files are available.
 6. **Commit cleanly**: Small, logical git commits with clear prefixes (`arch:`, `kernel:`, `drivers:`, `board:`, `abi:`, `re:`, `docs:`, `build:`).
+7. **No lint suppressions, dead code, or remaining warnings**: Never add `#[allow(...)]` / `#![allow(...)]` attributes, global suppressions in `.clippy.toml` or `Cargo.toml`, new `#[path]` workarounds, or dead/unused code (`dead_code`, unreachable stubs, unused helpers/modules). Never finish a task leaving any compiler or Clippy warnings (`-D warnings` must pass with 0 warnings across all targets); fix every warning at the root cause and delete dead code instead of silencing it.

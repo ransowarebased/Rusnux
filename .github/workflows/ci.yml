@@ -46,6 +46,9 @@ jobs:
           cargo check -p rusnux-kernel-core --target x86_64-unknown-uefi --locked
           cargo check -p rusnux-boot-x86 --bin BOOTX64 --target x86_64-unknown-uefi --features uefi-boot --locked
 
+      - name: Check lint policy (no #[allow], .clippy.toml allow-*, or #[path])
+        run: python3 scripts/lint.py --policy-only
+
       - name: Lint workspace with Clippy (ARM64)
         run: cargo clippy --workspace --target aarch64-unknown-none --locked -- -D warnings
 
