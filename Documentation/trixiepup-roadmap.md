@@ -47,7 +47,7 @@ Exit when the desktop opens a terminal and the actual compositor, startup chain,
 
 ## Phase 5 — Storage-backed x86-64 shell
 
-The disk-root profile loads the original x86-64 shell, dynamic loader, libraries, scripts and utilities from the attached TrixiePup CD after exiting EFI boot services. The firmware disk contains the Rusnux EFI program. The optical device supplies six read-only SquashFS layers in the observed R0 order. A dedicated 32 MiB SATA disk holds two alternating checkpoints of the writable layer.
+The disk-root profile loads the original x86-64 shell, dynamic loader, libraries, scripts and utilities from the attached TrixiePup CD after exiting EFI boot services. `BOOTX64.EFI` now links `rusnux-kernel-core`, `rusnux-mm`, `rusnux-fs`, and `rusnux-tty` directly, with PE32+ `.text` W^X verified on live `CR3`, `rseq`, `sigaltstack`, and `get_robust_list` exercised on QEMU. The firmware disk contains the Rusnux EFI program. The optical device supplies six read-only SquashFS layers in the observed R0 order. A dedicated 32 MiB SATA disk holds two alternating checkpoints of the writable layer.
 
 [Build, VM provisioning, test procedure and limits](../tools/testing/x86_64/storage.md). Use the new Rusnux TrixiePup guest for a writable session. The Rusnux Shell guest remains the earlier RAM regression profile. TrixiePup64 Reference runs the distribution's Linux kernel.
 

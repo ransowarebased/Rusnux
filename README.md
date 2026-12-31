@@ -114,14 +114,16 @@ digest, a persistent VMware session and filesystem limits.
 
 ## Explore the code
 
-- Follow [x86-64 setup](arch/x86/kernel/setup.rs) through [AHCI](drivers/ata/ahci.rs),
+- Follow [x86-64 setup](arch/x86/kernel/setup.rs) and the
+  [unified x86-64 runner](arch/x86/kernel/mod.rs) through [AHCI](drivers/ata/ahci.rs),
   [ISO9660](fs/isofs/inode.rs), [SquashFS](fs/squashfs/super.rs) and the
   [writable overlay](fs/overlayfs/namei.rs).
 - Follow the boot path from [ARM64 entry](arch/arm64/kernel/head.rs) to
-  [kernel initialization](init/main.rs), then follow [initramfs setup](init/initramfs.rs),
+  [kernel initialization](init/main.rs) and [arch hook wiring](init/setup.rs),
+  then follow [initramfs setup](init/initramfs.rs),
   [ELF execution](fs/exec.rs), the [embedded EL0 test](init/init_smoke.rs)
   or [root partition discovery](init/do_mounts.rs) and [first process](init/exec.rs).
-- Trace an ARM64 syscall through [ABI dispatch](kernel/compat/dispatch.rs) and
+- Trace a syscall on ARM64 or x86-64 through [ABI dispatch](kernel/compat/dispatch.rs) and
   [the runtime bindings](kernel/syscalls.rs) to its
   [subsystem implementation](Documentation/layout.md#system-calls).
 - Browse the [source map](Documentation/layout.md), [ABI contracts](Documentation/ABI/README),
@@ -144,7 +146,8 @@ python scripts/lint.py
 cargo doc --workspace --locked --no-deps
 ```
 
-These check the ARM64 build. After changing `arch/x86` or a crate it links,
+These check the ARM64 build. After changing `arch/x86` or any shared crate
+(`rusnux-kernel-core`, `rusnux-mm`, `rusnux-fs`, `rusnux-tty`, `rusnux-arch`),
 also build the x86-64 image and run the [x86-64 tests](tools/testing/x86_64/README.md).
 
 ```powershell

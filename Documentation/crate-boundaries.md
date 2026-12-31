@@ -39,12 +39,20 @@ ARM64 QEMU exercises the kernel, userspace and recovery paths.
 ## x86-64 image
 
 The `BOOTX64` binary is the `rusnux-boot-x86` package in
-[arch/x86/boot](../arch/x86/boot/Cargo.toml), a separate root of the graph. It does not depend on `rusnux-kernel-core`. Its features add the crates
-it needs, and the [x86-64 tests](../tools/testing/x86_64/README.md) exercise it.
+[arch/x86/boot](../arch/x86/boot/Cargo.toml). With `userspace` or `disk-root`
+enabled, it links `rusnux-kernel-core`, `rusnux-mm` (`GLOBAL_HEAP`),
+`rusnux-fs`, `rusnux-tty`, and `rusnux-linux-compat` directly (removing the old
+standalone x86-64 runtime and `linked_list_allocator`). The
+[x86-64 tests](../tools/testing/x86_64/README.md) exercise both profiles.
 
 ```mermaid
 flowchart TD
-    boot["BOOTX64 (rusnux-boot-x86)"] --> x86["rusnux-arch-x86"]
+    boot["BOOTX64 (rusnux-boot-x86)"] --> kernel["rusnux-kernel-core"]
+    boot --> compat["rusnux-linux-compat"]
+    boot --> mm["rusnux-mm (global-alloc)"]
+    boot --> fs["rusnux-fs"]
+    boot --> tty["rusnux-tty"]
+    boot --> x86["rusnux-arch-x86"]
     boot --> facade["rusnux-arch"]
     boot --> uapi["rusnux-uapi"]
     boot --> fonts["rusnux-fonts"]
@@ -75,9 +83,8 @@ flowchart TD
 
 ## Verification
 
-Run these commands from the repository root. The searches should print no
-matches outside `arch/x86/boot/main.rs`, which includes the x86-64 kernel
-directories by path.
+Run these commands from the repository root. Both searches should print no
+matches.
 
 ```powershell
 git grep -n -E '^\s*#\[path\s*=\s*"\.\./' -- '*.rs'

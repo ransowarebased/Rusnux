@@ -19,13 +19,14 @@
 | x86-64, UEFI on QEMU and VMware | `BOOTX64.EFI` | TrixiePup shell from an ISO with a writable SATA overlay, or an embedded ELF test suite |
 | ARM64, Redmi Note 8 (`SM6125` / `ginkgo`) | `out/rusnux.Image` | Experimental board bring-up |
 
-The x86-64 image does not link `rusnux-kernel-core` yet. It has its own entry,
-memory setup, scheduler, ELF loader and system calls under `arch/x86/`, and
-shares the storage crates (`block/`, `drivers/ata/`, `fs/{isofs,squashfs,overlayfs}/`),
-`lib/fonts/`, the architecture facade `rusnux-arch` and the userspace ABI crate
-`rusnux-uapi`. A change to system call code therefore does not reach x86-64,
-and the reverse is also true. State which architecture a change was
-verified on.
+Both ARM64 and x86-64 link `rusnux-kernel-core`, `rusnux-mm` (`GLOBAL_HEAP`,
+`PMM`, `Space`, `UserLayout`), `rusnux-fs`, `rusnux-tty`, and `rusnux-arch`.
+System calls, scheduler, `sigaltstack`, and `rseq` are shared under `kernel/`;
+architecture-specific entry, paging, signal frames, and firmware/device setup
+stay under `arch/arm64/` and `arch/x86/`. Both targets enforce W^X (`RO+X`
+`.text`, `RW+NX` RAM/data/stack/heap — via `arch/arm64/mm/{mmu,paging}.rs` on
+ARM64 and UEFI PE32+ `.text` discovery in `arch/x86/boot/pe.rs` verified on
+live `CR3` on x86-64). State which architecture a change was verified on.
 
 ---
 
