@@ -127,41 +127,179 @@ abort:
     jne fail
     cmp dword ptr [rsp+80], 9
     jne fail
-    // Verify sigaltstack(2) (syscall 131): install, query old_ss, disable.
+    // Install an alternate signal stack in .bss with sigaltstack(2) and
+    // query it back.
     inc r12d
-    sub rsp, 64
-    lea rax, [rsp+512]
-    mov [rsp+0], rax
-    mov dword ptr [rsp+8], 0
-    mov dword ptr [rsp+12], 0
-    mov qword ptr [rsp+16], 4096
+    lea rax, [rip+altstack]
+    mov [rip+ss_new], rax
+    mov qword ptr [rip+ss_new+8], 0
+    mov qword ptr [rip+ss_new+16], 8192
     mov eax, 131
-    mov rdi, rsp
+    lea rdi, [rip+ss_new]
     xor esi, esi
     syscall
     test rax, rax
     jne fail
     mov eax, 131
     xor edi, edi
-    lea rsi, [rsp+24]
+    lea rsi, [rip+ss_old]
     syscall
     test rax, rax
     jne fail
-    lea rax, [rsp+512]
-    cmp [rsp+24], rax
+    lea rax, [rip+altstack]
+    cmp [rip+ss_old], rax
     jne fail
-    cmp qword ptr [rsp+40], 4096
+    cmp dword ptr [rip+ss_old+8], 0
     jne fail
-    mov dword ptr [rsp+8], 2
-    mov qword ptr [rsp+16], 0
-    mov qword ptr [rsp+0], 0
+    cmp qword ptr [rip+ss_old+16], 8192
+    jne fail
+    // Catch SIGUSR1 on it (SA_ONSTACK | SA_RESTORER).
+    inc r12d
+    lea rax, [rip+usr1_handler]
+    mov [rip+sa_new], rax
+    mov qword ptr [rip+sa_new+8], 0x0c000000
+    lea rax, [rip+usr1_restorer]
+    mov [rip+sa_new+16], rax
+    mov eax, 13
+    mov edi, 10
+    lea rsi, [rip+sa_new]
+    xor edx, edx
+    mov r10d, 8
+    syscall
+    test rax, rax
+    jne fail
+    // Signal ourselves with known values in callee-saved and caller-saved
+    // registers. The handler overwrites them all.
+    inc r12d
+    mov eax, 39
+    syscall
+    mov [rip+self_pid], rax
+    mov rbx, 0x1111111111111111
+    mov rbp, 0x2222222222222222
+    mov r13, 0x3333333333333333
+    mov r14, 0x4444444444444444
+    mov r15, 0x5555555555555555
+    mov rdx, 0x6666666666666666
+    mov r8, 0x7777777777777777
+    mov r9, 0x0888888888888888
+    mov r10, 0x0999999999999999
+    mov [rip+saved_rsp], rsp
+    mov rdi, rax
+    mov esi, 10
+    mov eax, 62
+    syscall
+    test rax, rax
+    jne fail
+    cmp qword ptr [rip+usr1_count], 1
+    jne fail
+    // What the handler saw: SIGUSR1, a stack pointer inside the alternate
+    // stack and SS_ONSTACK.
+    inc r12d
+    cmp qword ptr [rip+usr1_signo], 10
+    jne fail
+    lea rax, [rip+altstack]
+    cmp [rip+usr1_rsp], rax
+    jbe fail
+    lea rax, [rip+altstack+8192]
+    cmp [rip+usr1_rsp], rax
+    ja fail
+    cmp qword ptr [rip+usr1_query], 0
+    jne fail
+    cmp dword ptr [rip+usr1_ss+8], 1
+    jne fail
+    // rt_sigreturn restored the interrupted registers. rax holds the result of
+    // kill, checked above; syscall itself clobbers rcx and r11.
+    inc r12d
+    cmp rsp, [rip+saved_rsp]
+    jne fail
+    cmp rdi, [rip+self_pid]
+    jne fail
+    cmp rsi, 10
+    jne fail
+    mov rax, 0x1111111111111111
+    cmp rbx, rax
+    jne fail
+    mov rax, 0x2222222222222222
+    cmp rbp, rax
+    jne fail
+    mov rax, 0x3333333333333333
+    cmp r13, rax
+    jne fail
+    mov rax, 0x4444444444444444
+    cmp r14, rax
+    jne fail
+    mov rax, 0x5555555555555555
+    cmp r15, rax
+    jne fail
+    mov rax, 0x6666666666666666
+    cmp rdx, rax
+    jne fail
+    mov rax, 0x7777777777777777
+    cmp r8, rax
+    jne fail
+    mov rax, 0x0888888888888888
+    cmp r9, rax
+    jne fail
+    mov rax, 0x0999999999999999
+    cmp r10, rax
+    jne fail
+    // Off the alternate stack again, which stays installed.
+    inc r12d
     mov eax, 131
-    mov rdi, rsp
+    xor edi, edi
+    lea rsi, [rip+ss_old]
+    syscall
+    test rax, rax
+    jne fail
+    lea rax, [rip+altstack]
+    cmp [rip+ss_old], rax
+    jne fail
+    cmp dword ptr [rip+ss_old+8], 0
+    jne fail
+    cmp qword ptr [rip+ss_old+16], 8192
+    jne fail
+    // Disable it (SS_DISABLE) and restore the default SIGUSR1 action.
+    inc r12d
+    mov qword ptr [rip+ss_new], 0
+    mov qword ptr [rip+ss_new+8], 2
+    mov qword ptr [rip+ss_new+16], 0
+    mov eax, 131
+    lea rdi, [rip+ss_new]
     xor esi, esi
     syscall
     test rax, rax
     jne fail
-    add rsp, 64
+    mov eax, 131
+    xor edi, edi
+    lea rsi, [rip+ss_old]
+    syscall
+    test rax, rax
+    jne fail
+    cmp dword ptr [rip+ss_old+8], 2
+    jne fail
+    cmp qword ptr [rip+ss_old+16], 0
+    jne fail
+    mov qword ptr [rip+sa_new], 0
+    mov qword ptr [rip+sa_new+8], 0
+    mov qword ptr [rip+sa_new+16], 0
+    mov eax, 13
+    mov edi, 10
+    lea rsi, [rip+sa_new]
+    xor edx, edx
+    mov r10d, 8
+    syscall
+    test rax, rax
+    jne fail
+    mov eax, 13
+    mov edi, 10
+    xor esi, esi
+    lea rdx, [rip+sa_old]
+    mov r10d, 8
+    syscall
+    test rax, rax
+    jne fail
+    cmp qword ptr [rip+sa_old], 0
+    jne fail
     xor r12d, r12d
 fail:
     mov rdi, r12
@@ -171,3 +309,45 @@ fail:
 spin:
     pause
     jmp spin
+// Records what it sees for the main code, then overwrites the registers that
+// only rt_sigreturn can bring back.
+usr1_handler:
+    inc qword ptr [rip+usr1_count]
+    mov [rip+usr1_signo], rdi
+    mov [rip+usr1_rsp], rsp
+    mov eax, 131
+    xor edi, edi
+    lea rsi, [rip+usr1_ss]
+    syscall
+    mov [rip+usr1_query], rax
+    mov rbx, -1
+    mov rbp, -1
+    mov r13, -1
+    mov r14, -1
+    mov r15, -1
+    mov rdx, -1
+    mov rsi, -1
+    mov rdi, -1
+    mov r8, -1
+    mov r9, -1
+    mov r10, -1
+    ret
+usr1_restorer:
+    mov eax, 15
+    syscall
+    ud2
+
+.bss
+.balign 16
+altstack:   .zero 8192
+ss_new:     .zero 24    // stack_t {sp, flags, size}
+ss_old:     .zero 24
+usr1_ss:    .zero 24
+sa_new:     .zero 32    // kernel sigaction {handler, flags, restorer, mask}
+sa_old:     .zero 32
+self_pid:   .zero 8
+saved_rsp:  .zero 8
+usr1_count: .zero 8
+usr1_signo: .zero 8
+usr1_rsp:   .zero 8
+usr1_query: .zero 8
