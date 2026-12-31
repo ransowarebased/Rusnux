@@ -1,10 +1,8 @@
-//! x86-64 Ring-3 transition, `SYSCALL`/IDT tables, and APIC preemption timer
-//! (Linux `arch/x86/entry/entry_64.S` + `arch/x86/kernel/idt.c`).
+//! x86-64 Ring-3 transition and `SYSCALL`/IDT tables (Linux
+//! `arch/x86/entry/entry_64.S` + `arch/x86/kernel/idt.c`).
 //!
-//! Operates directly on [`TrapFrame`] with no intermediate context struct.
-//! All exported symbols use the `rusnux_x86_*` / `RUSNUX_X86_*` prefix so they
-//! never collide with the legacy standalone `arch/x86/entry/mod.rs` used by
-//! `BOOTX64` until cutover.
+//! Operates directly on [`TrapFrame`] with no intermediate context struct. The
+//! timer interrupt is handed to [`irq::on_irq`](crate::irq::on_irq).
 //!
 //! Public entry signatures match `rusnux_asm_generic::usermode` so the generic
 //! `rusnux-arch` facade and `rusnux-kernel-core` compile unchanged across
@@ -24,7 +22,6 @@ pub const SPSR_EL0T_UNMASKED: u64 = 0x0;
 static USER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 static SYSCALL_HANDLER: AtomicUsize = AtomicUsize::new(0);
-static TIMER_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static FAULT_HANDLER: AtomicUsize = AtomicUsize::new(0);
 
 /// Returns `true` if a process entered via [`enter_user_mode`] is currently active.
@@ -45,11 +42,6 @@ pub fn last_exit_code() -> i32 {
 /// `fx` for `execve`, `rt_sigreturn`, context switches, or signal delivery).
 pub fn register_syscall_handler(f: fn(&mut TrapFrame)) {
     SYSCALL_HANDLER.store(f as *const () as usize, Ordering::Release);
-}
-
-/// Registers the APIC timer preemption handler invoked for Ring-3 ticks.
-pub fn register_timer_handler(f: fn(&mut TrapFrame)) {
-    TIMER_HANDLER.store(f as *const () as usize, Ordering::Release);
 }
 
 /// Registers the CPU exception handler `(frame, trap_nr, error_code, cr2) -> handled`.
@@ -73,12 +65,10 @@ mod imp {
     use core::cell::UnsafeCell;
 
     use crate::exceptions::{FxState, TrapFrame, USER_CS, USER_SS};
-    use crate::io::outb;
     use crate::msr::{rdmsr, wrmsr};
-    use crate::msr_index::{
-        EFER_NXE, EFER_SCE, MSR_EFER, MSR_IA32_APICBASE, MSR_LSTAR, MSR_STAR, MSR_SYSCALL_MASK,
-    };
-    use crate::{irqflags, processor, timer};
+    use crate::kernel::apic::{LOCAL_TIMER_VECTOR, SPURIOUS_APIC_VECTOR};
+    use crate::msr_index::{EFER_NXE, EFER_SCE, MSR_EFER, MSR_LSTAR, MSR_STAR, MSR_SYSCALL_MASK};
+    use crate::{irqflags, processor};
 
     const EFLAGS_FIXED: u64 = 1 << 1;
     const EFLAGS_IF: u64 = 1 << 9;
@@ -86,8 +76,6 @@ mod imp {
     const SPSR_I_MASK: u64 = 1 << 7;
     /// `RFLAGS` bits cleared on `SYSCALL`: TF, IF, DF, IOPL, NT, AC.
     const SYSCALL_RFLAGS_MASK: u64 = 0x4_7700;
-    const APIC_TIMER_VECTOR: u32 = 48;
-    const APIC_SPURIOUS_VECTOR: u32 = 255;
     const FAULT_STACK_SIZE: usize = 65536;
     const ENOSYS: isize = -38;
 
@@ -139,9 +127,6 @@ mod imp {
     ]);
     static TSS: BootTable<[u8; 104]> = BootTable::new([0; 104]);
     static IDT: BootTable<[u128; 256]> = BootTable::new([0; 256]);
-
-    #[no_mangle]
-    static RUSNUX_X86_APIC_EOI: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "sysv64" {
         fn rusnux_x86_enter_user(frame: *mut TrapFrame) -> i32;
@@ -253,9 +238,9 @@ mod imp {
                 };
                 idt_table[vec] = idt_gate(stub as *const () as u128, attr);
             }
-            idt_table[APIC_TIMER_VECTOR as usize] =
+            idt_table[usize::from(LOCAL_TIMER_VECTOR)] =
                 idt_gate(rusnux_x86_timer_entry as *const () as u128, 0x8e00);
-            idt_table[APIC_SPURIOUS_VECTOR as usize] =
+            idt_table[usize::from(SPURIOUS_APIC_VECTOR)] =
                 idt_gate(rusnux_x86_spurious as *const () as u128, 0x8e00);
 
             let gdt = Descriptor {
@@ -291,49 +276,6 @@ mod imp {
         }
     }
 
-    /// Calibrates and starts the periodic legacy xAPIC timer on vector 48 (5 ms tick).
-    ///
-    /// Returns `false` if `tsc_hz == 0`, xAPIC mode is inactive, or calibration fails.
-    ///
-    /// # Safety
-    /// [`install_tables`] must have run first and interrupts must be masked on the sole CPU.
-    pub unsafe fn start_apic_timer(tsc_hz: u64) -> bool {
-        let wait_ticks = tsc_hz / 200;
-        if wait_ticks == 0 {
-            return false;
-        }
-        // SAFETY: Tables are installed and xAPIC MMIO base is checked before access.
-        unsafe {
-            let apic = rdmsr(MSR_IA32_APICBASE);
-            let (low, high) = (apic as u32, (apic >> 32) as u32);
-            if high != 0 || low & 0xc00 != 0x800 {
-                return false;
-            }
-            let base = (low as usize) & !4095;
-            let write =
-                |offset: usize, v: u32| core::ptr::write_volatile((base + offset) as *mut u32, v);
-            // Mask legacy 8259 PICs.
-            outb(0x21, 0xff);
-            outb(0xa1, 0xff);
-            RUSNUX_X86_APIC_EOI.store(base + 0xb0, Ordering::Release);
-            write(0xf0, 0x100 | APIC_SPURIOUS_VECTOR);
-            write(0x320, 0x1_0000 | APIC_TIMER_VECTOR);
-            write(0x3e0, 3); // divide by 16
-            write(0x380, u32::MAX);
-            let start = timer::rdtsc();
-            while timer::rdtsc().wrapping_sub(start) < wait_ticks {
-                crate::barrier::cpu_relax();
-            }
-            let count = u32::MAX - core::ptr::read_volatile((base + 0x390) as *const u32);
-            if count < 100 || count == u32::MAX {
-                return false;
-            }
-            write(0x320, 0x2_0000 | APIC_TIMER_VECTOR); // periodic, unmasked
-            write(0x380, count);
-            true
-        }
-    }
-
     #[no_mangle]
     extern "sysv64" fn rusnux_x86_syscall_dispatch(frame: &mut TrapFrame) {
         let p = SYSCALL_HANDLER.load(Ordering::Acquire);
@@ -348,13 +290,7 @@ mod imp {
 
     #[no_mangle]
     extern "sysv64" fn rusnux_x86_timer_dispatch(frame: &mut TrapFrame) {
-        let p = TIMER_HANDLER.load(Ordering::Acquire);
-        if p == 0 {
-            return;
-        }
-        // SAFETY: `register_timer_handler` only stores valid `fn(&mut TrapFrame)`.
-        let handler: fn(&mut TrapFrame) = unsafe { core::mem::transmute(p) };
-        handler(frame);
+        crate::kernel::irq::on_irq(frame);
     }
 
     #[no_mangle]
@@ -757,7 +693,7 @@ rusnux_x86_fault_common:
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
-pub use imp::{enter_user_mode_with_spsr, exit_user_mode, install_tables, start_apic_timer};
+pub use imp::{enter_user_mode_with_spsr, exit_user_mode, install_tables};
 
 /// Host stub for installing GDT/TSS/IDT/`SYSCALL` MSRs.
 ///
@@ -765,15 +701,6 @@ pub use imp::{enter_user_mode_with_spsr, exit_user_mode, install_tables, start_a
 /// No-op on hosted builds.
 #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
 pub unsafe fn install_tables() {}
-
-/// Host stub for calibrating and starting the APIC timer (always returns `false`).
-///
-/// # Safety
-/// No-op on hosted builds.
-#[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
-pub unsafe fn start_apic_timer(_tsc_hz: u64) -> bool {
-    false
-}
 
 /// Host stub for entering user mode (always returns `-1`).
 ///
@@ -818,7 +745,6 @@ mod tests {
         let nr = frame.syscall_number() as isize;
         frame.set_return_val(nr);
     }
-    fn dummy_timer(_frame: &mut TrapFrame) {}
     fn dummy_fault(_frame: &mut TrapFrame, _vec: usize, _err: u64, _cr2: u64) -> bool {
         false
     }
@@ -828,12 +754,10 @@ mod tests {
         assert!(!is_user_mode_active());
         assert_eq!(last_exit_code(), 0);
         register_syscall_handler(dummy_syscall);
-        register_timer_handler(dummy_timer);
         register_fault_handler(dummy_fault);
         // SAFETY: Hosted stubs are no-ops.
         unsafe {
             install_tables();
-            assert!(!start_apic_timer(2_000_000_000));
             set_user_ttbr0(0, 0);
             assert_eq!(enter_user_mode(0, 0, 0), -1);
             assert_eq!(

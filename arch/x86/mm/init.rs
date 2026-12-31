@@ -8,14 +8,13 @@ use crate::kernel::{self, console::Screen, Clock};
 use crate::{halt, hex, serial};
 use alloc::vec::Vec;
 use core::{arch::asm, cell::UnsafeCell, sync::atomic::Ordering};
+use rusnux_arch_x86::apic;
 use rusnux_arch_x86::boot::pe::LoadedImageInfo;
 use rusnux_arch_x86::mmu::{
     self, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
     USER_WINDOW_BASE,
 };
 use rusnux_arch_x86::mmu_context;
-use rusnux_arch_x86::msr::rdmsr;
-use rusnux_arch_x86::msr_index::MSR_IA32_APICBASE;
 use rusnux_kernel_core::mm::heap::GLOBAL_HEAP;
 use rusnux_kernel_core::mm::pmm::{MAX_RAM_REGIONS, PMM};
 use rusnux_kernel_core::{UserLayout, ROOT_PT_PA};
@@ -175,16 +174,6 @@ fn build_boot_cr3(layout: &UserLayout) -> usize {
     base
 }
 
-fn xapic_mmio_window() -> Option<(usize, usize)> {
-    // SAFETY: Ring-0 read of `IA32_APIC_BASE` MSR (`0x1b`).
-    let apic = unsafe { rdmsr(MSR_IA32_APICBASE) };
-    let (low, high) = (apic as u32, (apic >> 32) as u32);
-    if high != 0 || low & 0xc00 != 0x800 {
-        return None;
-    }
-    Some(((low as usize) & !(PAGE_SIZE - 1), PAGE_SIZE))
-}
-
 /// Switches onto the 2 MiB kernel stack, verifies live-CR3 hardware W^X, and
 /// enters the unified kernel runtime.
 ///
@@ -223,7 +212,8 @@ unsafe extern "sysv64" fn run(args_ptr: *const EnterArgs) -> ! {
     }
 
     let mut mmio = Vec::new();
-    if let Some((b, l)) = xapic_mmio_window() {
+    if let Some(b) = apic::xapic_base() {
+        let l = PAGE_SIZE;
         let r = Range {
             start: b,
             end: b + l,

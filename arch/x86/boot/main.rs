@@ -1,31 +1,14 @@
-//! `BOOTX64.EFI`: the x86-64 UEFI entry (Linux `arch/x86/boot/main.c`).
-//!
-//! A package of its own, outside `rusnux-arch-x86`, so the boot image can link
-//! `rusnux-kernel-core` and the crates that depend on the architecture HAL.
-#![no_std]
-#![no_main]
+//! x86-64 UEFI entry (Linux `arch/x86/boot/main.c`).
 
 #[cfg(feature = "userspace")]
-extern crate alloc;
-// The modules of the image are siblings of `boot/`.
+use crate::hex;
+use crate::{halt, serial};
 #[cfg(feature = "userspace")]
-#[path = "../kernel/mod.rs"]
-mod kernel;
-#[cfg(feature = "userspace")]
-#[path = "../mm/init.rs"]
-mod mm_init;
-#[cfg(feature = "disk-root")]
-#[path = "../pci/mod.rs"]
-mod pci;
-mod tty;
-
+use crate::{kernel, mm::init as mm_init};
 use core::{cell::UnsafeCell, panic::PanicInfo};
 #[cfg(feature = "userspace")]
 use rusnux_arch_x86::boot::pe::{loaded_image_info, EfiGuid, HandleProtocolFn};
-use rusnux_arch_x86::{irqflags, power::park_cpu as halt};
-#[cfg(feature = "userspace")]
-use tty::hex;
-use tty::serial;
+use rusnux_arch_x86::irqflags;
 
 const INVALID_PARAMETER: usize = (1 << 63) | 2;
 
@@ -102,7 +85,7 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
 /// non-null `table` pointing to live boot and runtime services tables.
 #[no_mangle]
 unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> usize {
-    tty::init();
+    crate::boot::tty::init();
     serial(b"Rusnux x86_64 X1.0 UEFI\r\n");
     // SAFETY: the entry ABI supplies a valid table until ExitBootServices succeeds.
     let boot = unsafe { &*(*table).boot };

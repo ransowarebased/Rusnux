@@ -2175,9 +2175,6 @@ pub mod irq {
     /// Registers IRQ hooks (no-op fallback).
     pub fn register_hooks(_hooks: &'static IrqHooks) {}
 
-    /// Initializes platform IRQ routing (no-op fallback).
-    pub fn init_irqs() {}
-
     /// Returns whether the timer IRQ route has been verified (`false` on fallback).
     pub fn verified() -> bool {
         false
@@ -2199,11 +2196,6 @@ pub mod irq {
     /// Returns valid timer tick count (`0` on fallback).
     pub fn irq_tick_count() -> usize {
         0
-    }
-
-    /// Initializes preemption route (stub returns `false`).
-    pub fn init_preempt_route(_gic: crate::gic::Gic, _ppis: (u32, u32)) -> bool {
-        false
     }
 }
 

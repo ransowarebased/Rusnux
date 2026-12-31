@@ -10,7 +10,9 @@ license = "MIT OR Apache-2.0"
 # packaged above `arch/x86/` and can link core kernel crates directly.
 [[bin]]
 name = "BOOTX64"
-path = "main.rs"
+# The crate root sits above `boot/`, so `boot/`, `kernel/`, `mm/` and `pci/`
+# resolve as ordinary modules.
+path = "../mod.rs"
 required-features = ["uefi-boot"]
 test = false
 bench = false

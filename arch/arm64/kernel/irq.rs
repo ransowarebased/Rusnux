@@ -1,8 +1,6 @@
 //! Timer PPI routing, controller acknowledgement, EOI and first-tick diagnostics.
 use crate::exceptions::{ExceptionSource, TrapFrame};
-use crate::{
-    arch_timer, barrier, irqflags, timer, usermode, Gic, InterruptController, Once,
-};
+use crate::{arch_timer, barrier, irqflags, timer, usermode, Gic, InterruptController, Once};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const PROBE_TICK_MS: u64 = 25;
@@ -201,9 +199,6 @@ pub fn stop_timer() {
         stop(route);
     }
 }
-
-/// Initializes platform IRQ routing state (routes are bound via [`init_preempt_route`]).
-pub fn init_irqs() {}
 
 /// Registers the interrupt controller and timer PPI pair used for preemptive EL0 ticks.
 pub fn init_preempt_route(gic: Gic, (vt, pt): (u32, u32)) -> bool {

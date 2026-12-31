@@ -10,8 +10,9 @@ mod include;
 mod entry {
     pub mod entry_64;
 }
-// `kernel/mod.rs` and `mm/mod.rs` belong to the `BOOTX64` binary in `boot/`.
+// `kernel/mod.rs` belongs to the `BOOTX64` binary rooted at `mod.rs`.
 mod kernel {
+    pub mod apic;
     pub mod irq;
     pub(crate) mod process;
     pub(crate) mod reboot;
@@ -27,9 +28,11 @@ pub use include::asm::{
     archrandom, barrier, cacheflush, io, irqflags, mmu_context, msr, msr_index, pgalloc, processor,
     spinlock, tlbflush,
 };
-/// Real x86-64 Ring-3 transition, `SYSCALL`/IDT tables, and APIC timer backend.
+/// Real x86-64 Ring-3 transition and `SYSCALL`/IDT tables.
 pub use entry::entry_64 as usermode;
-/// x86-64 IRQ hook contract (the hooks take the x86-64 trap frame).
+/// Local APIC and its timer.
+pub use kernel::apic;
+/// Tick and watchdog IRQ layer (the hooks take the x86-64 trap frame).
 pub use kernel::irq;
 /// TSC-backed timer primitives.
 pub use kernel::tsc as timer;
@@ -62,17 +65,13 @@ pub mod boot {
 
 // Re-exports retained from `rusnux-asm-generic` for `rusnux-arch` API parity:
 // - `once`: real lock-free `Once<T>`.
-// - `gic`: ARM Generic Interrupt Controller trait/handle stub. x86-64 interrupt
-//   routing requires runtime discovery of Local APIC (xAPIC MMIO base from
-//   `IA32_APIC_BASE` MSR `0x1B` or x2APIC MSRs) and IOAPIC/MADT tables via ACPI;
-//   no MMIO addresses are hardcoded here. (The standalone `rusnux-boot-x86`
-//   profile reads `IA32_APIC_BASE` directly in `entry/mod.rs`.)
+// - `gic`: ARM Generic Interrupt Controller stub. x86-64 uses the local APIC
+//   ([`apic`]); IOAPIC and MADT discovery are not implemented.
 // - `arch_timer`: ARM generic timer register stubs (`CNT*_EL0`); on x86-64 use
 //   [`timer::rdtsc`] (with runtime calibration via [`timer::set_frequency_hz`]).
 // - `cputype`, `sysreg`, `psci`, `psci_ctl`, `smccc`: ARM-specific interfaces
 //   kept only so shared crates compile across targets.
-// - `context`, `smp`: generic fallbacks used until
-//   `rusnux-boot-x86` is wired to `rusnux-kernel-core`.
+// - `context`, `smp`: generic fallbacks; the x86-64 image runs one CPU.
 pub use rusnux_asm_generic::{
     arch_timer, context, cputype, gic, once, psci, psci_ctl, smccc, smp, sysreg,
 };

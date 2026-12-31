@@ -12,18 +12,21 @@ use alloc::string::{String, ToString};
 #[cfg(feature = "disk-root")]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use rusnux_arch_x86::apic;
 use rusnux_arch_x86::exceptions::TrapFrame;
 use rusnux_arch_x86::timer::{self, rdtsc};
 use rusnux_arch_x86::usermode::{
     self, enter_user_mode_with_spsr, exit_user_mode, install_tables, register_fault_handler,
-    register_syscall_handler, register_timer_handler, start_apic_timer, SPSR_EL0T_IRQ_UNMASKED,
+    register_syscall_handler, SPSR_EL0T_IRQ_UNMASKED,
 };
 #[cfg(not(feature = "disk-root"))]
 use rusnux_fs::vfs::{read_slice_at, DirEntry, Filesystem, NodeKind, Stat, Vfs, VfsError};
 #[cfg(feature = "disk-root")]
 use rusnux_fs::vfs::{Filesystem, Vfs};
 use rusnux_kernel_core::runtime::{self, KernelSyscallRuntime, RUNTIME};
-use rusnux_kernel_core::{child_fault, el0_syscall, prepare_init, set_wall_clock_epoch, UserLayout};
+use rusnux_kernel_core::{
+    child_fault, el0_syscall, prepare_init, set_wall_clock_epoch, tick, UserLayout,
+};
 use rusnux_tty::TTY;
 use rusnux_uapi::errno::Errno;
 
@@ -118,10 +121,6 @@ fn on_syscall(frame: &mut TrapFrame) {
     }
 }
 
-fn on_timer(frame: &mut TrapFrame) {
-    rusnux_kernel_core::task::on_timer_tick(frame);
-}
-
 fn on_fault(frame: &mut TrapFrame, trap_nr: usize, error_code: u64, cr2: u64) -> bool {
     if frame.cs & 3 != 0 && child_fault(frame) {
         return true;
@@ -177,9 +176,14 @@ fn run_one_process(
             halt();
         }
     };
+    if !tick::begin_el0_preempt(tick::DEFAULT_PREEMPT_TICK_MS) {
+        serial(b"FAILED scheduler tick\r\n");
+        halt();
+    }
     let (entry, sp) = init.start(false, true);
     // SAFETY: `prepare_init` mapped valid Ring-3 pages and stack; IDT/SYSCALL/APIC are live.
     let rc = unsafe { enter_user_mode_with_spsr(entry, sp, 0, SPSR_EL0T_IRQ_UNMASKED) };
+    tick::end_el0_preempt();
     // SAFETY: `boot_cr3` identity-maps all running kernel code/stack/heap/RAM/MMIO.
     unsafe { rusnux_kernel_core::end_init_with_root(boot_cr3) };
     rc
@@ -399,9 +403,8 @@ pub(crate) fn run(screen: console::Screen, clock: Clock, layout: UserLayout, boo
     unsafe {
         install_tables();
         register_syscall_handler(on_syscall);
-        register_timer_handler(on_timer);
         register_fault_handler(on_fault);
-        if !start_apic_timer(clock.hz) {
+        if !apic::setup_boot_apic_clock(clock.hz) {
             serial(b"FAILED xAPIC timer\r\n");
             halt();
         }
