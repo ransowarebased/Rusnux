@@ -58,9 +58,8 @@ impl SyscallHandler for KernelSyscallRuntime {
         rusnux_arch::abi::do_arch_prctl_64(option, arg, uaccess::write_user_val)
     }
 
-    /// Without a trap frame there is no user stack to be on.
     fn sys_sigaltstack(&mut self, ss: usize, old_ss: usize) -> Result<usize, Errno> {
-        super::signal::sys_sigaltstack(self, ss, old_ss, 0)
+        super::signal::sys_sigaltstack(self, ss, old_ss, self.current_user_sp as usize)
     }
 
     fn sys_ioprio_get(&mut self, which: i32, who: i32) -> Result<usize, Errno> {

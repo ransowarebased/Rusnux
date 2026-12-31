@@ -11,6 +11,13 @@ use rusnux_linux_compat::{errno::Errno, syscall_nr::*};
 /// Handle a syscall that may replace the active trap frame. Return None when
 /// there is no userspace run queue, so the normal ABI dispatcher can service the call.
 pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Option<isize> {
+    let prev_sp = core::mem::replace(&mut rt.current_user_sp, frame.user_stack_pointer() as u64);
+    let ret = user_syscall_inner(frame, rt);
+    rt.current_user_sp = prev_sp;
+    ret
+}
+
+fn user_syscall_inner(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Option<isize> {
     let mut lock = RUN_QUEUE.lock();
     let runner = lock.as_mut()?;
     let syscall = frame.syscall_restart();
@@ -65,11 +72,6 @@ pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Opt
             };
             runner
                 .kill_call(rt, frame, target, args[2] as i32)
-                .unwrap_or_else(Errno::as_isize)
-        }
-        SYS_SIGALTSTACK => {
-            signal::sys_sigaltstack(rt, args[0], args[1], frame.user_stack_pointer())
-                .map(|v| v as isize)
                 .unwrap_or_else(Errno::as_isize)
         }
         _ => {

@@ -22,6 +22,7 @@ use rusnux_locking::IrqSafeSpinLock;
 use rusnux_security::selinux::hooks::{self, MacHost};
 use rusnux_mm::pmm::{pmm_alloc_frame_reclaim, pmm_free_frame};
 use rusnux_mm::vmm::{VmArea, VmKind, VmProt};
+use rusnux_uapi::asm_generic::fcntl::O_NONBLOCK;
 use rusnux_uapi::errno::Errno;
 use rusnux_uapi::types::{MmapProt, Stat};
 
@@ -720,6 +721,7 @@ fn binder_write_read<C: BinderHost>(
     cx: &mut C,
     instance_id: u32,
     arg: usize,
+    non_block: bool,
 ) -> Result<usize, Errno> {
     if arg == 0 {
         return Err(Errno::EFAULT);
@@ -731,21 +733,32 @@ fn binder_write_read<C: BinderHost>(
     if bwr.write_size > MAX_BINDER_RW_BUF as u64 || bwr.read_size > MAX_BINDER_RW_BUF as u64 {
         return Err(Errno::EINVAL);
     }
-    let write_buf = if bwr.write_size > 0 {
+    if bwr.write_consumed > bwr.write_size || bwr.read_consumed > bwr.read_size {
+        return Err(Errno::EINVAL);
+    }
+    let write_rem = (bwr.write_size - bwr.write_consumed) as usize;
+    let read_rem = (bwr.read_size - bwr.read_consumed) as usize;
+    let write_buf = if write_rem > 0 {
         if bwr.write_buffer == 0 {
             return Err(Errno::EFAULT);
         }
-        let mut wb = alloc::vec![0u8; bwr.write_size as usize];
-        uaccess::copy_from_user(bwr.write_buffer as usize, &mut wb)?;
+        let write_ptr = (bwr.write_buffer as usize)
+            .checked_add(bwr.write_consumed as usize)
+            .ok_or(Errno::EFAULT)?;
+        let mut wb = alloc::vec![0u8; write_rem];
+        uaccess::copy_from_user(write_ptr, &mut wb)?;
         wb
     } else {
         Vec::new()
     };
-    let mut read_buf = if bwr.read_size > 0 {
+    let mut read_buf = if read_rem > 0 {
         if bwr.read_buffer == 0 {
             return Err(Errno::EFAULT);
         }
-        alloc::vec![0u8; bwr.read_size as usize]
+        let _ = (bwr.read_buffer as usize)
+            .checked_add(bwr.read_consumed as usize)
+            .ok_or(Errno::EFAULT)?;
+        alloc::vec![0u8; read_rem]
     } else {
         Vec::new()
     };
@@ -893,7 +906,7 @@ fn binder_write_read<C: BinderHost>(
         } else {
             (0, 0)
         };
-        if !read_buf.is_empty() && rconsumed == 0 && !ctx.has_pending_work(pid) {
+        if !read_buf.is_empty() && rconsumed == 0 && !ctx.has_pending_work(pid) && !non_block {
             ctx.set_waiter(pid, Some(tid));
             should_block = true;
         }
@@ -907,11 +920,18 @@ fn binder_write_read<C: BinderHost>(
     }
 
     let rconsumed = exec_res??;
+    if non_block && !read_buf.is_empty() && rconsumed == 0 {
+        bwr.write_consumed = bwr.write_consumed.saturating_add(wconsumed as u64);
+        uaccess::write_user_val(arg, bwr)?;
+        return Err(Errno::EAGAIN);
+    }
     if !read_buf.is_empty() && rconsumed == 0 && should_block && cx.may_block() {
         if cx.has_unmasked_pending() {
             let _ = with_binder_ctx(instance_id, |ctx| {
                 ctx.set_waiter(pid, None);
             });
+            bwr.write_consumed = bwr.write_consumed.saturating_add(wconsumed as u64);
+            let _ = uaccess::write_user_val(arg, bwr);
             return Err(Errno::EINTR);
         }
         cx.block_on_device(queue(instance_id));
@@ -921,10 +941,13 @@ fn binder_write_read<C: BinderHost>(
         });
     }
     if rconsumed > 0 {
-        uaccess::copy_to_user(bwr.read_buffer as usize, &read_buf[..rconsumed])?;
+        let read_ptr = (bwr.read_buffer as usize)
+            .checked_add(bwr.read_consumed as usize)
+            .ok_or(Errno::EFAULT)?;
+        uaccess::copy_to_user(read_ptr, &read_buf[..rconsumed])?;
     }
-    bwr.write_consumed = wconsumed as u64;
-    bwr.read_consumed = rconsumed as u64;
+    bwr.write_consumed = bwr.write_consumed.saturating_add(wconsumed as u64);
+    bwr.read_consumed = bwr.read_consumed.saturating_add(rconsumed as u64);
     uaccess::write_user_val(arg, bwr)?;
     Ok(0)
 }
@@ -948,7 +971,7 @@ impl<C: BinderHost> FileOperations<C> for BinderFile {
 
     fn unlocked_ioctl(
         &self,
-        _file: &File<C>,
+        file: &File<C>,
         cx: &mut C,
         cmd: u32,
         arg: usize,
@@ -1032,7 +1055,9 @@ impl<C: BinderHost> FileOperations<C> for BinderFile {
                 uaccess::write_user_val(arg, dev)?;
                 Ok(0)
             }
-            BINDER_WRITE_READ => binder_write_read(cx, instance_id, arg),
+            BINDER_WRITE_READ => {
+                binder_write_read(cx, instance_id, arg, (file.flags() & O_NONBLOCK) != 0)
+            }
             _ => Err(Errno::ENOTTY),
         }
     }

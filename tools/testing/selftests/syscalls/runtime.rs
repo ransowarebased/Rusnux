@@ -337,44 +337,49 @@ fn eventfd_blocks(rt: &mut KernelSyscallRuntime) -> bool {
         return false;
     };
     let fd = fd as i32;
+    let prev_may_block = rt.may_block;
     rt.may_block = true;
-    let blocked = |write: bool| {
-        matches!(
-            task::take_pending_block(),
-            Some(WaitRequest { reason: WaitReason::EventFd { write: end, .. }, .. }) if end == write
-        )
-    };
-    let _ = task::take_pending_block();
-    if rt.sys_read(nonblock as i32, out, 8) != Err(Errno::EAGAIN)
-        || task::take_pending_block().is_some()
-        || rt.sys_read(fd, out, 8) != Err(Errno::EAGAIN)
-        || !blocked(false)
-    {
-        return false;
-    }
-    let (most, one) = (u64::MAX - 1, 1u64);
-    if rt.sys_write(fd, core::ptr::from_ref(&most) as usize, 8) != Ok(8)
-        || rt.sys_write(fd, core::ptr::from_ref(&one) as usize, 8) != Err(Errno::EAGAIN)
-        || !blocked(true)
-        || rt.sys_read(fd, out, 8) != Ok(8)
-        || value != most
-    {
-        return false;
-    }
+    let ok = (|| {
+        let blocked = |write: bool| {
+            matches!(
+                task::take_pending_block(),
+                Some(WaitRequest { reason: WaitReason::EventFd { write: end, .. }, .. }) if end == write
+            )
+        };
+        let _ = task::take_pending_block();
+        if rt.sys_read(nonblock as i32, out, 8) != Err(Errno::EAGAIN)
+            || task::take_pending_block().is_some()
+            || rt.sys_read(fd, out, 8) != Err(Errno::EAGAIN)
+            || !blocked(false)
+        {
+            return false;
+        }
+        let (most, one) = (u64::MAX - 1, 1u64);
+        if rt.sys_write(fd, core::ptr::from_ref(&most) as usize, 8) != Ok(8)
+            || rt.sys_write(fd, core::ptr::from_ref(&one) as usize, 8) != Err(Errno::EAGAIN)
+            || !blocked(true)
+            || rt.sys_read(fd, out, 8) != Ok(8)
+            || value != most
+        {
+            return false;
+        }
 
-    // The restart of a timed `epoll_pwait` waits for the same deadline.
-    let Ok(epfd) = rt.sys_epoll_create1(0) else {
-        return false;
-    };
-    let mut event = [EpollEvent::default(); 1];
-    let mut deadline = || {
-        let events = event.as_mut_ptr() as usize;
-        rt.sys_epoll_pwait(epfd as i32, events, 1, 10_000, 0, 8)
-            .ok()?;
-        task::take_pending_block()?.deadline_ns
-    };
-    let first = deadline();
-    first.is_some() && deadline() == first
+        // The restart of a timed `epoll_pwait` waits for the same deadline.
+        let Ok(epfd) = rt.sys_epoll_create1(0) else {
+            return false;
+        };
+        let mut event = [EpollEvent::default(); 1];
+        let mut deadline = || {
+            let events = event.as_mut_ptr() as usize;
+            rt.sys_epoll_pwait(epfd as i32, events, 1, 10_000, 0, 8)
+                .ok()?;
+            task::take_pending_block()?.deadline_ns
+        };
+        let first = deadline();
+        first.is_some() && deadline() == first
+    })();
+    rt.may_block = prev_may_block;
+    ok
 }
 
 /// Phase-2 self-test verifying wired Android/security/ext4 syscall paths

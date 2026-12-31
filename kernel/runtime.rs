@@ -221,6 +221,9 @@ pub struct KernelSyscallRuntime {
     /// Set while a system call of a run queue task is served: only then can
     /// [`task::request_block`] put the caller to sleep.
     pub may_block: bool,
+    /// User stack pointer captured from the active trap frame on syscall entry
+    /// (`0` outside trap-frame syscall dispatch).
+    pub current_user_sp: u64,
     /// Process address space (Linux `struct mm_struct`), shared on `CLONE_VM`.
     pub mm: Arc<IrqSafeSpinLock<MmStruct>>,
     /// Optional mounted VFS for the active mount namespace.
@@ -365,6 +368,7 @@ impl KernelSyscallRuntime {
             exit_status: None,
             unwind_on_exit: true,
             may_block: false,
+            current_user_sp: 0,
             mm: Arc::new(IrqSafeSpinLock::new(MmStruct::new(
                 DEFAULT_USER_BRK_BASE,
                 DEFAULT_USER_MMAP_BASE,

@@ -12,7 +12,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 OUT = REPO / "out" / "kselftest"
-TESTS = ("containers/init.c", "filesystems/epoll/epoll_wakeup_test.c")
+TESTS = (
+    "containers/init.c",
+    "filesystems/epoll/epoll_wakeup_test.c",
+    "drivers/android/binder_blocking_test.c",
+)
 
 
 def tool(name: str, env_var: str) -> str:

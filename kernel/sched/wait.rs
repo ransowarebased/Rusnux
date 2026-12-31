@@ -50,18 +50,14 @@ pub(crate) fn apply_wakeup_result(
                 task.blocked_syscall.restore(frame);
             }
         }
-        WaitReason::WaitChild { .. } | WaitReason::Pipe { .. } | WaitReason::EventFd { .. } => {
+        WaitReason::WaitChild { .. }
+        | WaitReason::Pipe { .. }
+        | WaitReason::EventFd { .. }
+        | WaitReason::Device { .. } => {
             if signaled {
                 frame.set_return_val(Errno::EINTR.as_isize());
             } else {
                 task.blocked_syscall.restore(frame);
-            }
-        }
-        WaitReason::Device { .. } => {
-            if signaled {
-                frame.set_return_val(Errno::EINTR.as_isize());
-            } else {
-                frame.set_return_val(task.blocked_initial_ret);
             }
         }
     }

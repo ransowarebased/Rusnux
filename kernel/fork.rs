@@ -741,6 +741,7 @@ impl KernelSyscallRuntime {
             mm.vmm = AddressSpace::new(rusnux_arch::mmu::USER_VA_LIMIT as u64);
         }
         self.exit_status = None;
+        self.current_user_sp = 0;
     }
 
     /// Replaces the address space with the image loaded into `space`.

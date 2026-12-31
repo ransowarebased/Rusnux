@@ -738,4 +738,64 @@ mod tests {
         let now = get_sigaction(&rt.sighand, 10);
         assert_eq!((now.sa_handler, now.sa_mask), (0x1000, !UNBLOCKABLE_MASK));
     }
+
+    #[test]
+    fn dispatch_sigaltstack_uses_current_user_sp() {
+        use rusnux_linux_compat::dispatch::invoke_syscall;
+        use rusnux_linux_compat::syscall_nr::SYS_SIGALTSTACK;
+
+        let mut rt = KernelSyscallRuntime::new();
+        assert_eq!(rt.current_user_sp, 0);
+        rt.current_user_sp = NORMAL_SP as u64;
+        assert_eq!(
+            invoke_syscall(
+                &mut rt,
+                SYS_SIGALTSTACK,
+                [&ALT as *const _ as usize, 0, 0, 0, 0, 0],
+            ),
+            0
+        );
+
+        rt.current_user_sp = (BASE + 64) as u64;
+        let mut old = SigAltStack::default();
+        assert_eq!(
+            invoke_syscall(
+                &mut rt,
+                SYS_SIGALTSTACK,
+                [0, &mut old as *mut _ as usize, 0, 0, 0, 0],
+            ),
+            0
+        );
+        assert_eq!(old.ss_flags, SS_ONSTACK);
+
+        let disable = SigAltStack {
+            ss_sp: 0,
+            ss_flags: SS_DISABLE,
+            _pad: 0,
+            ss_size: 0,
+        };
+        assert_eq!(
+            invoke_syscall(
+                &mut rt,
+                SYS_SIGALTSTACK,
+                [&disable as *const _ as usize, 0, 0, 0, 0, 0],
+            ),
+            Errno::EPERM.as_isize()
+        );
+        let replacement = SigAltStack {
+            ss_sp: BASE + 0x1_0000,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: SIZE,
+        };
+        assert_eq!(
+            invoke_syscall(
+                &mut rt,
+                SYS_SIGALTSTACK,
+                [&replacement as *const _ as usize, 0, 0, 0, 0, 0],
+            ),
+            Errno::EPERM.as_isize()
+        );
+        assert_eq!(rt.sig_altstack, ALT);
+    }
 }
