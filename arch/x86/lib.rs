@@ -7,6 +7,9 @@
 //! no-ops when compiled on hosted OS targets.
 
 mod include;
+mod entry {
+    pub mod entry_64;
+}
 // `kernel/mod.rs` and `mm/mod.rs` belong to the `BOOTX64` binary in `boot/`.
 mod kernel {
     pub mod irq;
@@ -21,9 +24,11 @@ mod mm {
 /// x86-64 trap frame (`pt_regs`) and syscall register convention.
 pub use include::asm::ptrace as exceptions;
 pub use include::asm::{
-    barrier, cacheflush, io, irqflags, mmu_context, msr, msr_index, pgalloc, processor, spinlock,
-    tlbflush,
+    archrandom, barrier, cacheflush, io, irqflags, mmu_context, msr, msr_index, pgalloc, processor,
+    spinlock, tlbflush,
 };
+/// Real x86-64 Ring-3 transition, `SYSCALL`/IDT tables, and APIC timer backend.
+pub use entry::entry_64 as usermode;
 /// x86-64 IRQ hook contract (the hooks take the x86-64 trap frame).
 pub use kernel::irq;
 /// TSC-backed timer primitives.
@@ -49,6 +54,12 @@ pub mod page {
     pub use crate::mmu::{MemAttr, PageFlags, PAGE_SHIFT, PAGE_SIZE};
 }
 
+/// Boot helpers (generic metadata re-exports + UEFI PE32+ `.text` extractor).
+pub mod boot {
+    pub mod pe;
+    pub use rusnux_asm_generic::boot::*;
+}
+
 // Re-exports retained from `rusnux-asm-generic` for `rusnux-arch` API parity:
 // - `once`: real lock-free `Once<T>`.
 // - `gic`: ARM Generic Interrupt Controller trait/handle stub. x86-64 interrupt
@@ -60,10 +71,10 @@ pub mod page {
 //   [`timer::rdtsc`] (with runtime calibration via [`timer::set_frequency_hz`]).
 // - `cputype`, `sysreg`, `psci`, `psci_ctl`, `smccc`: ARM-specific interfaces
 //   kept only so shared crates compile across targets.
-// - `boot`, `context`, `smp`, `usermode`: generic fallbacks used until
+// - `context`, `smp`: generic fallbacks used until
 //   `rusnux-boot-x86` is wired to `rusnux-kernel-core`.
 pub use rusnux_asm_generic::{
-    arch_timer, boot, context, cputype, gic, once, psci, psci_ctl, smccc, smp, sysreg, usermode,
+    arch_timer, context, cputype, gic, once, psci, psci_ctl, smccc, smp, sysreg,
 };
 
 pub use boot::BootInfo;

@@ -13,6 +13,13 @@ pub const PAGE_SIZE: usize = 4096;
 pub const PAGE_SHIFT: usize = 12;
 /// Exclusive upper bound of the canonical user (lower-half) address space.
 pub const USER_VA_LIMIT: usize = 1usize << 47;
+/// Default base of the user virtual-address window (64 GiB).
+///
+/// Placed above low 4 GiB RAM/MMIO/AHCI/GOP regions and well inside the
+/// canonical lower half (`Bits39`/`Bits48`).
+pub const USER_WINDOW_BASE: usize = 0x0000_0010_0000_0000;
+/// Default exclusive upper bound of the user virtual-address window (64 GiB + 128 MiB).
+pub const USER_WINDOW_END: usize = 0x0000_0010_0800_0000;
 /// 2 MiB large page size.
 pub const BLOCK_2M: usize = 2 * 1024 * 1024;
 /// 1 GiB large page size.
@@ -209,6 +216,30 @@ pub const fn kernel_window_ok(base: usize, len: usize, user_end: usize) -> bool 
     len == 0 || (base >= user_end && base <= USER_VA_LIMIT && len <= USER_VA_LIMIT - base)
 }
 
+/// Whether the kernel identity window `[base, base + len)` is disjoint from
+/// the user window `[user_base, user_end)`.
+///
+/// Returns `true` when `len == 0` or the ranges do not overlap and the kernel
+/// window fits within `[0, USER_VA_LIMIT]`.
+pub const fn kernel_window_disjoint(
+    base: usize,
+    len: usize,
+    user_base: usize,
+    user_end: usize,
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if base > USER_VA_LIMIT || len > USER_VA_LIMIT - base {
+        return false;
+    }
+    if user_base >= user_end {
+        return true;
+    }
+    let end = base + len;
+    end <= user_base || base >= user_end
+}
+
 const fn level_shift(level: u32) -> u32 {
     12 + 9 * level
 }
@@ -227,7 +258,7 @@ unsafe fn walk(root: *const TranslationTable, va: usize) -> Option<(u64, u32, u6
     if va >= USER_VA_LIMIT {
         return None;
     }
-    let (mut table, mut perms) = (root, u64::MAX);
+    let (mut table, mut perms, mut nx_any) = (root, u64::MAX, 0u64);
     let mut level = 3;
     loop {
         // SAFETY: Caller guarantees every linked table is readable; the index is below 512.
@@ -236,8 +267,9 @@ unsafe fn walk(root: *const TranslationTable, va: usize) -> Option<(u64, u32, u6
             return None;
         }
         perms &= entry;
+        nx_any |= entry & NX;
         if level == 0 || (level < 3 && entry & LARGE != 0) {
-            return Some((entry, level, perms));
+            return Some((entry, level, (perms & !NX) | nx_any));
         }
         table = (entry & ADDR_MASK) as usize as *const TranslationTable;
         level -= 1;
@@ -515,6 +547,27 @@ pub fn translate_user_pa(va: usize) -> Option<u64> {
     current_user_pa(va, false).map(|pa| pa as u64)
 }
 
+/// Inspects effective leaf permissions for `va` in `root`:
+/// returns `Some((present, writable, executable))`, or `None` if unmapped.
+///
+/// # Safety
+/// `root` must head a table tree whose tables are all readable at their physical address.
+unsafe fn pte_flags_in(root: *const TranslationTable, va: usize) -> Option<(bool, bool, bool)> {
+    // SAFETY: Forwarded caller contract.
+    let (_entry, _level, perms) = unsafe { walk(root, va) }?;
+    Some((perms & PRESENT != 0, perms & WRITE != 0, perms & NX == 0))
+}
+
+/// Walks the live `CR3` page tables and returns `(present, writable, executable)`
+/// for `va`, or `None` if unmapped (or on hosted builds).
+///
+/// Intended for hardware W^X self-verification at boot.
+pub fn current_pte_flags(va: usize) -> Option<(bool, bool, bool)> {
+    let root = current_root()? as *const TranslationTable;
+    // SAFETY: The live `CR3` tree sits in identity-mapped RAM.
+    unsafe { pte_flags_in(root, va) }
+}
+
 /// Moves table pointers and user leaves of a copied arena from
 /// `[old_base, old_end)` to `new_base`. Kernel identity entries and frames
 /// outside the range (shared memory) are left alone.
@@ -784,5 +837,117 @@ mod tests {
         assert!(kernel_window_ok(0, 0, 0x0800_0000));
         assert!(!kernel_window_ok(0x07ff_f000, 0x2000, 0x0800_0000));
         assert!(!kernel_window_ok(USER_VA_LIMIT, 0x1000, 0x0800_0000));
+    }
+
+    #[test]
+    fn kernel_window_disjoint_checks_user_window_bounds() {
+        const {
+            assert!(USER_WINDOW_BASE == 0x0000_0010_0000_0000);
+            assert!(USER_WINDOW_END == 0x0000_0010_0800_0000);
+            assert!(USER_WINDOW_END < USER_VA_LIMIT);
+        }
+        // Low 512 MiB RAM is completely disjoint from [64 GiB, 64 GiB + 128 MiB).
+        assert!(kernel_window_disjoint(
+            0,
+            512 * 1024 * 1024,
+            USER_WINDOW_BASE,
+            USER_WINDOW_END
+        ));
+        // Touching boundaries are disjoint.
+        assert!(kernel_window_disjoint(
+            USER_WINDOW_BASE - PAGE_SIZE,
+            PAGE_SIZE,
+            USER_WINDOW_BASE,
+            USER_WINDOW_END
+        ));
+        assert!(kernel_window_disjoint(
+            USER_WINDOW_END,
+            PAGE_SIZE,
+            USER_WINDOW_BASE,
+            USER_WINDOW_END
+        ));
+        // Zero-length windows are always disjoint.
+        assert!(kernel_window_disjoint(
+            USER_WINDOW_BASE,
+            0,
+            USER_WINDOW_BASE,
+            USER_WINDOW_END
+        ));
+        // Overlaps (left edge, right edge, inside, covering) are rejected.
+        assert!(!kernel_window_disjoint(
+            USER_WINDOW_BASE - PAGE_SIZE,
+            2 * PAGE_SIZE,
+            USER_WINDOW_BASE,
+            USER_WINDOW_END
+        ));
+        assert!(!kernel_window_disjoint(
+            USER_WINDOW_END - PAGE_SIZE,
+            2 * PAGE_SIZE,
+            USER_WINDOW_BASE,
+            USER_WINDOW_END
+        ));
+        assert!(!kernel_window_disjoint(
+            USER_WINDOW_BASE + PAGE_SIZE,
+            PAGE_SIZE,
+            USER_WINDOW_BASE,
+            USER_WINDOW_END
+        ));
+        assert!(!kernel_window_disjoint(
+            0,
+            USER_WINDOW_END + PAGE_SIZE,
+            USER_WINDOW_BASE,
+            USER_WINDOW_END
+        ));
+        // Past USER_VA_LIMIT or overflowing is rejected.
+        assert!(!kernel_window_disjoint(
+            USER_VA_LIMIT,
+            PAGE_SIZE,
+            USER_WINDOW_BASE,
+            USER_WINDOW_END
+        ));
+        assert!(!kernel_window_disjoint(
+            usize::MAX - PAGE_SIZE,
+            2 * PAGE_SIZE,
+            USER_WINDOW_BASE,
+            USER_WINDOW_END
+        ));
+    }
+
+    #[test]
+    fn pte_flags_reports_effective_wx_permissions() {
+        let mut arena = Arena::new();
+        let (root, mut pt) = builder(&mut arena);
+        let rw_va = 0x2000_0000;
+        let rx_va = 0x2020_0000;
+        let ro_va = 0x2040_0000;
+        let rwx_va = 0x2060_0000;
+
+        pt.map_page(rw_va, rw_va, PageFlags::kernel_rw()).unwrap();
+        pt.map_page(rx_va, rx_va, PageFlags::kernel_rx()).unwrap();
+        pt.map_page(ro_va, ro_va, PageFlags::kernel_ro()).unwrap();
+        pt.map_page(rwx_va, rwx_va, PageFlags::kernel_rwx())
+            .unwrap();
+
+        // SAFETY: The test tree lives in the arena.
+        unsafe {
+            assert_eq!(pte_flags_in(root, rw_va), Some((true, true, false)));
+            assert_eq!(pte_flags_in(root, rx_va), Some((true, false, true)));
+            assert_eq!(pte_flags_in(root, ro_va), Some((true, false, false)));
+            assert_eq!(pte_flags_in(root, rwx_va), Some((true, true, true)));
+            assert_eq!(pte_flags_in(root, 0x3000_0000), None);
+        }
+
+        // Propagate parent NX and read-only restrictions.
+        // SAFETY: The test tree lives in the arena; restrict the PML4 entry for `rx_va`.
+        unsafe {
+            let pml4_idx = table_index(rx_va, 3);
+            (*root).entries[pml4_idx] |= NX;
+            (*root).entries[pml4_idx] &= !WRITE;
+            assert_eq!(pte_flags_in(root, rx_va), Some((true, false, false)));
+            assert_eq!(pte_flags_in(root, rw_va), Some((true, false, false)));
+        }
+
+        // Hosted builds have no live CR3.
+        assert_eq!(current_pte_flags(rw_va), None);
     }
 }

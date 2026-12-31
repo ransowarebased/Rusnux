@@ -523,14 +523,31 @@ pub fn signal_stack(sp: u64, red_zone: bool, frame_bytes: usize) -> Option<(u64,
 
 const _: () = {
     assert!(size_of::<FxState>() == 512);
+    assert!(align_of::<FxState>() == 16);
     assert!(offset_of!(TrapFrame, r15) == 0);
+    assert!(offset_of!(TrapFrame, r14) == 8);
+    assert!(offset_of!(TrapFrame, r13) == 16);
+    assert!(offset_of!(TrapFrame, r12) == 24);
+    assert!(offset_of!(TrapFrame, rbp) == 32);
+    assert!(offset_of!(TrapFrame, rbx) == 40);
+    assert!(offset_of!(TrapFrame, r11) == 48);
+    assert!(offset_of!(TrapFrame, r10) == 56);
+    assert!(offset_of!(TrapFrame, r9) == 64);
+    assert!(offset_of!(TrapFrame, r8) == 72);
     assert!(offset_of!(TrapFrame, rax) == 80);
+    assert!(offset_of!(TrapFrame, rcx) == 88);
+    assert!(offset_of!(TrapFrame, rdx) == 96);
+    assert!(offset_of!(TrapFrame, rsi) == 104);
     assert!(offset_of!(TrapFrame, rdi) == 112);
     assert!(offset_of!(TrapFrame, orig_rax) == 120);
     assert!(offset_of!(TrapFrame, rip) == 128);
+    assert!(offset_of!(TrapFrame, cs) == 136);
+    assert!(offset_of!(TrapFrame, eflags) == 144);
     assert!(offset_of!(TrapFrame, rsp) == 152);
     assert!(offset_of!(TrapFrame, ss) == 160);
     assert!(offset_of!(TrapFrame, trap_nr) == 168);
+    assert!(offset_of!(TrapFrame, error_code) == 176);
+    assert!(offset_of!(TrapFrame, cr2) == 184);
     assert!(offset_of!(TrapFrame, fx) == 192);
     assert!(size_of::<TrapFrame>() == 704);
 
