@@ -7,6 +7,7 @@ DISK_ROOT=0
 FIXTURES=""
 LAYERS=""
 QEMU_DIR="${QEMU_DIR:-}"
+CPU="max"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -30,8 +31,12 @@ while [[ $# -gt 0 ]]; do
             QEMU_DIR="${2:?--qemu-dir requires a path}"
             shift 2
             ;;
+        --cpu)
+            CPU="${2:?--cpu requires a QEMU CPU model}"
+            shift 2
+            ;;
         -h|--help)
-            echo "Usage: $0 [--disk-root [--layers PATH] | --fixtures PATH] [--test] [--qemu-dir DIR]"
+            echo "Usage: $0 [--disk-root [--layers PATH] | --fixtures PATH] [--test] [--cpu MODEL] [--qemu-dir DIR]"
             exit 0
             ;;
         *)
@@ -127,11 +132,12 @@ FW_VARS="$(find_first_file \
 LOG="${OUT_DIR}/serial.log"
 QEMU_LOG="${OUT_DIR}/qemu.log"
 : > "$LOG"
+"$QEMU_EXE" --version > "${OUT_DIR}/qemu-version.txt"
 cp -f "$FW_VARS" "${OUT_DIR}/vars.fd"
 
 (
     cd "$OUT_DIR"
-    "$QEMU_EXE" -machine q35 -cpu max -m 512 -nic none -display none -monitor none -no-reboot \
+    exec "$QEMU_EXE" -machine q35 -cpu "$CPU" -m 512 -nic none -display none -monitor none -no-reboot \
         -drive "if=pflash,format=raw,readonly=on,file=${FW_CODE}" \
         -drive "if=pflash,format=raw,file=vars.fd" \
         -drive "format=raw,snapshot=on,file=fat:ro:esp" \
@@ -140,7 +146,7 @@ cp -f "$FW_VARS" "${OUT_DIR}/vars.fd"
 QEMU_PID=$!
 trap 'kill "$QEMU_PID" 2>/dev/null || true; wait "$QEMU_PID" 2>/dev/null || true' EXIT
 
-for _ in $(seq 1 150); do
+for _ in $(seq 1 450); do
     if ! kill -0 "$QEMU_PID" 2>/dev/null; then
         break
     fi

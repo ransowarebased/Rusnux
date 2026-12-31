@@ -300,6 +300,39 @@ abort:
     jne fail
     cmp qword ptr [rip+sa_old], 0
     jne fail
+    // nanosleep(2) lasts at least 30 ms while nothing else is runnable, so the
+    // kernel has to wake up from its idle wait.
+    inc r12d
+    call timed_sleep
+    cmp rax, 30000000
+    jl fail
+    // The same next to a spinning child, so only preemption brings us back.
+    inc r12d
+    mov eax, 57
+    syscall
+    test rax, rax
+    js fail
+    jz spin
+    mov rbx, rax
+    call timed_sleep
+    cmp rax, 30000000
+    jl fail
+    mov eax, 62
+    mov rdi, rbx
+    mov esi, 9
+    syscall
+    test rax, rax
+    jne fail
+    mov eax, 61
+    mov rdi, rbx
+    lea rsi, [rip+child_status]
+    xor edx, edx
+    xor r10d, r10d
+    syscall
+    cmp rax, rbx
+    jne fail
+    cmp dword ptr [rip+child_status], 9
+    jne fail
     xor r12d, r12d
 fail:
     mov rdi, r12
@@ -309,6 +342,36 @@ fail:
 spin:
     pause
     jmp spin
+// Sleeps 30 ms. Returns the elapsed CLOCK_MONOTONIC nanoseconds, or -1 if a
+// system call failed.
+timed_sleep:
+    mov eax, 228
+    mov edi, 1
+    lea rsi, [rip+time_before]
+    syscall
+    test rax, rax
+    jne sleep_failed
+    mov eax, 35
+    lea rdi, [rip+sleep_time]
+    xor esi, esi
+    syscall
+    test rax, rax
+    jne sleep_failed
+    mov eax, 228
+    mov edi, 1
+    lea rsi, [rip+time_after]
+    syscall
+    test rax, rax
+    jne sleep_failed
+    mov rax, [rip+time_after]
+    sub rax, [rip+time_before]
+    imul rax, rax, 1000000000
+    add rax, [rip+time_after+8]
+    sub rax, [rip+time_before+8]
+    ret
+sleep_failed:
+    mov rax, -1
+    ret
 // Records what it sees for the main code, then overwrites the registers that
 // only rt_sigreturn can bring back.
 usr1_handler:
@@ -337,6 +400,10 @@ usr1_restorer:
     syscall
     ud2
 
+.section .rodata
+.balign 8
+sleep_time: .quad 0, 30000000   // timespec {sec, nsec}
+
 .bss
 .balign 16
 altstack:   .zero 8192
@@ -351,3 +418,6 @@ usr1_count: .zero 8
 usr1_signo: .zero 8
 usr1_rsp:   .zero 8
 usr1_query: .zero 8
+time_before: .zero 16
+time_after:  .zero 16
+child_status: .zero 8

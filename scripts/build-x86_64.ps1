@@ -1,4 +1,4 @@
-param([switch]$Test, [string]$QemuDir = '', [string]$Fixtures, [switch]$DiskRoot, [string]$Layers)
+param([switch]$Test, [string]$QemuDir = '', [string]$Fixtures, [switch]$DiskRoot, [string]$Layers, [string[]]$Cpu = 'max')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'out\x86_64'
@@ -80,14 +80,15 @@ $log = Join-Path $out 'serial.log'
 Set-Content -LiteralPath $log -Value '' -NoNewline
 Copy-Item $fwVars (Join-Path $out 'vars.fd') -Force
 $options = @(
-    '-machine q35 -cpu max -m 512 -nic none -display none -monitor none -no-reboot'
+    "-machine q35 -cpu $($Cpu -join ',') -m 512 -nic none -display none -monitor none -no-reboot"
     "-drive `"if=pflash,format=raw,readonly=on,file=$fwCode`""
     '-drive if=pflash,format=raw,file=vars.fd'
     '-drive format=raw,snapshot=on,file=fat:ro:esp -serial file:serial.log'
 )
+& $qemuExe --version | Set-Content -LiteralPath (Join-Path $out 'qemu-version.txt')
 $proc = Start-Process $qemuExe -WorkingDirectory $out -ArgumentList $options -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $out 'qemu.log')
 try {
-    for ($i = 0; $i -lt 150; $i++) {
+    for ($i = 0; $i -lt 450; $i++) {
         if ($proc.HasExited) { break }
         if (Select-String -Quiet -SimpleMatch $marker -Path $log) {
             Write-Output $marker
