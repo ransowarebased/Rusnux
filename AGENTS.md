@@ -24,9 +24,11 @@ Both ARM64 and x86-64 link `rusnux-kernel-core`, `rusnux-mm` (`GLOBAL_HEAP`,
 System calls, scheduler, `sigaltstack`, and `rseq` are shared under `kernel/`;
 architecture-specific entry, paging, signal frames, and firmware/device setup
 stay under `arch/arm64/` and `arch/x86/`. Both targets enforce W^X (`RO+X`
-`.text`, `RW+NX` RAM/data/stack/heap — via `arch/arm64/mm/{mmu,paging}.rs` on
-ARM64 and UEFI PE32+ `.text` discovery in `arch/x86/boot/pe.rs` verified on
-live `CR3` on x86-64). State which architecture a change was verified on.
+`.text`, `RW+NX` RAM/data/stack/heap). ARM64 also maps its constants `RO+NX`
+(`arch/arm64/mm/paging.rs`) and reads the live tables back
+(`arch/arm64/mm/ptdump.rs`). x86-64 takes `.text` from the UEFI PE32+ headers
+(`arch/x86/boot/pe.rs`) and checks live `CR3`; its `.rdata` stays `RW+NX`.
+State which architecture a change was verified on.
 
 ---
 
@@ -53,7 +55,7 @@ Cargo feature flags on `init` (all enabled by default for the unified image):
 ### x86-64
 
 The target is `x86_64-unknown-uefi` and the package is `rusnux-boot-x86`
-(binary `BOOTX64`, in `arch/x86/boot/`). Use [`scripts/build-x86_64.ps1`](scripts/build-x86_64.ps1):
+(binary `BOOTX64`, manifest in `arch/x86/boot/`, crate root `arch/x86/mod.rs`). Use [`scripts/build-x86_64.ps1`](scripts/build-x86_64.ps1):
 
 - no switches: firmware handoff only; `-Test` boots it in QEMU
 - `-Fixtures <cases.rs>`: RAM-only userspace suite (`userspace` feature)

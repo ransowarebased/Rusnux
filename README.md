@@ -64,6 +64,9 @@ process creation, executable loading and address spaces.
 The first two QEMU runs exercise the shell with GICv2 and GICv3. The last
 boots without an initramfs to run [init-smoke](init/init_smoke.rs).
 Look for `BusyBox serial regression PASSED` and `[SELFTEST] ALL PASSED (15/15)`.
+The BusyBox runs also require the `arm64 W^X verified` serial line: text is
+`RO+X`, constants `RO+NX`, and data, stack and heap `RW+NX`. On x86-64, `.text`
+is `RO+X` but `.rdata` stays `RW+NX`.
 The [SELinux suite](tools/testing/selftests/selinux/README.md) also checks
 access decisions and audit records from userspace on both interrupt controllers.
 
@@ -119,11 +122,12 @@ digest, a persistent VMware session and filesystem limits.
   [ISO9660](fs/isofs/inode.rs), [SquashFS](fs/squashfs/super.rs) and the
   [writable overlay](fs/overlayfs/namei.rs).
 - Follow the boot path from [ARM64 entry](arch/arm64/kernel/head.rs) to
-  [kernel initialization](init/main.rs) and [arch hook wiring](init/setup.rs),
+  [kernel initialization](init/main.rs) and [exception setup](arch/arm64/kernel/traps.rs),
   then follow [initramfs setup](init/initramfs.rs),
   [ELF execution](fs/exec.rs), the [embedded EL0 test](init/init_smoke.rs)
   or [root partition discovery](init/do_mounts.rs) and [first process](init/exec.rs).
-- Trace a syscall on ARM64 or x86-64 through [ABI dispatch](kernel/compat/dispatch.rs) and
+- Trace a syscall on ARM64 or x86-64 through [`do_syscall`](kernel/entry/user.rs),
+  [ABI dispatch](kernel/compat/dispatch.rs) and
   [the runtime bindings](kernel/syscalls.rs) to its
   [subsystem implementation](Documentation/layout.md#system-calls).
 - Browse the [source map](Documentation/layout.md), [ABI contracts](Documentation/ABI/README),
@@ -144,9 +148,11 @@ rustup component add clippy
 cargo check --workspace --locked
 python scripts/lint.py
 cargo doc --workspace --locked --no-deps
+cargo test --locked --target x86_64-pc-windows-msvc -p rusnux-arch -p rusnux-arch-aarch64 -p rusnux-arm64-mm -p rusnux-arch-x86
 ```
 
-These check the ARM64 build. After changing `arch/x86` or any shared crate
+The last command runs the architecture unit tests on the host. The others check
+the ARM64 build. After changing `arch/x86` or any shared crate
 (`rusnux-kernel-core`, `rusnux-mm`, `rusnux-fs`, `rusnux-tty`, `rusnux-arch`),
 also build the x86-64 image and run the [x86-64 tests](tools/testing/x86_64/README.md).
 

@@ -4,7 +4,8 @@ Reusable subsystem crates depend on one another through Cargo. The
 `rusnux-kernel-core` manifest points to [rusnux.rs](../rusnux.rs) at the
 workspace root. Subsystem crates declare what they need from the calling task as
 traits. `rusnux-kernel-core` implements them for `KernelSyscallRuntime`, so no
-subsystem or driver depends back on the kernel.
+subsystem or driver depends back on the kernel. The boot images and the ARM64
+image crates sit above the kernel and call it directly.
 
 ## Main dependency paths
 
@@ -16,6 +17,17 @@ flowchart TD
     init["rusnux (init)"] --> kernel["rusnux-kernel-core"]
     init --> tests["rusnux-kernel-selftests"]
     tests --> kernel
+    init --> armmm["rusnux-arm64-mm"]
+    init --> process["rusnux-arm64-process"]
+    init --> traps["rusnux-arm64-traps"]
+    init --> arch
+    armmm --> kernel
+    process --> kernel
+    process --> armmm
+    traps --> kernel
+    armmm --> arm
+    process --> arm
+    traps --> arm
     kernel --> fs["rusnux-fs"]
     kernel --> net["rusnux-net"]
     kernel --> mm["rusnux-mm"]
@@ -36,25 +48,29 @@ flowchart TD
 Generic code imports `rusnux_arch`. The Windows host uses the generic backend.
 ARM64 QEMU exercises the kernel, userspace and recovery paths.
 
+The facade does not re-export `rusnux-arm64-mm`, `-process` or `-traps`: `init`
+depends on them, and `traps::trap_init` installs the exception handlers. Both
+entry paths dispatch system calls through `do_syscall` in
+[kernel/entry/user.rs](../kernel/entry/user.rs). Assembly in the HAL crates is
+`cfg`-gated, so their page-table code has host unit tests.
+
 ## x86-64 image
 
 The `BOOTX64` binary is the `rusnux-boot-x86` package in
-[arch/x86/boot](../arch/x86/boot/Cargo.toml). With `userspace` or `disk-root`
+[arch/x86/boot](../arch/x86/boot/Cargo.toml), with its crate root in
+[arch/x86/mod.rs](../arch/x86/mod.rs). With `userspace` or `disk-root`
 enabled, it links `rusnux-kernel-core`, `rusnux-mm` (`GLOBAL_HEAP`),
-`rusnux-fs`, `rusnux-tty`, and `rusnux-linux-compat` directly (removing the old
-standalone x86-64 runtime and `linked_list_allocator`). The
+`rusnux-fs`, and `rusnux-tty` directly. The
 [x86-64 tests](../tools/testing/x86_64/README.md) exercise both profiles.
 
 ```mermaid
 flowchart TD
     boot["BOOTX64 (rusnux-boot-x86)"] --> kernel["rusnux-kernel-core"]
-    boot --> compat["rusnux-linux-compat"]
     boot --> mm["rusnux-mm (global-alloc)"]
     boot --> fs["rusnux-fs"]
     boot --> tty["rusnux-tty"]
     boot --> x86["rusnux-arch-x86"]
     boot --> facade["rusnux-arch"]
-    boot --> uapi["rusnux-uapi"]
     boot --> fonts["rusnux-fonts"]
     boot --> ahci["rusnux-ahci"]
     boot --> overlay["rusnux-overlayfs"]
@@ -87,11 +103,12 @@ Run these commands from the repository root. Both searches should print no
 matches.
 
 ```powershell
-git grep -n -E '^\s*#\[path\s*=\s*"\.\./' -- '*.rs'
+git grep -n -E '^\s*#\[(cfg_attr\(.*,\s*)?path\s*=' -- '*.rs'
 git grep -n 'target_arch' -- '*.rs' '*Cargo.toml' ':!arch/**'
 cargo check --workspace --locked
 cargo check --locked -p rusnux --target aarch64-unknown-none --no-default-features --features mach-qemu-virt
 cargo test --locked --target x86_64-pc-windows-msvc -p rusnux-fs -p rusnux-net -p rusnux-lib -p rusnux-security -p rusnux-kernel-selftests --features rusnux-kernel-selftests/selftests
+cargo test --locked --target x86_64-pc-windows-msvc -p rusnux-arch -p rusnux-arch-aarch64 -p rusnux-arm64-mm -p rusnux-arch-x86
 ```
 
 See [the source map](layout.md) for the boot and device-tree checks.

@@ -48,14 +48,14 @@ declare what their system calls need from the calling task as traits, and
 
 | Directory | Contents |
 | --- | --- |
-| `arch/` | architecture facade (`lib.rs`), userspace ABI selection |
+| `arch/` | architecture facade (`lib.rs`, with the W^X RAM split), userspace ABI selection |
 | `arch/arm64/` | `kernel/` (head, entry, traps, irq, process, signal, sys, syscall, smp, setup, devtree, vDSO), `mm/`, `include/asm/`, `boards/` |
-| `arch/x86/` | `boot/` (the `BOOTX64` package, `pe.rs`), `entry/` (`entry_64.rs`), `include/asm/` (`archrandom.rs`, `ptrace.rs`), `kernel/` (unified runner, console, disk-root setup, signal frames, `arch_prctl`, TSC, reboot), `mm/` (`init.rs`, `pgtable.rs`), `pci/` |
+| `arch/x86/` | `mod.rs` (`BOOTX64` crate root), `lib.rs` (HAL), `boot/` (the `BOOTX64` manifest, `main.rs`, `pe.rs`), `entry/` (`entry_64.rs`), `include/asm/` (`archrandom.rs`, `ptrace.rs` and CPU primitives), `kernel/` (unified runner, `apic/`, `irq.rs`, console, disk-root setup, signal frames, `arch_prctl`, TSC, reboot), `mm/` (`init.rs`, `pgtable.rs`), `pci/` |
 | `block/` | block device trait, `bio` byte reads, `ioprio`, `partitions/efi` |
 | `drivers/` | `android/` (Binder, ashmem), `ata/` (AHCI), `dma-buf/ion/`, `base/`, `block/brd`, `char/`, `clk/`, `clocksource/`, `crypto/msm/`, `firmware/`, `gpu/{msm,drm/msm}/`, `i2c/busses/`, `iio/`, `input/`, `iommu/`, `irqchip/`, `md/`, `misc/`, `mmc/{core,host}/`, `net/` (including `wireless/qcom/qcacld-3.0/`), `of/`, `phy/qualcomm/`, `power/supply/`, `rpmsg/`, `rtc/`, `soc/qcom/`, `spmi/`, `tty/`, `usb/{dwc3,gadget}/`, `video/{backlight,fbdev}/`, `watchdog/` |
 | `fs/` | VFS and syscall handlers, `proc/`, `sysfs/`, `ext4/`, `f2fs/`, `isofs/`, `squashfs/`, `overlayfs/`, `crypto/`, `pstore/` |
 | `include/` | `linux/` (kernel-internal interfaces), `uapi/` (userspace ABI) |
-| `init/` | entry point, arch hook wiring (`setup.rs`), root discovery, initramfs, first process |
+| `init/` | entry point, root discovery, initramfs, first process |
 | `kernel/` | `sched/`, `time/`, `futex/`, `locking/`, `printk/`, `trace/`, `entry/`, `bpf/`, `cgroup/` and core services (fork, exit, signal, `rseq`, sys, seccomp, nsproxy) |
 | `lib/` | `crypto/`, `fonts/`, `kfifo`, `once`, `regio` |
 | `mm/` | page allocator, heap (`slob`), VMA tracker, private address spaces, `shmem` (tmpfs), memory syscalls |
@@ -68,12 +68,14 @@ declare what their system calls need from the calling task as traits, and
 
 | Area | Entry points |
 | --- | --- |
-| x86-64 EFI entry, PE `.text` W^X and ring transitions | [boot/main.rs](../arch/x86/boot/main.rs), [boot/pe.rs](../arch/x86/boot/pe.rs), [boot/tty.rs](../arch/x86/boot/tty.rs), [entry_64.rs](../arch/x86/entry/entry_64.rs), [mm/init.rs](../arch/x86/mm/init.rs) |
+| x86-64 EFI entry, PE `.text` W^X and ring transitions | [mod.rs](../arch/x86/mod.rs), [boot/main.rs](../arch/x86/boot/main.rs), [boot/pe.rs](../arch/x86/boot/pe.rs), [boot/tty.rs](../arch/x86/boot/tty.rs), [entry_64.rs](../arch/x86/entry/entry_64.rs), [mm/init.rs](../arch/x86/mm/init.rs) |
 | x86-64 unified runner, console, signals and entropy | [kernel/mod.rs](../arch/x86/kernel/mod.rs), [console.rs](../arch/x86/kernel/console.rs), [signal_64.rs](../arch/x86/kernel/signal_64.rs), [process_64.rs](../arch/x86/kernel/process_64.rs), [archrandom.rs](../arch/x86/include/asm/archrandom.rs) |
+| x86-64 local APIC, timer tick and preemption | [apic.rs](../arch/x86/kernel/apic/apic.rs), [irq.rs](../arch/x86/kernel/irq.rs), [tick_common.rs](../kernel/time/tick_common.rs) |
 | x86-64 storage and root filesystem | [pci/direct.rs](../arch/x86/pci/direct.rs), [ahci.rs](../drivers/ata/ahci.rs), [bio.rs](../block/bio.rs), [isofs](../fs/isofs/inode.rs), [squashfs](../fs/squashfs/super.rs), [overlayfs](../fs/overlayfs/namei.rs), [setup.rs](../arch/x86/kernel/setup.rs) |
-| Boot sequence, arch hooks, root discovery and first process | [init/main.rs](../init/main.rs), [init/setup.rs](../init/setup.rs), [init/do_mounts.rs](../init/do_mounts.rs), [init/exec.rs](../init/exec.rs) |
+| Boot sequence, exception setup, root discovery and first process | [init/main.rs](../init/main.rs), [traps.rs](../arch/arm64/kernel/traps.rs), [init/do_mounts.rs](../init/do_mounts.rs), [init/exec.rs](../init/exec.rs) |
 | Initial executable, ELF parsing and loading | [init/elf_files.rs](../init/elf_files.rs), [fs/binfmt_elf.rs](../fs/binfmt_elf.rs), [fs/elf_load.rs](../fs/elf_load.rs) |
-| ARM64 system registers, CPU identification, barriers, cache and I/O | [sysreg.rs](../arch/arm64/include/asm/sysreg.rs), [include/asm](../arch/arm64/include/asm), [mm/mmu.rs](../arch/arm64/mm/mmu.rs) |
+| ARM64 system registers, CPU identification, barriers, cache and I/O | [sysreg.rs](../arch/arm64/include/asm/sysreg.rs), [include/asm](../arch/arm64/include/asm), [mm/proc.rs](../arch/arm64/mm/proc.rs) |
+| ARM64 page tables, kernel mapping and W^X check | [mmu.rs](../arch/arm64/mm/mmu.rs), [fault.rs](../arch/arm64/mm/fault.rs), [paging.rs](../arch/arm64/mm/paging.rs), [ptdump.rs](../arch/arm64/mm/ptdump.rs), [sections.rs](../arch/arm64/include/asm/sections.rs), [vmlinux.lds](../arch/arm64/kernel/vmlinux.lds), [arch/lib.rs](../arch/lib.rs) |
 | ARM64 vectors, exceptions, IRQ dispatch and EL0 state | [entry.rs](../arch/arm64/kernel/entry.rs), [traps.rs](../arch/arm64/kernel/traps.rs), [irq.rs](../arch/arm64/kernel/irq.rs), [process.rs](../arch/arm64/kernel/process.rs), [processor.rs](../arch/arm64/include/asm/processor.rs) |
 | Interrupt controllers, ARM timer and preemption | [GICv2 and GICv3](../drivers/irqchip), [arm_arch_timer.rs](../drivers/clocksource/arm_arch_timer.rs), [tick_common.rs](../kernel/time/tick_common.rs) |
 | SMP and synchronization | [smp.rs](../arch/arm64/kernel/smp.rs), [spinlock.rs](../kernel/locking/spinlock.rs), [once.rs](../lib/once.rs) |
@@ -85,7 +87,7 @@ declare what their system calls need from the calling task as traits, and
 | Early userspace | [init/main.rs](../init/main.rs), [initramfs.rs](../init/initramfs.rs), [fs/exec.rs](../fs/exec.rs), [mm/memory.rs](../mm/memory.rs) |
 | Tasks, scheduling and waits | [kernel/sched/core.rs](../kernel/sched/core.rs), [kernel/sched/wait.rs](../kernel/sched/wait.rs), [kernel/cred.rs](../kernel/cred.rs), [kernel/printk](../kernel/printk) |
 | Page allocation, heap, process address spaces | [mm](../mm) |
-| Linux syscall numbers, layouts and dispatch | [unistd.rs](../include/uapi/asm_generic/unistd.rs), [include/uapi](../include/uapi), [include/linux/syscalls.rs](../include/linux/syscalls.rs) |
+| Linux syscall numbers, layouts and dispatch | [unistd.rs](../include/uapi/asm_generic/unistd.rs), [unistd_64.rs](../include/uapi/asm_x86/unistd_64.rs), [include/uapi](../include/uapi), [user.rs](../kernel/entry/user.rs), [include/linux/syscalls.rs](../include/linux/syscalls.rs) |
 | Process state and syscall implementations | [kernel/runtime.rs](../kernel/runtime.rs), [include/linux/sched.rs](../include/linux/sched.rs), [kernel/syscalls.rs](../kernel/syscalls.rs), [subsystem map](#system-calls) |
 | Pipes and local sockets | [fs/pipe.rs](../fs/pipe.rs), [net/unix/af_unix.rs](../net/unix/af_unix.rs) |
 | File encryption and verified blocks | [fs/crypto](../fs/crypto), [lib/crypto](../lib/crypto), [dm_verity_target.rs](../drivers/md/dm_verity_target.rs) |
@@ -102,19 +104,19 @@ declare what their system calls need from the calling task as traits, and
 
 ## System calls
 
-Both ARM64 and x86-64 dispatch Linux system calls through the shared
-`rusnux-kernel-core` pipeline in [kernel/compat/dispatch.rs](../kernel/compat/dispatch.rs)
-and [kernel/syscalls.rs](../kernel/syscalls.rs) (the old standalone x86-64
-`syscall.rs`, `files.rs`, `sched.rs`, `elf.rs`, `signal.rs`, `io.rs`, and
-`abi.rs` files have been removed).
+Both architectures enter system calls through `do_syscall` in
+[kernel/entry/user.rs](../kernel/entry/user.rs). ARM64 calls it from `on_svc` in
+the [trap handlers](../arch/arm64/kernel/traps.rs) and x86-64 from `on_syscall`
+in the [unified runner](../arch/x86/kernel/mod.rs). Each `TrapFrame` supplies
+the number and six arguments: `x8` and `x0..x5` on ARM64; `RAX` and `RDI`,
+`RSI`, `RDX`, `R10`, `R8`, `R9` on x86-64.
 
-The [ARM64 trap handler](../arch/arm64/kernel/traps.rs) passes the saved
-registers to [user.rs](../kernel/entry/user.rs).
 Calls such as `clone`, `execve`, `wait4` and `rt_sigreturn` can switch or
-replace the saved frame. For a `read`, the [ABI dispatcher](../kernel/compat/dispatch.rs)
-decodes the syscall number in `x8` and arguments in `x0..x5`. The
-[runtime binding](../kernel/syscalls.rs) forwards the typed arguments
-to the syscall handler and transfer helpers in [fs/read_write.rs](../fs/read_write.rs).
+replace the saved frame and are handled in `user.rs`. For a `read`, the
+[ABI dispatcher](../kernel/compat/dispatch.rs) matches the number against the
+table that [arch/abi.rs](../arch/abi.rs) selects. The
+[runtime binding](../kernel/syscalls.rs) forwards the typed arguments to the
+syscall handler and transfer helpers in [fs/read_write.rs](../fs/read_write.rs).
 
 | Operation | Implementation |
 | --- | --- |
@@ -138,8 +140,8 @@ the mapping handlers in [mm/mmap.rs](../mm/mmap.rs) and the VMA tracker in
 [mm/vma.rs](../mm/vma.rs), both in the memory crate. The newer `close_range` follows
 [Linux v5.10 fs/open.c](https://github.com/torvalds/linux/blob/v5.10/fs/open.c#L1242).
 
-To add a handler, define the ABI number in `include/uapi/`, decode it in the
-ARM64 dispatcher, implement the function in its subsystem and register its
+To add a handler, define the ABI numbers in `include/uapi/`, decode them in the
+shared dispatcher, implement the function in its subsystem and register its
 signature in `forward!`. Add a regression case in
 [the runtime tests](../tools/testing/selftests/syscalls/runtime.rs).
 
@@ -154,10 +156,14 @@ it stops there. With `userspace`, [mm/init.rs](../arch/x86/mm/init.rs)
 switches to a 2 MiB kernel stack, initializes `GLOBAL_HEAP` and `PMM`, builds
 a `UserLayout` (including real PE32+ `.text` and GOP framebuffer), activates
 boot `CR3`, and verifies live-`CR3` W^X (`RO+X` `.text`, `RW+NX`
-data/stack/heap). The [unified runner](../arch/x86/kernel/mod.rs) registers
-[console.rs](../arch/x86/kernel/console.rs) and connects
-[entry_64.rs](../arch/x86/entry/entry_64.rs) to `rusnux-kernel-core`
-(`el0_syscall`, `on_timer_tick`, `child_fault`). The RAM profile executes the
+data/stack/heap). The PE sections after `.text`, `.rdata` included, stay
+`RW+NX`. The [unified runner](../arch/x86/kernel/mod.rs) registers
+[console.rs](../arch/x86/kernel/console.rs), installs the GDT, IDT and
+`SYSCALL` MSRs from [entry_64.rs](../arch/x86/entry/entry_64.rs), routes system
+calls to `do_syscall` and ring 3 faults to `child_fault`, and calibrates the
+[local APIC timer](../arch/x86/kernel/apic/apic.rs) against the TSC. Each
+process runs under the shared 10 ms [scheduler tick](../kernel/time/tick_common.rs),
+which [irq.rs](../arch/x86/kernel/irq.rs) dispatches. The RAM profile executes the
 13 embedded cases via `prepare_init` / `end_init_with_root`. The `disk-root`
 profile [finds the AHCI controller](../arch/x86/pci/direct.rs),
 [mounts the SquashFS layers and save disk](../arch/x86/kernel/setup.rs)
@@ -169,11 +175,17 @@ and limits.
 ### ARM64
 
 [ARM64 entry](../arch/arm64/kernel/head.rs) preserves the DTB pointer from
-`x0`. Before accessing device registers, the [matcher](../arch/arm64/kernel/devtree.rs)
+`x0`, and `kernel_entry` installs the exception handlers with `trap_init` from
+[traps.rs](../arch/arm64/kernel/traps.rs). Before accessing device registers, the [matcher](../arch/arm64/kernel/devtree.rs)
 checks root and device `compatible` strings, parent and device `status`, and
 translates `reg` through bus `ranges`. A missing or unsupported tree parks
 the CPU. The [memory setup](../arch/arm64/mm/init.rs) reserves the kernel,
-DTB and any QEMU initramfs before allocating pages.
+DTB and any QEMU initramfs before allocating pages. The
+[kernel mapping](../arch/arm64/mm/paging.rs) makes `.text` `RO+X`, the constants
+from `.rodata` through `.dynamic` `RO+NX` and the rest of RAM `RW+NX`.
+[ptdump.rs](../arch/arm64/mm/ptdump.rs) reads back the live tables for every
+image page and the current stack, then logs `arm64 W^X verified` or the first
+violation.
 
 - QEMU `virt` supplies PL011 and GICv2 or GICv3 resources. Without a RAM disk,
   the kernel runs [init-smoke](../init/init_smoke.rs). With one, the kernel
@@ -255,8 +267,11 @@ Package names are short nicknames where the root is a whole directory:
 The [ARM64 crate](../arch/arm64/lib.rs) builds the register accessors, GIC,
 ARM timer and PSCI drivers. Its `sysregs` and `sync` modules re-export the
 original public API for existing callers. In-tree code imports the modules
-that own each operation. The [kernel entry point](../init/main.rs) wires
-IRQ dispatch, the scheduler tick, EL0 supervision and reboot handling together.
+that own each operation. `rusnux-arm64-mm`, `-process` and `-traps` depend
+directly on `rusnux-kernel-core`; `init` depends on them, and the `rusnux-arch`
+facade does not re-export them. The [kernel entry point](../init/main.rs) calls
+`traps::trap_init`, which installs the exception handlers, and drives the
+scheduler tick, EL0 supervision and reboot handling.
 The [Ginkgo board](../arch/arm64/boards/sm6125-ginkgo/lib.rs) includes the
 Qualcomm hardware watchdog driver.
 
@@ -349,7 +364,14 @@ python scripts/lint.py
 cargo doc --workspace --locked --no-deps
 ```
 
-These commands cover ARM64. For x86-64, build with
+The page tables, the W^X RAM split and the x86-64 entry ABI have host unit
+tests:
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc -p rusnux-arch -p rusnux-arch-aarch64 -p rusnux-arm64-mm -p rusnux-arch-x86
+```
+
+The commands in the first block cover ARM64. For x86-64, build with
 `.\scripts\build-x86_64.ps1 -DiskRoot` and follow the
 [x86-64 test guide](../tools/testing/x86_64/README.md).
 
@@ -407,7 +429,13 @@ file that only exists because Rust needs a module or crate root.
 | `arch/arm64/include/asm/processor.rs` | `include/asm/processor.h` | Holds `cpu_context` and the switch routine, which Linux keeps in `entry.S`. |
 | `arch/arm64/kernel/devtree.rs` | `arch/arm/kernel/devtree.c` | arm64 does machine matching in `setup.c`; kept apart because `tools/testing/check-dtb.rs` compiles it alone. |
 | `arch/arm64/kernel/usermode.rs` | `entry.S` (`ret_to_user`) | First entry to EL0. |
-| `arch/arm64/mm/paging.rs` | `arch/arm64/mm/mmu.c` (`paging_init`) | `mmu.rs` belongs to the HAL crate, this to the kernel image. |
+| `arch/arm64/mm/paging.rs` | `arch/arm64/mm/mmu.c` (`map_kernel`, `map_mem`) | `mmu.rs` is the HAL's page-table builder, this the kernel image's PMM-backed mapping. |
+| `arch/arm64/mm/proc.rs` | `arch/arm64/mm/proc.S` | MMU enable in Rust `asm!`; re-exported through `mmu`. |
+| `arch/arm64/mm/fault.rs` | `arch/arm64/mm/fault.c` | Holds only the address checks; `traps.rs` handles the exceptions. |
+| `arch/x86/mod.rs` | none (index) | `BOOTX64` crate root, above `boot/`, `kernel/`, `mm/` and `pci/` so they resolve as modules. |
+| `arch/x86/entry/entry_64.rs` | `arch/x86/entry/entry_64.S`, `arch/x86/kernel/idt.c` | Ring transitions and the tables they need. |
+| `fs/{ext4,f2fs}/superblock.rs` | `fs/{ext4,f2fs}/super.c` | `super` is a Rust keyword. |
+| `kernel/entry/user.rs` | `do_syscall_64` in `arch/x86/entry/common.c`, `do_el0_svc` in `arch/arm64/kernel/syscall.c` | One `do_syscall` for both architectures. |
 | `arch/*/include/asm/{mmu_context,pgalloc}.rs` | `include/asm/{mmu_context,pgalloc}.h` | Compiled into the HAL crates; arm64 keeps `pgd_alloc` in `mm/pgd.rs`, x86 in `mm/pgtable.rs`. |
 | `lib/global.rs` | none | Resettable global container (`Global<T>`) with documented lock order for boot self-test isolation. |
 | `lib/regio.rs` | none (closest: `drivers/base/regmap/`) | MMIO access trait shared by the GPU and display crates. |
@@ -446,14 +474,12 @@ difference. Arrows give the Linux destination.
 
 ### Structure
 
-Both ARM64 and `BOOTX64.EFI` (`arch/x86/boot/`) now link `rusnux-kernel-core`,
-`rusnux-mm`, `rusnux-fs`, and `rusnux-tty` directly; the old standalone x86-64
-scheduler, syscall, file, signal, ELF, I/O, ABI, `mm/mod.rs`, and `entry/mod.rs`
-files have been removed.
-
 The [crate map](crate-boundaries.md) describes how Cargo dependencies and
-host traits connect the kernel to other subsystems. Module paths stay
-within their owning directory trees.
+host traits connect the kernel to other subsystems. No module uses a `#[path]`
+attribute.
+
+- `arch/x86/mm/init.rs`: `.rdata` is `RW+NX`; ARM64 maps its constants `RO+NX`
+  (Linux `mark_rodata_ro`).
 
 ### syscalls, fs, mm, kernel
 
@@ -478,11 +504,12 @@ within their owning directory trees.
 - `kernel/runtime.rs`: task state -> `include/linux/sched.h`; descriptor, socket
   and device hooks -> the files that own the data.
 - `mm/mmap.rs`: `MmStruct` -> `include/linux/mm_types.h`.
-- `arch/lib.rs` `map_ram_wx`: -> `arch/*/mm/`.
+- `arch/lib.rs` `KernelSegments` and `map_ram_wx`: -> `arch/*/mm/`.
 - `arch/arm64/kernel/entry.rs`: trap frame and handler registration ->
-  `traps.c` / `irq.c`. `entry-common.rs`: `clone`, `execve`, `wait4` and `kill`
-  logic -> `kernel/{fork,exit,signal}.c`, `fs/exec.c`. `irq.rs`: watchdog ticks
-  -> `kernel/watchdog.c`.
+  `traps.c` / `irq.c`.
+- `kernel/entry/user.rs`: `clone`, `execve`, `wait4` and `kill` logic ->
+  `kernel/{fork,exit,signal}.c`, `fs/exec.c`.
+- `arch/{arm64,x86}/kernel/irq.rs`: watchdog ticks -> `kernel/watchdog.c`.
 
 ### UAPI and headers
 

@@ -41,7 +41,7 @@ The first run checks the ISO digest and extracts the static BusyBox from initrd.
 
 | Origin | Program | Checked stdout | Exit |
 | --- | --- | --- | --- |
-| ABI probe | six syscalls, rseq abort, fork, preemption, SIGKILL, wait4 | empty | 0 |
+| ABI probe | six syscalls, rseq abort, fork, preemption, SIGKILL, wait4, SIGUSR1 delivery on a sigaltstack stack and rt_sigreturn | empty | 0 |
 | initrd | busybox echo | static-ok | 0 |
 | initrd | busybox sh arithmetic | 42 | 7 |
 | main SFS | printf | glibc-42 | 0 |
@@ -82,7 +82,7 @@ Press Ctrl+C while cat waits. The shell should return to the prompt and accept e
 
 ## RAM-only scope and limits
 
-- Unified `BOOTX64.EFI` running on `rusnux-kernel-core`, `rusnux-mm` (`GLOBAL_HEAP`, `PMM`, `Space`, `UserLayout`), `rusnux-fs`, `rusnux-tty`, and `rusnux-arch`. Requires EFI identity mappings below 4 GiB, NX, xAPIC, and RDRAND. Extracts the PE32+ `.text` range via `EFI_LOADED_IMAGE_PROTOCOL` and verifies live-`CR3` W^X (`RO+X` `.text`, `RW+NX` data/stack/heap). Uses a 2 MiB kernel stack, a 48 MiB heap (`userspace`), and calibrated TSC on one CPU. Only use trusted programs.
+- Unified `BOOTX64.EFI` running on `rusnux-kernel-core`, `rusnux-mm` (`GLOBAL_HEAP`, `PMM`, `Space`, `UserLayout`), `rusnux-fs`, `rusnux-tty`, and `rusnux-arch`. Requires EFI identity mappings below 4 GiB, NX, xAPIC, and RDRAND. Extracts the PE32+ `.text` range via `EFI_LOADED_IMAGE_PROTOCOL` and verifies live-`CR3` W^X (`RO+X` `.text`, `RW+NX` data/stack/heap); `.rdata` stays `RW+NX`. Uses a 2 MiB kernel stack, a 48 MiB heap (`userspace`), and calibrated TSC on one CPU. Only use trusted programs.
 - Reuses 32 MiB `Space` arenas (recycled via `end_init_with_root` between sequential cases) with shared `kernel/sched/` preemption on xAPIC timer interrupts and syscall boundaries. Fork copies mapped pages. Clone and vfork support the shell and test cases. No general SMP or full POSIX threading semantics.
 - Shares `kernel/signal.rs` with ARM64 (`rt_sigaction`, `rt_sigprocmask`, `rt_sigsuspend`, `rt_sigreturn`, and `sigaltstack`). Handlers receive the x86-64 `rt_sigframe` on the user stack and need `SA_RESTORER`. Stop/resume job control remains incomplete.
 - `clock_gettime` uses UEFI wall-clock epoch and calibrated TSC deltas. `getrandom` / `AT_RANDOM` mix hardware `RDRAND` entropy (`archrandom`) into the ChaCha20 CSPRNG. `set_robust_list` / `get_robust_list` and `rseq` (32-byte registration, single-CPU IDs, preemption abort) run in `rusnux-kernel-core`.
