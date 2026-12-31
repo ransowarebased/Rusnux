@@ -86,6 +86,15 @@ jobs:
           HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
           cargo test --locked --target "$HOST_TRIPLE" -p rusnux-kernel-core
 
+      - name: Run architecture host unit tests (page tables, W^X, entry ABI)
+        run: |
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          cargo test --locked --target "$HOST_TRIPLE" \
+            -p rusnux-arch \
+            -p rusnux-arch-aarch64 \
+            -p rusnux-arm64-mm \
+            -p rusnux-arch-x86
+
       - name: Run documented host unit tests
         run: |
           HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
