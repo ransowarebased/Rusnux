@@ -50,7 +50,8 @@ pub fn sys_ioctl<C: FdTable + MacHost>(
                 return Err(Errno::EFAULT);
             }
             let avail = rt.with_file(fd, |rt, file| file.f_op.bytes_available(file, rt))?;
-            uaccess::write_user_val(arg, avail as i32)?;
+            let avail_i32 = i32::try_from(avail).map_err(|_| Errno::EOVERFLOW)?;
+            uaccess::write_user_val(arg, avail_i32)?;
             Ok(0)
         }
         _ => rt.with_file(fd, |rt, file| file.f_op.unlocked_ioctl(file, rt, cmd, arg)),

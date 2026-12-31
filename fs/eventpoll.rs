@@ -91,7 +91,7 @@ impl<C: Current> FileOperations<C> for EventPoll<C> {
     }
 
     fn getattr(&self, _file: &File<C>, _rt: &mut C, fd: i32, stat: &mut Stat) -> Result<(), Errno> {
-        stat.st_ino = 1000 + fd as u64;
+        stat.st_ino = 1000 + u64::try_from(fd).map_err(|_| Errno::EBADF)?;
         stat.st_mode = 0o010_600;
         Ok(())
     }
@@ -111,7 +111,7 @@ pub fn sys_epoll_create1<C: Current>(rt: &mut C, flags: i32) -> Result<usize, Er
         items: IrqSafeSpinLock::new(Vec::new()),
     };
     rt.fd_install(alloc_file(epoll, None, 0), fd_flags)
-        .map(|fd| fd as usize)
+        .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF))
 }
 
 /// `epoll_ctl(2)`.
@@ -231,7 +231,7 @@ fn epoll_item_poll<C: Current>(rt: &mut C, item: &EpItem<File<C>>) -> u32 {
     let wanted = item.events & (EPOLLIN | EPOLLPRI | EPOLLOUT);
     let got = file.f_op.poll(&file, rt, wanted as i16);
     rt.fput(file);
-    u32::from(got as u16) & (wanted | EPOLLERR | EPOLLHUP)
+    u32::from(got.cast_unsigned()) & (wanted | EPOLLERR | EPOLLHUP)
 }
 
 /// Returns `true` if any file watched by epoll instance `epfd` is currently ready.

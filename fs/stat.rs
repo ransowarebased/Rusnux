@@ -31,14 +31,14 @@ pub fn fill_vfs_stat(st: &mut AbiStat, vst: &VfsStat) {
     st.st_uid = vst.uid;
     st.st_gid = vst.gid;
     st.st_rdev = vst.rdev;
-    st.st_size = vst.size as i64;
-    st.st_blocks = vst.size.div_ceil(512) as i64;
-    st.st_atime = vst.atime_sec as i64;
-    st.st_atime_nsec = vst.atime_nsec as i64;
-    st.st_mtime = vst.mtime_sec as i64;
-    st.st_mtime_nsec = vst.mtime_nsec as i64;
-    st.st_ctime = vst.ctime_sec as i64;
-    st.st_ctime_nsec = vst.ctime_nsec as i64;
+    st.st_size = vst.size.cast_signed();
+    st.st_blocks = vst.size.div_ceil(512).cast_signed();
+    st.st_atime = vst.atime_sec.cast_signed();
+    st.st_atime_nsec = vst.atime_nsec.cast_signed();
+    st.st_mtime = vst.mtime_sec.cast_signed();
+    st.st_mtime_nsec = vst.mtime_nsec.cast_signed();
+    st.st_ctime = vst.ctime_sec.cast_signed();
+    st.st_ctime_nsec = vst.ctime_nsec.cast_signed();
 }
 
 // `statx` mask.
@@ -225,27 +225,27 @@ pub fn sys_statx<C: Current>(
     };
     let stx = Statx {
         stx_mask: STATX_BASIC_STATS,
-        stx_blksize: st.st_blksize.max(0) as u32,
+        stx_blksize: u32::try_from(st.st_blksize).unwrap_or(0),
         stx_nlink: st.st_nlink,
         stx_uid: st.st_uid,
         stx_gid: st.st_gid,
         stx_mode: st.st_mode as u16,
         stx_ino: st.st_ino,
-        stx_size: st.st_size.max(0) as u64,
-        stx_blocks: st.st_blocks.max(0) as u64,
+        stx_size: u64::try_from(st.st_size).unwrap_or(0),
+        stx_blocks: u64::try_from(st.st_blocks).unwrap_or(0),
         stx_atime: StatxTimestamp {
             tv_sec: st.st_atime,
-            tv_nsec: st.st_atime_nsec.max(0) as u32,
+            tv_nsec: u32::try_from(st.st_atime_nsec).unwrap_or(0),
             _reserved: 0,
         },
         stx_ctime: StatxTimestamp {
             tv_sec: st.st_ctime,
-            tv_nsec: st.st_ctime_nsec.max(0) as u32,
+            tv_nsec: u32::try_from(st.st_ctime_nsec).unwrap_or(0),
             _reserved: 0,
         },
         stx_mtime: StatxTimestamp {
             tv_sec: st.st_mtime,
-            tv_nsec: st.st_mtime_nsec.max(0) as u32,
+            tv_nsec: u32::try_from(st.st_mtime_nsec).unwrap_or(0),
             _reserved: 0,
         },
         stx_rdev_major: ((st.st_rdev >> 8) & 0xff) as u32,
@@ -295,7 +295,7 @@ pub fn stat_path_kernel<C: Current>(
         let (mode, size) = selinuxfs_vfs::stat_selinuxfs(rt, node)?;
         st.st_ino = selinuxfs_ino(node);
         st.st_mode = mode;
-        st.st_size = size as i64;
+        st.st_size = i64::try_from(size).map_err(|_| Errno::EOVERFLOW)?;
         return Ok(st);
     }
     if (flags & AT_SYMLINK_NOFOLLOW) == 0 {
@@ -321,8 +321,8 @@ pub fn stat_path_kernel<C: Current>(
         if let Some(size) = backend.stat_size(&path) {
             st.st_ino = 8000;
             st.st_mode = 0o100_644;
-            st.st_size = size as i64;
-            st.st_blocks = size.div_ceil(512) as i64;
+            st.st_size = i64::try_from(size).map_err(|_| Errno::EOVERFLOW)?;
+            st.st_blocks = i64::try_from(size.div_ceil(512)).map_err(|_| Errno::EOVERFLOW)?;
             return Ok(st);
         }
     }

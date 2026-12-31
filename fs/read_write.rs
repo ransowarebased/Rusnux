@@ -68,8 +68,9 @@ pub fn sys_writev<C: Current>(
     if iov == 0 {
         return Err(Errno::EFAULT);
     }
+    let cnt = usize::try_from(iovcnt).map_err(|_| Errno::EINVAL)?;
     let mut total = 0usize;
-    for i in 0..(iovcnt as usize) {
+    for i in 0..cnt {
         let entry_addr = iov
             .checked_add(i.checked_mul(size_of::<IoVec>()).ok_or(Errno::EFAULT)?)
             .ok_or(Errno::EFAULT)?;
@@ -109,7 +110,7 @@ pub fn sys_pread64<C: Current>(
             return Ok(0);
         }
         uaccess::validate_user_range(buf, count, true)?;
-        let off_u64 = offset as u64;
+        let off_u64 = u64::try_from(offset).map_err(|_| Errno::EINVAL)?;
         let mut bounce = Bounce::new(count);
         let mut total = 0usize;
         while total < count {
@@ -139,8 +140,9 @@ pub fn sys_readv<C: Current>(rt: &mut C, fd: i32, iov: usize, iovcnt: i32) -> Re
     if iov == 0 {
         return Err(Errno::EFAULT);
     }
+    let cnt = usize::try_from(iovcnt).map_err(|_| Errno::EINVAL)?;
     let mut total = 0usize;
-    for i in 0..(iovcnt as usize) {
+    for i in 0..cnt {
         let entry_addr = iov
             .checked_add(i.checked_mul(size_of::<IoVec>()).ok_or(Errno::EFAULT)?)
             .ok_or(Errno::EFAULT)?;
@@ -180,7 +182,7 @@ pub fn sys_pwrite64<C: Current>(
             return Ok(0);
         }
         uaccess::validate_user_range(buf, count, false)?;
-        let off_u64 = offset as u64;
+        let off_u64 = u64::try_from(offset).map_err(|_| Errno::EINVAL)?;
         let mut stack_buf = [0u8; 256];
         let mut total = 0usize;
         while total < count {
@@ -219,9 +221,10 @@ pub fn sys_preadv<C: Current>(
     if iov == 0 {
         return Err(Errno::EFAULT);
     }
+    let cnt = usize::try_from(iovcnt).map_err(|_| Errno::EINVAL)?;
     let mut cur = offset;
     let mut total = 0usize;
-    for i in 0..(iovcnt as usize) {
+    for i in 0..cnt {
         let entry_addr = iov
             .checked_add(i.checked_mul(size_of::<IoVec>()).ok_or(Errno::EFAULT)?)
             .ok_or(Errno::EFAULT)?;
@@ -231,7 +234,7 @@ pub fn sys_preadv<C: Current>(
         }
         let n = sys_pread64(rt, fd, vec.iov_base, vec.iov_len, cur)?;
         total = total.saturating_add(n);
-        cur = cur.saturating_add(n as isize);
+        cur = cur.saturating_add(isize::try_from(n).map_err(|_| Errno::EOVERFLOW)?);
         if n < vec.iov_len {
             break;
         }
@@ -260,9 +263,10 @@ pub fn sys_pwritev<C: Current>(
     if iov == 0 {
         return Err(Errno::EFAULT);
     }
+    let cnt = usize::try_from(iovcnt).map_err(|_| Errno::EINVAL)?;
     let mut cur = offset;
     let mut total = 0usize;
-    for i in 0..(iovcnt as usize) {
+    for i in 0..cnt {
         let entry_addr = iov
             .checked_add(i.checked_mul(size_of::<IoVec>()).ok_or(Errno::EFAULT)?)
             .ok_or(Errno::EFAULT)?;
@@ -272,7 +276,7 @@ pub fn sys_pwritev<C: Current>(
         }
         let n = sys_pwrite64(rt, fd, vec.iov_base, vec.iov_len, cur)?;
         total = total.saturating_add(n);
-        cur = cur.saturating_add(n as isize);
+        cur = cur.saturating_add(isize::try_from(n).map_err(|_| Errno::EOVERFLOW)?);
         if n < vec.iov_len {
             break;
         }
@@ -345,7 +349,8 @@ fn copy_between_fds<C: Current>(
         let take = (count - total).min(buf.len());
         let r_res = if let Some(off) = in_off {
             let mut saved = buf;
-            let n = read_kernel_at(rt, in_fd, off as u64, &mut saved[..take]);
+            let off_u64 = u64::try_from(off).map_err(|_| Errno::EINVAL)?;
+            let n = read_kernel_at(rt, in_fd, off_u64, &mut saved[..take]);
             buf = saved;
             n
         } else {
@@ -367,7 +372,8 @@ fn copy_between_fds<C: Current>(
             }
         };
         let w_res = if let Some(off) = out_off {
-            write_kernel_at(rt, out_fd, off as u64, &buf[..n])
+            let off_u64 = u64::try_from(off).map_err(|_| Errno::EINVAL)?;
+            write_kernel_at(rt, out_fd, off_u64, &buf[..n])
         } else {
             write_kernel_seq(rt, out_fd, &buf[..n])
         };
@@ -375,11 +381,12 @@ fn copy_between_fds<C: Current>(
             Ok(w) => w,
             Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
         };
+        let written_isize = isize::try_from(written).map_err(|_| Errno::EOVERFLOW)?;
         if let Some(ref mut off) = in_off {
-            *off = off.saturating_add(written as isize);
+            *off = off.saturating_add(written_isize);
         }
         if let Some(ref mut off) = out_off {
-            *off = off.saturating_add(written as isize);
+            *off = off.saturating_add(written_isize);
         }
         total += written;
         if written < n || n < take {

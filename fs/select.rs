@@ -43,12 +43,12 @@ impl PollFd {
 
 /// Nanoseconds in a `ppoll` or `pselect6` timeout.
 pub fn timeout_ns(ts: Timespec) -> Result<u64, Errno> {
-    if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
+    let secs = u64::try_from(ts.tv_sec).map_err(|_| Errno::EINVAL)?;
+    let nsecs = u64::try_from(ts.tv_nsec).map_err(|_| Errno::EINVAL)?;
+    if nsecs >= 1_000_000_000 {
         return Err(Errno::EINVAL);
     }
-    Ok((ts.tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as u64))
+    Ok(secs.saturating_mul(1_000_000_000).saturating_add(nsecs))
 }
 
 /// Words of an `fd_set` that hold `nfds` bits.
@@ -100,7 +100,8 @@ impl FdSets {
             if events == 0 {
                 continue;
             }
-            let got = poll(fd as i32, events);
+            let fd_i32 = i32::try_from(fd).map_err(|_| Errno::EINVAL)?;
+            let got = poll(fd_i32, events);
             if got & POLLNVAL != 0 {
                 return Err(Errno::EBADF);
             }

@@ -241,9 +241,9 @@ pub fn sys_execve<C: Current>(
     let hook = *EXECVE_HOOK.lock();
     if let Some(hook) = hook {
         let next_sid = rt.mac_exec(&absolute_path(rt, &path))?;
-        let code = hook(&path)?;
+        let code = usize::try_from(hook(&path)?).map_err(|_| Errno::EINVAL)?;
         rt.security_mut().exec(next_sid);
-        return Ok(code as usize);
+        return Ok(code);
     }
     Err(Errno::ENOENT)
 }

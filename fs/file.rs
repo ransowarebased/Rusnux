@@ -80,13 +80,15 @@ pub fn sys_close_range<C: Current>(
 /// `dup(2)`.
 pub fn sys_dup<C: Current>(rt: &mut C, oldfd: i32) -> Result<usize, Errno> {
     let file = rt.fget(oldfd)?;
-    rt.fd_install(file, 0).map(|fd| fd as usize)
+    rt.fd_install(file, 0)
+        .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF))
 }
 
 /// Unlike `dup3`, `dup2(fd, fd)` only checks that `fd` is open.
 pub fn sys_dup2<C: Current>(rt: &mut C, oldfd: i32, newfd: i32) -> Result<usize, Errno> {
     if oldfd == newfd {
-        return rt.fdget(oldfd).map(|_| oldfd as usize);
+        let fd_usize = usize::try_from(oldfd).map_err(|_| Errno::EBADF)?;
+        return rt.fdget(oldfd).map(|_| fd_usize);
     }
     sys_dup3(rt, oldfd, newfd, 0)
 }
@@ -101,7 +103,8 @@ pub fn sys_dup3<C: Current>(
     if (flags & !O_CLOEXEC) != 0 || oldfd == newfd {
         return Err(Errno::EINVAL);
     }
-    if newfd < 0 || (newfd as usize) >= rt.files().lock().fds.len() {
+    let newfd_idx = usize::try_from(newfd).map_err(|_| Errno::EBADF)?;
+    if newfd_idx >= rt.files().lock().fds.len() {
         return Err(Errno::EBADF);
     }
     let file = rt.fget(oldfd)?;
@@ -112,14 +115,14 @@ pub fn sys_dup3<C: Current>(
     };
     let prev = {
         let mut files = rt.files().lock();
-        let prev = files.fds[newfd as usize].take();
-        files.fds[newfd as usize] = Some(FdEntry { file, fd_flags });
+        let prev = files.fds[newfd_idx].take();
+        files.fds[newfd_idx] = Some(FdEntry { file, fd_flags });
         prev
     };
     if let Some(prev) = prev {
         rt.fput(prev.file);
     }
-    Ok(newfd as usize)
+    Ok(newfd_idx)
 }
 
 #[cfg(test)]

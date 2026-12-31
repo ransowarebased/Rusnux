@@ -24,7 +24,7 @@ pub mod file;
 pub mod fs_struct;
 pub mod internal;
 mod crypto;
-pub use crypto::crypto as fscrypt;
+pub use crypto::fscrypt;
 pub mod ioctl;
 pub mod namei;
 pub mod namespace;

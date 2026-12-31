@@ -763,7 +763,7 @@ impl<'a> Elf64Image<'a> {
         };
         let mut off = 0usize;
         while off + 16 <= slice.len() {
-            let d_tag = le_u64(slice, off) as i64;
+            let d_tag = le_u64(slice, off).cast_signed();
             let d_val = le_u64(slice, off + 8);
             if d_tag == DT_NULL {
                 break;
@@ -791,7 +791,7 @@ impl<'a> Elf64Image<'a> {
         };
         let mut off = 0usize;
         while off + 16 <= slice.len() {
-            let d_tag = le_u64(slice, off) as i64;
+            let d_tag = le_u64(slice, off).cast_signed();
             let d_val = le_u64(slice, off + 8);
             if d_tag == DT_NULL {
                 break;
@@ -1192,202 +1192,135 @@ pub fn build_initial_stack(
     })
 }
 
-/// Self-test verifying dynamic ELF64 parsing (`PT_INTERP`, `PT_PHDR`, `PT_DYNAMIC`,
-/// `PT_TLS`, `PT_GNU_STACK`, `PT_GNU_RELRO`, non-zero/unaligned `PT_LOAD`) and the
-/// 16-byte-aligned AArch64 initial stack builder (`argc`, `argv`, `envp`, `auxv`).
-pub fn selftest_elf_dynamic() -> bool {
-    const EXE_BIAS: u64 = 0x0040_0000;
-    const INTERP_BIAS: u64 = 0x2000_0000;
-    const STACK_TOP: u64 = 0x0080_0000;
-    const INTERP_STR: &[u8] = b"/lib/ld-rusnux.so\0";
+const TEST_EXE_BIAS: u64 = 0x0040_0000;
+const TEST_INTERP_BIAS: u64 = 0x2000_0000;
+const TEST_STACK_TOP: u64 = 0x0080_0000;
+const TEST_PHOFF: usize = 64;
 
-    // Build synthetic ET_DYN main executable with 8 program headers.
-    let phoff: usize = 64;
+fn build_test_dynamic_exe() -> Vec<u8> {
+    const INTERP_STR: &[u8] = b"/lib/ld-rusnux.so\0";
     let phnum: usize = 8;
     let phent: usize = 56;
-    let interp_off: usize = phoff + phnum * phent; // 512 (0x200)
+    let interp_off: usize = TEST_PHOFF + phnum * phent; // 512 (0x200)
     let dyn_off: usize = 0x220;
     let dyn_bytes: usize = 3 * 16; // DT_NEEDED, DT_RELR, DT_NULL
     let mut exe = alloc::vec![0u8; dyn_off + dyn_bytes];
 
-    write_ehdr(&mut exe, ET_DYN, 0x1200, phoff as u64, phnum as u16);
-    // 0: PT_PHDR
-    write_phdr(
-        &mut exe,
-        0,
-        PT_PHDR,
-        PF_R,
-        phoff as u64,
-        phoff as u64,
-        (phnum * phent) as u64,
-        (phnum * phent) as u64,
-        8,
-    );
-    // 1: PT_INTERP
-    write_phdr(
-        &mut exe,
-        1,
-        PT_INTERP,
-        PF_R,
-        interp_off as u64,
-        interp_off as u64,
-        INTERP_STR.len() as u64,
-        INTERP_STR.len() as u64,
-        1,
-    );
-    // 2: PT_LOAD (RX) covering headers + interp
-    write_phdr(
-        &mut exe,
-        2,
-        PT_LOAD,
-        PF_R | PF_X,
-        0,
-        0,
-        0x220,
-        0x1200,
-        0x1000,
-    );
-    // 3: PT_LOAD (RW) with non-zero p_vaddr and unaligned p_offset (0x220 % 4096 == 0x1220 % 4096)
-    write_phdr(
-        &mut exe,
-        3,
-        PT_LOAD,
-        PF_R | PF_W,
-        dyn_off as u64,
-        0x1220,
-        dyn_bytes as u64,
-        0x100,
-        0x1000,
-    );
-    // 4: PT_DYNAMIC
-    write_phdr(
-        &mut exe,
-        4,
-        PT_DYNAMIC,
-        PF_R | PF_W,
-        dyn_off as u64,
-        0x1220,
-        dyn_bytes as u64,
-        dyn_bytes as u64,
-        8,
-    );
-    // 5: PT_TLS
-    write_phdr(&mut exe, 5, PT_TLS, PF_R, dyn_off as u64, 0x1220, 8, 32, 8);
-    // 6: PT_GNU_STACK (non-executable)
-    write_phdr(&mut exe, 6, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 16);
-    // 7: PT_GNU_RELRO
-    write_phdr(
-        &mut exe,
-        7,
-        PT_GNU_RELRO,
-        PF_R,
-        dyn_off as u64,
-        0x1220,
-        dyn_bytes as u64,
-        dyn_bytes as u64,
-        1,
-    );
+    write_ehdr(&mut exe, ET_DYN, 0x1200, TEST_PHOFF as u64, phnum as u16);
+    let specs = [
+        // 0: PT_PHDR
+        PhdrSpec {
+            p_type: PT_PHDR,
+            p_flags: PF_R,
+            p_offset: TEST_PHOFF as u64,
+            p_vaddr: TEST_PHOFF as u64,
+            p_filesz: (phnum * phent) as u64,
+            p_memsz: (phnum * phent) as u64,
+            p_align: 8,
+        },
+        // 1: PT_INTERP
+        PhdrSpec {
+            p_type: PT_INTERP,
+            p_flags: PF_R,
+            p_offset: interp_off as u64,
+            p_vaddr: interp_off as u64,
+            p_filesz: INTERP_STR.len() as u64,
+            p_memsz: INTERP_STR.len() as u64,
+            p_align: 1,
+        },
+        // 2: PT_LOAD (RX) covering headers + interp
+        PhdrSpec {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: 0,
+            p_vaddr: 0,
+            p_filesz: 0x220,
+            p_memsz: 0x1200,
+            p_align: 0x1000,
+        },
+        // 3: PT_LOAD (RW) with non-zero p_vaddr and unaligned p_offset (0x220 % 4096 == 0x1220 % 4096)
+        PhdrSpec {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_W,
+            p_offset: dyn_off as u64,
+            p_vaddr: 0x1220,
+            p_filesz: dyn_bytes as u64,
+            p_memsz: 0x100,
+            p_align: 0x1000,
+        },
+        // 4: PT_DYNAMIC
+        PhdrSpec {
+            p_type: PT_DYNAMIC,
+            p_flags: PF_R | PF_W,
+            p_offset: dyn_off as u64,
+            p_vaddr: 0x1220,
+            p_filesz: dyn_bytes as u64,
+            p_memsz: dyn_bytes as u64,
+            p_align: 8,
+        },
+        // 5: PT_TLS
+        PhdrSpec {
+            p_type: PT_TLS,
+            p_flags: PF_R,
+            p_offset: dyn_off as u64,
+            p_vaddr: 0x1220,
+            p_filesz: 8,
+            p_memsz: 32,
+            p_align: 8,
+        },
+        // 6: PT_GNU_STACK (non-executable)
+        PhdrSpec {
+            p_type: PT_GNU_STACK,
+            p_flags: PF_R | PF_W,
+            p_offset: 0,
+            p_vaddr: 0,
+            p_filesz: 0,
+            p_memsz: 0,
+            p_align: 16,
+        },
+        // 7: PT_GNU_RELRO
+        PhdrSpec {
+            p_type: PT_GNU_RELRO,
+            p_flags: PF_R,
+            p_offset: dyn_off as u64,
+            p_vaddr: 0x1220,
+            p_filesz: dyn_bytes as u64,
+            p_memsz: dyn_bytes as u64,
+            p_align: 1,
+        },
+    ];
+    for (index, ph) in specs.into_iter().enumerate() {
+        write_phdr(&mut exe, index, ph);
+    }
 
     exe[interp_off..interp_off + INTERP_STR.len()].copy_from_slice(INTERP_STR);
     // Dynamic entries: DT_NEEDED(1), DT_RELR(0x1200), DT_NULL(0)
     write_dyn(&mut exe, dyn_off, DT_NEEDED, 1);
     write_dyn(&mut exe, dyn_off + 16, DT_RELR, 0x1200);
     write_dyn(&mut exe, dyn_off + 32, DT_NULL, 0);
+    exe
+}
 
-    // Build synthetic ET_DYN interpreter (linker64 stub) with non-zero base p_vaddr = 0x1000.
-    let mut interp = alloc::vec![0u8; 64 + 56];
-    write_ehdr(&mut interp, ET_DYN, 0x2340, 64, 1);
-    write_phdr(
-        &mut interp,
-        0,
-        PT_LOAD,
-        PF_R | PF_X,
-        0,
-        0x1000,
-        (64 + 56) as u64,
-        0x2000,
-        0x1000,
-    );
-
-    let Ok(main_img) = Elf64Image::parse(&exe) else {
-        return false;
-    };
-    let Ok(interp_img) = Elf64Image::parse(&interp) else {
-        return false;
-    };
-
-    if main_img.interp_path() != Some("/lib/ld-rusnux.so") {
-        return false;
-    }
-    if main_img.phdr_vaddr(EXE_BIAS) != EXE_BIAS + phoff as u64 {
-        return false;
-    }
-    if main_img.relocated_entry(EXE_BIAS) != EXE_BIAS + 0x1200 {
-        return false;
-    }
-    if !main_img.is_page_aligned(ELF_PAGE_SIZE) {
-        return false;
-    }
-    if main_img.load_span(ELF_PAGE_SIZE) != Some((0, 0x2000)) {
-        return false;
-    }
-    let Some(dyn_sum) = main_img.dynamic_summary() else {
-        return false;
-    };
-    if dyn_sum.entry_count != 2 || dyn_sum.needed_count != 1 || !dyn_sum.has_relr {
-        return false;
-    }
-    if main_img.tls_summary().map(|t| t.memsz) != Some(32) {
-        return false;
-    }
-    if main_img.gnu_stack_summary().map(|s| s.executable) != Some(false) {
-        return false;
-    }
-    if main_img.gnu_relro_summary().map(|r| r.vaddr) != Some(0x1220) {
-        return false;
-    }
-    if interp_img.interp_path().is_some()
-        || interp_img.relocated_entry(INTERP_BIAS) != INTERP_BIAS + 0x2340
-    {
-        return false;
-    }
-
-    // Verify phdr_vaddr() fallback when PT_PHDR is absent.
-    let mut no_pt_phdr = alloc::vec![0u8; 64 + 56];
-    write_ehdr(&mut no_pt_phdr, ET_DYN, 0x100, 64, 1);
-    write_phdr(
-        &mut no_pt_phdr,
-        0,
-        PT_LOAD,
-        PF_R | PF_X,
-        0,
-        0x1000,
-        120,
-        4096,
-        4096,
-    );
-    let Ok(fallback_img) = Elf64Image::parse(&no_pt_phdr) else {
-        return false;
-    };
-    if fallback_img.phdr_vaddr(EXE_BIAS) != EXE_BIAS + 0x1040 {
-        return false;
-    }
-
-    // Build and verify AArch64 initial stack layout.
+fn verify_test_initial_stack(main_img: &Elf64Image<'_>) -> bool {
     let argv = ["/bin/init", "second_stage"];
     let envp = ["PATH=/bin", "ROOT=/"];
     let random = [
         0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe,
         0x0f,
     ];
-    let mut params = InitialStackParams::new(EXE_BIAS, INTERP_BIAS, random, "/bin/init");
-    params.vdso = STACK_TOP - 0x4000;
+    let mut params = InitialStackParams::new(TEST_EXE_BIAS, TEST_INTERP_BIAS, random, "/bin/init");
+    params.vdso = TEST_STACK_TOP - 0x4000;
     let mut stack_buf = alloc::vec![0xaau8; 4096];
-    let stack_base = STACK_TOP - stack_buf.len() as u64;
+    let stack_base = TEST_STACK_TOP - stack_buf.len() as u64;
 
-    let Ok(layout) =
-        build_initial_stack(&main_img, &argv, &envp, &params, STACK_TOP, &mut stack_buf)
-    else {
+    let Ok(layout) = build_initial_stack(
+        main_img,
+        &argv,
+        &envp,
+        &params,
+        TEST_STACK_TOP,
+        &mut stack_buf,
+    ) else {
         return false;
     };
     if (layout.sp & 0xf) != 0 || layout.argc != 2 || layout.envc != 2 {
@@ -1455,9 +1388,9 @@ pub fn selftest_elf_dynamic() -> bool {
         cur += 16;
         match k {
             AT_SYSINFO_EHDR => seen_vdso = v == params.vdso,
-            AT_BASE => seen_base = v == INTERP_BIAS,
-            AT_ENTRY => seen_entry = v == EXE_BIAS + 0x1200,
-            AT_PHDR => seen_phdr = v == EXE_BIAS + phoff as u64,
+            AT_BASE => seen_base = v == TEST_INTERP_BIAS,
+            AT_ENTRY => seen_entry = v == TEST_EXE_BIAS + 0x1200,
+            AT_PHDR => seen_phdr = v == TEST_EXE_BIAS + TEST_PHOFF as u64,
             AT_RANDOM => {
                 if let Some(off) = v
                     .checked_sub(stack_base)
@@ -1488,16 +1421,108 @@ pub fn selftest_elf_dynamic() -> bool {
     // Verify unaligned stack_top still yields a 16-byte-aligned SP.
     let mut unaligned_buf = alloc::vec![0u8; 4096];
     let Ok(unaligned_layout) = build_initial_stack(
-        &main_img,
+        main_img,
         &argv,
         &envp,
         &params,
-        STACK_TOP + 8,
+        TEST_STACK_TOP + 8,
         &mut unaligned_buf,
     ) else {
         return false;
     };
     (unaligned_layout.sp & 0xf) == 0
+}
+
+/// Self-test verifying dynamic ELF64 parsing (`PT_INTERP`, `PT_PHDR`, `PT_DYNAMIC`,
+/// `PT_TLS`, `PT_GNU_STACK`, `PT_GNU_RELRO`, non-zero/unaligned `PT_LOAD`) and the
+/// 16-byte-aligned AArch64 initial stack builder (`argc`, `argv`, `envp`, `auxv`).
+pub fn selftest_elf_dynamic() -> bool {
+    let exe = build_test_dynamic_exe();
+
+    // Build synthetic ET_DYN interpreter (linker64 stub) with non-zero base p_vaddr = 0x1000.
+    let mut interp = alloc::vec![0u8; 64 + 56];
+    write_ehdr(&mut interp, ET_DYN, 0x2340, 64, 1);
+    write_phdr(
+        &mut interp,
+        0,
+        PhdrSpec {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: 0,
+            p_vaddr: 0x1000,
+            p_filesz: (64 + 56) as u64,
+            p_memsz: 0x2000,
+            p_align: 0x1000,
+        },
+    );
+
+    let Ok(main_img) = Elf64Image::parse(&exe) else {
+        return false;
+    };
+    let Ok(interp_img) = Elf64Image::parse(&interp) else {
+        return false;
+    };
+
+    if main_img.interp_path() != Some("/lib/ld-rusnux.so") {
+        return false;
+    }
+    if main_img.phdr_vaddr(TEST_EXE_BIAS) != TEST_EXE_BIAS + TEST_PHOFF as u64 {
+        return false;
+    }
+    if main_img.relocated_entry(TEST_EXE_BIAS) != TEST_EXE_BIAS + 0x1200 {
+        return false;
+    }
+    if !main_img.is_page_aligned(ELF_PAGE_SIZE) {
+        return false;
+    }
+    if main_img.load_span(ELF_PAGE_SIZE) != Some((0, 0x2000)) {
+        return false;
+    }
+    let Some(dyn_sum) = main_img.dynamic_summary() else {
+        return false;
+    };
+    if dyn_sum.entry_count != 2 || dyn_sum.needed_count != 1 || !dyn_sum.has_relr {
+        return false;
+    }
+    if main_img.tls_summary().map(|t| t.memsz) != Some(32) {
+        return false;
+    }
+    if main_img.gnu_stack_summary().map(|s| s.executable) != Some(false) {
+        return false;
+    }
+    if main_img.gnu_relro_summary().map(|r| r.vaddr) != Some(0x1220) {
+        return false;
+    }
+    if interp_img.interp_path().is_some()
+        || interp_img.relocated_entry(TEST_INTERP_BIAS) != TEST_INTERP_BIAS + 0x2340
+    {
+        return false;
+    }
+
+    // Verify phdr_vaddr() fallback when PT_PHDR is absent.
+    let mut no_pt_phdr = alloc::vec![0u8; 64 + 56];
+    write_ehdr(&mut no_pt_phdr, ET_DYN, 0x100, 64, 1);
+    write_phdr(
+        &mut no_pt_phdr,
+        0,
+        PhdrSpec {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: 0,
+            p_vaddr: 0x1000,
+            p_filesz: 120,
+            p_memsz: 4096,
+            p_align: 4096,
+        },
+    );
+    let Ok(fallback_img) = Elf64Image::parse(&no_pt_phdr) else {
+        return false;
+    };
+    if fallback_img.phdr_vaddr(TEST_EXE_BIAS) != TEST_EXE_BIAS + 0x1040 {
+        return false;
+    }
+
+    verify_test_initial_stack(&main_img)
 }
 
 fn write_ehdr(buf: &mut [u8], e_type: u16, e_entry: u64, e_phoff: u64, e_phnum: u16) {
@@ -1515,10 +1540,7 @@ fn write_ehdr(buf: &mut [u8], e_type: u16, e_entry: u64, e_phoff: u64, e_phnum: 
     buf[56..58].copy_from_slice(&e_phnum.to_le_bytes());
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_phdr(
-    buf: &mut [u8],
-    index: usize,
+struct PhdrSpec {
     p_type: u32,
     p_flags: u32,
     p_offset: u64,
@@ -1526,20 +1548,22 @@ fn write_phdr(
     p_filesz: u64,
     p_memsz: u64,
     p_align: u64,
-) {
+}
+
+fn write_phdr(buf: &mut [u8], index: usize, ph: PhdrSpec) {
     let off = 64 + index * 56;
-    buf[off..off + 4].copy_from_slice(&p_type.to_le_bytes());
-    buf[off + 4..off + 8].copy_from_slice(&p_flags.to_le_bytes());
-    buf[off + 8..off + 16].copy_from_slice(&p_offset.to_le_bytes());
-    buf[off + 16..off + 24].copy_from_slice(&p_vaddr.to_le_bytes());
-    buf[off + 24..off + 32].copy_from_slice(&p_vaddr.to_le_bytes());
-    buf[off + 32..off + 40].copy_from_slice(&p_filesz.to_le_bytes());
-    buf[off + 40..off + 48].copy_from_slice(&p_memsz.to_le_bytes());
-    buf[off + 48..off + 56].copy_from_slice(&p_align.to_le_bytes());
+    buf[off..off + 4].copy_from_slice(&ph.p_type.to_le_bytes());
+    buf[off + 4..off + 8].copy_from_slice(&ph.p_flags.to_le_bytes());
+    buf[off + 8..off + 16].copy_from_slice(&ph.p_offset.to_le_bytes());
+    buf[off + 16..off + 24].copy_from_slice(&ph.p_vaddr.to_le_bytes());
+    buf[off + 24..off + 32].copy_from_slice(&ph.p_vaddr.to_le_bytes());
+    buf[off + 32..off + 40].copy_from_slice(&ph.p_filesz.to_le_bytes());
+    buf[off + 40..off + 48].copy_from_slice(&ph.p_memsz.to_le_bytes());
+    buf[off + 48..off + 56].copy_from_slice(&ph.p_align.to_le_bytes());
 }
 
 fn write_dyn(buf: &mut [u8], off: usize, d_tag: i64, d_val: u64) {
-    buf[off..off + 8].copy_from_slice(&(d_tag as u64).to_le_bytes());
+    buf[off..off + 8].copy_from_slice(&d_tag.cast_unsigned().to_le_bytes());
     buf[off + 8..off + 16].copy_from_slice(&d_val.to_le_bytes());
 }
 

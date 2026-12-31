@@ -45,30 +45,42 @@ pub fn proc_attr_path(path: &str) -> Option<(&str, usize)> {
         .map(|attr| (dir, attr))
 }
 
+/// Parameters for opening a `/proc/<dir>/attr/<name>` descriptor.
+pub struct ProcAttrOpen<'a> {
+    /// Full path passed to open, used for MAC permission checks.
+    pub path: &'a str,
+    /// Task directory component (`"self"`, `"thread-self"`, or numeric PID).
+    pub dir: &'a str,
+    /// Index into `procfs::ATTRS`.
+    pub attr: usize,
+    /// Whether read access was requested.
+    pub read: bool,
+    /// Whether write access was requested.
+    pub write: bool,
+    /// Descriptor flags such as `FD_CLOEXEC`.
+    pub fd_flags: i32,
+    /// File status flags such as `O_RDONLY`, `O_WRONLY`, or `O_RDWR`.
+    pub status_flags: i32,
+}
+
 /// Opens `/proc/<dir>/attr/<name>` and installs its descriptor.
-#[allow(clippy::too_many_arguments)]
 pub fn open_proc_attr<C: ProcAttrHost>(
     cx: &mut C,
-    path: &str,
-    dir: &str,
-    attr: usize,
-    read: bool,
-    write: bool,
-    fd_flags: i32,
-    status_flags: i32,
+    open: ProcAttrOpen<'_>,
 ) -> Result<usize, Errno> {
-    let pid = if matches!(dir, "self" | "thread-self") {
+    let pid = if matches!(open.dir, "self" | "thread-self") {
         cx.current_pid()
     } else {
-        let pid = dir.parse::<u64>().map_err(|_| Errno::ENOENT)?;
-        if pid != cx.current_pid() && procfs::task_security(dir).is_none() {
+        let pid = open.dir.parse::<u64>().map_err(|_| Errno::ENOENT)?;
+        if pid != cx.current_pid() && procfs::task_security(open.dir).is_none() {
             return Err(Errno::ENOENT);
         }
         pid
     };
-    cx.mac_open(path, true, read, write, false)?;
-    let file = alloc_file(ProcAttr { pid, attr }, None, status_flags);
-    cx.fd_install(file, fd_flags).map(|fd| fd as usize)
+    cx.mac_open(open.path, true, open.read, open.write, false)?;
+    let file = alloc_file(ProcAttr { pid, attr: open.attr }, None, open.status_flags);
+    cx.fd_install(file, open.fd_flags)
+        .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF))
 }
 
 fn proc_attr_value<C: ProcAttrHost>(cx: &mut C, pid: u64, attr: usize) -> Result<Vec<u8>, Errno> {

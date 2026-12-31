@@ -15,10 +15,13 @@ pub fn parse_time(t: Timespec, now: (u64, u64)) -> Result<Option<(u64, u64)>, Er
         Ok(None)
     } else if t.tv_nsec == UTIME_NOW {
         Ok(Some(now))
-    } else if t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1_000_000_000 {
-        Err(Errno::EINVAL)
     } else {
-        Ok(Some((t.tv_sec as u64, t.tv_nsec as u64)))
+        let secs = u64::try_from(t.tv_sec).map_err(|_| Errno::EINVAL)?;
+        let nsecs = u64::try_from(t.tv_nsec).map_err(|_| Errno::EINVAL)?;
+        if nsecs >= 1_000_000_000 {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Some((secs, nsecs)))
     }
 }
 

@@ -114,7 +114,8 @@ pub fn sys_eventfd2<C: Current>(rt: &mut C, initval: u32, flags: i32) -> Result<
     let semaphore = (flags & EFD_SEMAPHORE) != 0;
     let id = EVENTFDS.lock().create(initval, semaphore)?;
     let file = alloc_file(EventFd(id), None, status_flags);
-    rt.fd_install(file, fd_flags).map(|fd| fd as usize)
+    rt.fd_install(file, fd_flags)
+        .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF))
 }
 
 /// The open file of counter `0`.

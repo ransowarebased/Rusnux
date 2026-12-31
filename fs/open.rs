@@ -5,7 +5,7 @@ use crate::ext4_file::{Ext4File, RO_FS};
 use crate::internal::Current;
 use crate::namei::{absolute_path, resolve_at};
 use crate::namespace::vfs_to_errno;
-use crate::proc_attr::{open_proc_attr, proc_attr_path};
+use crate::proc_attr::{open_proc_attr, proc_attr_path, ProcAttrOpen};
 use crate::vfs::{NodeKind, VfsError};
 use crate::vfs_file::VfsFile;
 use alloc::string::String;
@@ -92,7 +92,9 @@ pub fn sys_openat<C: Current>(
         append,
     } = OpenFlags::parse(flags);
     if let Some(file) = rt.open_ns_file(&path) {
-        return rt.fd_install(file?, fd_flags).map(|fd| fd as usize);
+        return rt
+            .fd_install(file?, fd_flags)
+            .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF));
     }
 
     if let Some((driver, instance_id)) = C::cdev_lookup(&path) {
@@ -101,7 +103,18 @@ pub fn sys_openat<C: Current>(
     }
 
     if let Some((dir, attr)) = proc_attr_path(&path) {
-        return open_proc_attr(rt, &path, dir, attr, read, write, fd_flags, status_flags);
+        return open_proc_attr(
+            rt,
+            ProcAttrOpen {
+                path: &path,
+                dir,
+                attr,
+                read,
+                write,
+                fd_flags,
+                status_flags,
+            },
+        );
     }
 
     if let Some(node) = selinuxfs_rel(&path) {
@@ -182,7 +195,9 @@ pub fn sys_openat<C: Current>(
                 ext4: true,
             };
             let file = alloc_file(Ext4File, Some(f_path), status_flags);
-            return rt.fd_install(file, fd_flags).map(|fd| fd as usize);
+            return rt
+                .fd_install(file, fd_flags)
+                .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF));
         }
         if (flags & O_CREAT) != 0 {
             return Err(Errno::EROFS);
@@ -209,7 +224,8 @@ fn install_vfs_file<C: Current>(
         Some(f_op) => Arc::new(File::new(f_op, f_path, status_flags)),
         None => alloc_file(VfsFile, f_path, status_flags),
     };
-    rt.fd_install(file, fd_flags).map(|fd| fd as usize)
+    rt.fd_install(file, fd_flags)
+        .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF))
 }
 
 /// `close(2)`.
@@ -264,13 +280,11 @@ pub fn sys_faccessat<C: Current>(
 
 /// `ftruncate(2)`.
 pub fn sys_ftruncate<C: Current>(rt: &mut C, fd: i32, length: isize) -> Result<usize, Errno> {
-    if length < 0 {
-        return Err(Errno::EINVAL);
-    }
+    let length = usize::try_from(length).map_err(|_| Errno::EINVAL)?;
     if fd < 0 {
         return Err(Errno::EBADF);
     }
-    ftruncate_fd(rt, fd, length as usize)
+    ftruncate_fd(rt, fd, length)
 }
 
 /// `fallocate(2)`.
@@ -281,12 +295,14 @@ pub fn sys_fallocate<C: Current>(
     offset: isize,
     len: isize,
 ) -> Result<usize, Errno> {
-    if offset < 0 || len <= 0 {
+    let offset = u64::try_from(offset).map_err(|_| Errno::EINVAL)?;
+    let len = u64::try_from(len).map_err(|_| Errno::EINVAL)?;
+    if len == 0 {
         return Err(Errno::EINVAL);
     }
     rt.with_file(fd, |rt, file| {
         file.f_op
-            .fallocate(file, rt, fd, mode, offset as u64, len as u64)
+            .fallocate(file, rt, fd, mode, offset, len)
             .map(|()| 0)
     })
 }
@@ -332,13 +348,11 @@ pub fn sys_chroot<C: Current>(rt: &mut C, ptr: usize) -> Result<usize, Errno> {
 
 /// `truncate(2)`.
 pub fn sys_truncate<C: Current>(rt: &mut C, path: usize, length: isize) -> Result<usize, Errno> {
-    if length < 0 {
-        return Err(Errno::EINVAL);
-    }
+    let length = u64::try_from(length).map_err(|_| Errno::EINVAL)?;
     let p = resolve_at(rt, AT_FDCWD, path)?;
     rt.mac_path(&p, true, &["write"])?;
     let vfs = rt.vfs().ok_or(Errno::EROFS)?;
-    vfs.truncate(&p, length as u64).map_err(vfs_to_errno)?;
+    vfs.truncate(&p, length).map_err(vfs_to_errno)?;
     Ok(0)
 }
 

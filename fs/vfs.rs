@@ -198,10 +198,10 @@ impl Vfs {
         }
     }
 
-    fn find_intermediate_symlink(&self, abs_norm: &str, include_last: bool) -> Result<Option<(String, String)>, VfsError> {
+    fn find_intermediate_symlink(&self, abs_norm: &str, include_last: bool) -> Option<(String, String)> {
         let trimmed = abs_norm.trim_start_matches('/');
         if trimmed.is_empty() {
-            return Ok(None);
+            return None;
         }
         let mut prefix = String::new();
         let mut parts = trimmed.split('/').peekable();
@@ -226,13 +226,13 @@ impl Vfs {
                         let tail_start = prefix.len().saturating_add(1);
                         abs_norm.get(tail_start..).unwrap_or("").to_string()
                     };
-                    return Ok(Some((prefix, rest)));
+                    return Some((prefix, rest));
                 }
                 Ok(_) => continue,
                 Err(_) => break,
             }
         }
-        Ok(None)
+        None
     }
 
     fn resolve_follow(
@@ -253,25 +253,23 @@ impl Vfs {
                         current = self.expand_symlink(&current, "")?;
                         continue;
                     }
-                    Ok(_) => return Ok((mp, rel.to_string())),
                     Err(VfsError::NotFound | VfsError::NotADirectory) => {
                         if let Some((link_abs, rest)) =
-                            self.find_intermediate_symlink(&current, false)?
+                            self.find_intermediate_symlink(&current, false)
                         {
                             current = self.expand_symlink(&link_abs, &rest)?;
                             continue;
                         }
-                        return Ok((mp, rel.to_string()));
                     }
-                    Err(_) => return Ok((mp, rel.to_string())),
-                }
-            } else {
-                if let Some((link_abs, rest)) = self.find_intermediate_symlink(&current, false)? {
-                    current = self.expand_symlink(&link_abs, &rest)?;
-                    continue;
+                    Ok(_) | Err(_) => {}
                 }
                 return Ok((mp, rel.to_string()));
             }
+            if let Some((link_abs, rest)) = self.find_intermediate_symlink(&current, false) {
+                current = self.expand_symlink(&link_abs, &rest)?;
+                continue;
+            }
+            return Ok((mp, rel.to_string()));
         }
         Err(VfsError::Loop)
     }
@@ -349,7 +347,7 @@ impl Vfs {
                             continue;
                         }
                     } else if let Some((link_abs, rest)) =
-                        self.find_intermediate_symlink(&current, false)?
+                        self.find_intermediate_symlink(&current, false)
                     {
                         current = self.expand_symlink(&link_abs, &rest)?;
                         continue;

@@ -109,7 +109,7 @@ impl<B: BlockDevice, D: BlockDevice> Root<B, D> {
     }
 }
 
-const STATFS_BLOCK_SIZE: u64 = 4096;
+const STATFS_BLOCK_SIZE: u32 = 4096;
 const ST_RDONLY: i64 = 1;
 
 const S_IFMT: u32 = 0o170_000;
@@ -121,8 +121,7 @@ const S_IFSOCK: u32 = 0o140_000;
 /// Maps an [`Error`] to the closest [`VfsError`].
 pub(crate) fn overlay_to_vfs_error(err: Error) -> VfsError {
     match err {
-        Error::Device(_) | Error::Corrupt => VfsError::IoError,
-        Error::Unmarked | Error::WrongImage => VfsError::IoError,
+        Error::Device(_) | Error::Corrupt | Error::Unmarked | Error::WrongImage => VfsError::IoError,
         Error::Unsupported => VfsError::NotSupported,
         Error::Missing => VfsError::NotFound,
         Error::NotDir => VfsError::NotADirectory,
@@ -141,7 +140,6 @@ pub(crate) fn overlay_to_vfs_error(err: Error) -> VfsError {
 fn convert_kind(mode: u32) -> NodeKind {
     match mode & S_IFMT {
         DIR => NodeKind::Directory,
-        FILE => NodeKind::Regular,
         LINK => NodeKind::Symlink,
         S_IFCHR => NodeKind::CharDevice,
         S_IFBLK => NodeKind::BlockDevice,
@@ -455,13 +453,14 @@ impl<B: BlockDevice + Send + Sync, D: BlockDevice + Send + Sync> Filesystem for 
 
     fn statfs(&self) -> core::result::Result<VfsStatFs, VfsError> {
         let (cap_bytes, used_bytes, max_items, used_items) = self.inner.lock().0.usage();
-        let blocks = cap_bytes as u64 / STATFS_BLOCK_SIZE;
-        let free_blocks = cap_bytes.saturating_sub(used_bytes) as u64 / STATFS_BLOCK_SIZE;
+        let block_size = u64::from(STATFS_BLOCK_SIZE);
+        let blocks = cap_bytes as u64 / block_size;
+        let free_blocks = cap_bytes.saturating_sub(used_bytes) as u64 / block_size;
         let files = max_items as u64;
         let ffree = max_items.saturating_sub(used_items) as u64;
         Ok(VfsStatFs {
             fs_type: OVERLAYFS_SUPER_MAGIC,
-            block_size: STATFS_BLOCK_SIZE as i64,
+            block_size: i64::from(STATFS_BLOCK_SIZE),
             blocks,
             bfree: free_blocks,
             bavail: free_blocks,

@@ -51,18 +51,23 @@ pub fn sys_fcntl<C: FdTable + MacHost>(
                 0
             };
             rt.fd_install_from(arg, file, fd_flags)
-                .map(|fd| fd as usize)
+                .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF))
         }
-        F_GETFD => Ok(rt.fdget(fd)?.fd_flags as usize),
+        F_GETFD => Ok(rt.fdget(fd)?.fd_flags.cast_unsigned() as usize),
         F_SETFD => {
-            rt.set_cloexec(fd, (arg as i32) & FD_CLOEXEC != 0)?;
+            rt.set_cloexec(fd, arg & (FD_CLOEXEC.cast_unsigned() as usize) != 0)?;
             Ok(0)
         }
-        F_GETFL => Ok(rt.fdget(fd)?.file.flags() as usize),
+        F_GETFL => Ok(rt.fdget(fd)?.file.flags().cast_unsigned() as usize),
         F_SETFL => {
-            rt.fdget(fd)?
-                .file
-                .set_flags((arg as i32) & (O_NONBLOCK | O_APPEND));
+            let mut flags = 0;
+            if arg & (O_NONBLOCK.cast_unsigned() as usize) != 0 {
+                flags |= O_NONBLOCK;
+            }
+            if arg & (O_APPEND.cast_unsigned() as usize) != 0 {
+                flags |= O_APPEND;
+            }
+            rt.fdget(fd)?.file.set_flags(flags);
             Ok(0)
         }
         F_GETLK | F_OFD_GETLK => {

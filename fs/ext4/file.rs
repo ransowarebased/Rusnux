@@ -175,7 +175,9 @@ impl<C: Current> FileOperations<C> for Ext4File {
         offset: isize,
         whence: i32,
     ) -> Result<usize, Errno> {
-        generic_file_llseek(file, offset, whence, || Ok(size(file)? as isize))
+        generic_file_llseek(file, offset, whence, || {
+            isize::try_from(size(file)?).map_err(|_| Errno::EOVERFLOW)
+        })
     }
 
     fn bytes_available(&self, file: &File<C>, _cx: &mut C) -> Result<usize, Errno> {
@@ -198,9 +200,9 @@ impl<C: Current> FileOperations<C> for Ext4File {
 
     fn getattr(&self, file: &File<C>, _cx: &mut C, fd: i32, stat: &mut Stat) -> Result<(), Errno> {
         let size = size(file)?;
-        stat.st_ino = 8000 + fd as u64;
+        stat.st_ino = 8000 + u64::try_from(fd).map_err(|_| Errno::EBADF)?;
         stat.st_mode = 0o100_644; // S_IFREG | 0644
-        stat.st_size = size as i64;
+        stat.st_size = i64::try_from(size).map_err(|_| Errno::EOVERFLOW)?;
         Ok(())
     }
 

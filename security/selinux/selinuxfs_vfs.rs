@@ -139,7 +139,8 @@ pub fn open_selinuxfs<C: SelinuxFsHost>(
         reply: IrqSafeSpinLock::new(Vec::new()),
     };
     let file = Arc::new(File::new(Box::new(node), None, status_flags));
-    cx.fd_install(file, fd_flags).map(|fd| fd as usize)
+    cx.fd_install(file, fd_flags)
+        .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF))
 }
 
 /// `stat(2)` of a node path: search permission plus `getattr`.
@@ -271,7 +272,8 @@ impl<C: SelinuxFsHost> FileOperations<C> for SelinuxNode {
         offset: isize,
         whence: i32,
     ) -> Result<usize, Errno> {
-        let size = self.contents().map_or(0, |data| data.len()) as isize;
+        let size = isize::try_from(self.contents().map_or(0, |data| data.len()))
+            .map_err(|_| Errno::EOVERFLOW)?;
         fs::generic_file_llseek(file, offset, whence, || Ok(size))
     }
 
@@ -308,7 +310,7 @@ impl<C: SelinuxFsHost> FileOperations<C> for SelinuxNode {
         let (mode, size) = selinuxfs_attr(&self.name).ok_or(Errno::ENOENT)?;
         stat.st_ino = selinuxfs_ino(&self.name);
         stat.st_mode = mode;
-        stat.st_size = size as i64;
+        stat.st_size = i64::try_from(size).map_err(|_| Errno::EOVERFLOW)?;
         Ok(())
     }
 

@@ -511,30 +511,22 @@ fn record_segments(
     Ok(())
 }
 
-/// Loads a dynamic (or static) ELF64 AArch64 executable, optionally loads its
-/// `PT_INTERP` dynamic linker (e.g. `/system/bin/linker64`), populates a real
-/// 16-byte-aligned Linux AArch64 initial stack (`argc`, `argv`, `envp`, `auxv`),
-/// and cleans D-cache, I-cache, and TLB.
-///
-/// The built-in vDSO is mapped below the stack. An architecture without one
-/// maps none and omits `AT_SYSINFO_EHDR`.
-///
-/// When `plan.interp_bytes` is `Some(_)`, [`LoadedUserImage::entry`] is set to
-/// the interpreter's relocated entry point while the main executable's real
-/// entry point is placed in `AT_ENTRY` (and returned in
-/// [`LoadedDynamicUserImage::exe_entry`]).
-///
-/// # Safety
-/// Every PA returned by `alloc_pa` must point to unique, writable, 4 KiB-aligned
-/// RAM directly addressable via its physical address (or pre-MMU).
-pub unsafe fn load_dynamic_elf_user_image_with_backing<
-    A: PageTableAllocator,
-    F: FnMut() -> Option<usize>,
->(
-    plan: &DynamicLoadPlan<'_>,
-    pt: &mut PageTableBuilder<'_, A>,
-    mut alloc_pa: F,
-) -> Result<LoadedDynamicUserImage, &'static str> {
+struct PreparedDynamicLoad<'a> {
+    exe_image: Elf64Image<'a>,
+    exe_load_bias: u64,
+    exe_entry: u64,
+    phdr_vaddr: u64,
+    interp_parsed: Option<(&'a [u8], Elf64Image<'a>, u64)>,
+    stack_top: u64,
+    stack_base: u64,
+    vdso: u64,
+    staging_len: usize,
+    vdso_bytes: &'a [u8],
+}
+
+fn prepare_dynamic_load<'a>(
+    plan: &DynamicLoadPlan<'a>,
+) -> Result<PreparedDynamicLoad<'a>, &'static str> {
     let vdso_bytes: &[u8] = rusnux_arch::abi::VDSO;
     if vdso_bytes.len() > PAGE_SIZE {
         return Err("invalid vDSO image size");
@@ -600,6 +592,57 @@ pub unsafe fn load_dynamic_elf_user_image_with_backing<
     if staging_len as u64 > stack_bytes {
         return Err("user stack too small for argv/envp/auxv");
     }
+
+    Ok(PreparedDynamicLoad {
+        exe_image,
+        exe_load_bias,
+        exe_entry,
+        phdr_vaddr,
+        interp_parsed,
+        stack_top,
+        stack_base,
+        vdso,
+        staging_len,
+        vdso_bytes,
+    })
+}
+
+/// Loads a dynamic (or static) ELF64 AArch64 executable, optionally loads its
+/// `PT_INTERP` dynamic linker (e.g. `/system/bin/linker64`), populates a real
+/// 16-byte-aligned Linux AArch64 initial stack (`argc`, `argv`, `envp`, `auxv`),
+/// and cleans D-cache, I-cache, and TLB.
+///
+/// The built-in vDSO is mapped below the stack. An architecture without one
+/// maps none and omits `AT_SYSINFO_EHDR`.
+///
+/// When `plan.interp_bytes` is `Some(_)`, [`LoadedUserImage::entry`] is set to
+/// the interpreter's relocated entry point while the main executable's real
+/// entry point is placed in `AT_ENTRY` (and returned in
+/// [`LoadedDynamicUserImage::exe_entry`]).
+///
+/// # Safety
+/// Every PA returned by `alloc_pa` must point to unique, writable, 4 KiB-aligned
+/// RAM directly addressable via its physical address (or pre-MMU).
+pub unsafe fn load_dynamic_elf_user_image_with_backing<
+    A: PageTableAllocator,
+    F: FnMut() -> Option<usize>,
+>(
+    plan: &DynamicLoadPlan<'_>,
+    pt: &mut PageTableBuilder<'_, A>,
+    mut alloc_pa: F,
+) -> Result<LoadedDynamicUserImage, &'static str> {
+    let PreparedDynamicLoad {
+        exe_image,
+        exe_load_bias,
+        exe_entry,
+        phdr_vaddr,
+        interp_parsed,
+        stack_top,
+        stack_base,
+        vdso,
+        staging_len,
+        vdso_bytes,
+    } = prepare_dynamic_load(plan)?;
 
     // SAFETY: Caller guarantees `alloc_pa` returns unique, writable, directly addressable frames.
     let (highest_exe_end, exe_pages) = unsafe {

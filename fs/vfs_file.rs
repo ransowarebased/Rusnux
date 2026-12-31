@@ -90,7 +90,7 @@ impl<C: Current> FileOperations<C> for VfsFile {
             let st = vfs(rt, Errno::ENOENT)?
                 .stat(path(file))
                 .map_err(vfs_to_errno)?;
-            Ok(st.size as isize)
+            isize::try_from(st.size).map_err(|_| Errno::EOVERFLOW)
         })
     }
 
@@ -116,7 +116,7 @@ impl<C: Current> FileOperations<C> for VfsFile {
     ) -> Result<usize, Errno> {
         vfs(rt, Errno::ENOTTY)?
             .ioctl(path(file), cmd, arg)
-            .map(|v| v as usize)
+            .map(isize::cast_unsigned)
             .map_err(vfs_to_errno)
     }
 
