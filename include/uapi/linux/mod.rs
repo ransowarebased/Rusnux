@@ -4,7 +4,6 @@
 pub mod android {
     pub mod binder;
 }
-#[allow(missing_docs)]
 pub mod bpf;
 pub mod capability;
 pub mod eventpoll;

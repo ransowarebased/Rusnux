@@ -493,7 +493,7 @@ pub mod once {
     }
 }
 
-/// Generic spinlocks parameterized by architecture [`IrqOps`].
+/// Generic spinlocks parameterized by architecture `IrqOps`.
 pub mod spinlock {
     use core::cell::UnsafeCell;
     use core::marker::PhantomData;
@@ -1549,7 +1549,7 @@ pub mod exceptions {
 
         /// Reads the syscall return value from the frame.
         pub const fn return_val(&self) -> isize {
-            self.x[0] as isize
+            self.x[0].cast_signed() as isize
         }
 
         /// Captures the state needed to retry the emulated system call.
@@ -1606,7 +1606,7 @@ pub mod exceptions {
         /// Writes syscall return value into `x0`.
         #[inline]
         pub fn set_return_val(&mut self, val: isize) {
-            self.x[0] = val as u64;
+            self.x[0] = val.cast_unsigned() as u64;
         }
     }
 

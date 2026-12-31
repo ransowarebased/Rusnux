@@ -713,6 +713,14 @@ pub const SYS_FCHMODAT2: usize = 452;
 
 /// Human-readable name for an x86-64 Linux syscall number.
 pub const fn syscall_name(nr: usize) -> &'static str {
+    if nr <= SYS_QUOTACTL {
+        syscall_name_low(nr)
+    } else {
+        syscall_name_high(nr)
+    }
+}
+
+const fn syscall_name_low(nr: usize) -> &'static str {
     match nr {
         SYS_READ => "read",
         SYS_WRITE => "write",
@@ -894,6 +902,12 @@ pub const fn syscall_name(nr: usize) -> &'static str {
         SYS_GET_KERNEL_SYMS => "get_kernel_syms",
         SYS_QUERY_MODULE => "query_module",
         SYS_QUOTACTL => "quotactl",
+        _ => "unknown",
+    }
+}
+
+const fn syscall_name_high(nr: usize) -> &'static str {
+    match nr {
         SYS_NFSSERVCTL => "nfsservctl",
         SYS_GETPMSG => "getpmsg",
         SYS_PUTPMSG => "putpmsg",

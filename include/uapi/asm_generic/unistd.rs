@@ -603,6 +603,14 @@ pub const SYS_FCHMODAT2: usize = 452;
 
 /// Human-readable name for an AArch64 Linux syscall number.
 pub const fn syscall_name(nr: usize) -> &'static str {
+    if nr <= SYS_GETUID {
+        syscall_name_low(nr)
+    } else {
+        syscall_name_high(nr)
+    }
+}
+
+const fn syscall_name_low(nr: usize) -> &'static str {
     match nr {
         SYS_IO_SETUP => "io_setup",
         SYS_IO_DESTROY => "io_destroy",
@@ -779,6 +787,12 @@ pub const fn syscall_name(nr: usize) -> &'static str {
         SYS_GETPID => "getpid",
         SYS_GETPPID => "getppid",
         SYS_GETUID => "getuid",
+        _ => "unknown",
+    }
+}
+
+const fn syscall_name_high(nr: usize) -> &'static str {
+    match nr {
         SYS_GETEUID => "geteuid",
         SYS_GETGID => "getgid",
         SYS_GETEGID => "getegid",

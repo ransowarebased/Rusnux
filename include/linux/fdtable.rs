@@ -31,10 +31,11 @@ pub trait FdTable: FileContext {
 
     /// A cloned descriptor entry for `fd`.
     fn fdget(&self, fd: i32) -> Result<FdEntry<Arc<File<Self>>>, Errno> {
+        let idx = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
         self.files()
             .lock()
             .fds
-            .get(fd as usize)
+            .get(idx)
             .and_then(Option::as_ref)
             .cloned()
             .ok_or(Errno::EBADF)
@@ -42,13 +43,13 @@ pub trait FdTable: FileContext {
 
     /// Whether `fd` names an open file.
     fn fd_is_open(&self, fd: i32) -> bool {
-        fd >= 0
-            && self
-                .files()
+        usize::try_from(fd).is_ok_and(|idx| {
+            self.files()
                 .lock()
                 .fds
-                .get(fd as usize)
+                .get(idx)
                 .is_some_and(Option::is_some)
+        })
     }
 
     /// A new reference to the file behind `fd`, to be dropped with `fput`.
@@ -95,8 +96,12 @@ pub trait FdTable: FileContext {
                 .map(|tail| tail.iter().position(Option::is_none));
             match free {
                 Some(Some(i)) => {
-                    files.fds[min_fd + i] = Some(FdEntry { file, fd_flags });
-                    return Ok((min_fd + i) as i32);
+                    let fd = min_fd + i;
+                    if let Ok(fd_i32) = i32::try_from(fd) {
+                        files.fds[fd] = Some(FdEntry { file, fd_flags });
+                        return Ok(fd_i32);
+                    }
+                    Errno::EMFILE
                 }
                 Some(None) => Errno::EMFILE,
                 None => Errno::EINVAL,
@@ -108,11 +113,12 @@ pub trait FdTable: FileContext {
 
     /// Frees descriptor `fd` and drops its reference.
     fn close_fd(&mut self, fd: i32) -> Result<(), Errno> {
+        let idx = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
         let entry = self
             .files()
             .lock()
             .fds
-            .get_mut(fd as usize)
+            .get_mut(idx)
             .and_then(Option::take)
             .ok_or(Errno::EBADF)?;
         self.fput(entry.file);
@@ -121,10 +127,11 @@ pub trait FdTable: FileContext {
 
     /// Sets or clears the close-on-exec flag of `fd`.
     fn set_cloexec(&mut self, fd: i32, on: bool) -> Result<(), Errno> {
+        let idx = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
         let mut files = self.files().lock();
         let entry = files
             .fds
-            .get_mut(fd as usize)
+            .get_mut(idx)
             .and_then(Option::as_mut)
             .ok_or(Errno::EBADF)?;
         if on {

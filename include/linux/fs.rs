@@ -242,14 +242,13 @@ pub fn generic_file_llseek<C: FileContext>(
 ) -> Result<usize, Errno> {
     let base = match whence {
         SEEK_SET => 0,
-        SEEK_CUR => file.pos() as isize,
+        SEEK_CUR => isize::try_from(file.pos()).map_err(|_| Errno::EOVERFLOW)?,
         SEEK_END => end()?,
         _ => return Err(Errno::EINVAL),
     };
     let next = base.checked_add(offset).ok_or(Errno::EINVAL)?;
-    if next < 0 {
-        return Err(Errno::EINVAL);
-    }
-    file.set_pos(next as u64);
-    Ok(next as usize)
+    let next_usize = usize::try_from(next).map_err(|_| Errno::EINVAL)?;
+    let next_u64 = u64::try_from(next).map_err(|_| Errno::EINVAL)?;
+    file.set_pos(next_u64);
+    Ok(next_usize)
 }
