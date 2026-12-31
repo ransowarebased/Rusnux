@@ -1,8 +1,8 @@
-//! UEFI PE32+ `.text` section extractor and `EFI_LOADED_IMAGE_PROTOCOL` layout.
+//! UEFI PE32+ code and constant sections and `EFI_LOADED_IMAGE_PROTOCOL` layout.
 //!
-//! Used during early boot to discover the exact read-only/executable code range
-//! of `BOOTX64.EFI` for hardware W^X page-table mapping without hardcoding linker
-//! addresses or mapping `.text` writable.
+//! Used during early boot to discover the exact `.text` and `.rdata` ranges of
+//! `BOOTX64.EFI` for hardware W^X page-table mapping without hardcoding linker
+//! addresses.
 
 use core::mem::{offset_of, size_of};
 
@@ -87,6 +87,81 @@ fn read_u32(bytes: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
+/// A non-empty section, as the pages it occupies relative to the image base.
+#[derive(Clone, Copy)]
+struct Section {
+    start: usize,
+    end: usize,
+    flags: u32,
+}
+
+impl Section {
+    const fn is_writable(&self) -> bool {
+        self.flags & IMAGE_SCN_MEM_WRITE != 0
+    }
+
+    const fn is_executable(&self) -> bool {
+        self.flags & IMAGE_SCN_MEM_EXECUTE != 0
+    }
+
+    const fn overlaps(&self, start: usize, end: usize) -> bool {
+        self.start < end && start < self.end
+    }
+}
+
+/// Section headers of a PE32+ image in memory.
+struct Sections<'a>(&'a [u8]);
+
+impl<'a> Sections<'a> {
+    /// `None` if the headers are missing, truncated, or not PE32+ (`0x020b`), or
+    /// if a section has an invalid range.
+    fn parse(image: &'a [u8]) -> Option<Self> {
+        if image.get(0..2)? != b"MZ" {
+            return None;
+        }
+        let pe_off = read_u32(image, 0x3c)? as usize;
+        if image.get(pe_off..pe_off.checked_add(4)?)? != b"PE\0\0" {
+            return None;
+        }
+        let coff_off = pe_off.checked_add(4)?;
+        let num_sections = read_u16(image, coff_off.checked_add(2)?)? as usize;
+        let opt_size = read_u16(image, coff_off.checked_add(16)?)? as usize;
+        let opt_off = coff_off.checked_add(20)?;
+        if opt_size < 2 || read_u16(image, opt_off)? != PE32_PLUS_MAGIC {
+            return None;
+        }
+        let start = opt_off.checked_add(opt_size)?;
+        let len = num_sections.checked_mul(SECTION_HEADER_SIZE)?;
+        let headers = image.get(start..start.checked_add(len)?)?;
+        headers
+            .chunks_exact(SECTION_HEADER_SIZE)
+            .all(|h| Self::decode(h).is_some())
+            .then_some(Self(headers))
+    }
+
+    fn decode(header: &[u8]) -> Option<Section> {
+        let vsize = read_u32(header, 8)? as usize;
+        let rva = read_u32(header, 12)? as usize;
+        let end = rva.checked_add(vsize)?.checked_add(PAGE_SIZE - 1)?;
+        Some(Section {
+            start: rva & !(PAGE_SIZE - 1),
+            end: if vsize == 0 {
+                0
+            } else {
+                end & !(PAGE_SIZE - 1)
+            },
+            flags: read_u32(header, 36)?,
+        })
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Section> + 'a {
+        self.0
+            .chunks_exact(SECTION_HEADER_SIZE)
+            .filter_map(Self::decode)
+            .filter(|s| s.end != 0)
+    }
+}
+
 /// Parses a PE32+ image in memory and returns the page-aligned `(base, len)`
 /// virtual address range covering its executable (`.text`) section(s).
 ///
@@ -96,82 +171,45 @@ fn read_u32(bytes: &[u8], off: usize) -> Option<u32> {
 /// - any executable section also carries `IMAGE_SCN_MEM_WRITE`, or
 /// - any writable section overlaps the resulting page-aligned code range.
 pub fn pe_text_range(image_base: usize, image_bytes: &[u8]) -> Option<(usize, usize)> {
-    if image_bytes.get(0..2)? != b"MZ" {
+    let sections = Sections::parse(image_bytes)?;
+    let code = || sections.iter().filter(Section::is_executable);
+    let start = code().map(|s| s.start).min()?;
+    let end = code().map(|s| s.end).max()?;
+    if sections
+        .iter()
+        .any(|s| s.is_writable() && (s.is_executable() || s.overlaps(start, end)))
+    {
         return None;
     }
-    let pe_off = read_u32(image_bytes, 0x3c)? as usize;
-    if image_bytes.get(pe_off..pe_off.checked_add(4)?)? != b"PE\0\0" {
-        return None;
-    }
-    let coff_off = pe_off.checked_add(4)?;
-    let num_sections = read_u16(image_bytes, coff_off.checked_add(2)?)? as usize;
-    let opt_size = read_u16(image_bytes, coff_off.checked_add(16)?)? as usize;
-    if num_sections == 0 || opt_size < 2 {
-        return None;
-    }
-    let opt_off = coff_off.checked_add(20)?;
-    if read_u16(image_bytes, opt_off)? != PE32_PLUS_MAGIC {
-        return None;
-    }
-    let sec_table = opt_off.checked_add(opt_size)?;
-    let sec_table_len = num_sections.checked_mul(SECTION_HEADER_SIZE)?;
-    if sec_table.checked_add(sec_table_len)? > image_bytes.len() {
-        return None;
-    }
-
-    let mut min_rva = usize::MAX;
-    let mut max_end = 0usize;
-    for i in 0..num_sections {
-        let off = sec_table + i * SECTION_HEADER_SIZE;
-        let vsize = read_u32(image_bytes, off + 8)? as usize;
-        let rva = read_u32(image_bytes, off + 12)? as usize;
-        let chars = read_u32(image_bytes, off + 36)?;
-        if chars & IMAGE_SCN_MEM_EXECUTE == 0 || vsize == 0 {
-            continue;
-        }
-        if chars & IMAGE_SCN_MEM_WRITE != 0 {
-            return None;
-        }
-        let end = rva.checked_add(vsize)?;
-        if rva < min_rva {
-            min_rva = rva;
-        }
-        if end > max_end {
-            max_end = end;
-        }
-    }
-
-    if min_rva == usize::MAX || min_rva >= max_end {
-        return None;
-    }
-
-    let start = min_rva & !(PAGE_SIZE - 1);
-    let end = max_end.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
-    let len = end.checked_sub(start)?;
-    if len == 0 {
-        return None;
-    }
-
-    // Reject images where a writable section shares any page with the executable range.
-    for i in 0..num_sections {
-        let off = sec_table + i * SECTION_HEADER_SIZE;
-        let vsize = read_u32(image_bytes, off + 8)? as usize;
-        let rva = read_u32(image_bytes, off + 12)? as usize;
-        let chars = read_u32(image_bytes, off + 36)?;
-        if chars & IMAGE_SCN_MEM_WRITE == 0 || vsize == 0 {
-            continue;
-        }
-        let w_end = rva.checked_add(vsize)?;
-        if rva < end && w_end > start {
-            return None;
-        }
-    }
-
-    let base = image_base.checked_add(start)?;
-    Some((base, len))
+    Some((image_base.checked_add(start)?, end - start))
 }
 
-/// Loaded PE32+ image bounds and page-aligned executable `.text` range.
+/// Parses a PE32+ image in memory and returns the page-aligned `(base, len)`
+/// virtual address range of its constants (`.rdata`): the largest section that
+/// is neither writable nor executable.
+///
+/// Fails closed (returns `None`) if the headers are invalid, no such section
+/// exists, or another section shares a page with it.
+pub fn pe_rodata_range(image_base: usize, image_bytes: &[u8]) -> Option<(usize, usize)> {
+    let sections = Sections::parse(image_bytes)?;
+    let rodata = sections
+        .iter()
+        .filter(|s| !s.is_writable() && !s.is_executable())
+        .max_by_key(|s| s.end - s.start)?;
+    let sharing = sections
+        .iter()
+        .filter(|s| s.overlaps(rodata.start, rodata.end))
+        .count();
+    if sharing != 1 {
+        return None;
+    }
+    Some((
+        image_base.checked_add(rodata.start)?,
+        rodata.end - rodata.start,
+    ))
+}
+
+/// Loaded PE32+ image bounds and page-aligned `.text` and `.rdata` ranges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadedImageInfo {
     /// Base virtual address where UEFI loaded the image.
@@ -182,10 +220,14 @@ pub struct LoadedImageInfo {
     pub text_base: usize,
     /// Page-aligned length of the executable `.text` section(s) in bytes.
     pub text_len: usize,
+    /// Page-aligned base virtual address of the `.rdata` section.
+    pub rodata_base: usize,
+    /// Page-aligned length of the `.rdata` section in bytes.
+    pub rodata_len: usize,
 }
 
 /// Queries `EFI_LOADED_IMAGE_PROTOCOL` for `image_handle` and extracts the
-/// loaded image bounds and page-aligned `.text` range.
+/// loaded image bounds and page-aligned `.text` and `.rdata` ranges.
 ///
 /// # Safety
 /// Must be called before `ExitBootServices` with valid `handle_protocol` and
@@ -215,27 +257,15 @@ pub unsafe fn loaded_image_info(
     // SAFETY: Loaded image spans `[image_base, image_base + image_size)`.
     let bytes = unsafe { core::slice::from_raw_parts(info.image_base as *const u8, size) };
     let (text_base, text_len) = pe_text_range(info.image_base, bytes)?;
+    let (rodata_base, rodata_len) = pe_rodata_range(info.image_base, bytes)?;
     Some(LoadedImageInfo {
         image_base: info.image_base,
         image_size: size,
         text_base,
         text_len,
+        rodata_base,
+        rodata_len,
     })
-}
-
-/// Queries `EFI_LOADED_IMAGE_PROTOCOL` for `image_handle` and extracts the
-/// page-aligned `(text_base, text_len)` range of the loaded PE32+ image.
-///
-/// # Safety
-/// Must be called before `ExitBootServices` with valid `handle_protocol` and
-/// `image_handle` values supplied by UEFI firmware.
-pub unsafe fn loaded_image_text(
-    handle_protocol: HandleProtocolFn,
-    image_handle: usize,
-) -> Option<(usize, usize)> {
-    // SAFETY: Forwarded caller contract.
-    let info = unsafe { loaded_image_info(handle_protocol, image_handle) }?;
-    Some((info.text_base, info.text_len))
 }
 
 #[cfg(test)]
@@ -270,11 +300,24 @@ mod tests {
     #[test]
     fn extracts_aligned_text_range() {
         let img = build_pe(&[
-            (*b".text\0\0\0", 0x2345, 0x1000, IMAGE_SCN_MEM_EXECUTE | 0x4000_0020),
+            (
+                *b".text\0\0\0",
+                0x2345,
+                0x1000,
+                IMAGE_SCN_MEM_EXECUTE | 0x4000_0020,
+            ),
             (*b".rdata\0\0", 0x1000, 0x4000, 0x4000_0040),
-            (*b".data\0\0\0", 0x2000, 0x5000, IMAGE_SCN_MEM_WRITE | 0x4000_0040),
+            (
+                *b".data\0\0\0",
+                0x2000,
+                0x5000,
+                IMAGE_SCN_MEM_WRITE | 0x4000_0040,
+            ),
         ]);
-        assert_eq!(pe_text_range(0x1000_0000, &img), Some((0x1000_1000, 0x3000)));
+        assert_eq!(
+            pe_text_range(0x1000_0000, &img),
+            Some((0x1000_1000, 0x3000))
+        );
     }
 
     #[test]
@@ -284,7 +327,10 @@ mod tests {
             (*b".text2\0\0", 0x0500, 0x3000, IMAGE_SCN_MEM_EXECUTE),
             (*b".data\0\0\0", 0x1000, 0x5000, IMAGE_SCN_MEM_WRITE),
         ]);
-        assert_eq!(pe_text_range(0x0200_0000, &img), Some((0x0200_1000, 0x3000)));
+        assert_eq!(
+            pe_text_range(0x0200_0000, &img),
+            Some((0x0200_1000, 0x3000))
+        );
     }
 
     #[test]
@@ -318,5 +364,49 @@ mod tests {
 
         let no_exec = build_pe(&[(*b".data\0\0\0", 0x1000, 0x1000, IMAGE_SCN_MEM_WRITE)]);
         assert_eq!(pe_text_range(0, &no_exec), None);
+    }
+
+    #[test]
+    fn extracts_rdata_between_text_and_data() {
+        // The layout of `BOOTX64.EFI`.
+        let img = build_pe(&[
+            (
+                *b".text\0\0\0",
+                0x2345,
+                0x1000,
+                IMAGE_SCN_MEM_EXECUTE | 0x4000_0020,
+            ),
+            (*b".rdata\0\0", 0x1730, 0x4000, 0x4000_0040),
+            (
+                *b".data\0\0\0",
+                0x2000,
+                0x6000,
+                IMAGE_SCN_MEM_WRITE | 0x4000_0040,
+            ),
+            (*b".eh_fram", 0x0040, 0x8000, 0x4000_0040),
+            (*b".reloc\0\0", 0x0d04, 0x9000, 0x4200_0040),
+        ]);
+        assert_eq!(
+            pe_rodata_range(0x1000_0000, &img),
+            Some((0x1000_4000, 0x2000))
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_shared_rdata() {
+        let none = build_pe(&[
+            (*b".text\0\0\0", 0x1000, 0x1000, IMAGE_SCN_MEM_EXECUTE),
+            (*b".rdata\0\0", 0, 0x2000, 0x4000_0040),
+            (*b".data\0\0\0", 0x1000, 0x2000, IMAGE_SCN_MEM_WRITE),
+        ]);
+        assert_eq!(pe_rodata_range(0, &none), None);
+        for flags in [IMAGE_SCN_MEM_WRITE, IMAGE_SCN_MEM_EXECUTE] {
+            let shared = build_pe(&[
+                (*b".rdata\0\0", 0x1800, 0x1000, 0x4000_0040),
+                (*b".other\0\0", 0x0800, 0x2800, flags),
+            ]);
+            assert_eq!(pe_rodata_range(0, &shared), None);
+        }
+        assert_eq!(pe_rodata_range(0, b"NOPE"), None);
     }
 }

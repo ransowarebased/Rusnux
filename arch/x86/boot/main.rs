@@ -129,7 +129,7 @@ unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> u
                     #[cfg(feature = "userspace")]
                     {
                         let Some(loaded) = loaded else {
-                            serial(b"FAILED loaded image PE .text extraction\r\n");
+                            serial(b"FAILED loaded image PE section extraction\r\n");
                             halt();
                         };
                         // SAFETY: firmware has released the CPU; mm_init owns the new stack,
@@ -141,7 +141,6 @@ unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> u
                                 loaded,
                                 descriptors,
                                 stride,
-                                efi_main as *const () as usize,
                             )
                         }
                     }

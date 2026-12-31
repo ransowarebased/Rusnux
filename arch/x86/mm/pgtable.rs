@@ -509,6 +509,9 @@ pub unsafe fn enable_kernel_mmu(root_pa: usize) -> bool {
     unsafe { switch_mm(root_pa) }
 }
 
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+const CR0_WP: u64 = 1 << 16;
+
 /// Returns `CR0` (`0` on hosted builds).
 pub fn paging_status() -> u64 {
     #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
@@ -522,6 +525,16 @@ pub fn paging_status() -> u64 {
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
     0
+}
+
+/// Sets `CR0.WP`, without which ring 0 can write to read-only pages (no-op on
+/// hosted builds).
+pub fn enable_write_protect() {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+    // SAFETY: Ring-0 code. The kernel writes through writable mappings only.
+    unsafe {
+        core::arch::asm!("mov cr0, {}", in(reg) paging_status() | CR0_WP, options(nostack));
+    }
 }
 
 /// Returns `true` if `CR0.PG` is set.

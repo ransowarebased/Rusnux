@@ -2,7 +2,8 @@
 //!
 //! Replaces the legacy `linked_list_allocator` wrapper with `rusnux-mm`'s
 //! `GLOBAL_HEAP` and `PMM`, mapping the real PE32+ `.text` section read-only
-//! and executable (`RO+X`) while keeping data, stack, heap, and RAM `RW+NX`.
+//! and executable (`RO+X`) and `.rdata` read-only (`RO+NX`) while keeping data,
+//! stack, heap, and RAM `RW+NX`.
 
 use crate::kernel::{self, console::Screen, Clock};
 use crate::{halt, hex, serial};
@@ -54,7 +55,6 @@ struct EnterArgs {
     screen: Screen,
     clock: Clock,
     loaded: LoadedImageInfo,
-    code_probe: usize,
     heap_base: usize,
     mapped: [Range; MAX_MAP_RANGES],
     mapped_count: usize,
@@ -192,6 +192,11 @@ unsafe extern "sysv64" fn run(args_ptr: *const EnterArgs) -> ! {
         end: args.loaded.text_base.saturating_add(args.loaded.text_len),
     };
 
+    let rodata = Range {
+        start: args.loaded.rodata_base,
+        end: args.loaded.rodata_base.saturating_add(args.loaded.rodata_len),
+    };
+
     // Split merged RAM spans into the primary `ram` (covering `.text` and image) and `extra_ram`.
     let mut primary = None;
     let mut extra_ram = Vec::new();
@@ -259,11 +264,11 @@ unsafe extern "sysv64" fn run(args_ptr: *const EnterArgs) -> ! {
         mmio,
         normal_nc,
         text: Some((text.start, text.len())),
-        // The PE sections after `.text` stay writable.
-        rodata: None,
+        rodata: Some((rodata.start, rodata.len())),
     };
 
-    // Build and activate the boot kernel CR3 enforcing PE32+ .text RO+X and RAM/stack/heap RW+NX.
+    // Build and activate the boot kernel CR3 enforcing PE32+ .text RO+X, .rdata RO+NX
+    // and RAM/stack/heap RW+NX.
     let boot_cr3 = build_boot_cr3(&layout);
     // SAFETY: `boot_cr3` identity-maps all running code, stack, heap, RAM, and MMIO.
     if !unsafe { mmu_context::switch_mm(boot_cr3) } {
@@ -271,23 +276,30 @@ unsafe extern "sysv64" fn run(args_ptr: *const EnterArgs) -> ! {
         halt();
     }
     ROOT_PT_PA.store(boot_cr3, Ordering::Release);
+    mmu::enable_write_protect();
 
     let stack_local = 0u64;
     let stack_probe = core::ptr::addr_of!(stack_local) as usize;
-    let code_flags = mmu::current_pte_flags(args.code_probe);
-    let stack_flags = mmu::current_pte_flags(stack_probe);
-    let heap_flags = mmu::current_pte_flags(args.heap_base);
-    if code_flags != Some((true, false, true))
-        || stack_flags != Some((true, true, false))
-        || heap_flags != Some((true, true, false))
-    {
-        serial(b"FAILED W^X verification\r\n");
-        trace_val(b"code", args.code_probe);
-        trace_val(b"stack", stack_probe);
-        trace_val(b"heap", args.heap_base);
-        halt();
-    }
-    serial(b"x86_64 W^X verified (text RX, data/stack/heap RW+NX)\r\n");
+    // `(present, writable, executable)` of every page of the range.
+    let check = |label: &[u8], range: Range, expected: (bool, bool, bool)| {
+        for page in (range.start..range.end).step_by(PAGE_SIZE) {
+            if mmu::current_pte_flags(page) != Some(expected) {
+                serial(b"FAILED W^X verification\r\n");
+                trace_val(label, page);
+                halt();
+            }
+        }
+    };
+    let page_of = |addr: usize| Range {
+        start: align_down(addr),
+        end: align_down(addr) + PAGE_SIZE,
+    };
+    check(b"text", text, (true, false, true));
+    check(b"rodata", rodata, (true, false, false));
+    check(b"data", page_of(core::ptr::addr_of!(ROOT_PT_PA) as usize), (true, true, false));
+    check(b"stack", page_of(stack_probe), (true, true, false));
+    check(b"heap", page_of(args.heap_base), (true, true, false));
+    serial(b"x86_64 W^X verified (text RX, rodata RO+NX, data/stack/heap RW+NX)\r\n");
 
     kernel::run(args.screen, args.clock, layout, boot_cr3)
 }
@@ -303,7 +315,6 @@ pub(crate) unsafe fn enter(
     loaded: LoadedImageInfo,
     descriptors: &[u8],
     stride: usize,
-    code_probe: usize,
 ) -> ! {
     let img = Range {
         start: align_down(loaded.image_base),
@@ -398,7 +409,6 @@ pub(crate) unsafe fn enter(
         screen,
         clock,
         loaded,
-        code_probe,
         heap_base,
         mapped,
         mapped_count,
