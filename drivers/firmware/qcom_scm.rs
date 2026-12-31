@@ -252,7 +252,7 @@ impl<F: SmcFn> ScmClient<F> {
             arg_info,
             args,
         });
-        let status = res.a0 as i64;
+        let status = res.a0.cast_signed();
         if status == 0 {
             Ok(res)
         } else if status == 1 {
@@ -278,7 +278,7 @@ impl<F: SmcFn> ScmClient<F> {
             arg_info: scm_args(&[ScmArgType::Val]),
             args: [target, 0, 0, 0, 0],
         });
-        let status = res.a0 as i64;
+        let status = res.a0.cast_signed();
         if status == 0 {
             Ok(res.a1 != 0)
         } else if status == 1 {
@@ -314,7 +314,7 @@ impl<F: SmcFn> ScmClient<F> {
             arg_info: info,
             args: [u64::from(peripheral_id), 0, 0, 0, 0],
         });
-        Ok((res.a0 as i64, res.a1, res.a2))
+        Ok((res.a0.cast_signed(), res.a1, res.a2))
     }
 
     /// Queries whether PAS authentication is supported for `peripheral_id`.

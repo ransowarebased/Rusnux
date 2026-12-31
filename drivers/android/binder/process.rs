@@ -1,6 +1,6 @@
 //! Per-process Binder state aggregating arena allocation, pages, freeze, threads, and inbox.
 
-use super::allocation::Allocation;
+use super::allocation::{Allocation, AllocationLayout, AllocationMeta};
 use super::deferred_close::DeferredCloseQueue;
 use super::defs::{
     BinderReturnEvent, MAX_NODE_DEATH_SUBS, MAX_PROC_ALLOCS, MAX_PROC_INBOX, MAX_PROC_THREADS,
@@ -197,16 +197,20 @@ impl BinderProcState {
         }
         let user_ptr = self.arena_base.saturating_add(offset as u64);
         let alloc = Allocation::new_with_layout(
-            offset,
-            total_size,
-            data_size,
-            offsets_offset,
-            offsets_size,
-            buffers_size,
-            sender_pid,
-            user_ptr,
-            clear_on_free,
-            true,
+            AllocationLayout {
+                offset,
+                size: total_size,
+                data_size,
+                offsets_offset,
+                offsets_size,
+                buffers_size,
+            },
+            AllocationMeta {
+                sender_pid,
+                user_ptr,
+                clear_on_free,
+                free_on_drop: true,
+            },
         );
         self.allocations[slot_idx] = Some(alloc);
         Ok(alloc)
@@ -237,10 +241,12 @@ impl BinderProcState {
             size,
             offsets_size,
             buffers_size,
-            sender_pid,
-            user_ptr,
-            clear_on_free,
-            true,
+            AllocationMeta {
+                sender_pid,
+                user_ptr,
+                clear_on_free,
+                free_on_drop: true,
+            },
         );
         self.allocations[slot_idx] = Some(alloc);
         Ok(alloc)

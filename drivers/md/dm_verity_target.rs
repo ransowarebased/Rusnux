@@ -661,11 +661,7 @@ fn le_u64(buf: &[u8], off: usize) -> u64 {
     ])
 }
 
-/// Self-test verifying FIPS 180-4 SHA-256 NIST vectors, `VeritySuperblock` parsing,
-/// 2-level salted Merkle tree verification (separate & single-device modes),
-/// 1-bit data/hash tamper rejection, and read-only `write_blocks` rejection.
-pub fn selftest_verity() -> bool {
-    // 1. Standard NIST FIPS 180-4 SHA-256 vectors.
+fn verify_sha256_vectors() -> bool {
     const EXPECT_EMPTY: [u8; 32] = [
         0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9,
         0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52,
@@ -682,10 +678,7 @@ pub fn selftest_verity() -> bool {
         0x06, 0xc1,
     ];
 
-    if Sha256::digest(b"") != EXPECT_EMPTY {
-        return false;
-    }
-    if Sha256::digest(b"abc") != EXPECT_ABC {
+    if Sha256::digest(b"") != EXPECT_EMPTY || Sha256::digest(b"abc") != EXPECT_ABC {
         return false;
     }
     let multi = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
@@ -696,7 +689,15 @@ pub fn selftest_verity() -> bool {
     streaming.update(&multi[..17]);
     streaming.update(&multi[17..49]);
     streaming.update(&multi[49..]);
-    if streaming.finalize() != EXPECT_MULTI {
+    streaming.finalize() == EXPECT_MULTI
+}
+
+/// Self-test verifying FIPS 180-4 SHA-256 NIST vectors, `VeritySuperblock` parsing,
+/// 2-level salted Merkle tree verification (separate & single-device modes),
+/// 1-bit data/hash tamper rejection, and read-only `write_blocks` rejection.
+pub fn selftest_verity() -> bool {
+    // 1. Standard NIST FIPS 180-4 SHA-256 vectors.
+    if !verify_sha256_vectors() {
         return false;
     }
 

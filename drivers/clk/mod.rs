@@ -1,7 +1,6 @@
 //! Clock and reset controller interfaces and vendor clock drivers.
 
-#[allow(clippy::module_inception)]
-mod clk;
+mod clk_core;
 pub mod qcom;
 
-pub use clk::{ClockController, ClockDesc, ClockTableProfile, ResetController, ResetDesc};
+pub use clk_core::{ClockController, ClockDesc, ClockTableProfile, ResetController, ResetDesc};

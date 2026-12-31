@@ -272,10 +272,7 @@ pub fn tty_ioctl<C: TtyHost>(cx: &C, cmd: u32, arg: usize) -> Result<usize, Errn
                 return Err(Errno::EFAULT);
             }
             let pgid: i32 = uaccess::read_user_val(arg)?;
-            if pgid < 0 {
-                return Err(Errno::EINVAL);
-            }
-            TTY.lock().tty_pgid = pgid as u64;
+            TTY.lock().tty_pgid = u64::try_from(pgid).map_err(|_| Errno::EINVAL)?;
             Ok(0)
         }
         TIOCGSID => {
@@ -291,106 +288,132 @@ pub fn tty_ioctl<C: TtyHost>(cx: &C, cmd: u32, arg: usize) -> Result<usize, Errn
     }
 }
 
+struct LineDiscCfg {
+    icanon: bool,
+    echo: bool,
+    isig: bool,
+    icrnl: bool,
+    vintr: u8,
+    verase: u8,
+    vkill: u8,
+    veof: u8,
+}
+
+impl LineDiscCfg {
+    fn current() -> Self {
+        let t = TTY.lock().termios;
+        Self {
+            icanon: (t.c_lflag & ICANON) != 0,
+            echo: (t.c_lflag & ECHO) != 0,
+            isig: (t.c_lflag & 0x0001) != 0, // ISIG
+            icrnl: (t.c_iflag & ICRNL) != 0,
+            vintr: t.c_cc[0],  // VINTR (^C)
+            verase: t.c_cc[2], // VERASE (DEL)
+            vkill: t.c_cc[3],  // VKILL (^U)
+            veof: t.c_cc[4],   // VEOF (^D)
+        }
+    }
+}
+
+enum SerialAction {
+    Continue,
+    Break,
+    Signal,
+    Store(u8),
+}
+
+fn erase_one(n: &mut usize, echo: bool) {
+    if *n > 0 {
+        *n -= 1;
+        if echo {
+            console::write_str("\x08 \x08");
+        }
+    }
+}
+
+fn handle_serial_byte(cfg: &LineDiscCfg, b: u8, n: &mut usize, chunk: &mut [u8]) -> SerialAction {
+    if cfg.isig && cfg.vintr != 0 && b == cfg.vintr {
+        if cfg.echo {
+            console::write_str("^C\n");
+        }
+        return SerialAction::Signal;
+    }
+    if !cfg.icanon {
+        let out = if cfg.icrnl && b == 13 { 10 } else { b };
+        if cfg.echo {
+            console::write_byte(out);
+        }
+        chunk[*n] = out;
+        *n += 1;
+        // Return immediately in raw/non-canonical mode once >=1 byte is read
+        // unless more bytes are already queued in UART FIFO.
+        if TTY.lock().stdin_peek.is_none() {
+            if let Some(next) = console::read_byte() {
+                TTY.lock().stdin_peek = Some(next);
+            } else {
+                return SerialAction::Break;
+            }
+        }
+        return SerialAction::Continue;
+    }
+    if cfg.veof != 0 && b == cfg.veof {
+        return SerialAction::Break;
+    }
+    if b == 8 || (cfg.verase != 0 && b == cfg.verase) {
+        erase_one(n, cfg.echo);
+        return SerialAction::Continue;
+    }
+    if cfg.vkill != 0 && b == cfg.vkill {
+        while *n > 0 {
+            erase_one(n, cfg.echo);
+        }
+        return SerialAction::Continue;
+    }
+    if cfg.echo {
+        match b {
+            13 | 10 => console::write_str("\n"),
+            32..=126 => console::write_byte(b),
+            _ => (),
+        }
+    }
+    let out = if cfg.icrnl && b == 13 { 10 } else { b };
+    SerialAction::Store(out)
+}
+
 /// Line discipline of `read(2)`: fill `chunk` with console input.
 fn tty_read<C: TtyHost>(cx: &C, chunk: &mut [u8], non_block: bool) -> Result<usize, Errno> {
-    let (icanon, echo, isig, icrnl, vintr, verase, vkill, veof) = {
-        let tty = TTY.lock();
-        let t = tty.termios;
-        (
-            (t.c_lflag & ICANON) != 0,
-            (t.c_lflag & ECHO) != 0,
-            (t.c_lflag & 0x0001) != 0, // ISIG
-            (t.c_iflag & ICRNL) != 0,
-            t.c_cc[0], // VINTR (^C)
-            t.c_cc[2], // VERASE (DEL)
-            t.c_cc[3], // VKILL (^U)
-            t.c_cc[4], // VEOF (^D)
-        )
-    };
+    let cfg = LineDiscCfg::current();
     let mut n = 0usize;
     while n < chunk.len() {
-        if let Some(b) = stdin_next_byte() {
-            if TTY.lock().serial_shell {
-                if isig && vintr != 0 && b == vintr {
-                    if echo {
-                        console::write_str("^C\n");
-                    }
+        let Some(b) = stdin_next_byte() else {
+            if non_block {
+                return if n == 0 { Err(Errno::EAGAIN) } else { Ok(n) };
+            }
+            if cx.user_mode_active() && TTY.lock().serial_shell {
+                if n > 0 && !cfg.icanon {
+                    break;
+                }
+                rusnux_arch::irq::idle_us(INPUT_POLL_US);
+                continue;
+            }
+            break;
+        };
+        let serial_shell = TTY.lock().serial_shell;
+        if serial_shell {
+            match handle_serial_byte(&cfg, b, &mut n, chunk) {
+                SerialAction::Continue => continue,
+                SerialAction::Break => break,
+                SerialAction::Signal => {
                     cx.send_tty_sigint();
                     return Ok(0);
                 }
-                if !icanon {
-                    let out = if icrnl && b == 13 { 10 } else { b };
-                    if echo {
-                        console::write_byte(out);
-                    }
-                    chunk[n] = out;
-                    n += 1;
-                    // Return immediately in raw/non-canonical mode once >=1 byte is read
-                    // unless more bytes are already queued in UART FIFO.
-                    if TTY.lock().stdin_peek.is_none() {
-                        if let Some(next) = console::read_byte() {
-                            TTY.lock().stdin_peek = Some(next);
-                        } else {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                if veof != 0 && b == veof {
-                    break;
-                }
-                if b == 8 || (verase != 0 && b == verase) {
-                    if n > 0 {
-                        n -= 1;
-                        if echo {
-                            console::write_str("\x08 \x08");
-                        }
-                    }
-                    continue;
-                }
-                if vkill != 0 && b == vkill {
-                    while n > 0 {
-                        n -= 1;
-                        if echo {
-                            console::write_str("\x08 \x08");
-                        }
-                    }
-                    continue;
-                }
-                match b {
-                    13 | 10 => {
-                        if echo {
-                            console::write_str("\n");
-                        }
-                    }
-                    32..=126 => {
-                        if echo {
-                            console::write_byte(b);
-                        }
-                    }
-                    _ => (),
-                }
+                SerialAction::Store(out) => chunk[n] = out,
             }
-            chunk[n] = if TTY.lock().serial_shell && icrnl && b == 13 {
-                10
-            } else {
-                b
-            };
-            n += 1;
-            if TTY.lock().serial_shell && (b == 10 || b == 13) {
-                break;
-            }
-        } else if non_block {
-            if n == 0 {
-                return Err(Errno::EAGAIN);
-            }
-            break;
-        } else if cx.user_mode_active() && TTY.lock().serial_shell {
-            if n > 0 && !icanon {
-                break;
-            }
-            rusnux_arch::irq::idle_us(INPUT_POLL_US);
         } else {
+            chunk[n] = b;
+        }
+        n += 1;
+        if serial_shell && (b == 10 || b == 13) {
             break;
         }
     }

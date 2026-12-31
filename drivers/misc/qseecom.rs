@@ -427,7 +427,7 @@ pub fn selftest_qseecom_scm() -> bool {
             } else {
                 self.mutating_called.set(true);
                 SmcResult {
-                    a0: (-1i64) as u64,
+                    a0: (-1i64).cast_unsigned(),
                     ..SmcResult::default()
                 }
             }

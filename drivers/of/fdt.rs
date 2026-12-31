@@ -13,7 +13,6 @@ const FDT_BEGIN_NODE: u32 = 1;
 const FDT_END_NODE: u32 = 2;
 const FDT_PROP: u32 = 3;
 const FDT_NOP: u32 = 4;
-const FDT_END: u32 = 9;
 
 pub(crate) const MAX_DEPTH: usize = 16;
 
@@ -172,7 +171,7 @@ impl<'a> FdtNode<'a> {
                     pos = align4(pos + len);
                 }
                 FDT_NOP => continue,
-                FDT_BEGIN_NODE | FDT_END_NODE | FDT_END => break,
+                // `FDT_BEGIN_NODE`, `FDT_END_NODE`, `FDT_END`, or unknown token ends property list.
                 _ => break,
             }
         }
@@ -469,7 +468,7 @@ impl<'a> Fdt<'a> {
                     pos = align4(pos + 8 + len as usize);
                 }
                 FDT_NOP => continue,
-                FDT_END => break,
+                // `FDT_END` or unknown token terminates tree traversal.
                 _ => break,
             }
         }

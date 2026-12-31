@@ -45,7 +45,8 @@ impl DateTime {
     /// Convert a Unix epoch timestamp (seconds since `1970-01-01T00:00:00Z`) to `DateTime`.
     /// Uses Howard Hinnant's exact civil-from-days algorithm (proleptic Gregorian, leap-year safe).
     pub const fn from_unix_secs(secs: u64) -> Self {
-        let mut days = (secs / 86_400) as i64;
+        // `u64::MAX / 86_400` (~2.13e14) is strictly less than `i64::MAX`, so this never wraps.
+        let mut days = (secs / 86_400).cast_signed();
         let sod = secs % 86_400;
         let hour = (sod / 3600) as u8;
         let minute = ((sod % 3600) / 60) as u8;
@@ -53,14 +54,17 @@ impl DateTime {
 
         days += 719_468;
         let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
-        let doe = (days - era * 146_097) as u64; // [0, 146096]
+        // `days - era * 146_097` is mathematically bounded to `[0, 146_096]`.
+        let doe = (days - era * 146_097).cast_unsigned(); // [0, 146096]
         let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-        let y = (yoe as i64) + era * 400;
+        // `yoe` is bounded to `[0, 399]`, so `cast_signed` never wraps.
+        let y = yoe.cast_signed() + era * 400;
         let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
         let mp = (5 * doy + 2) / 153; // [0, 11]
         let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
         let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-        let year = (y + if m <= 2 { 1 } else { 0 }) as u16;
+        // `secs >= 0` implies `year >= 1970`; wrap-truncate only beyond year 65535.
+        let year = (y + if m <= 2 { 1 } else { 0 }).cast_unsigned() as u16;
 
         Self {
             year,
@@ -87,17 +91,19 @@ impl DateTime {
         }
         let y = self.year as i64 - if self.month <= 2 { 1 } else { 0 };
         let era = if y >= 0 { y } else { y - 399 } / 400;
-        let yoe = (y - era * 400) as u64; // [0, 399]
+        // `y - era * 400` is mathematically bounded to `[0, 399]`.
+        let yoe = (y - era * 400).cast_unsigned(); // [0, 399]
         let m = self.month as u64;
         let mp = if m > 2 { m - 3 } else { m + 9 };
         let doy = (153 * mp + 2) / 5 + (self.day as u64) - 1; // [0, 365]
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-        let days = era * 146_097 + (doe as i64) - 719_468;
+        // `doe` is bounded to `[0, 146_096]`, so `cast_signed` never wraps.
+        let days = era * 146_097 + doe.cast_signed() - 719_468;
         if days < 0 {
             return None;
         }
         Some(
-            (days as u64) * 86_400
+            days.cast_unsigned() * 86_400
                 + (self.hour as u64) * 3600
                 + (self.minute as u64) * 60
                 + (self.second as u64),

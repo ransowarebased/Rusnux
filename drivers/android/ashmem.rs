@@ -729,7 +729,7 @@ impl AshmemRegion {
                 }
                 _ => Err(AshmemError::InvalidArg),
             },
-            ASHMEM_GET_SIZE => Ok(self.size() as i32),
+            ASHMEM_GET_SIZE => i32::try_from(self.size()).map_err(|_| AshmemError::InvalidArg),
             ASHMEM_SET_PROT_MASK => match arg {
                 AshmemIoctlArg::ProtMask(mask) => {
                     self.set_prot_mask(*mask)?;
@@ -737,7 +737,9 @@ impl AshmemRegion {
                 }
                 _ => Err(AshmemError::InvalidArg),
             },
-            ASHMEM_GET_PROT_MASK => Ok(self.prot_mask() as i32),
+            ASHMEM_GET_PROT_MASK => {
+                i32::try_from(self.prot_mask()).map_err(|_| AshmemError::InvalidArg)
+            }
             ASHMEM_PIN => match arg {
                 AshmemIoctlArg::Pin(pin) => self.pin(*pin),
                 _ => Err(AshmemError::InvalidArg),
@@ -754,7 +756,9 @@ impl AshmemRegion {
                 };
                 self.get_pin_status(pin)
             }
-            ASHMEM_PURGE_ALL_CACHES => Ok(self.purge_unpinned() as i32),
+            ASHMEM_PURGE_ALL_CACHES => {
+                i32::try_from(self.purge_unpinned()).map_err(|_| AshmemError::InvalidArg)
+            }
             _ => Err(AshmemError::UnsupportedIoctl),
         }
     }
@@ -1276,7 +1280,9 @@ impl AshmemRuntimeTable {
                 AshmemIoctlArg::Pin(pin) => self.unpin(id, *pin),
                 _ => Err(AshmemError::InvalidArg),
             },
-            ASHMEM_PURGE_ALL_CACHES => Ok(self.purge_all() as i32),
+            ASHMEM_PURGE_ALL_CACHES => {
+                i32::try_from(self.purge_all()).map_err(|_| AshmemError::InvalidArg)
+            }
             _ => {
                 let entry = self.get_mut(id).ok_or(AshmemError::NotFound)?;
                 entry.region.ioctl(cmd, arg)
@@ -1324,32 +1330,14 @@ impl AshmemRuntimeTable {
                 continue;
             };
 
-            let mut any_still_unpinned = false;
-            let mut first_evicted: Option<usize> = None;
-            let mut last_evicted: Option<usize> = None;
-
-            for pg in item.pgstart..item.pgend {
-                if !entry.region.has_unpinned_unpurged_page(pg) {
-                    continue;
-                }
-                any_still_unpinned = true;
-                if let Some(pa) = entry.page_phys(pg) {
-                    if free_frame(pa) {
-                        let _ = entry.clear_page(pg);
-                        reclaimed += 1;
-                        if first_evicted.is_none() {
-                            first_evicted = Some(pg);
-                        }
-                        last_evicted = Some(pg);
-                        if reclaimed >= target_pages {
-                            break;
-                        }
-                    } else {
-                        free_failed = true;
-                        break;
-                    }
-                }
-            }
+            let (any_still_unpinned, first_evicted, last_evicted) = evict_entry_range(
+                entry,
+                item.pgstart..item.pgend,
+                target_pages - reclaimed,
+                &mut free_frame,
+                &mut reclaimed,
+                &mut free_failed,
+            );
 
             if let (Some(first), Some(last)) = (first_evicted, last_evicted) {
                 let _ = entry
@@ -1487,6 +1475,118 @@ impl AshmemRuntimeTable {
     }
 }
 
+#[cfg(feature = "alloc")]
+fn evict_entry_range<F: FnMut(u64) -> bool>(
+    entry: &mut AshmemEntry,
+    range: core::ops::Range<usize>,
+    limit: usize,
+    free_frame: &mut F,
+    reclaimed: &mut usize,
+    free_failed: &mut bool,
+) -> (bool, Option<usize>, Option<usize>) {
+    let mut any_still_unpinned = false;
+    let mut first_evicted = None;
+    let mut last_evicted = None;
+    let mut evicted_here = 0usize;
+
+    for pg in range {
+        if !entry.region.has_unpinned_unpurged_page(pg) {
+            continue;
+        }
+        any_still_unpinned = true;
+        if let Some(pa) = entry.page_phys(pg) {
+            if free_frame(pa) {
+                let _ = entry.clear_page(pg);
+                *reclaimed += 1;
+                evicted_here += 1;
+                if first_evicted.is_none() {
+                    first_evicted = Some(pg);
+                }
+                last_evicted = Some(pg);
+                if evicted_here >= limit {
+                    break;
+                }
+            } else {
+                *free_failed = true;
+                break;
+            }
+        }
+    }
+
+    (any_still_unpinned, first_evicted, last_evicted)
+}
+
+fn verify_ashmem_pin_ranges(r1: &mut AshmemRegion) -> bool {
+    if r1.ioctl(
+        ASHMEM_UNPIN,
+        &mut AshmemIoctlArg::Pin(AshmemPin { offset: 0, len: 0 }),
+    ) != Ok(ASHMEM_NOT_PURGED)
+    {
+        return false;
+    }
+    // Re-pin [12288..16384] -> [0..12288] stays unpinned, [12288..16384] pinned.
+    if r1.ioctl(
+        ASHMEM_PIN,
+        &mut AshmemIoctlArg::Pin(AshmemPin {
+            offset: 12288,
+            len: 4096,
+        }),
+    ) != Ok(ASHMEM_NOT_PURGED)
+    {
+        return false;
+    }
+    if r1.get_pin_status(AshmemPin {
+        offset: 0,
+        len: 12288,
+    }) != Ok(ASHMEM_IS_UNPINNED)
+        || r1.get_pin_status(AshmemPin {
+            offset: 12288,
+            len: 4096,
+        }) != Ok(ASHMEM_IS_PINNED)
+    {
+        return false;
+    }
+    // Middle carve-out test: unpinned [0..12288], re-pin [4096..8192] -> 2 fragments.
+    if r1.pin(AshmemPin {
+        offset: 4096,
+        len: 4096,
+    }) != Ok(ASHMEM_NOT_PURGED)
+        || r1.unpinned_range_count() != 2
+    {
+        return false;
+    }
+    if r1.get_pin_status(AshmemPin {
+        offset: 4096,
+        len: 4096,
+    }) != Ok(ASHMEM_IS_PINNED)
+        || r1.get_pin_status(AshmemPin {
+            offset: 0,
+            len: 4096,
+        }) != Ok(ASHMEM_IS_UNPINNED)
+        || r1.get_pin_status(AshmemPin {
+            offset: 8192,
+            len: 4096,
+        }) != Ok(ASHMEM_IS_UNPINNED)
+    {
+        return false;
+    }
+    // Merge test: unpinning [4096..8192] coalesces back to 1 fragment [0..12288].
+    if r1.unpin(AshmemPin {
+        offset: 4096,
+        len: 4096,
+    }) != Ok(ASHMEM_NOT_PURGED)
+        || r1.unpinned_range_count() != 1
+    {
+        return false;
+    }
+    // Split again so purge count test exercises 2 (r1) + 1 (r2) = 3.
+    r1.pin(AshmemPin {
+        offset: 4096,
+        len: 4096,
+    }) == Ok(ASHMEM_NOT_PURGED)
+        && r1.unpinned_range_count() == 2
+}
+
 /// Self-test verifying ashmem naming, sizing, immutability after map/backing, `prot_mask`
 /// downgrade/rejection, ACK-aligned pin/unpin validation, range split/merge, backing-slice I/O,
 /// ioctl dispatch, `AshmemTable`, and (with `alloc`) page-backed `AshmemRuntimeTable` + LRU shrinker.
@@ -1569,86 +1669,7 @@ pub fn selftest_ashmem() -> bool {
         }
 
         // len == 0 means from offset through PAGE_ALIGN(size).
-        if r1.ioctl(
-            ASHMEM_UNPIN,
-            &mut AshmemIoctlArg::Pin(AshmemPin { offset: 0, len: 0 }),
-        ) != Ok(ASHMEM_NOT_PURGED)
-        {
-            return false;
-        }
-        // Re-pin [12288..16384] -> [0..12288] stays unpinned, [12288..16384] pinned.
-        if r1.ioctl(
-            ASHMEM_PIN,
-            &mut AshmemIoctlArg::Pin(AshmemPin {
-                offset: 12288,
-                len: 4096,
-            }),
-        ) != Ok(ASHMEM_NOT_PURGED)
-        {
-            return false;
-        }
-        if r1.get_pin_status(AshmemPin {
-            offset: 0,
-            len: 12288,
-        }) != Ok(ASHMEM_IS_UNPINNED)
-        {
-            return false;
-        }
-        if r1.get_pin_status(AshmemPin {
-            offset: 12288,
-            len: 4096,
-        }) != Ok(ASHMEM_IS_PINNED)
-        {
-            return false;
-        }
-        // Middle carve-out test: unpinned [0..12288], re-pin [4096..8192] -> 2 fragments.
-        if r1.pin(AshmemPin {
-            offset: 4096,
-            len: 4096,
-        }) != Ok(ASHMEM_NOT_PURGED)
-        {
-            return false;
-        }
-        if r1.unpinned_range_count() != 2 {
-            return false;
-        }
-        if r1.get_pin_status(AshmemPin {
-            offset: 4096,
-            len: 4096,
-        }) != Ok(ASHMEM_IS_PINNED)
-        {
-            return false;
-        }
-        if r1.get_pin_status(AshmemPin {
-            offset: 0,
-            len: 4096,
-        }) != Ok(ASHMEM_IS_UNPINNED)
-        {
-            return false;
-        }
-        if r1.get_pin_status(AshmemPin {
-            offset: 8192,
-            len: 4096,
-        }) != Ok(ASHMEM_IS_UNPINNED)
-        {
-            return false;
-        }
-        // Merge test: unpinning [4096..8192] coalesces back to 1 fragment [0..12288].
-        if r1.unpin(AshmemPin {
-            offset: 4096,
-            len: 4096,
-        }) != Ok(ASHMEM_NOT_PURGED)
-            || r1.unpinned_range_count() != 1
-        {
-            return false;
-        }
-        // Split again so purge count test exercises 2 (r1) + 1 (r2) = 3.
-        if r1.pin(AshmemPin {
-            offset: 4096,
-            len: 4096,
-        }) != Ok(ASHMEM_NOT_PURGED)
-            || r1.unpinned_range_count() != 2
-        {
+        if !verify_ashmem_pin_ranges(r1) {
             return false;
         }
 
@@ -1714,16 +1735,15 @@ pub fn selftest_ashmem() -> bool {
         }
     }
 
-    if !(table.close(h1) && table.close(h2) && table.open_count() == 0) {
-        return false;
-    }
-
+    let closed = table.close(h1) && table.close(h2) && table.open_count() == 0;
     #[cfg(feature = "alloc")]
-    if !selftest_ashmem_runtime_table() {
-        return false;
+    {
+        closed && selftest_ashmem_runtime_table()
     }
-
-    true
+    #[cfg(not(feature = "alloc"))]
+    {
+        closed
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -1987,7 +2007,8 @@ pub mod ashmem_file {
     ) -> Result<usize, Errno> {
         let id = ASHMEM.lock().create().map_err(ashmem_to_errno)?;
         let file = Arc::new(File::new(Box::new(AshmemFile { id }), None, status_flags));
-        cx.fd_install(file, fd_flags).map(|fd| fd as usize)
+        cx.fd_install(file, fd_flags)
+            .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF))
     }
 
     impl<C: DeviceContext<VmArea = VmArea> + MacHost> FileOperations<C> for AshmemFile {
@@ -2063,7 +2084,7 @@ pub mod ashmem_file {
                     .ok_or(Errno::EBADF)?
                     .region
                     .size();
-                Ok(size as isize)
+                isize::try_from(size).map_err(|_| Errno::EOVERFLOW)
             })
         }
 
@@ -2092,8 +2113,8 @@ pub mod ashmem_file {
                     table
                         .lock()
                         .ioctl(id, cmd, &mut AshmemIoctlArg::Name(&buf[..len]))
-                        .map(|v| v as usize)
                         .map_err(ashmem_to_errno)
+                        .and_then(|v| usize::try_from(v).map_err(|_| Errno::EOVERFLOW))
                 }
                 ASHMEM_GET_NAME => {
                     if arg == 0 {
@@ -2105,34 +2126,34 @@ pub mod ashmem_file {
                         .ioctl(id, cmd, &mut AshmemIoctlArg::NameOut(&mut buf))
                         .map_err(ashmem_to_errno)?;
                     uaccess::copy_to_user(arg, &buf)?;
-                    Ok(ret as usize)
+                    usize::try_from(ret).map_err(|_| Errno::EOVERFLOW)
                 }
                 ASHMEM_SET_SIZE => {
                     // Android passes size by value in `arg`, not as a pointer.
                     table
                         .lock()
                         .ioctl(id, cmd, &mut AshmemIoctlArg::Size(arg))
-                        .map(|v| v as usize)
                         .map_err(ashmem_to_errno)
+                        .and_then(|v| usize::try_from(v).map_err(|_| Errno::EOVERFLOW))
                 }
                 ASHMEM_GET_SIZE => table
                     .lock()
                     .ioctl(id, cmd, &mut AshmemIoctlArg::None)
-                    .map(|v| v as usize)
-                    .map_err(ashmem_to_errno),
+                    .map_err(ashmem_to_errno)
+                    .and_then(|v| usize::try_from(v).map_err(|_| Errno::EOVERFLOW)),
                 ASHMEM_SET_PROT_MASK => {
                     // Android passes protection mask by value in `arg`, not as a pointer.
                     table
                         .lock()
                         .ioctl(id, cmd, &mut AshmemIoctlArg::ProtMask(arg))
-                        .map(|v| v as usize)
                         .map_err(ashmem_to_errno)
+                        .and_then(|v| usize::try_from(v).map_err(|_| Errno::EOVERFLOW))
                 }
                 ASHMEM_GET_PROT_MASK => table
                     .lock()
                     .ioctl(id, cmd, &mut AshmemIoctlArg::None)
-                    .map(|v| v as usize)
-                    .map_err(ashmem_to_errno),
+                    .map_err(ashmem_to_errno)
+                    .and_then(|v| usize::try_from(v).map_err(|_| Errno::EOVERFLOW)),
                 ASHMEM_PIN | ASHMEM_UNPIN | ASHMEM_GET_PIN_STATUS => {
                     let pin = if arg == 0 {
                         if cmd == ASHMEM_GET_PIN_STATUS {
@@ -2152,8 +2173,8 @@ pub mod ashmem_file {
                     table
                         .lock()
                         .ioctl(id, cmd, &mut AshmemIoctlArg::Pin(pin))
-                        .map(|v| v as usize)
                         .map_err(ashmem_to_errno)
+                        .and_then(|v| usize::try_from(v).map_err(|_| Errno::EOVERFLOW))
                 }
                 _ => Err(Errno::ENOTTY),
             }
@@ -2229,12 +2250,13 @@ pub mod ashmem_file {
             stat.st_ino = 6000 + self.id as u64;
             stat.st_mode = 0o020_666; // S_IFCHR | 0666
             stat.st_rdev = ASHMEM_CHAR_RDEV;
-            stat.st_size = ASHMEM
+            let size = ASHMEM
                 .lock()
                 .get(self.id)
                 .ok_or(Errno::EBADF)?
                 .region
-                .size() as i64;
+                .size();
+            stat.st_size = i64::try_from(size).map_err(|_| Errno::EOVERFLOW)?;
             Ok(())
         }
 

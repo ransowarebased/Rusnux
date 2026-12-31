@@ -338,9 +338,7 @@ impl Dwc3Controller {
                     }
                     let _ = self.arm_ep0_status_in(true);
                 }
-                Ep0Phase::StatusOut => {
-                    let _ = self.arm_ep0_setup();
-                }
+                // `StatusOut` and any unexpected phase re-arm EP0 for the next SETUP packet.
                 _ => {
                     let _ = self.arm_ep0_setup();
                 }

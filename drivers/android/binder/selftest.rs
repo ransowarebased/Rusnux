@@ -9,7 +9,7 @@ use super::abi::{
     BR_DEAD_BINDER, BR_FROZEN_REPLY, BR_REPLY, BR_TRANSACTION, BR_TRANSACTION_COMPLETE,
     FLAT_BINDER_FLAG_ACCEPTS_FDS, TF_CLEAR_BUF, TF_ONE_WAY, TF_STATUS_CODE,
 };
-use super::allocation::Allocation;
+use super::allocation::{Allocation, AllocationMeta};
 use super::binderfs::BinderfsTable;
 use super::context::BinderContext;
 use super::debug::format_context_summary;
@@ -20,6 +20,7 @@ use super::defs::{
 use super::error::BinderError;
 use super::range_alloc::RangeAlloc;
 use super::thread::{BinderThread, LooperState, TxnStackEntry};
+use super::transaction::ArenaCopyOps;
 
 struct MockFramePool {
     frames: [[u8; PAGE_SIZE]; 2],
@@ -344,7 +345,18 @@ fn test_range_alloc_and_allocation() -> bool {
 
     // Allocation zero-copy slice checks.
     let mut backing = [0u8; 64];
-    let alloc = Allocation::new(8, 24, 8, 0, 200, 0x5000_0008, true, true);
+    let alloc = Allocation::new(
+        8,
+        24,
+        8,
+        0,
+        AllocationMeta {
+            sender_pid: 200,
+            user_ptr: 0x5000_0008,
+            clear_on_free: true,
+            free_on_drop: true,
+        },
+    );
     if alloc.data_size() != 16 || alloc.offsets_start() != 24 || !alloc.is_within(backing.len()) {
         return false;
     }
@@ -356,7 +368,18 @@ fn test_range_alloc_and_allocation() -> bool {
     if alloc.slice(&backing).ok().and_then(|s| s.first().copied()) != Some(0xAB) {
         return false;
     }
-    let oob = Allocation::new(48, 32, 0, 0, 200, 0, false, false);
+    let oob = Allocation::new(
+        48,
+        32,
+        0,
+        0,
+        AllocationMeta {
+            sender_pid: 200,
+            user_ptr: 0,
+            clear_on_free: false,
+            free_on_drop: false,
+        },
+    );
     oob.slice(&backing) == Err(BinderError::BufferOutOfBounds)
 }
 
@@ -838,26 +861,28 @@ fn test_arena_pmm_copy_and_lifecycle(ctx: &mut BinderContext, mock_pool: &mut Mo
         PID_SUB,
         &mut txn_data,
         0,
-        |addr, dst| {
-            if addr >= SENDER_DATA_VA
-                && addr + dst.len() as u64 <= SENDER_DATA_VA + sender_data.len() as u64
-            {
-                let start = (addr - SENDER_DATA_VA) as usize;
-                dst.copy_from_slice(&sender_data[start..start + dst.len()]);
-                Ok(())
-            } else if addr >= SENDER_OFFS_VA
-                && addr + dst.len() as u64 <= SENDER_OFFS_VA + sender_offsets.len() as u64
-            {
-                let start = (addr - SENDER_OFFS_VA) as usize;
-                dst.copy_from_slice(&sender_offsets[start..start + dst.len()]);
-                Ok(())
-            } else {
-                Err(BinderError::BufferOutOfBounds)
-            }
+        ArenaCopyOps {
+            read_sender: |addr: u64, dst: &mut [u8]| {
+                if addr >= SENDER_DATA_VA
+                    && addr + dst.len() as u64 <= SENDER_DATA_VA + sender_data.len() as u64
+                {
+                    let start = (addr - SENDER_DATA_VA) as usize;
+                    dst.copy_from_slice(&sender_data[start..start + dst.len()]);
+                    Ok(())
+                } else if addr >= SENDER_OFFS_VA
+                    && addr + dst.len() as u64 <= SENDER_OFFS_VA + sender_offsets.len() as u64
+                {
+                    let start = (addr - SENDER_OFFS_VA) as usize;
+                    dst.copy_from_slice(&sender_offsets[start..start + dst.len()]);
+                    Ok(())
+                } else {
+                    Err(BinderError::BufferOutOfBounds)
+                }
+            },
+            write_pa: write_mock_pa,
+            read_pa: read_mock_pa,
+            dup_fd: |_from: i32, fd: i32| Ok(fd + 10),
         },
-        write_mock_pa,
-        read_mock_pa,
-        |_from, fd| Ok(fd + 10),
     ) else {
         return false;
     };
@@ -924,30 +949,34 @@ fn test_arena_pmm_copy_and_lifecycle(ctx: &mut BinderContext, mock_pool: &mut Mo
 
     // 6. `unregister_process_free_pages` frees owner's real PAs, delivers BR_DEAD_BINDER,
     //    and collects deduplicated subscriber `waiter_tid`s.
+    verify_unregister_free_pages(ctx, PID_OWNER, PID_SUB)
+}
+
+fn verify_unregister_free_pages(ctx: &mut BinderContext, pid_owner: i32, pid_sub: i32) -> bool {
     const OWNER_PA0: u64 = 0x3000_0000;
     const OWNER_PA1: u64 = 0x4000_0000;
-    if let Some(p) = ctx.proc_state_mut(PID_OWNER) {
+    if let Some(p) = ctx.proc_state_mut(pid_owner) {
         p.page_range.attach_page(0, OWNER_PA0);
         p.page_range.attach_page(1, OWNER_PA1);
     }
-    let Ok(owner_node) = ctx.create_node(PID_OWNER, 0x7777, 0x8888, 0) else {
+    let Ok(owner_node) = ctx.create_node(pid_owner, 0x7777, 0x8888, 0) else {
         return false;
     };
-    let Ok(h_owner) = ctx.create_ref(PID_SUB, owner_node) else {
+    let Ok(h_owner) = ctx.create_ref(pid_sub, owner_node) else {
         return false;
     };
     if ctx
-        .request_death_notification(PID_SUB, h_owner, 0xBEEF_DEAD)
+        .request_death_notification(pid_sub, h_owner, 0xBEEF_DEAD)
         .is_err()
     {
         return false;
     }
-    ctx.set_waiter(PID_SUB, Some(777));
+    ctx.set_waiter(pid_sub, Some(777));
     let mut owner_freed = [0u64; 4];
     let mut owner_freed_len = 0usize;
     let mut wakes = [0u64; 4];
     let (pages_freed, wake_count) = ctx.unregister_process_free_pages(
-        PID_OWNER,
+        pid_owner,
         |pa| {
             if owner_freed_len < owner_freed.len() {
                 owner_freed[owner_freed_len] = pa;
@@ -960,13 +989,13 @@ fn test_arena_pmm_copy_and_lifecycle(ctx: &mut BinderContext, mock_pool: &mut Mo
         || owner_freed[..2] != [OWNER_PA0, OWNER_PA1]
         || wake_count != 1
         || wakes[0] != 777
-        || ctx.take_waiter(PID_SUB).is_some()
-        || !ctx.has_pending_work(PID_SUB)
+        || ctx.take_waiter(pid_sub).is_some()
+        || !ctx.has_pending_work(pid_sub)
     {
         return false;
     }
     let mut saw_dead = false;
-    if let Some(p) = ctx.proc_state_mut(PID_SUB) {
+    if let Some(p) = ctx.proc_state_mut(pid_sub) {
         while let Some(ev) = p.pop_event() {
             if ev == BinderReturnEvent::DeadBinder(0xBEEF_DEAD) {
                 saw_dead = true;

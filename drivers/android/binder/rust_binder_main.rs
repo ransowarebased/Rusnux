@@ -115,9 +115,8 @@ pub fn binder_to_errno(err: BinderError) -> Errno {
         BinderError::TableFull | BinderError::QueueFull | BinderError::InstanceLimit => {
             Errno::ENOMEM
         }
-        BinderError::QueueEmpty => Errno::EAGAIN,
+        BinderError::QueueEmpty | BinderError::Frozen => Errno::EAGAIN,
         BinderError::DeadObject | BinderError::DeadBinder => Errno::EPIPE,
-        BinderError::Frozen => Errno::EAGAIN,
         BinderError::FdLimit => Errno::EMFILE,
         BinderError::InvalidHandle
         | BinderError::InvalidCommand
@@ -426,7 +425,10 @@ fn precopy_binder_txn<C: BinderHost>(
         if let Some(hdr) = read_pod_le::<BinderObjectHeader>(&pre.data_bytes, obj_off) {
             if hdr.obj_type == BINDER_TYPE_FD {
                 if let Some(fd_obj) = read_pod_le::<BinderFdObject>(&pre.data_bytes, obj_off) {
-                    let src_fd = fd_obj.fd as i32;
+                    let Ok(src_fd) = i32::try_from(fd_obj.fd) else {
+                        drop_unused_duped_fds(cx, &mut [pre]);
+                        return Err(Errno::EBADF);
+                    };
                     let file = match cx.fget(src_fd) {
                         Ok(f) => f,
                         Err(e) => {
@@ -717,19 +719,7 @@ fn mac_binder_filter<C: BinderHost>(
     Ok(allowed)
 }
 
-fn binder_write_read<C: BinderHost>(
-    cx: &mut C,
-    instance_id: u32,
-    arg: usize,
-    non_block: bool,
-) -> Result<usize, Errno> {
-    if arg == 0 {
-        return Err(Errno::EFAULT);
-    }
-    let pid = cx.pid();
-    let euid = cx.euid();
-    let tid = cx.tid();
-    let mut bwr: BinderWriteRead = uaccess::read_user_val(arg)?;
+fn alloc_rw_buffers(bwr: &BinderWriteRead) -> Result<(Vec<u8>, Vec<u8>), Errno> {
     if bwr.write_size > MAX_BINDER_RW_BUF as u64 || bwr.read_size > MAX_BINDER_RW_BUF as u64 {
         return Err(Errno::EINVAL);
     }
@@ -751,7 +741,7 @@ fn binder_write_read<C: BinderHost>(
     } else {
         Vec::new()
     };
-    let mut read_buf = if read_rem > 0 {
+    let read_buf = if read_rem > 0 {
         if bwr.read_buffer == 0 {
             return Err(Errno::EFAULT);
         }
@@ -762,6 +752,64 @@ fn binder_write_read<C: BinderHost>(
     } else {
         Vec::new()
     };
+    Ok((write_buf, read_buf))
+}
+
+struct ArenaTxnParams {
+    pid: i32,
+    euid: u32,
+    txn: BinderTransactionData,
+    buffers_size: u64,
+    is_reply: bool,
+}
+
+fn exec_arena_cmd<C: BinderHost>(
+    ctx: &mut BinderContext,
+    cx: &C,
+    params: ArenaTxnParams,
+    pre: &mut PreCopiedTxn,
+) -> Result<(u64, Option<u64>), Errno> {
+    let data_addr = pre.data_addr;
+    let data_bytes = pre.data_bytes.as_slice();
+    let offsets_addr = pre.offsets_addr;
+    let offsets_bytes = pre.offsets_bytes.as_slice();
+    let duped_fds = pre.duped_fds.as_mut_slice();
+    let ops = super::transaction::ArenaCopyOps {
+        read_sender: |addr: u64, dst: &mut [u8]| {
+            read_precopied(data_addr, data_bytes, offsets_addr, offsets_bytes, addr, dst)
+        },
+        write_pa: |pa: u64, off: usize, src: &[u8]| cx.copy_to_phys_page(pa, off, src),
+        read_pa: |pa: u64, off: usize, dst: &mut [u8]| cx.copy_from_phys_page(pa, off, dst),
+        dup_fd: |_from: i32, src_fd: i32| take_duped_fd(duped_fds, src_fd),
+    };
+    let res = if params.is_reply {
+        ctx.send_reply_with_arena(params.pid, params.euid, params.txn, params.buffers_size, ops)
+    } else {
+        ctx.send_transaction_with_arena(
+            params.pid,
+            params.euid,
+            params.txn,
+            params.buffers_size,
+            ops,
+        )
+    };
+    res.map_err(binder_to_errno)
+}
+
+fn binder_write_read<C: BinderHost>(
+    cx: &mut C,
+    instance_id: u32,
+    arg: usize,
+    non_block: bool,
+) -> Result<usize, Errno> {
+    if arg == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let pid = cx.pid();
+    let euid = cx.euid();
+    let tid = cx.tid();
+    let mut bwr: BinderWriteRead = uaccess::read_user_val(arg)?;
+    let (write_buf, mut read_buf) = alloc_rw_buffers(&bwr)?;
 
     // Pre-copy sender payloads & pre-dup FDs outside `BINDER_GLOBAL`.
     let (cmds, mut pres, wconsumed) = parse_and_precopy_write_buf(cx, &write_buf)?;
@@ -778,33 +826,14 @@ fn binder_write_read<C: BinderHost>(
                     buffers_size,
                     pre_idx,
                 } => {
-                    let pre = &mut pres[pre_idx];
-                    let data_addr = pre.data_addr;
-                    let data_bytes = pre.data_bytes.as_slice();
-                    let offsets_addr = pre.offsets_addr;
-                    let offsets_bytes = pre.offsets_bytes.as_slice();
-                    let duped_fds = pre.duped_fds.as_mut_slice();
-                    let (_, wake) = ctx
-                        .send_transaction_with_arena(
-                            pid,
-                            euid,
-                            txn,
-                            buffers_size,
-                            |addr, dst| {
-                                read_precopied(
-                                    data_addr,
-                                    data_bytes,
-                                    offsets_addr,
-                                    offsets_bytes,
-                                    addr,
-                                    dst,
-                                )
-                            },
-                            |pa, off, src| cx.copy_to_phys_page(pa, off, src),
-                            |pa, off, dst| cx.copy_from_phys_page(pa, off, dst),
-                            |_from, src_fd| take_duped_fd(duped_fds, src_fd),
-                        )
-                        .map_err(binder_to_errno)?;
+                    let params = ArenaTxnParams {
+                        pid,
+                        euid,
+                        txn,
+                        buffers_size,
+                        is_reply: false,
+                    };
+                    let (_, wake) = exec_arena_cmd(ctx, cx, params, &mut pres[pre_idx])?;
                     if let Some(wtid) = wake {
                         wakes.push(wtid);
                     }
@@ -814,33 +843,14 @@ fn binder_write_read<C: BinderHost>(
                     buffers_size,
                     pre_idx,
                 } => {
-                    let pre = &mut pres[pre_idx];
-                    let data_addr = pre.data_addr;
-                    let data_bytes = pre.data_bytes.as_slice();
-                    let offsets_addr = pre.offsets_addr;
-                    let offsets_bytes = pre.offsets_bytes.as_slice();
-                    let duped_fds = pre.duped_fds.as_mut_slice();
-                    let (_, wake) = ctx
-                        .send_reply_with_arena(
-                            pid,
-                            euid,
-                            txn,
-                            buffers_size,
-                            |addr, dst| {
-                                read_precopied(
-                                    data_addr,
-                                    data_bytes,
-                                    offsets_addr,
-                                    offsets_bytes,
-                                    addr,
-                                    dst,
-                                )
-                            },
-                            |pa, off, src| cx.copy_to_phys_page(pa, off, src),
-                            |pa, off, dst| cx.copy_from_phys_page(pa, off, dst),
-                            |_from, src_fd| take_duped_fd(duped_fds, src_fd),
-                        )
-                        .map_err(binder_to_errno)?;
+                    let params = ArenaTxnParams {
+                        pid,
+                        euid,
+                        txn,
+                        buffers_size,
+                        is_reply: true,
+                    };
+                    let (_, wake) = exec_arena_cmd(ctx, cx, params, &mut pres[pre_idx])?;
                     if let Some(wtid) = wake {
                         wakes.push(wtid);
                     }
@@ -1183,7 +1193,8 @@ fn open_binder<C: BinderHost>(
         None,
         status_flags,
     ));
-    cx.fd_install(file, fd_flags).map(|fd| fd as usize)
+    cx.fd_install(file, fd_flags)
+        .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF))
 }
 
 /// Handles `BINDER_FREEZE` for the specified global Binder instance ID.

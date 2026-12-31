@@ -21,6 +21,18 @@ use super::error::BinderError;
 
 const ARENA_COPY_CHUNK: usize = 256;
 
+/// Host memory and file-descriptor callbacks for copying a Binder payload into a target arena.
+pub struct ArenaCopyOps<R, W, FR, FD> {
+    /// Copies payload or offset bytes from sender memory into a kernel buffer.
+    pub read_sender: R,
+    /// Writes bytes into a receiver physical page at `(pa, off, src)`.
+    pub write_pa: W,
+    /// Reads bytes from a receiver physical page at `(pa, off, dst)`.
+    pub read_pa: FR,
+    /// Duplicates a file descriptor from sender to receiver process.
+    pub dup_fd: FD,
+}
+
 impl BinderContext {
     /// Translates a [`FlatBinderObject`] from `from_pid` into `to_pid`'s address space:
     /// - `BINDER_TYPE_BINDER` / `WEAK_BINDER` -> creates/finds node owned by `from_pid`
@@ -104,18 +116,13 @@ impl BinderContext {
             return Err(BinderError::InvalidHandle);
         }
         let to_idx = self.ensure_proc(to_pid)?;
-        let src_fd = obj.fd as i32;
-        if src_fd < 0 {
-            return Err(BinderError::InvalidHandle);
-        }
+        let src_fd = i32::try_from(obj.fd).map_err(|_| BinderError::InvalidHandle)?;
         let dst_fd = dup_fd(from_pid, src_fd)?;
-        if dst_fd < 0 {
-            return Err(BinderError::InvalidHandle);
-        }
+        let dst_fd_u32 = u32::try_from(dst_fd).map_err(|_| BinderError::InvalidHandle)?;
         if let Some(target_proc) = self.procs[to_idx].as_mut() {
             target_proc.deferred_closes.enqueue(to_pid, dst_fd)?;
         }
-        obj.fd = dst_fd as u32;
+        obj.fd = dst_fd_u32;
         Ok(dst_fd)
     }
 
@@ -172,17 +179,13 @@ impl BinderContext {
     /// For `BINDER_TYPE_FDA` and `BINDER_TYPE_PTR`, validates the object descriptor bounds inside
     /// the primary payload; scatter-gather parent buffers referenced by `BINDER_TYPE_PTR` are
     /// translated separately when copied.
-    #[allow(clippy::too_many_arguments)]
     pub fn copy_txn_payload_to_arena<R, W, FR, FD>(
         &mut self,
         from_pid: i32,
         to_pid: i32,
         data: &mut BinderTransactionData,
         buffers_size: u64,
-        mut read_sender: R,
-        mut write_pa: W,
-        mut read_pa: FR,
-        mut dup_fd: FD,
+        mut ops: ArenaCopyOps<R, W, FR, FD>,
     ) -> Result<Allocation, BinderError>
     where
         R: FnMut(u64, &mut [u8]) -> Result<(), BinderError>,
@@ -222,13 +225,13 @@ impl BinderContext {
                     .data_buffer
                     .checked_add(copied as u64)
                     .ok_or(BinderError::BufferOutOfBounds)?;
-                read_sender(src_addr, &mut chunk[..n])?;
+                (ops.read_sender)(src_addr, &mut chunk[..n])?;
                 let target_proc = self.procs[to_idx]
                     .as_ref()
                     .ok_or(BinderError::ProcessNotFound)?;
                 target_proc
                     .page_range
-                    .write_bytes(alloc.offset + copied, &chunk[..n], &mut write_pa)?;
+                    .write_bytes(alloc.offset + copied, &chunk[..n], &mut ops.write_pa)?;
                 copied += n;
             }
 
@@ -240,14 +243,14 @@ impl BinderContext {
                     .data_offsets
                     .checked_add(off_copied as u64)
                     .ok_or(BinderError::BufferOutOfBounds)?;
-                read_sender(src_addr, &mut chunk[..n])?;
+                (ops.read_sender)(src_addr, &mut chunk[..n])?;
                 let target_proc = self.procs[to_idx]
                     .as_ref()
                     .ok_or(BinderError::ProcessNotFound)?;
                 target_proc.page_range.write_bytes(
                     alloc.offsets_start() + off_copied,
                     &chunk[..n],
-                    &mut write_pa,
+                    &mut ops.write_pa,
                 )?;
                 off_copied += n;
             }
@@ -263,7 +266,7 @@ impl BinderContext {
                     target_proc.page_range.read_bytes(
                         alloc.offsets_start() + i * 8,
                         &mut off_bytes,
-                        &mut read_pa,
+                        &mut ops.read_pa,
                     )?;
                 }
                 let obj_off_u64 = u64::from_le_bytes(off_bytes);
@@ -284,7 +287,7 @@ impl BinderContext {
                     target_proc.page_range.read_bytes(
                         alloc.offset + obj_off,
                         &mut type_bytes,
-                        &mut read_pa,
+                        &mut ops.read_pa,
                     )?;
                 }
                 let obj_type = u32::from_le_bytes(type_bytes);
@@ -309,7 +312,7 @@ impl BinderContext {
                             target_proc.page_range.read_bytes(
                                 alloc.offset + obj_off,
                                 &mut raw,
-                                &mut read_pa,
+                                &mut ops.read_pa,
                             )?;
                         }
                         let mut obj = read_unaligned_le::<FlatBinderObject>(&raw);
@@ -321,7 +324,7 @@ impl BinderContext {
                         target_proc.page_range.write_bytes(
                             alloc.offset + obj_off,
                             &raw,
-                            &mut write_pa,
+                            &mut ops.write_pa,
                         )?;
                     }
                     BINDER_TYPE_FD => {
@@ -340,12 +343,12 @@ impl BinderContext {
                             target_proc.page_range.read_bytes(
                                 alloc.offset + obj_off,
                                 &mut raw,
-                                &mut read_pa,
+                                &mut ops.read_pa,
                             )?;
                         }
                         let mut fd_obj = read_unaligned_le::<BinderFdObject>(&raw);
                         let _ =
-                            self.translate_fd_object(from_pid, to_pid, &mut fd_obj, &mut dup_fd)?;
+                            self.translate_fd_object(from_pid, to_pid, &mut fd_obj, &mut ops.dup_fd)?;
                         write_fd_obj_le(&fd_obj, &mut raw);
                         let target_proc = self.procs[to_idx]
                             .as_ref()
@@ -353,7 +356,7 @@ impl BinderContext {
                         target_proc.page_range.write_bytes(
                             alloc.offset + obj_off,
                             &raw,
-                            &mut write_pa,
+                            &mut ops.write_pa,
                         )?;
                     }
                     BINDER_TYPE_FDA => {
@@ -429,17 +432,13 @@ impl BinderContext {
     ///
     /// Returns `(txn_id, target_waiter_tid)` so the caller can wake the target task outside the
     /// global Binder lock.
-    #[allow(clippy::too_many_arguments)]
     pub fn send_transaction_with_arena<R, W, FR, FD>(
         &mut self,
         from_pid: i32,
         from_euid: u32,
         mut data: BinderTransactionData,
         buffers_size: u64,
-        read_sender: R,
-        write_pa: W,
-        read_pa: FR,
-        dup_fd: FD,
+        ops: ArenaCopyOps<R, W, FR, FD>,
     ) -> Result<(u64, Option<u64>), BinderError>
     where
         R: FnMut(u64, &mut [u8]) -> Result<(), BinderError>,
@@ -496,10 +495,7 @@ impl BinderContext {
                 to_pid,
                 &mut data,
                 buffers_size,
-                read_sender,
-                write_pa,
-                read_pa,
-                dup_fd,
+                ops,
             )?;
         }
 
@@ -725,17 +721,13 @@ impl BinderContext {
     ///
     /// Returns `(txn_id, caller_waiter_tid)` so the caller can wake the waiting caller task
     /// outside the global Binder lock.
-    #[allow(clippy::too_many_arguments)]
     pub fn send_reply_with_arena<R, W, FR, FD>(
         &mut self,
         server_pid: i32,
         server_euid: u32,
         mut data: BinderTransactionData,
         buffers_size: u64,
-        read_sender: R,
-        write_pa: W,
-        read_pa: FR,
-        dup_fd: FD,
+        ops: ArenaCopyOps<R, W, FR, FD>,
     ) -> Result<(u64, Option<u64>), BinderError>
     where
         R: FnMut(u64, &mut [u8]) -> Result<(), BinderError>,
@@ -772,10 +764,7 @@ impl BinderContext {
                 caller_pid,
                 &mut data,
                 buffers_size,
-                read_sender,
-                write_pa,
-                read_pa,
-                dup_fd,
+                ops,
             )?;
         }
 

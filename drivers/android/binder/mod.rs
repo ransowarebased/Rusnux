@@ -27,7 +27,7 @@ pub mod thread;
 pub mod transaction;
 
 pub use abi::*;
-pub use allocation::Allocation;
+pub use allocation::{Allocation, AllocationLayout, AllocationMeta};
 pub use binderfs::{BinderfsTable, BINDERFS_DEFAULT_MAJOR};
 pub use context::BinderContext;
 pub use debug::format_context_summary;
@@ -49,3 +49,4 @@ pub use ring::RingBuf;
 pub use selftest::selftest_binder;
 pub use stats::BinderStats;
 pub use thread::{BinderThread, BinderTransactionStack, LooperState, TxnStackEntry};
+pub use transaction::ArenaCopyOps;

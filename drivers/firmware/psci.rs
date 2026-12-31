@@ -106,7 +106,7 @@ impl PsciClient {
 
     /// Calls `PSCI_FEATURES` for a given function ID.
     pub fn features(&self, psci_fid: u64) -> i64 {
-        smccc_call(self.conduit, fid::PSCI_FEATURES, [psci_fid, 0, 0, 0, 0, 0]).x0 as i64
+        smccc_call(self.conduit, fid::PSCI_FEATURES, [psci_fid, 0, 0, 0, 0, 0]).x0.cast_signed()
     }
 
     /// Powers on a secondary CPU at `entry_pa` passing `context_id` in `x0`.
@@ -121,7 +121,7 @@ impl PsciClient {
             fid::PSCI_CPU_ON_64,
             [target_mpidr, entry_pa, context_id, 0, 0, 0],
         );
-        PsciError::from_code(res.x0 as i64)
+        PsciError::from_code(res.x0.cast_signed())
     }
 
     /// Queries affinity power state via `PSCI_AFFINITY_INFO_64`.
@@ -131,7 +131,7 @@ impl PsciClient {
             fid::PSCI_AFFINITY_INFO_64,
             [target_mpidr, lowest_level, 0, 0, 0, 0],
         );
-        let code = res.x0 as i64;
+        let code = res.x0.cast_signed();
         if code < 0 {
             Err(PsciError::from_code(code).unwrap_err())
         } else {

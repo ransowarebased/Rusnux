@@ -340,8 +340,9 @@ impl BinderContext {
         info: BinderFreezeInfo,
         cookie: u64,
     ) -> Result<(), BinderError> {
+        let pid = i32::try_from(info.pid).map_err(|_| BinderError::ProcessNotFound)?;
         let idx = self
-            .proc_index(info.pid as i32)
+            .proc_index(pid)
             .ok_or(BinderError::ProcessNotFound)?;
         if let Some(p) = self.procs[idx].as_mut() {
             if info.enable != 0 {
@@ -355,8 +356,9 @@ impl BinderContext {
 
     /// Returns the [`BinderFrozenStatusInfo`] snapshot for `pid`.
     pub fn get_frozen_info(&self, pid: u32) -> Result<BinderFrozenStatusInfo, BinderError> {
+        let pid_i32 = i32::try_from(pid).map_err(|_| BinderError::ProcessNotFound)?;
         let proc_state = self
-            .proc_state(pid as i32)
+            .proc_state(pid_i32)
             .ok_or(BinderError::ProcessNotFound)?;
         Ok(proc_state.freeze.frozen_info(pid))
     }
@@ -522,22 +524,14 @@ impl BinderContext {
                     let node_subs = node.take_death_subscribers();
                     // Collect unique (subscriber_pid, cookie) deliveries across node and ref lists.
                     for sub in node_subs.into_iter().flatten() {
-                        if let Some(listener) = self
-                            .procs
-                            .iter_mut()
-                            .flatten()
-                            .find(|p| p.pid == sub.subscriber_pid)
-                        {
-                            if listener
-                                .push_event(BinderReturnEvent::DeadBinder(sub.cookie))
-                                .is_ok()
-                            {
-                                listener.record_pending_death(sub.cookie);
-                                self.stats.deaths_delivered =
-                                    self.stats.deaths_delivered.saturating_add(1);
-                                collect_listener_waiters(listener, wakes, &mut wakes_len);
-                            }
-                        }
+                        notify_death_listener(
+                            &mut self.procs,
+                            sub.subscriber_pid,
+                            sub.cookie,
+                            &mut self.stats,
+                            wakes,
+                            &mut wakes_len,
+                        );
                     }
                     for r in self.refs.iter_mut() {
                         if r.target_node_id == node_id {
@@ -546,26 +540,14 @@ impl BinderContext {
                                     s.subscriber_pid == r.owner_pid && s.cookie == cookie
                                 });
                                 if !already_delivered {
-                                    if let Some(listener) = self
-                                        .procs
-                                        .iter_mut()
-                                        .flatten()
-                                        .find(|p| p.pid == r.owner_pid)
-                                    {
-                                        if listener
-                                            .push_event(BinderReturnEvent::DeadBinder(cookie))
-                                            .is_ok()
-                                        {
-                                            listener.record_pending_death(cookie);
-                                            self.stats.deaths_delivered =
-                                                self.stats.deaths_delivered.saturating_add(1);
-                                            collect_listener_waiters(
-                                                listener,
-                                                wakes,
-                                                &mut wakes_len,
-                                            );
-                                        }
-                                    }
+                                    notify_death_listener(
+                                        &mut self.procs,
+                                        r.owner_pid,
+                                        cookie,
+                                        &mut self.stats,
+                                        wakes,
+                                        &mut wakes_len,
+                                    );
                                 }
                             }
                         }
@@ -916,6 +898,30 @@ fn push_unique_tid(wakes: &mut [u64], len: &mut usize, tid: u64) {
     if *len < wakes.len() {
         wakes[*len] = tid;
         *len += 1;
+    }
+}
+
+fn notify_death_listener(
+    procs: &mut [Option<BinderProcState>],
+    subscriber_pid: i32,
+    cookie: u64,
+    stats: &mut super::stats::BinderStats,
+    wakes: &mut [u64],
+    wakes_len: &mut usize,
+) {
+    if let Some(listener) = procs
+        .iter_mut()
+        .flatten()
+        .find(|p| p.pid == subscriber_pid)
+    {
+        if listener
+            .push_event(BinderReturnEvent::DeadBinder(cookie))
+            .is_ok()
+        {
+            listener.record_pending_death(cookie);
+            stats.deaths_delivered = stats.deaths_delivered.saturating_add(1);
+            collect_listener_waiters(listener, wakes, wakes_len);
+        }
     }
 }
 

@@ -202,8 +202,9 @@ impl<const N: usize> GpioKeys<N> {
         }
         st.pressed = pressed;
         st.last_change_ms = now_ms;
-        let tv_sec = (now_ms / 1000) as i64;
-        let tv_usec = ((now_ms % 1000) * 1000) as i64;
+        // `u64::MAX / 1000` and `(now_ms % 1000) * 1000` are both strictly less than `i64::MAX`.
+        let tv_sec = (now_ms / 1000).cast_signed();
+        let tv_usec = ((now_ms % 1000) * 1000).cast_signed();
         Some(InputEvent::key(desc.code, pressed, tv_sec, tv_usec))
     }
 
@@ -222,8 +223,9 @@ impl<const N: usize> GpioKeys<N> {
         queue: &mut InputEventQueue<Q>,
     ) -> usize {
         let mut emitted = 0usize;
-        let tv_sec = (now_ms / 1000) as i64;
-        let tv_usec = ((now_ms % 1000) * 1000) as i64;
+        // `u64::MAX / 1000` and `(now_ms % 1000) * 1000` are both strictly less than `i64::MAX`.
+        let tv_sec = (now_ms / 1000).cast_signed();
+        let tv_usec = ((now_ms % 1000) * 1000).cast_signed();
         for idx in 0..N {
             let desc = self.descs[idx];
             let pressed = source.is_pressed(idx);

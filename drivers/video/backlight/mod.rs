@@ -1,7 +1,6 @@
 //! Backlight core and vendor drivers (`drivers/video/backlight`).
 
-#[allow(clippy::module_inception)]
-mod backlight;
+mod backlight_core;
 pub mod qcom_wled;
 
-pub use self::backlight::*;
+pub use backlight_core::*;
