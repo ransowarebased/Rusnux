@@ -1,640 +1,499 @@
-//! Preemptive x86-64 processes and Linux syscall subset for trusted guests.
-mod abi;
+//! Unified x86-64 kernel runner backed directly by `rusnux-kernel-core`.
+
 pub(crate) mod console;
 #[cfg(feature = "disk-root")]
-mod files;
-mod io;
-mod sched;
-#[cfg(feature = "disk-root")]
 mod setup;
-mod signal;
-#[cfg(feature = "disk-root")]
-mod syscall;
-pub(crate) use abi::Clock;
-use entry::Context;
-use io::{Io, FDS, LIB, NONE};
-pub(crate) use sched::run;
-const NULL: u8 = 254;
-const BLOCK: isize = -4096;
-mod elf;
-use crate::{
-    entry, halt, hex,
-    mm::{Space, BASE, END, PAGE},
-    serial,
-};
 
+use crate::{halt, hex, serial};
 #[cfg(feature = "disk-root")]
-use files::{file, Cwd, Files};
-use rusnux_arch_x86::processor;
+use alloc::boxed::Box;
 #[cfg(feature = "disk-root")]
-use rusnux_uapi::types::{FutexOp, Rlimit};
-use rusnux_uapi::{
-    asm_generic::fcntl,
-    asm_x86::unistd_64 as x86_nr,
-    errno::Errno,
-    types::{MmapFlags, MmapProt, UtsName, UTS_FIELD_LEN},
+use alloc::string::{String, ToString};
+#[cfg(feature = "disk-root")]
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use rusnux_arch_x86::exceptions::TrapFrame;
+use rusnux_arch_x86::timer::{self, rdtsc};
+use rusnux_arch_x86::usermode::{
+    self, enter_user_mode_with_spsr, exit_user_mode, install_tables, register_fault_handler,
+    register_syscall_handler, register_timer_handler, start_apic_timer, SPSR_EL0T_IRQ_UNMASKED,
 };
+#[cfg(not(feature = "disk-root"))]
+use rusnux_fs::vfs::{read_slice_at, DirEntry, Filesystem, NodeKind, Stat, Vfs, VfsError};
+#[cfg(feature = "disk-root")]
+use rusnux_fs::vfs::{Filesystem, Vfs};
+use rusnux_kernel_core::runtime::{self, KernelSyscallRuntime, RUNTIME};
+use rusnux_kernel_core::{child_fault, el0_syscall, prepare_init, set_wall_clock_epoch, UserLayout};
+use rusnux_tty::TTY;
+use rusnux_uapi::errno::Errno;
 
 #[cfg(not(feature = "disk-root"))]
 include!(env!("RUSNUX_X86_FIXTURES"));
 
-const HEAP: usize = BASE + 0x800000;
-const POOL: usize = BASE + 0xc00000;
-const TOP: usize = END - 0x200000;
-struct Task {
-    vm: Space,
-    state: State,
-}
 #[derive(Clone, Copy)]
-struct State {
-    ctx: Context,
-    fs: usize,
-    fd: [u8; FDS],
-    cloexec: usize,
-    pid: usize,
-    parent: usize,
-    group: usize,
-    zombie: Option<usize>,
-    blocked: bool,
-    poll_until: u64,
-    signals: signal::Signals,
-    reg: abi::Registration,
-    brk: usize,
-    next: usize,
-    #[cfg(not(feature = "disk-root"))]
-    offset: Option<usize>,
+pub(crate) struct Clock {
+    epoch: u64,
     #[cfg(feature = "disk-root")]
-    cwd: Cwd,
-    #[cfg(feature = "disk-root")]
-    umask: u32,
-    calls: usize,
+    start: u64,
+    hz: u64,
 }
-impl State {
-    fn fresh() -> Self {
-        let mut fd = [NONE; FDS];
-        fd[..3].copy_from_slice(&[0, 1, 2]);
-        Self {
-            ctx: Context::new(0, 0),
-            fs: 0,
-            fd,
-            cloexec: 0,
-            pid: 0,
-            parent: 0,
-            group: 1,
-            zombie: None,
-            blocked: false,
-            poll_until: 0,
-            signals: signal::Signals::new(),
-            reg: Default::default(),
-            brk: HEAP,
-            next: POOL,
-            #[cfg(not(feature = "disk-root"))]
-            offset: None,
-            #[cfg(feature = "disk-root")]
-            cwd: Cwd::root(),
-            #[cfg(feature = "disk-root")]
-            umask: 0o022,
-            calls: 0,
-        }
-    }
-}
-impl core::ops::Deref for Task {
-    type Target = State;
-    fn deref(&self) -> &State {
-        &self.state
-    }
-}
-impl core::ops::DerefMut for Task {
-    fn deref_mut(&mut self) -> &mut State {
-        &mut self.state
-    }
-}
-impl Task {
-    fn live(&self) -> bool {
-        self.pid != 0 && self.zombie.is_none()
-    }
-    fn string<'a>(&mut self, addr: usize, buf: &'a mut [u8]) -> Result<&'a str, isize> {
-        let fault = Errno::EFAULT.as_isize();
-        for i in 0..buf.len() {
-            let p = addr.checked_add(i).ok_or(fault)?;
-            let byte = self.vm.user(p, 1, false).ok_or(fault)?[0];
-            if byte == 0 {
-                return core::str::from_utf8(&buf[..i]).map_err(|_| Errno::EINVAL.as_isize());
+
+impl Clock {
+    /// Samples wall-clock time and calibrates the TSC before `ExitBootServices`.
+    ///
+    /// # Safety
+    /// `time` and `stall` must be valid UEFI runtime/boot services callbacks.
+    pub(crate) unsafe fn start(
+        time: unsafe extern "efiapi" fn(*mut u16, usize) -> usize,
+        stall: unsafe extern "efiapi" fn(usize) -> usize,
+    ) -> Self {
+        let mut data = [0u16; 8];
+        // SAFETY: this firmware callback receives space for a complete EFI_TIME.
+        let ok = unsafe { time(data.as_mut_ptr(), 0) } == 0;
+        let start = rdtsc();
+        // SAFETY: the boot services table still owns this function pointer.
+        unsafe { stall(20_000) };
+        let hz = (rdtsc().wrapping_sub(start)).saturating_mul(50).max(1);
+        let y = u64::from(data[0]);
+        let m = u64::from(data[1] & 255);
+        let day = u64::from(data[1] >> 8);
+        let leap = |n: u64| n % 4 == 0 && (n % 100 != 0 || n % 400 == 0);
+        let mut days = 0u64;
+        if ok && (1970..=9999).contains(&y) && (1..=12).contains(&m) && day > 0 {
+            for n in 1970..y {
+                days += 365 + u64::from(leap(n));
             }
-            buf[i] = byte;
+            days += [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334][m as usize - 1] + day
+                - 1
+                + u64::from(m > 2 && leap(y));
         }
-        Err(Errno::E2BIG.as_isize())
-    }
-    // Copy argv and envp while the caller still owns its address space.
-    fn exec(&mut self, _io: &mut Io, path: usize, argv: usize, envp: usize) -> Result<(), isize> {
-        let mut name = [0; 4096];
-        let path = self.string(path, &mut name)?;
-        #[cfg(not(feature = "disk-root"))]
-        let exe = PROGRAMS
-            .iter()
-            .find(|(p, _)| *p == path)
-            .ok_or(Errno::ENOENT.as_isize())?
-            .1;
-        let mut buf = [[0; elf::ARG_LEN]; elf::ARG_COUNT];
-        let mut slots = buf.iter_mut();
-        let mut strings = [""; elf::ARG_COUNT];
-        let mut count = 0;
-        let mut argc = 0;
-        for mut vector in [argv, envp] {
-            argc = count;
-            while vector != 0 {
-                let p = usize::from_le_bytes(
-                    self.vm
-                        .user(vector, 8, false)
-                        .ok_or(Errno::EFAULT.as_isize())?
-                        .try_into()
-                        .unwrap(),
-                );
-                if p == 0 {
-                    break;
-                }
-                let slot = slots.next().ok_or(Errno::E2BIG.as_isize())?;
-                strings[count] = self.string(p, slot)?;
-                count += 1;
-                vector += 8;
-            }
-        }
-        if argc == 0 {
-            return Err(Errno::EINVAL.as_isize());
-        }
-        #[cfg(feature = "disk-root")]
-        let (ip, sp) = {
-            let path = self.absolute(&_io.files, syscall::AT_FDCWD, path)?;
-            _io.files
-                .prepare(&path, &strings[..argc], &strings[argc..count])?
-        };
-        self.state.reg.release(&mut self.vm, self.state.pid);
+        let epoch = days * 86_400
+            + u64::from(data[2] & 255) * 3_600
+            + u64::from(data[2] >> 8) * 60
+            + u64::from(data[3] & 255);
         #[cfg(feature = "disk-root")]
         {
-            core::mem::swap(&mut self.vm, &mut _io.files.spare);
-            self.vm.activate();
+            Self { epoch, start, hz }
         }
         #[cfg(not(feature = "disk-root"))]
-        self.vm.reset();
-        self.brk = HEAP;
-        self.next = POOL;
-        self.fs = 0;
-        self.reg = Default::default();
-        self.signals.exec();
-        for fd in 0..FDS {
-            if self.cloexec & (1 << fd) != 0 {
-                let _ = self.close(fd);
-            }
+        {
+            Self { epoch, hz }
         }
-        #[cfg(not(feature = "disk-root"))]
-        let (ip, sp) = elf::prepare(
-            &mut self.vm,
-            exe,
-            LOADER,
-            &strings[..argc],
-            &strings[argc..count],
+    }
+
+    #[cfg(feature = "disk-root")]
+    pub(crate) fn timeout(&self) -> u64 {
+        self.hz.saturating_mul(5)
+    }
+
+    #[cfg(feature = "disk-root")]
+    pub(crate) fn seconds(&self) -> u32 {
+        let ns = (u128::from(rdtsc().wrapping_sub(self.start)) * 1_000_000_000 / u128::from(self.hz))
+            as u64;
+        (self.epoch + ns / 1_000_000_000) as u32
+    }
+}
+
+fn on_syscall(frame: &mut TrapFrame) {
+    let nr = frame.syscall_number();
+    let args = frame.syscall_args();
+    let mut guard = RUNTIME.try_lock().expect("recursive SYSCALL runtime lock");
+    let Some(ref mut rt) = *guard else {
+        frame.set_return_val(Errno::ENOSYS.as_isize());
+        return;
+    };
+    let unwind = rt.unwind_on_exit;
+    rt.unwind_on_exit = false;
+    rt.current_user_sp = frame.user_stack_pointer() as u64;
+    if el0_syscall(frame, rt).is_none() {
+        let ret = rusnux_linux_compat::dispatch::dispatch_syscall(rt, nr, args);
+        frame.set_return_val(ret);
+    }
+    rt.current_user_sp = 0;
+    rt.unwind_on_exit = unwind;
+    if let Some(status) = rt.exit_status.take() {
+        drop(guard);
+        // SAFETY: Active Ring-3 task exited and RUNTIME lock is released.
+        unsafe { exit_user_mode(status) };
+    }
+}
+
+fn on_timer(frame: &mut TrapFrame) {
+    rusnux_kernel_core::task::on_timer_tick(frame);
+}
+
+fn on_fault(frame: &mut TrapFrame, trap_nr: usize, error_code: u64, cr2: u64) -> bool {
+    if frame.cs & 3 != 0 && child_fault(frame) {
+        return true;
+    }
+    serial(b"FAULT vec/err/ip/cr2 ");
+    for v in [trap_nr, error_code as usize, frame.rip as usize, cr2 as usize] {
+        hex(v);
+    }
+    serial(b"\r\n");
+    if frame.cs & 3 != 0 {
+        return false;
+    }
+    halt()
+}
+
+fn install_runtime(screen: console::Screen) {
+    let (rows, cols) = screen.winsize();
+    {
+        let mut tty = TTY.lock();
+        tty.winsize.ws_row = rows;
+        tty.winsize.ws_col = cols;
+    }
+    let mut rt = KernelSyscallRuntime::new();
+    rt.attach_vfs(rusnux_fs::vfs::Vfs::new());
+    *RUNTIME.lock() = Some(rt);
+}
+
+fn clone_layout(layout: &UserLayout) -> UserLayout {
+    UserLayout {
+        ram: layout.ram,
+        extra_ram: layout.extra_ram.clone(),
+        mmio: layout.mmio.clone(),
+        normal_nc: layout.normal_nc.clone(),
+        text: layout.text,
+    }
+}
+
+fn run_one_process(
+    layout: &UserLayout,
+    vfs: Vfs,
+    bytes: &[u8],
+    argv: &[&str],
+    envp: &[&str],
+    boot_cr3: usize,
+) -> i32 {
+    // SAFETY: Boot CPU with interrupts masked during setup; boot_cr3 stays live.
+    let init = match unsafe { prepare_init(clone_layout(layout), vfs, bytes, argv, envp) } {
+        Ok(i) => i,
+        Err(e) => {
+            serial(b"FAILED prepare_init ");
+            hex(e.as_isize() as usize);
+            serial(b"\r\n");
+            halt();
+        }
+    };
+    let (entry, sp) = init.start(false, true);
+    // SAFETY: `prepare_init` mapped valid Ring-3 pages and stack; IDT/SYSCALL/APIC are live.
+    let rc = unsafe { enter_user_mode_with_spsr(entry, sp, 0, SPSR_EL0T_IRQ_UNMASKED) };
+    // SAFETY: `boot_cr3` identity-maps all running kernel code/stack/heap/RAM/MMIO.
+    unsafe { rusnux_kernel_core::end_init_with_root(boot_cr3) };
+    rc
+}
+
+#[cfg(not(feature = "disk-root"))]
+struct FixturesFs;
+
+#[cfg(not(feature = "disk-root"))]
+impl FixturesFs {
+    fn file(rel: &str) -> Option<&'static [u8]> {
+        match rel {
+            "lib64/ld-linux-x86-64.so.2" => Some(LOADER),
+            "lib/x86_64-linux-gnu/libc.so.6" | "usr/lib/x86_64-linux-gnu/libc.so.6" => Some(LIBC),
+            _ => PROGRAMS
+                .iter()
+                .find(|(p, _)| p.trim_start_matches('/') == rel)
+                .map(|(_, b)| *b),
+        }
+    }
+
+    fn is_dir(rel: &str) -> bool {
+        matches!(
+            rel,
+            "" | "bin" | "usr" | "usr/bin" | "lib" | "lib/x86_64-linux-gnu" | "usr/lib" | "usr/lib/x86_64-linux-gnu" | "lib64"
         )
-        .expect("invalid embedded program");
-        self.ctx = Context::new(ip, sp);
-        Ok(())
     }
-    fn write(&mut self, io: &mut Io, fd: usize, p: usize, n: usize) -> Result<usize, isize> {
-        let obj = self.fd(fd);
-        let result = io.write(
-            obj,
-            self.vm.user(p, n, false).ok_or(Errno::EFAULT.as_isize())?,
+}
+
+#[cfg(not(feature = "disk-root"))]
+impl Filesystem for FixturesFs {
+    fn static_executable(&self, path: &str) -> Option<&'static [u8]> {
+        Self::file(path.trim_matches('/'))
+    }
+
+    fn fs_type(&self) -> &'static str {
+        "ramfs"
+    }
+
+    fn lookup(&self, rel_path: &str) -> Result<Stat, VfsError> {
+        let rel = rel_path.trim_matches('/');
+        if Self::is_dir(rel) {
+            return Ok(Stat::new(1, NodeKind::Directory, 0o555, 0, 0));
+        }
+        let bytes = Self::file(rel).ok_or(VfsError::NotFound)?;
+        Ok(Stat::new(2, NodeKind::Regular, 0o755, 0, bytes.len() as u64))
+    }
+
+    fn read(&self, rel_path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let bytes = Self::file(rel_path.trim_matches('/')).ok_or(VfsError::NotFound)?;
+        Ok(read_slice_at(bytes, offset, buf))
+    }
+
+    fn write(&self, _rel_path: &str, _offset: u64, _buf: &[u8]) -> Result<usize, VfsError> {
+        Err(VfsError::ReadOnly)
+    }
+
+    fn ioctl(&self, _rel_path: &str, _cmd: u32, _arg: usize) -> Result<isize, VfsError> {
+        Err(VfsError::NotSupported)
+    }
+
+    fn readdir(&self, rel_path: &str) -> Result<Vec<DirEntry>, VfsError> {
+        if !Self::is_dir(rel_path.trim_matches('/')) {
+            return Err(VfsError::NotADirectory);
+        }
+        Ok(Vec::new())
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(feature = "disk-root")]
+struct OverlaySync<B, D>(Arc<rusnux_overlayfs::OverlayFs<B, D>>);
+
+#[cfg(feature = "disk-root")]
+impl<B: rusnux_block::BlockDevice + Send + Sync, D: rusnux_block::BlockDevice + Send + Sync>
+    rusnux_fs::sync::SyncTarget for OverlaySync<B, D>
+{
+    fn sync(&self) -> Result<(), rusnux_fs::vfs::VfsError> {
+        self.0.sync()
+    }
+}
+
+#[cfg(feature = "disk-root")]
+struct SharedFs<F>(Arc<F>);
+
+#[cfg(feature = "disk-root")]
+impl<F: Filesystem + 'static> Filesystem for SharedFs<F> {
+    fn fs_type(&self) -> &'static str {
+        self.0.fs_type()
+    }
+    fn lookup(&self, rel: &str) -> Result<rusnux_fs::vfs::Stat, rusnux_fs::vfs::VfsError> {
+        self.0.lookup(rel)
+    }
+    fn llookup(&self, rel: &str) -> Result<rusnux_fs::vfs::Stat, rusnux_fs::vfs::VfsError> {
+        self.0.llookup(rel)
+    }
+    fn read(
+        &self,
+        rel: &str,
+        off: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, rusnux_fs::vfs::VfsError> {
+        self.0.read(rel, off, buf)
+    }
+    fn write(&self, rel: &str, off: u64, buf: &[u8]) -> Result<usize, rusnux_fs::vfs::VfsError> {
+        self.0.write(rel, off, buf)
+    }
+    fn ioctl(
+        &self,
+        rel: &str,
+        cmd: u32,
+        arg: usize,
+    ) -> Result<isize, rusnux_fs::vfs::VfsError> {
+        self.0.ioctl(rel, cmd, arg)
+    }
+    fn readdir(&self, rel: &str) -> Result<Vec<rusnux_fs::vfs::DirEntry>, rusnux_fs::vfs::VfsError> {
+        self.0.readdir(rel)
+    }
+    fn create(
+        &self,
+        rel: &str,
+        mode: u32,
+        excl: bool,
+    ) -> Result<rusnux_fs::vfs::Stat, rusnux_fs::vfs::VfsError> {
+        self.0.create(rel, mode, excl)
+    }
+    fn mkdir(
+        &self,
+        rel: &str,
+        mode: u32,
+    ) -> Result<rusnux_fs::vfs::Stat, rusnux_fs::vfs::VfsError> {
+        self.0.mkdir(rel, mode)
+    }
+    fn unlink(&self, rel: &str) -> Result<(), rusnux_fs::vfs::VfsError> {
+        self.0.unlink(rel)
+    }
+    fn rmdir(&self, rel: &str) -> Result<(), rusnux_fs::vfs::VfsError> {
+        self.0.rmdir(rel)
+    }
+    fn rename(&self, old: &str, new: &str) -> Result<(), rusnux_fs::vfs::VfsError> {
+        self.0.rename(old, new)
+    }
+    fn symlink(
+        &self,
+        target: &str,
+        link: &str,
+    ) -> Result<rusnux_fs::vfs::Stat, rusnux_fs::vfs::VfsError> {
+        self.0.symlink(target, link)
+    }
+    fn readlink(&self, rel: &str) -> Result<String, rusnux_fs::vfs::VfsError> {
+        self.0.readlink(rel)
+    }
+    fn truncate(&self, rel: &str, size: u64) -> Result<(), rusnux_fs::vfs::VfsError> {
+        self.0.truncate(rel, size)
+    }
+    fn chmod(&self, rel: &str, mode: u32) -> Result<(), rusnux_fs::vfs::VfsError> {
+        self.0.chmod(rel, mode)
+    }
+    fn chown(
+        &self,
+        rel: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), rusnux_fs::vfs::VfsError> {
+        self.0.chown(rel, uid, gid)
+    }
+    fn utimes(
+        &self,
+        rel: &str,
+        atime: Option<(u64, u64)>,
+        mtime: Option<(u64, u64)>,
+    ) -> Result<(), rusnux_fs::vfs::VfsError> {
+        self.0.utimes(rel, atime, mtime)
+    }
+    fn statfs(&self) -> Result<rusnux_fs::vfs::VfsStatFs, rusnux_fs::vfs::VfsError> {
+        self.0.statfs()
+    }
+    fn is_read_only(&self) -> bool {
+        self.0.is_read_only()
+    }
+    fn mount_opts(&self) -> &'static str {
+        self.0.mount_opts()
+    }
+}
+
+#[cfg(feature = "disk-root")]
+fn read_vfs_file(vfs: &Vfs, path: &str, limit: usize) -> Vec<u8> {
+    let st = vfs.stat(path).expect("stat dash");
+    let size = usize::try_from(st.size).expect("dash size");
+    if size == 0 || size > limit {
+        serial(b"FAILED invalid executable size\r\n");
+        halt();
+    }
+    let mut out = alloc::vec![0u8; size];
+    let n = vfs.read(path, 0, &mut out).expect("read dash");
+    out.truncate(n);
+    out
+}
+
+#[cfg(feature = "disk-root")]
+fn wall_clock_secs() -> u32 {
+    (rusnux_kernel_core::wall_clock_epoch() + timer::uptime_ns() / 1_000_000_000) as u32
+}
+
+pub(crate) fn run(screen: console::Screen, clock: Clock, layout: UserLayout, boot_cr3: usize) -> ! {
+    timer::set_frequency_hz(clock.hz);
+    set_wall_clock_epoch(clock.epoch);
+    runtime::set_compat_release("0.1");
+    install_runtime(screen);
+    // SAFETY: Boot CPU initializes the single console device before userspace runs.
+    unsafe { console::install(screen) };
+
+    // SAFETY: Boot CPU with interrupts masked.
+    unsafe {
+        install_tables();
+        register_syscall_handler(on_syscall);
+        register_timer_handler(on_timer);
+        register_fault_handler(on_fault);
+        if !start_apic_timer(clock.hz) {
+            serial(b"FAILED xAPIC timer\r\n");
+            halt();
+        }
+    }
+    serial(b"xAPIC timer enabled\r\n");
+    let _ = usermode::is_user_mode_active();
+
+    #[cfg(not(feature = "disk-root"))]
+    {
+        let _ = runtime::init_boot_vfs();
+        serial(b"ELF and user buffer checks passed\r\n");
+        for (idx, &(exe, args, expected, status)) in CASES.iter().enumerate() {
+            let mut vfs = Vfs::new();
+            let _ = vfs.mount("/", alloc::boxed::Box::new(FixturesFs));
+            let _ = vfs.mount("/dev", rusnux_kernel_core::vfs::devtmpfs::system_fs());
+            console::begin_capture();
+            let rc = run_one_process(
+                &layout,
+                vfs,
+                exe,
+                args,
+                &["PATH=/bin:/usr/bin"],
+                boot_cr3,
+            );
+            let out = console::end_capture();
+            if rc != status as i32 || out != expected {
+                serial(b"FAILED case ");
+                hex(idx);
+                serial(b"rc ");
+                hex(rc as usize);
+                serial(b"expect ");
+                hex(status);
+                serial(b"\r\n");
+                serial(&out);
+                serial(b"\r\n");
+                halt();
+            }
+        }
+        serial(b"x86_64 userspace PASSED\r\n");
+        TTY.lock().serial_shell = true;
+        loop {
+            let mut vfs = Vfs::new();
+            let _ = vfs.mount("/", alloc::boxed::Box::new(FixturesFs));
+            let _ = vfs.mount("/dev", rusnux_kernel_core::vfs::devtmpfs::system_fs());
+            let _ = run_one_process(
+                &layout,
+                vfs,
+                SHELL,
+                &["/bin/dash", "-i"],
+                &["PATH=/bin:/usr/bin", "HOME=/", "TERM=vt100", "PS1=rusnux# "],
+                boot_cr3,
+            );
+        }
+    }
+
+    #[cfg(feature = "disk-root")]
+    {
+        let (overlay_fs, opts) = setup::mount(&clock);
+        let overlay = Arc::new(overlay_fs.with_clock(wall_clock_secs));
+        rusnux_fs::sync::register_sync_target(Arc::new(OverlaySync(Arc::clone(&overlay))));
+
+        let mut vfs = Vfs::new();
+        vfs.mount("/", Box::new(SharedFs(Arc::clone(&overlay))))
+            .expect("mount /");
+        let mut proc_fs = rusnux_fs::procfs::ProcFs::new();
+        proc_fs.set_version("Rusnux 0.1 (x86_64)\n");
+        vfs.mount("/proc", Box::new(proc_fs)).expect("mount /proc");
+        let _ = vfs.set_mount_opts("/", opts);
+        let _ = vfs.set_mount_opts("/proc", "ro".to_string());
+        rusnux_fs::procfs::update_mounts(vfs.format_mounts());
+        rusnux_fs::procfs::update_mountinfo(vfs.format_mountinfo());
+
+        TTY.lock().serial_shell = true;
+        rusnux_linux::console::write_str(
+            "Rusnux x86_64  |  SquashFS + writable overlay  |  /bin/dash\n",
         );
-        if result == Err(Errno::EPIPE.as_isize()) {
-            self.signals.send(signal::SIGPIPE);
-        }
-        result
-    }
-    fn call(
-        &mut self,
-        io: &mut Io,
-        clock: &Clock,
-        [nr, a, b, c, d, e, f]: [usize; 7],
-    ) -> Result<usize, isize> {
-        #[cfg(feature = "disk-root")]
-        if let Some(result) = self.file_call(&mut io.files, clock, [nr, a, b, c, d, e, f])? {
-            return Ok(result);
-        }
-        let fault = Errno::EFAULT.as_isize();
-        let einval = Errno::EINVAL.as_isize();
-        let ebadf = Errno::EBADF.as_isize();
-        let wx = MmapProt::WRITE | MmapProt::EXEC;
-        match nr {
-            x86_nr::SYS_CLOSE => self.close(a),
-            x86_nr::SYS_POLL => self.poll_fds(io, clock, a, b, c as i32),
-            #[cfg(feature = "disk-root")]
-            x86_nr::SYS_GETTIMEOFDAY => clock.gettimeofday(&mut self.vm, a, b),
-            #[cfg(feature = "disk-root")]
-            x86_nr::SYS_GETPEERNAME if self.fd(a) == NONE => Err(ebadf),
-            #[cfg(feature = "disk-root")]
-            x86_nr::SYS_GETPEERNAME => Err(Errno::ENOTSOCK.as_isize()),
-            #[cfg(feature = "disk-root")]
-            x86_nr::SYS_SOCKET => Err(Errno::EAFNOSUPPORT.as_isize()), // No socket family is registered on this target yet.
-            #[cfg(feature = "disk-root")]
-            x86_nr::SYS_PRCTL if a == 23 && b <= 40 => Ok(0), // execve grants no file capabilities.
-            #[cfg(feature = "disk-root")]
-            x86_nr::SYS_PRCTL => Err(einval),
-            #[cfg(feature = "disk-root")]
-            x86_nr::SYS_PRLIMIT64
-                if (a == 0 || a == self.pid) && matches!(b, 4 | 6 | 7) && c == 0 =>
-            {
-                let limit = match b {
-                    4 => 0,
-                    6 => crate::mm::SLOTS as u64,
-                    _ => FDS as u64,
-                };
-                if d != 0 {
-                    let rlim = Rlimit {
-                        rlim_cur: limit,
-                        rlim_max: limit,
-                    };
-                    let limits = self.vm.user(d, 16, true).ok_or(fault)?;
-                    limits[..8].copy_from_slice(&rlim.rlim_cur.to_le_bytes());
-                    limits[8..].copy_from_slice(&rlim.rlim_max.to_le_bytes());
-                }
-                Ok(0)
-            }
-            x86_nr::SYS_RT_SIGSUSPEND => self.state.signals.suspend(&mut self.vm, a, b),
-            x86_nr::SYS_RT_SIGACTION => self.state.signals.action(&mut self.vm, a, b, c, d),
-            x86_nr::SYS_RT_SIGPROCMASK => self.state.signals.mask(&mut self.vm, a, b, c, d),
-            x86_nr::SYS_CLOCK_GETTIME => clock.read(&mut self.vm, a, b),
-            x86_nr::SYS_SET_ROBUST_LIST => {
-                if b != 24 {
-                    return Err(einval);
-                }
-                self.reg.robust = a;
-                Ok(0)
-            }
-            x86_nr::SYS_GET_ROBUST_LIST if a == 0 || a == self.pid => {
-                self.vm.put(b, &self.state.reg.robust.to_le_bytes())?;
-                self.vm.put(c, &24usize.to_le_bytes())?;
-                Ok(0)
-            }
-            x86_nr::SYS_GETRANDOM => {
-                if c & !7 != 0 || c & 6 == 6 {
-                    return Err(einval);
-                }
-                if b == 0 {
-                    return Ok(0);
-                }
-                abi::random(self.vm.user(a, b.min(4096), true).ok_or(fault)?)
-            }
-            x86_nr::SYS_RSEQ => self.state.reg.register(&mut self.vm, a, b, c, d),
-            x86_nr::SYS_PIPE | x86_nr::SYS_PIPE2 => {
-                io.pipe(self, a, if nr == x86_nr::SYS_PIPE2 { b } else { 0 })
-            }
-            x86_nr::SYS_DUP => self.dup(a, 0, false, false),
-            x86_nr::SYS_DUP2 => self.dup(a, b, true, false),
-            x86_nr::SYS_DUP3 if a != b && c & !(fcntl::O_CLOEXEC as usize) == 0 => {
-                self.dup(a, b, true, c != 0)
-            }
-            x86_nr::SYS_FCNTL if self.fd(a) != NONE => match b as i32 {
-                0 | fcntl::F_DUPFD_CLOEXEC => {
-                    self.dup(a, c, false, b as i32 == fcntl::F_DUPFD_CLOEXEC)
-                }
-                fcntl::F_GETFD => Ok((self.cloexec >> a) & 1),
-                fcntl::F_SETFD => {
-                    self.cloexec = (self.cloexec & !(1 << a)) | ((c & 1) << a);
-                    Ok(0)
-                }
-                fcntl::F_GETFL => Ok(match self.fd(a) {
-                    0 | LIB => 0,
-                    1 | 2 => 1,
-                    v => (v & 1) as usize,
-                }),
-                _ => Err(einval),
-            },
-            x86_nr::SYS_FCNTL => Err(ebadf),
-            x86_nr::SYS_IOCTL if self.fd(a) < 3 => io.ioctl(&mut self.vm, b, c),
-            x86_nr::SYS_READ if self.fd(a) != LIB => {
-                io.read(self.fd(a), self.vm.user(b, c, true).ok_or(fault)?)
-            }
-            x86_nr::SYS_SCHED_YIELD => Ok(0),
-            x86_nr::SYS_SET_TID_ADDRESS => {
-                self.reg.clear_tid = a;
-                Ok(self.pid)
-            }
-            x86_nr::SYS_GETPID | x86_nr::SYS_GETTID => Ok(self.pid),
-            x86_nr::SYS_GETPPID => Ok(self.parent),
-            x86_nr::SYS_GETPGRP => Ok(self.group),
-            x86_nr::SYS_GETPGID if a == 0 || a == self.pid => Ok(self.group),
-            x86_nr::SYS_GETUID | x86_nr::SYS_GETGID | x86_nr::SYS_GETEUID | x86_nr::SYS_GETEGID => {
-                Ok(0)
-            }
-            #[cfg(not(feature = "disk-root"))]
-            x86_nr::SYS_GETCWD => {
-                if b < 2 {
-                    return Err(Errno::ERANGE.as_isize());
-                }
-                self.vm
-                    .user(a, 2, true)
-                    .ok_or(fault)?
-                    .copy_from_slice(b"/\0");
-                Ok(2)
-            }
-            x86_nr::SYS_UNAME => {
-                let mut uts = UtsName::default();
-                UtsName::copy_field(&mut uts.sysname, "Rusnux");
-                UtsName::copy_field(&mut uts.nodename, "localhost");
-                UtsName::copy_field(&mut uts.release, "0.1");
-                UtsName::copy_field(&mut uts.version, "x86 bring-up");
-                UtsName::copy_field(&mut uts.machine, "x86_64");
-                UtsName::copy_field(&mut uts.domainname, "localdomain");
-                let dst = self.vm.user(a, UTS_FIELD_LEN * 6, true).ok_or(fault)?;
-                for (slot, field) in dst.chunks_exact_mut(UTS_FIELD_LEN).zip([
-                    &uts.sysname,
-                    &uts.nodename,
-                    &uts.release,
-                    &uts.version,
-                    &uts.machine,
-                    &uts.domainname,
-                ]) {
-                    slot.copy_from_slice(field);
-                }
-                Ok(0)
-            }
-            x86_nr::SYS_WRITE => self.write(io, a, b, c),
-            x86_nr::SYS_WRITEV => {
-                if c > 64 {
-                    return Err(einval);
-                }
-                let mut total = 0;
-                for i in 0..c {
-                    let v = self
-                        .vm
-                        .user(b.checked_add(i * 16).ok_or(fault)?, 16, false)
-                        .ok_or(fault)?;
-                    let p = usize::from_le_bytes(v[..8].try_into().unwrap());
-                    let n = usize::from_le_bytes(v[8..].try_into().unwrap());
-                    match self.write(io, a, p, n) {
-                        Ok(written) => {
-                            total += written;
-                            if written != n {
-                                break;
-                            }
-                        }
-                        Err(_) if total != 0 => break,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Ok(total)
-            }
-            x86_nr::SYS_BRK => {
-                if (HEAP..=POOL).contains(&a) {
-                    if a > self.brk {
-                        self.vm
-                            .map(self.state.brk, a - self.state.brk, 3)
-                            .ok_or(Errno::ENOMEM.as_isize())?;
-                    }
-                    self.brk = a;
-                }
-                Ok(self.brk)
-            }
-            x86_nr::SYS_ARCH_PRCTL => {
-                // The shared handler works on the live `FS` base, which holds the
-                // task's value only while it runs.
-                // SAFETY: `fs` is zero or the user address the task set.
-                unsafe { processor::set_user_tls(self.fs as u64) };
-                let rc = rusnux_arch::abi::do_arch_prctl_64(a, b, |at, value| {
-                    self.vm
-                        .put(at, &value.to_le_bytes())
-                        .map_err(|_| Errno::EFAULT)
-                });
-                self.state.fs = processor::get_user_tls() as usize;
-                // SAFETY: the kernel does not address memory through `FS`.
-                unsafe { processor::set_user_tls(0) };
-                rc.map_err(Errno::as_isize)
-            }
-            #[cfg(not(feature = "disk-root"))]
-            x86_nr::SYS_OPENAT | x86_nr::SYS_OPEN => {
-                let path = if nr == x86_nr::SYS_OPENAT { b } else { a };
-                let mut buf = [0; 256];
-                let mut len = 0;
-                for ch in &mut buf {
-                    *ch = self
-                        .vm
-                        .user(path.checked_add(len).ok_or(fault)?, 1, false)
-                        .ok_or(fault)?[0];
-                    if *ch == 0 {
-                        break;
-                    }
-                    len += 1;
-                }
-                let obj = if &buf[..len] == b"/dev/null" {
-                    NULL
-                } else if &buf[..len] == b"/dev/tty" {
-                    0
-                } else if !matches!(
-                    &buf[..len],
-                    b"/lib/x86_64-linux-gnu/libc.so.6"
-                        | b"/usr/lib/x86_64-linux-gnu/libc.so.6"
-                        | b"/lib64/libc.so.6"
-                ) {
-                    return Err(Errno::ENOENT.as_isize());
-                } else {
-                    if self.offset.is_some() {
-                        return Err(Errno::EMFILE.as_isize());
-                    }
-                    LIB
-                };
-                let fd = self
-                    .fd
-                    .iter()
-                    .position(|&v| v == NONE)
-                    .ok_or(Errno::EMFILE.as_isize())?;
-                self.fd[fd] = obj;
-                if obj == LIB {
-                    self.offset = Some(0);
-                }
-                if (if nr == x86_nr::SYS_OPENAT { c } else { b }) & (fcntl::O_CLOEXEC as usize) != 0
-                {
-                    self.cloexec |= 1 << fd;
-                }
-                Ok(fd)
-            }
-            #[cfg(not(feature = "disk-root"))]
-            x86_nr::SYS_READ | x86_nr::SYS_PREAD64 if self.fd(a) == LIB => {
-                let pos = self.state.offset.as_mut().ok_or(ebadf)?;
-                let at = if nr == x86_nr::SYS_PREAD64 { d } else { *pos };
-                let n = c.min(LIBC.len().saturating_sub(at));
-                if n != 0 {
-                    self.vm
-                        .user(b, n, true)
-                        .ok_or(fault)?
-                        .copy_from_slice(&LIBC[at..at + n]);
-                }
-                if nr == x86_nr::SYS_READ {
-                    *pos += n;
-                }
-                Ok(n)
-            }
-
-            // sendfile requires an input backed by a regular file.
-            x86_nr::SYS_SENDFILE if self.fd(b) == NONE || self.fd(a) == NONE => Err(ebadf),
-            x86_nr::SYS_SENDFILE if self.fd(b) != LIB => Err(einval),
-            #[cfg(not(feature = "disk-root"))]
-            x86_nr::SYS_STAT | x86_nr::SYS_LSTAT | x86_nr::SYS_NEWFSTATAT
-                if nr != x86_nr::SYS_NEWFSTATAT
-                    || self.vm.user(b, 1, false).ok_or(fault)?[0] != 0 =>
-            {
-                let mut buf = [0; 256];
-                let name =
-                    self.string(if nr == x86_nr::SYS_NEWFSTATAT { b } else { a }, &mut buf)?;
-                let (ino, mode, size) = if name == "/" || name == "/bin" || name == "/usr/bin" {
-                    (1usize, 0o40755u32, 0usize)
-                } else if let Some((i, (_, file))) =
-                    PROGRAMS.iter().enumerate().find(|(_, (p, _))| *p == name)
-                {
-                    (i + 10, 0o100755, file.len())
-                } else {
-                    return Err(Errno::ENOENT.as_isize());
-                };
-                abi::write_stat(
-                    &mut self.vm,
-                    if nr == x86_nr::SYS_NEWFSTATAT { c } else { b },
-                    rusnux_uapi::types::Stat {
-                        st_dev: 1,
-                        st_ino: ino as u64,
-                        st_mode: mode,
-                        st_nlink: 1,
-                        st_size: size as i64,
-                        ..rusnux_uapi::types::Stat::default()
-                    },
-                )
-            }
-            x86_nr::SYS_FSTAT | x86_nr::SYS_NEWFSTATAT => {
-                if nr == x86_nr::SYS_NEWFSTATAT && self.vm.user(b, 1, false).ok_or(fault)?[0] != 0 {
-                    return Err(Errno::ENOENT.as_isize());
-                }
-                let dest = if nr == x86_nr::SYS_FSTAT { b } else { c };
-                let obj = self.fd(a);
-                let (mode, size): (u32, i64) = match obj {
-                    #[cfg(not(feature = "disk-root"))]
-                    LIB => (0o100444, LIBC.len() as i64),
-                    0..=2 | NULL => (0o20600, 0),
-                    NONE => return Err(ebadf),
-                    _ => (0o10600, 0),
-                };
-                abi::write_stat(
-                    &mut self.vm,
-                    dest,
-                    rusnux_uapi::types::Stat {
-                        st_dev: 1,
-                        st_ino: (a + 1) as u64,
-                        st_mode: mode,
-                        st_nlink: 1,
-                        st_size: size,
-                        st_blksize: 4096,
-                        ..rusnux_uapi::types::Stat::default()
-                    },
-                )
-            }
-            x86_nr::SYS_MMAP => {
-                let enomem = Errno::ENOMEM.as_isize();
-                let len = b.checked_next_multiple_of(PAGE).ok_or(enomem)?;
-                let fixed = (d as u32) & MmapFlags::FIXED != 0;
-                let anon = (d as u32) & MmapFlags::ANONYMOUS != 0;
-                let addr = if fixed { a } else { self.next };
-                let end = addr.checked_add(len).ok_or(enomem)?;
-                if addr < POOL || addr % PAGE != 0 || end > TOP || len == 0 || (c as u32) & wx == wx
-                {
-                    #[cfg(feature = "disk-root")]
-                    {
-                        serial(b"mmap rejected ");
-                        for v in [a, b, c, d, e, f, addr, end, TOP] {
-                            hex(v);
-                        }
-                        serial(b"errno -12\r\n");
-                    }
-                    return Err(enomem);
-                }
-                #[cfg(feature = "disk-root")]
-                if !anon {
-                    io.files.check_map(self.fd(e), f, d)?;
-                }
-                #[cfg(not(feature = "disk-root"))]
-                if !anon
-                    && (self.fd(e) != LIB
-                        || self.offset.is_none()
-                        || f >= LIBC.len()
-                        || f % PAGE != 0)
-                {
-                    return Err(ebadf);
-                }
-                self.vm.map(addr, len, c).ok_or(einval)?;
-                #[cfg(feature = "disk-root")]
-                let obj = self.fd(e);
-                let dst = self.vm.bytes(addr, len).ok_or(fault)?;
-                dst.fill(0);
-                #[cfg(feature = "disk-root")]
-                if !anon {
-                    io.files.read(obj, dst, Some(f))?;
-                }
-                #[cfg(not(feature = "disk-root"))]
-                if !anon {
-                    let n = len.min(LIBC.len() - f);
-                    dst[..n].copy_from_slice(&LIBC[f..f + n]);
-                }
-                self.next = self.next.max(end);
-                Ok(addr)
-            }
-            x86_nr::SYS_MPROTECT | x86_nr::SYS_MUNMAP => {
-                if a % PAGE != 0 || (nr == x86_nr::SYS_MPROTECT && (c as u32) & wx == wx) {
-                    return Err(einval);
-                }
-                self.vm
-                    .map(a, b, if nr == x86_nr::SYS_MUNMAP { 0 } else { c })
-                    .ok_or(einval)?;
-                Ok(0)
-            }
-            #[cfg(not(feature = "disk-root"))]
-            x86_nr::SYS_ACCESS => {
-                let mut buf = [0; 256];
-                let path = self.string(a, &mut buf)?;
-                if PROGRAMS.iter().any(|(p, _)| *p == path) {
-                    if b & 2 != 0 {
-                        Err(Errno::EACCES.as_isize())
-                    } else {
-                        Ok(0)
-                    }
-                } else {
-                    Err(Errno::ENOENT.as_isize())
-                }
-            }
-
-            x86_nr::SYS_IOCTL => Err(Errno::ENOTTY.as_isize()),
-            #[cfg(feature = "disk-root")]
-            x86_nr::SYS_FUTEX if (b as u32) & !FutexOp::PRIVATE_FLAG == FutexOp::WAKE => {
-                // No other task shares this mm. A private wake has no waiters.
-                if a & 3 != 0 {
-                    return Err(einval);
-                }
-                self.vm.get::<4>(a)?;
-                Ok(0)
-            }
-            x86_nr::SYS_PRLIMIT64 if b == 3 && c == 0 && d != 0 => {
-                self.vm
-                    .user(d, 16, true)
-                    .ok_or(fault)?
-                    .copy_from_slice(&[0u8, 0, 32, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0]);
-                Ok(0)
-            }
-            _ => {
-                serial(b"ENOSYS ");
-                hex(nr);
-                #[cfg(feature = "disk-root")]
-                {
-                    for arg in [a, b, c, d, e, f] {
-                        hex(arg);
-                    }
-                    serial(b"errno -38\r\n");
-                }
-                Err(Errno::ENOSYS.as_isize())
-            }
+        let dash = read_vfs_file(&vfs, "/bin/dash", 8 * 1024 * 1024);
+        loop {
+            let _ = run_one_process(
+                &layout,
+                vfs.clone_table(),
+                &dash,
+                &["/bin/dash", "-i"],
+                &[
+                    "PATH=/bin:/usr/bin:/sbin:/usr/sbin",
+                    "HOME=/root",
+                    "TERM=vt100",
+                    "PS1=rusnux# ",
+                ],
+                boot_cr3,
+            );
+            let _ = overlay.sync();
         }
     }
 }

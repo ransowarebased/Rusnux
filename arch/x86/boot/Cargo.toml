@@ -18,14 +18,23 @@ bench = false
 [features]
 default = []
 uefi-boot = ["dep:rusnux-fonts"]
-userspace = ["uefi-boot", "dep:rusnux-arch", "dep:rusnux-uapi"]
+userspace = [
+    "uefi-boot",
+    "dep:rusnux-arch",
+    "dep:rusnux-uapi",
+    "dep:rusnux-kernel-core",
+    "dep:rusnux-linux-compat",
+    "dep:rusnux-mm",
+    "dep:rusnux-fs",
+    "dep:rusnux-linux",
+    "dep:rusnux-tty",
+]
 disk-root = [
     "userspace",
     "dep:rusnux-ahci",
     "dep:rusnux-overlayfs",
     "dep:rusnux-isofs",
     "dep:rusnux-block",
-    "dep:linked_list_allocator",
 ]
 
 [dependencies]
@@ -33,11 +42,16 @@ rusnux-arch-x86 = { path = ".." }
 rusnux-arch = { path = "../..", optional = true }
 rusnux-fonts = { path = "../../../lib/fonts", optional = true }
 rusnux-uapi = { path = "../../../include/uapi", optional = true }
+rusnux-kernel-core = { path = "../../../kernel", optional = true }
+rusnux-linux-compat = { path = "../../../kernel/compat", optional = true }
+rusnux-mm = { path = "../../../mm", features = ["global-alloc"], optional = true }
+rusnux-fs = { path = "../../../fs", optional = true }
+rusnux-linux = { path = "../../../include/linux", features = ["alloc"], optional = true }
+rusnux-tty = { path = "../../../drivers/tty", optional = true }
 rusnux-ahci = { path = "../../../drivers/ata", optional = true }
 rusnux-overlayfs = { path = "../../../fs/overlayfs", optional = true }
 rusnux-isofs = { path = "../../../fs/isofs", optional = true }
 rusnux-block = { path = "../../../block", optional = true }
-linked_list_allocator = { version = "0.10.6", default-features = false, optional = true }
 
 [lints]
 workspace = true

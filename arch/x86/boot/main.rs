@@ -1,28 +1,27 @@
 //! `BOOTX64.EFI`: the x86-64 UEFI entry (Linux `arch/x86/boot/main.c`).
 //!
 //! A package of its own, outside `rusnux-arch-x86`, so the boot image can link
-//! the crates that depend on the architecture HAL.
+//! `rusnux-kernel-core` and the crates that depend on the architecture HAL.
 #![no_std]
 #![no_main]
 
-#[cfg(feature = "disk-root")]
+#[cfg(feature = "userspace")]
 extern crate alloc;
 // The modules of the image are siblings of `boot/`.
-#[cfg(feature = "userspace")]
-#[path = "../entry/mod.rs"]
-mod entry;
 #[cfg(feature = "userspace")]
 #[path = "../kernel/mod.rs"]
 mod kernel;
 #[cfg(feature = "userspace")]
-#[path = "../mm/mod.rs"]
-mod mm;
+#[path = "../mm/init.rs"]
+mod mm_init;
 #[cfg(feature = "disk-root")]
 #[path = "../pci/mod.rs"]
 mod pci;
 mod tty;
 
 use core::{cell::UnsafeCell, panic::PanicInfo};
+#[cfg(feature = "userspace")]
+use rusnux_arch_x86::boot::pe::{loaded_image_info, EfiGuid, HandleProtocolFn};
 use rusnux_arch_x86::{irqflags, power::park_cpu as halt};
 #[cfg(feature = "userspace")]
 use tty::hex;
@@ -49,6 +48,13 @@ struct BootServices {
     before_map: [usize; 4],
     get_map:
         unsafe extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> usize,
+    #[cfg(feature = "userspace")]
+    before_handle: [usize; 11],
+    #[cfg(feature = "userspace")]
+    handle_protocol: HandleProtocolFn,
+    #[cfg(feature = "userspace")]
+    before_exit: [usize; 9],
+    #[cfg(not(feature = "userspace"))]
     before_exit: [usize; 21],
     exit: unsafe extern "efiapi" fn(usize, usize) -> usize,
     monotonic: usize,
@@ -56,6 +62,16 @@ struct BootServices {
     before_locate: [usize; 8],
     locate: unsafe extern "efiapi" fn(*const u32, usize, *mut usize) -> usize,
 }
+
+#[cfg(feature = "userspace")]
+const _: () = {
+    assert!(core::mem::offset_of!(BootServices, get_map) == 56);
+    assert!(core::mem::offset_of!(BootServices, handle_protocol) == 152);
+    assert!(core::mem::offset_of!(BootServices, exit) == 232);
+    assert!(core::mem::offset_of!(BootServices, stall) == 248);
+    assert!(core::mem::offset_of!(BootServices, locate) == 320);
+    let _ = core::mem::size_of::<EfiGuid>();
+};
 
 #[repr(align(16))]
 struct MapBuf(UnsafeCell<[u8; 128 * 1024]>);
@@ -67,17 +83,19 @@ static MAP: MapBuf = MapBuf(UnsafeCell::new([0; 128 * 1024]));
 
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
-    #[cfg(feature = "disk-root")]
+    #[cfg(feature = "userspace")]
     if let Some(loc) = _info.location() {
         serial(loc.file().as_bytes());
+        serial(b":");
         hex(loc.line() as usize);
+        serial(b"\r\n");
     }
     serial(b"PANIC\r\n");
     halt()
 }
 
 /// UEFI application entry point that initializes serial logging, exits boot
-/// services, and hands control to the x86-64 kernel.
+/// services, and hands control to the unified Rusnux kernel.
 ///
 /// # Safety
 /// Must be called once by UEFI firmware with a valid `image` handle and
@@ -89,12 +107,12 @@ unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> u
     // SAFETY: the entry ABI supplies a valid table until ExitBootServices succeeds.
     let boot = unsafe { &*(*table).boot };
     #[cfg(feature = "userspace")]
-    // SAFETY: GOP and the clock callbacks are queried before firmware handoff.
-    let (screen, clock) = unsafe {
-        (
-            kernel::console::locate(boot.locate),
-            kernel::Clock::start((*(*table).runtime).get_time, boot.stall),
-        )
+    // SAFETY: Loaded image, GOP, and clock callbacks are queried before firmware handoff.
+    let (loaded, screen, clock) = unsafe {
+        let loaded = loaded_image_info(boot.handle_protocol, image);
+        let screen = kernel::console::locate(boot.locate);
+        let clock = kernel::Clock::start((*(*table).runtime).get_time, boot.stall);
+        (loaded, screen, clock)
     };
     // This single EFI entry exclusively owns the static scratch buffer.
     let map = MAP.0.get().cast::<u8>();
@@ -125,15 +143,24 @@ unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> u
                     .any(|d| d[..4] == 7u32.to_le_bytes())
                 {
                     serial(b"Rusnux x86_64 conventional RAM found, ExitBootServices OK\r\n");
-                    #[cfg(all(feature = "userspace", not(feature = "disk-root")))]
-                    // SAFETY: the CPU owns the low identity mapping with interrupts disabled.
-                    unsafe {
-                        kernel::run(screen, clock)
-                    }
-                    #[cfg(feature = "disk-root")]
-                    // SAFETY: firmware has released the CPU. The boot image owns the new stack.
-                    unsafe {
-                        mm::init::enter(screen, clock)
+                    #[cfg(feature = "userspace")]
+                    {
+                        let Some(loaded) = loaded else {
+                            serial(b"FAILED loaded image PE .text extraction\r\n");
+                            halt();
+                        };
+                        // SAFETY: firmware has released the CPU; mm_init owns the new stack,
+                        // heap, PMM, and boot W^X page tables.
+                        unsafe {
+                            mm_init::enter(
+                                screen,
+                                clock,
+                                loaded,
+                                descriptors,
+                                stride,
+                                efi_main as *const () as usize,
+                            )
+                        }
                     }
                 } else {
                     serial(b"No conventional RAM\r\n");

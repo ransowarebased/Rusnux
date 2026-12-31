@@ -127,6 +127,41 @@ abort:
     jne fail
     cmp dword ptr [rsp+80], 9
     jne fail
+    // Verify sigaltstack(2) (syscall 131): install, query old_ss, disable.
+    inc r12d
+    sub rsp, 64
+    lea rax, [rsp+512]
+    mov [rsp+0], rax
+    mov dword ptr [rsp+8], 0
+    mov dword ptr [rsp+12], 0
+    mov qword ptr [rsp+16], 4096
+    mov eax, 131
+    mov rdi, rsp
+    xor esi, esi
+    syscall
+    test rax, rax
+    jne fail
+    mov eax, 131
+    xor edi, edi
+    lea rsi, [rsp+24]
+    syscall
+    test rax, rax
+    jne fail
+    lea rax, [rsp+512]
+    cmp [rsp+24], rax
+    jne fail
+    cmp qword ptr [rsp+40], 4096
+    jne fail
+    mov dword ptr [rsp+8], 2
+    mov qword ptr [rsp+16], 0
+    mov qword ptr [rsp+0], 0
+    mov eax, 131
+    mov rdi, rsp
+    xor esi, esi
+    syscall
+    test rax, rax
+    jne fail
+    add rsp, 64
     xor r12d, r12d
 fail:
     mov rdi, r12

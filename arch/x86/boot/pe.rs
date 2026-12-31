@@ -171,16 +171,29 @@ pub fn pe_text_range(image_base: usize, image_bytes: &[u8]) -> Option<(usize, us
     Some((base, len))
 }
 
+/// Loaded PE32+ image bounds and page-aligned executable `.text` range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadedImageInfo {
+    /// Base virtual address where UEFI loaded the image.
+    pub image_base: usize,
+    /// Total image size in bytes reported by firmware.
+    pub image_size: usize,
+    /// Page-aligned base virtual address of the executable `.text` section(s).
+    pub text_base: usize,
+    /// Page-aligned length of the executable `.text` section(s) in bytes.
+    pub text_len: usize,
+}
+
 /// Queries `EFI_LOADED_IMAGE_PROTOCOL` for `image_handle` and extracts the
-/// page-aligned `(text_base, text_len)` range of the loaded PE32+ image.
+/// loaded image bounds and page-aligned `.text` range.
 ///
 /// # Safety
 /// Must be called before `ExitBootServices` with valid `handle_protocol` and
 /// `image_handle` values supplied by UEFI firmware.
-pub unsafe fn loaded_image_text(
+pub unsafe fn loaded_image_info(
     handle_protocol: HandleProtocolFn,
     image_handle: usize,
-) -> Option<(usize, usize)> {
+) -> Option<LoadedImageInfo> {
     let mut proto_ptr = 0usize;
     // SAFETY: Caller guarantees valid boot-services callback and image handle.
     let status = unsafe {
@@ -201,7 +214,28 @@ pub unsafe fn loaded_image_text(
     }
     // SAFETY: Loaded image spans `[image_base, image_base + image_size)`.
     let bytes = unsafe { core::slice::from_raw_parts(info.image_base as *const u8, size) };
-    pe_text_range(info.image_base, bytes)
+    let (text_base, text_len) = pe_text_range(info.image_base, bytes)?;
+    Some(LoadedImageInfo {
+        image_base: info.image_base,
+        image_size: size,
+        text_base,
+        text_len,
+    })
+}
+
+/// Queries `EFI_LOADED_IMAGE_PROTOCOL` for `image_handle` and extracts the
+/// page-aligned `(text_base, text_len)` range of the loaded PE32+ image.
+///
+/// # Safety
+/// Must be called before `ExitBootServices` with valid `handle_protocol` and
+/// `image_handle` values supplied by UEFI firmware.
+pub unsafe fn loaded_image_text(
+    handle_protocol: HandleProtocolFn,
+    image_handle: usize,
+) -> Option<(usize, usize)> {
+    // SAFETY: Forwarded caller contract.
+    let info = unsafe { loaded_image_info(handle_protocol, image_handle) }?;
+    Some((info.text_base, info.text_len))
 }
 
 #[cfg(test)]
