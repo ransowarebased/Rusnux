@@ -6,7 +6,7 @@ license.workspace = true
 
 [[test]]
 name = "overlayfs"
-path = "overlayfs.rs"
+path = "layers.rs"
 
 [dev-dependencies]
 rusnux-block = { path = "../../../../../block" }

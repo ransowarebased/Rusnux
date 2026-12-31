@@ -107,9 +107,9 @@ impl Vm<'_> {
     }
 
     fn helper(&mut self, id: i32, r: &[u64; 11], env: &mut dyn Env) -> Option<u64> {
-        const EINVAL: u64 = -22i64 as u64;
-        const ENOENT: u64 = -2i64 as u64;
-        const EFAULT: u64 = -14i64 as u64;
+        const EINVAL: u64 = (-22i64).cast_unsigned();
+        const ENOENT: u64 = (-2i64).cast_unsigned();
+        const EFAULT: u64 = (-14i64).cast_unsigned();
         Some(match id {
             FN_MAP_LOOKUP_ELEM | FN_MAP_UPDATE_ELEM | FN_MAP_DELETE_ELEM => {
                 let map = u32::try_from(r[1].checked_sub(MAP_BASE)?).ok()?;
@@ -196,7 +196,7 @@ fn alu64(op: u8, d: u64, s: u64) -> u64 {
         XOR => d ^ s,
         LSH => d << (s & 63),
         RSH => d >> (s & 63),
-        ARSH => ((d as i64) >> (s & 63)) as u64,
+        ARSH => (d.cast_signed() >> (s & 63)).cast_unsigned(),
         NEG => d.wrapping_neg(),
         _ => s, // MOV
     }
@@ -208,7 +208,7 @@ fn alu32(op: u8, d: u32, s: u32) -> u32 {
         MOD => d.checked_rem(s).unwrap_or(d),
         LSH => d << (s & 31),
         RSH => d >> (s & 31),
-        ARSH => ((d as i32) >> (s & 31)) as u32,
+        ARSH => (d.cast_signed() >> (s & 31)).cast_unsigned(),
         _ => alu64(op, u64::from(d), u64::from(s)) as u32,
     }
 }
@@ -264,7 +264,11 @@ pub fn run(
         let op = i.code & 0xf0;
         match i.code & 0x07 {
             ALU64 => {
-                let s = if i.code & X != 0 { r[src] } else { i64::from(i.imm) as u64 };
+                let s = if i.code & X != 0 {
+                    r[src]
+                } else {
+                    i64::from(i.imm).cast_unsigned()
+                };
                 r[dst] = alu64(op, r[dst], s);
             }
             ALU => {
@@ -279,21 +283,29 @@ pub fn run(
                         _ => r[dst],
                     };
                 } else {
-                    let s = if i.code & X != 0 { r[src] as u32 } else { i.imm as u32 };
+                    let s = if i.code & X != 0 {
+                        r[src] as u32
+                    } else {
+                        i.imm.cast_unsigned()
+                    };
                     r[dst] = u64::from(alu32(op, r[dst] as u32, s));
                 }
             }
             LDX => {
-                let addr = r[src].wrapping_add(i64::from(i.off) as u64);
+                let addr = r[src].wrapping_add(i64::from(i.off).cast_unsigned());
                 r[dst] = vm.load(addr, size_of_code(i.code)).ok_or(fault)?;
             }
             ST => {
-                let addr = r[dst].wrapping_add(i64::from(i.off) as u64);
-                vm.store(addr, size_of_code(i.code), i64::from(i.imm) as u64)
-                    .ok_or(fault)?;
+                let addr = r[dst].wrapping_add(i64::from(i.off).cast_unsigned());
+                vm.store(
+                    addr,
+                    size_of_code(i.code),
+                    i64::from(i.imm).cast_unsigned(),
+                )
+                .ok_or(fault)?;
             }
             STX => {
-                let addr = r[dst].wrapping_add(i64::from(i.off) as u64);
+                let addr = r[dst].wrapping_add(i64::from(i.off).cast_unsigned());
                 let len = size_of_code(i.code);
                 let value = if i.code & 0xe0 == XADD {
                     vm.load(addr, len).ok_or(fault)?.wrapping_add(r[src])
@@ -306,15 +318,16 @@ pub fn run(
                 if i.code == LD_IMM64 {
                     let hi = prog.get(pc + 1).ok_or(fault)?;
                     r[dst] = if i.src == PSEUDO_MAP_FD {
-                        MAP_BASE + u64::from(i.imm as u32)
+                        MAP_BASE + u64::from(i.imm.cast_unsigned())
                     } else {
-                        u64::from(i.imm as u32) | (u64::from(hi.imm as u32) << 32)
+                        u64::from(i.imm.cast_unsigned())
+                            | (u64::from(hi.imm.cast_unsigned()) << 32)
                     };
                     next = pc + 2;
                 } else {
                     let mut off = i64::from(i.imm);
                     if i.code & 0xe0 == IND {
-                        off = off.wrapping_add(i64::from(r[src] as u32 as i32));
+                        off = off.wrapping_add(i64::from((r[src] as u32).cast_signed()));
                     }
                     let len = size_of_code(i.code);
                     let bytes = usize::try_from(off)
@@ -334,12 +347,22 @@ pub fn run(
                 }
                 JA => next = pc + 1 + usize::try_from(i.off).map_err(|_| fault)?,
                 _ => {
-                    let s = if i.code & X != 0 { r[src] } else { i64::from(i.imm) as u64 };
+                    let s = if i.code & X != 0 {
+                        r[src]
+                    } else {
+                        i64::from(i.imm).cast_unsigned()
+                    };
                     let hit = if class == JMP32 {
                         let (d, s) = (r[dst] as u32, s as u32);
-                        taken(op, d.into(), s.into(), (d as i32).into(), (s as i32).into())
+                        taken(
+                            op,
+                            d.into(),
+                            s.into(),
+                            d.cast_signed().into(),
+                            s.cast_signed().into(),
+                        )
                     } else {
-                        taken(op, r[dst], s, r[dst] as i64, s as i64)
+                        taken(op, r[dst], s, r[dst].cast_signed(), s.cast_signed())
                     };
                     if hit {
                         next = pc + 1 + usize::try_from(i.off).map_err(|_| fault)?;

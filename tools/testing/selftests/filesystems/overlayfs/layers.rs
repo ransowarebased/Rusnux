@@ -158,32 +158,10 @@ const WRITE: Open = Open {
     exclusive: false,
 };
 
-#[test]
-#[ignore = "requires LIVE_ISO"]
-fn copy_up_whiteouts_and_remount() {
-    let disk = Disk::new();
-    let mut root = mount(&order(), disk.clone());
-    assert_eq!(root.generation(), 0);
-    assert_eq!(bytes(&mut root, "/etc/hostname"), b"puppypc\n");
-    let name = root.open("/etc/hostname", WRITE).unwrap();
-    root.write(&name, 0, b"rusnux").unwrap();
-    assert_eq!(bytes(&mut root, "/etc/hostname"), b"rusnuxc\n");
-    root.unlink("/etc/issue", false).unwrap();
-    root.mkdir("/root/demo", 0o700).unwrap();
-    let file = root.open("/root/demo/record", WRITE).unwrap();
-    root.write(&file, 5, b"saved").unwrap();
-    assert_eq!(root.write(&file, usize::MAX, b"bad"), Err(Error::Limit));
-    root.rename("/root/demo/record", "/root/demo/state", false)
-        .unwrap();
-    root.symlink("/root/latest", "./demo/state").unwrap();
-    root.sync().unwrap();
-    root.sync().unwrap();
-    assert_eq!(&disk.0.borrow().writes, &[8, 0, 1, 0]);
-    drop(root);
-    let mut root = mount(&order(), disk.clone());
+fn verify_remount_and_unlink(root: &mut Root<Disc, Disk>) {
     assert_eq!(root.generation(), 1);
-    assert_eq!(bytes(&mut root, "/etc/hostname"), b"rusnuxc\n");
-    assert_eq!(bytes(&mut root, "/root/latest"), b"\0\0\0\0\0saved");
+    assert_eq!(bytes(root, "/etc/hostname"), b"rusnuxc\n");
+    assert_eq!(bytes(root, "/root/latest"), b"\0\0\0\0\0saved");
     assert_eq!(
         root.lookup("/root/latest", true).unwrap().stat().mode,
         FILE | 0o640
@@ -208,6 +186,32 @@ fn copy_up_whiteouts_and_remount() {
     assert_eq!(root.contents(&held, 100).unwrap(), b"\0\0\0\0\0saved");
     root.unlink("/root/demo", true).unwrap();
     root.sync().unwrap();
+}
+
+#[test]
+#[ignore = "requires LIVE_ISO"]
+fn copy_up_whiteouts_and_remount() {
+    let disk = Disk::new();
+    let mut root = mount(&order(), disk.clone());
+    assert_eq!(root.generation(), 0);
+    assert_eq!(bytes(&mut root, "/etc/hostname"), b"puppypc\n");
+    let name = root.open("/etc/hostname", WRITE).unwrap();
+    root.write(&name, 0, b"rusnux").unwrap();
+    assert_eq!(bytes(&mut root, "/etc/hostname"), b"rusnuxc\n");
+    root.unlink("/etc/issue", false).unwrap();
+    root.mkdir("/root/demo", 0o700).unwrap();
+    let file = root.open("/root/demo/record", WRITE).unwrap();
+    root.write(&file, 5, b"saved").unwrap();
+    assert_eq!(root.write(&file, usize::MAX, b"bad"), Err(Error::Limit));
+    root.rename("/root/demo/record", "/root/demo/state", false)
+        .unwrap();
+    root.symlink("/root/latest", "./demo/state").unwrap();
+    root.sync().unwrap();
+    root.sync().unwrap();
+    assert_eq!(&disk.0.borrow().writes, &[8, 0, 1, 0]);
+    drop(root);
+    let mut root = mount(&order(), disk.clone());
+    verify_remount_and_unlink(&mut root);
     drop(root);
     let mut root = mount(&order(), disk);
     assert_eq!(root.generation(), 2);

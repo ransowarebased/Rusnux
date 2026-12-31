@@ -32,6 +32,10 @@ fn open(rt: &mut KernelSyscallRuntime, path: &[u8], flags: i32) -> Result<usize,
     rt.sys_openat(AT_FDCWD, ptr(path), flags, 0o644)
 }
 
+fn open_fd(rt: &mut KernelSyscallRuntime, path: &[u8], flags: i32) -> Result<i32, Errno> {
+    i32::try_from(open(rt, path, flags)?).map_err(|_| Errno::EMFILE)
+}
+
 fn relabel(rt: &mut KernelSyscallRuntime, path: &[u8], label: &[u8]) -> Result<usize, Errno> {
     rt.sys_setxattr(ptr(path), ptr(XATTR), ptr(label), label.len(), 0, true)
 }
@@ -51,10 +55,10 @@ fn setup(rt: &mut KernelSyscallRuntime) -> Result<(), Errno> {
     rt.sys_mkdirat(AT_FDCWD, ptr(b"/tmp/se\0"), 0o755)?;
     relabel(rt, b"/tmp/se\0", b"test_u:object_r:work_t:s0\0")?;
     rt.sys_mkdirat(AT_FDCWD, ptr(b"/tmp/se/locked\0"), 0o755)?;
-    let fd = open(rt, b"/tmp/se/locked/inner\0", O_WRONLY | O_CREAT)? as i32;
+    let fd = open_fd(rt, b"/tmp/se/locked/inner\0", O_WRONLY | O_CREAT)?;
     rt.sys_close(fd)?;
     relabel(rt, b"/tmp/se/locked\0", b"test_u:object_r:locked_t:s0\0")?;
-    let fd = open(rt, b"/tmp/se/data\0", O_WRONLY | O_CREAT)? as i32;
+    let fd = open_fd(rt, b"/tmp/se/data\0", O_WRONLY | O_CREAT)?;
     rt.sys_write(fd, ptr(b"data"), 4)?;
     rt.sys_close(fd)?;
     relabel(rt, b"/tmp/se/data\0", b"test_u:object_r:data_t:s0\0")?;
@@ -64,7 +68,7 @@ fn setup(rt: &mut KernelSyscallRuntime) -> Result<(), Errno> {
 /// Creation in an allowed directory, then everything the policy leaves out.
 fn check_directory(rt: &mut KernelSyscallRuntime) -> Result<bool, Errno> {
     let denied = Err(Errno::EACCES);
-    let fd = open(rt, b"/tmp/se/made\0", O_WRONLY | O_CREAT)? as i32;
+    let fd = open_fd(rt, b"/tmp/se/made\0", O_WRONLY | O_CREAT)?;
     if rt.sys_write(fd, ptr(b"x"), 1) != Ok(1) {
         return Ok(false);
     }
@@ -96,7 +100,7 @@ fn check_directory(rt: &mut KernelSyscallRuntime) -> Result<bool, Errno> {
 fn check_file(rt: &mut KernelSyscallRuntime) -> Result<bool, Errno> {
     let denied = Err(Errno::EACCES);
     let data = ptr(b"/tmp/se/data\0");
-    let fd = open(rt, b"/tmp/se/data\0", O_RDONLY)? as i32;
+    let fd = open_fd(rt, b"/tmp/se/data\0", O_RDONLY)?;
     let mut buf = [0u8; 8];
     if rt.sys_read(fd, buf.as_mut_ptr() as usize, buf.len()) != Ok(4) || &buf[..4] != b"data" {
         return Ok(false);

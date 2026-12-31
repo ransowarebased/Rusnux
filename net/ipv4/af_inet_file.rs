@@ -55,9 +55,10 @@ impl InetSocket {
         nonblock: bool,
     ) -> Result<Self, Errno> {
         cx.bpf_sock_create(domain, sock_type, protocol)?;
+        let family = u16::try_from(domain).map_err(|_| Errno::EAFNOSUPPORT)?;
         let id = INET_SOCKS
             .lock()
-            .create(domain as u16, sock_type, protocol)
+            .create(family, sock_type, protocol)
             .map_err(net_to_errno)?;
         cx.set_object_label((INET_OBJECT, id), label);
         filter::sk_alloc(cx, id);

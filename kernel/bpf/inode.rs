@@ -201,7 +201,7 @@ fn on_bpffs<C: Current>(rt: &C, path: &str) -> bool {
 
 pub(crate) fn obj_pin<C: Current>(rt: &mut C, attr: &Attr) -> Result<usize, Errno> {
     let path = user_path(rt, attr.ptr(0))?;
-    let obj = obj_fd(rt, attr.u32(8) as i32)?;
+    let obj = obj_fd(rt, i32::try_from(attr.u32(8)).map_err(|_| Errno::EBADF)?)?;
     if !on_bpffs(rt, &path) {
         return Err(Errno::EPERM);
     }

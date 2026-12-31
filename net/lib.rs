@@ -50,7 +50,6 @@ pub use netlink::{
 mod tests {
     use super::*;
     use alloc::vec;
-    use alloc::vec::Vec;
     use netlink::{NLM_F_DUMP, NLM_F_REQUEST, NLMSG_DONE, NLMSG_ERROR};
 
     #[test]
@@ -115,11 +114,12 @@ mod tests {
                 let (hdr, _) = NlMsgHdr::parse(&buf[off..]).unwrap();
                 if hdr.nlmsg_type == NLMSG_DONE {
                     saw_done = true;
-                } else if req_type == RTM_GETLINK && hdr.nlmsg_type == RTM_NEWLINK {
-                    saw_reply = true;
-                } else if req_type == RTM_GETADDR && hdr.nlmsg_type == RTM_NEWADDR {
-                    saw_reply = true;
-                } else if req_type == RTM_GETROUTE && hdr.nlmsg_type == RTM_NEWROUTE {
+                } else if matches!(
+                    (req_type, hdr.nlmsg_type),
+                    (RTM_GETLINK, RTM_NEWLINK)
+                        | (RTM_GETADDR, RTM_NEWADDR)
+                        | (RTM_GETROUTE, RTM_NEWROUTE)
+                ) {
                     saw_reply = true;
                 }
                 off += netlink::nlmsg_align(hdr.nlmsg_len as usize);
@@ -136,8 +136,7 @@ mod tests {
         let _ = b.push_raw(&[0u8; 16]);
         let len = b.finish();
         nl.send(id, &req[..len]).unwrap();
-        let mut resp = Vec::new();
-        resp.resize(64, 0);
+        let mut resp = [0u8; 64];
         let (n, _, _) = nl.recv(id, &mut resp, 0).unwrap();
         let (hdr, payload) = NlMsgHdr::parse(&resp[..n]).unwrap();
         assert_eq!(hdr.nlmsg_type, NLMSG_ERROR);
@@ -186,16 +185,8 @@ mod tests {
         let u1 = tbl.create(AF_INET6, inet::SOCK_DGRAM, 0).unwrap();
         let u2 = tbl.create(AF_INET, inet::SOCK_DGRAM, 0).unwrap();
         tbl.bind(u1, InetAddr::V6 { ip: [0; 16], port: 23456 }).unwrap();
-        let (n, _) = (
-            tbl.sendto(
-                u2,
-                b"dgram",
-                Some(InetAddr::V4 { ip: [127, 0, 0, 1], port: 23456 }),
-                0,
-            )
-            .unwrap(),
-            (),
-        );
+        let to = Some(InetAddr::V4 { ip: [127, 0, 0, 1], port: 23456 });
+        let n = tbl.sendto(u2, b"dgram", to, 0).unwrap();
         assert_eq!(n, 5);
         let (rn, src) = tbl.recvfrom(u1, &mut buf, 0).unwrap();
         assert_eq!(&buf[..rn], b"dgram");

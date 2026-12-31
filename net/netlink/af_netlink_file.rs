@@ -49,9 +49,10 @@ impl NetlinkSocket {
         label: SocketLabel,
         nonblock: bool,
     ) -> Result<Self, Errno> {
+        let proto = u32::try_from(protocol).map_err(|_| Errno::EPROTONOSUPPORT)?;
         let id = NETLINK_SOCKS
             .lock()
-            .create(sock_type, protocol as u32)
+            .create(sock_type, proto)
             .map_err(net_to_errno)?;
         cx.set_object_label((NETLINK_OBJECT, id), label);
         if nonblock {

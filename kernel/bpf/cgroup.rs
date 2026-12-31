@@ -90,7 +90,7 @@ pub(crate) fn prog_attach<C: Current>(
     attach: bool,
     attr: &Attr,
 ) -> Result<usize, Errno> {
-    let cgroup = cgroup_fd(rt, attr.u32(0) as i32)?;
+    let cgroup = cgroup_fd(rt, i32::try_from(attr.u32(0)).map_err(|_| Errno::EBADF)?)?;
     let (kind, flags) = (attr.u32(8) as usize, attr.u32(12));
     let wanted = match kind {
         ATTACH_INGRESS | ATTACH_EGRESS => ProgType::CgroupSkb,
@@ -99,7 +99,7 @@ pub(crate) fn prog_attach<C: Current>(
     };
     // A zero program fd detaches the single attached program.
     let prog = if attach || attr.u32(4) != 0 {
-        let id = prog_fd(rt, attr.u32(4) as i32)?;
+        let id = prog_fd(rt, i32::try_from(attr.u32(4)).map_err(|_| Errno::EBADF)?)?;
         if BPF.lock().program(id).map(|p| p.ptype) != Some(wanted) {
             return Err(Errno::EINVAL);
         }

@@ -98,7 +98,7 @@ impl Registry {
         for insn in &mut insns {
             if insn.code == LD_IMM64 && insn.src == PSEUDO_MAP_FD {
                 let id = map_of_fd(insn.imm).ok_or(Ok(BpfError::Invalid))?;
-                insn.imm = id as i32;
+                insn.imm = i32::try_from(id).map_err(|_| Ok(BpfError::NoMemory))?;
                 if !used.contains(&id) {
                     used.push(id);
                 }

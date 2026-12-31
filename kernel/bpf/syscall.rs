@@ -128,7 +128,8 @@ pub(crate) fn prog_fd<C: Current>(cx: &C, fd: i32) -> Result<u32, Errno> {
 /// A new descriptor that takes over one reference to `obj`.
 pub(crate) fn new_fd<C: Current>(cx: &mut C, obj: ObjRef) -> Result<usize, Errno> {
     let file = alloc_file(BpfFile(obj), None, 0);
-    cx.fd_install(file, FD_CLOEXEC).map(|fd| fd as usize)
+    cx.fd_install(file, FD_CLOEXEC)
+        .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF))
 }
 
 /// The open file of a map or program, holding one reference to it.
@@ -140,7 +141,8 @@ impl<C: FileContext> FileOperations<C> for BpfFile {
     }
 
     fn getattr(&self, _file: &File<C>, _cx: &mut C, fd: i32, stat: &mut Stat) -> Result<(), Errno> {
-        stat.st_ino = 4400 + fd as u64;
+        let fd_ino = u64::try_from(fd).map_err(|_| Errno::EBADF)?;
+        stat.st_ino = 4400 + fd_ino;
         stat.st_mode = 0o100_600;
         Ok(())
     }
@@ -231,7 +233,7 @@ pub fn sys_bpf<C: BpfHost>(rt: &mut C, cmd: i32, uattr: usize, size: u32) -> Res
 }
 
 fn map_elem<C: Current>(rt: &mut C, cmd: i32, attr: &Attr) -> Result<usize, Errno> {
-    let id = map_fd(rt, attr.u32(0) as i32)?;
+    let id = map_fd(rt, i32::try_from(attr.u32(0)).map_err(|_| Errno::EBADF)?)?;
     let (key_size, value_size) = {
         let bpf = BPF.lock();
         let map = bpf.map(id).ok_or(Errno::EBADF)?;
@@ -302,7 +304,7 @@ fn prog_load<C: Current>(rt: &mut C, attr: &Attr) -> Result<usize, Errno> {
         .iter()
         .enumerate()
         .filter_map(|(fd, e)| match e.as_ref()?.file.private::<BpfFile>()?.0 {
-            ObjRef::Map(id) => Some((fd as i32, id)),
+            ObjRef::Map(id) => Some((i32::try_from(fd).ok()?, id)),
             ObjRef::Prog(_) => None,
         })
         .collect();
@@ -326,7 +328,7 @@ fn prog_load<C: Current>(rt: &mut C, attr: &Attr) -> Result<usize, Errno> {
 }
 
 fn test_run<C: BpfHost>(rt: &mut C, uattr: usize, attr: &Attr) -> Result<usize, Errno> {
-    let id = prog_fd(rt, attr.u32(0) as i32)?;
+    let id = prog_fd(rt, i32::try_from(attr.u32(0)).map_err(|_| Errno::EBADF)?)?;
     let size = attr.u32(8) as usize;
     if size > 4096 {
         return Err(Errno::EINVAL);

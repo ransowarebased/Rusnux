@@ -376,27 +376,31 @@ fn test_runtime_syscalls() -> SelfTestResult {
     {
         return SelfTestResult::fail("runtime", "uname mismatch");
     }
-    let epfd = dispatch_syscall(&mut rt, SYS_EPOLL_CREATE1, [0; 6]);
-    if epfd < 3 || dispatch_syscall(&mut rt, SYS_CLOSE, [epfd as usize, 0, 0, 0, 0, 0]) != 0 {
+    let Ok(epfd) = usize::try_from(dispatch_syscall(&mut rt, SYS_EPOLL_CREATE1, [0; 6])) else {
+        return SelfTestResult::fail("runtime", "epoll_create1/close failed");
+    };
+    if epfd < 3 || dispatch_syscall(&mut rt, SYS_CLOSE, [epfd, 0, 0, 0, 0, 0]) != 0 {
         return SelfTestResult::fail("runtime", "epoll_create1/close failed");
     }
     if !futex_wait_wake::run(&mut rt) {
         return SelfTestResult::fail("runtime", "futex wait/wake mismatch");
     }
     let path = b"/dev/binder\0";
-    let bfd = dispatch_syscall(
+    let Ok(bfd) = usize::try_from(dispatch_syscall(
         &mut rt,
         SYS_OPENAT,
         [
-            rusnux_kernel_core::runtime::AT_FDCWD as usize,
+            (rusnux_kernel_core::runtime::AT_FDCWD as isize).cast_unsigned(),
             path.as_ptr() as usize,
             0,
             0,
             0,
             0,
         ],
-    );
-    if bfd < 3 || dispatch_syscall(&mut rt, SYS_CLOSE, [bfd as usize, 0, 0, 0, 0, 0]) != 0 {
+    )) else {
+        return SelfTestResult::fail("runtime", "openat /dev/binder failed");
+    };
+    if bfd < 3 || dispatch_syscall(&mut rt, SYS_CLOSE, [bfd, 0, 0, 0, 0, 0]) != 0 {
         return SelfTestResult::fail("runtime", "openat /dev/binder failed");
     }
     SelfTestResult::pass("runtime", "syscalls/epoll/futex/devfs ok")
@@ -414,10 +418,13 @@ fn test_seccomp_fork() -> SelfTestResult {
     use rusnux_linux_compat::syscall_nr::SYS_GETPID;
 
     let fail = |detail| SelfTestResult::fail("seccomp-fork", detail);
+    let Ok(eperm) = u32::try_from(Errno::EPERM.code()) else {
+        return fail("invalid EPERM code");
+    };
     let prog = [
         SockFilter::stmt(BPF_LD | BPF_W | BPF_ABS, 0),
         SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_GETPID as u32, 0, 1),
-        SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | Errno::EPERM.code() as u32),
+        SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | eperm),
         SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     ];
     let fprog = SockFprog {

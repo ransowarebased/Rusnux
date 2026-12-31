@@ -172,7 +172,7 @@ pub(super) fn test_mount_and_uevent() -> SelfTestResult {
     rt.unwind_on_exit = false;
     rt.attach_vfs(init_vfs_mounts());
 
-    let cwd = AT_FDCWD as usize;
+    let cwd = (AT_FDCWD as isize).cast_unsigned();
     let dir = c"/dev/selftest-mnt".as_ptr() as usize;
     let devtmpfs = c"devtmpfs".as_ptr() as usize;
     let sysfs = c"sysfs".as_ptr() as usize;
@@ -208,36 +208,41 @@ pub(super) fn test_mount_and_uevent() -> SelfTestResult {
 
     // A coldplug write to a `uevent` file reaches a netlink listener.
     let sock = call(&mut rt, SYS_SOCKET, [16, 2, 15, 0, 0, 0]);
+    let Ok(sock_fd) = usize::try_from(sock) else {
+        return SelfTestResult::fail("uevent", "netlink socket failed");
+    };
     // struct sockaddr_nl { family, pad, pid = 0, groups = 1 }
     let address: [u32; 3] = [16, 0, 1];
     check!(
         "uevent",
-        sock >= 0
-            && call(
-                &mut rt,
-                SYS_BIND,
-                [sock as usize, address.as_ptr() as usize, 12, 0, 0, 0]
-            ) == 0,
+        call(
+            &mut rt,
+            SYS_BIND,
+            [sock_fd, address.as_ptr() as usize, 12, 0, 0, 0]
+        ) == 0,
         "netlink bind failed"
     );
     let uevent = c"/sys/class/mem/null/uevent".as_ptr() as usize;
     let fd = call(&mut rt, SYS_OPENAT, [cwd, uevent, 1, 0, 0, 0]);
+    let Ok(uevent_fd) = usize::try_from(fd) else {
+        return SelfTestResult::fail("uevent", "open uevent failed");
+    };
     let add = b"add\n";
+    let written = call(
+        &mut rt,
+        SYS_WRITE,
+        [uevent_fd, add.as_ptr() as usize, add.len(), 0, 0, 0],
+    );
     check!(
         "uevent",
-        fd >= 0
-            && call(
-                &mut rt,
-                SYS_WRITE,
-                [fd as usize, add.as_ptr() as usize, add.len(), 0, 0, 0]
-            ) == add.len() as isize,
+        usize::try_from(written) == Ok(add.len()),
         "write to uevent failed"
     );
     let mut msg = [0u8; 256];
     let n = call(
         &mut rt,
         SYS_RECVFROM,
-        [sock as usize, msg.as_mut_ptr() as usize, msg.len(), 0x40, 0, 0],
+        [sock_fd, msg.as_mut_ptr() as usize, msg.len(), 0x40, 0, 0],
     );
     let received = usize::try_from(n).ok().and_then(|n| msg.get(..n));
     check!(
@@ -249,7 +254,7 @@ pub(super) fn test_mount_and_uevent() -> SelfTestResult {
         }),
         "uevent message wrong"
     );
-    call(&mut rt, SYS_CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
-    call(&mut rt, SYS_CLOSE, [sock as usize, 0, 0, 0, 0, 0]);
+    call(&mut rt, SYS_CLOSE, [uevent_fd, 0, 0, 0, 0, 0]);
+    call(&mut rt, SYS_CLOSE, [sock_fd, 0, 0, 0, 0, 0]);
     SelfTestResult::pass("mount", "mount/umount/netlink uevent ok")
 }

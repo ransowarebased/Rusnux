@@ -85,7 +85,7 @@ const SO_DOMAIN: i32 = 39;
 const MAX_DGRAM_QUEUE: usize = 8;
 const MAX_UNIX_DGRAM: usize = 4096;
 
-/// Return tuple of [`UnixSocketTable::recvfrom_with_fds`]: `(bytes, peer_path, fds)`.
+/// Return tuple of `UnixSocketTable::recvfrom_with_fds`: `(bytes, peer_path, fds)`.
 pub type UnixRecvWithFds<F> = Result<(usize, Option<Vec<u8>>, Vec<F>), Errno>;
 
 struct UnixDgram<F> {
@@ -386,8 +386,8 @@ impl<F> UnixSocketTable<F> {
                 }
                 let bound = match &s.state {
                     UnixSockState::Bound { path: p }
-                    | UnixSockState::Listening { path: p, .. } => p.as_slice() == path,
-                    UnixSockState::Dgram { path: Some(p), .. } => p.as_slice() == path,
+                    | UnixSockState::Listening { path: p, .. }
+                    | UnixSockState::Dgram { path: Some(p), .. } => p.as_slice() == path,
                     _ => s.local_path.as_deref() == Some(path),
                 };
                 if bound {
@@ -925,8 +925,8 @@ impl<F> UnixSocketTable<F> {
             return Err(Errno::EBADF);
         };
         match &entry.state {
-            UnixSockState::Connected { peer: Some(_), .. } => Ok(entry.peer_path.clone()),
-            UnixSockState::Dgram {
+            UnixSockState::Connected { peer: Some(_), .. }
+            | UnixSockState::Dgram {
                 peer_slot: Some(_), ..
             } => Ok(entry.peer_path.clone()),
             UnixSockState::Dgram {
@@ -991,8 +991,8 @@ impl<F> UnixSocketTable<F> {
                 entry.so_error = 0;
                 err
             }
-            SO_SNDBUF => entry.sndbuf as i32,
-            SO_RCVBUF => entry.rcvbuf as i32,
+            SO_SNDBUF => i32::try_from(entry.sndbuf).unwrap_or(i32::MAX),
+            SO_RCVBUF => i32::try_from(entry.rcvbuf).unwrap_or(i32::MAX),
             SO_KEEPALIVE => i32::from(entry.keepalive),
             SO_PASSCRED => i32::from(entry.passcred),
             SO_ACCEPTCONN => i32::from(matches!(entry.state, UnixSockState::Listening { .. })),

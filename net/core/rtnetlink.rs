@@ -233,6 +233,11 @@ fn push_nlmsg_done(out: &mut Vec<u8>, seq: u32, pid: u32) {
     }
 }
 
+const LOOPBACK_IFINDEX_I32: i32 = {
+    assert!(LOOPBACK_IFINDEX <= i32::MAX.cast_unsigned());
+    LOOPBACK_IFINDEX.cast_signed()
+};
+
 fn push_lo_newlink(out: &mut Vec<u8>, flags: u16, seq: u32, pid: u32) {
     let mut buf = [0u8; 192];
     if let Some(mut b) = NlMsgBuilder::new(&mut buf, RTM_NEWLINK, flags, seq, pid) {
@@ -240,7 +245,7 @@ fn push_lo_newlink(out: &mut Vec<u8>, flags: u16, seq: u32, pid: u32) {
             ifi_family: AF_UNSPEC,
             ifi_pad: 0,
             ifi_type: ARPHRD_LOOPBACK,
-            ifi_index: LOOPBACK_IFINDEX as i32,
+            ifi_index: LOOPBACK_IFINDEX_I32,
             ifi_flags: LOOPBACK_FLAGS,
             ifi_change: 0,
         };
@@ -351,6 +356,94 @@ fn push_lo_route_v6(out: &mut Vec<u8>, flags: u16, seq: u32, pid: u32) {
     }
 }
 
+fn handle_getlink(
+    hdr: &NlMsgHdr,
+    payload: &[u8],
+    is_dump: bool,
+    want_ack: bool,
+    port_id: u32,
+    out: &mut Vec<u8>,
+) {
+    let seq = hdr.nlmsg_seq;
+    if is_dump {
+        push_lo_newlink(out, NLM_F_MULTI, seq, port_id);
+        push_nlmsg_done(out, seq, port_id);
+        return;
+    }
+    let req_idx = if payload.len() >= 8 {
+        i32::from_ne_bytes([payload[4], payload[5], payload[6], payload[7]])
+    } else {
+        0
+    };
+    if req_idx != 0 && req_idx != LOOPBACK_IFINDEX_I32 {
+        push_nlmsg_error(out, seq, port_id, -NetError::NoDevice.errno(), hdr);
+        return;
+    }
+    push_lo_newlink(out, 0, seq, port_id);
+    if want_ack {
+        push_nlmsg_error(out, seq, port_id, 0, hdr);
+    }
+}
+
+fn handle_getaddr(
+    hdr: &NlMsgHdr,
+    req_family: u8,
+    is_dump: bool,
+    want_ack: bool,
+    port_id: u32,
+    out: &mut Vec<u8>,
+) {
+    let seq = hdr.nlmsg_seq;
+    if is_dump {
+        if req_family == AF_UNSPEC || req_family == AF_INET {
+            push_lo_newaddr_v4(out, NLM_F_MULTI, seq, port_id);
+        }
+        if req_family == AF_UNSPEC || req_family == AF_INET6 {
+            push_lo_newaddr_v6(out, NLM_F_MULTI, seq, port_id);
+        }
+        push_nlmsg_done(out, seq, port_id);
+        return;
+    }
+    if req_family == AF_UNSPEC || req_family == AF_INET {
+        push_lo_newaddr_v4(out, 0, seq, port_id);
+    } else if req_family == AF_INET6 {
+        push_lo_newaddr_v6(out, 0, seq, port_id);
+    }
+    if want_ack {
+        push_nlmsg_error(out, seq, port_id, 0, hdr);
+    }
+}
+
+fn handle_getroute(
+    hdr: &NlMsgHdr,
+    req_family: u8,
+    is_dump: bool,
+    want_ack: bool,
+    port_id: u32,
+    out: &mut Vec<u8>,
+) {
+    let seq = hdr.nlmsg_seq;
+    if is_dump {
+        if req_family == AF_UNSPEC || req_family == AF_INET {
+            push_lo_route_v4(out, NLM_F_MULTI, seq, port_id, [127, 0, 0, 0], 8);
+            push_lo_route_v4(out, NLM_F_MULTI, seq, port_id, [127, 0, 0, 1], 32);
+        }
+        if req_family == AF_UNSPEC || req_family == AF_INET6 {
+            push_lo_route_v6(out, NLM_F_MULTI, seq, port_id);
+        }
+        push_nlmsg_done(out, seq, port_id);
+        return;
+    }
+    if req_family == AF_UNSPEC || req_family == AF_INET {
+        push_lo_route_v4(out, 0, seq, port_id, [127, 0, 0, 1], 32);
+    } else if req_family == AF_INET6 {
+        push_lo_route_v6(out, 0, seq, port_id);
+    }
+    if want_ack {
+        push_nlmsg_error(out, seq, port_id, 0, hdr);
+    }
+}
+
 /// Processes one or more `NETLINK_ROUTE` request messages in `req` and appends
 /// the serialized Netlink reply sequence into `out`.
 pub fn handle_rtnetlink_request(req: &[u8], port_id: u32, out: &mut Vec<u8>) -> Result<(), NetError> {
@@ -365,72 +458,13 @@ pub fn handle_rtnetlink_request(req: &[u8], port_id: u32, out: &mut Vec<u8>) -> 
         let is_dump = (hdr.nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP;
         let want_ack = (hdr.nlmsg_flags & NLM_F_ACK) != 0;
         let seq = hdr.nlmsg_seq;
-        let reply_flags = if is_dump { NLM_F_MULTI } else { 0 };
         let req_family = payload.first().copied().unwrap_or(AF_UNSPEC);
 
         match hdr.nlmsg_type {
             NLMSG_NOOP => {}
-            RTM_GETLINK => {
-                if is_dump {
-                    push_lo_newlink(out, reply_flags, seq, port_id);
-                    push_nlmsg_done(out, seq, port_id);
-                } else {
-                    let req_idx = if payload.len() >= 8 {
-                        i32::from_ne_bytes([payload[4], payload[5], payload[6], payload[7]])
-                    } else {
-                        0
-                    };
-                    if req_idx != 0 && req_idx != LOOPBACK_IFINDEX as i32 {
-                        push_nlmsg_error(out, seq, port_id, -NetError::NoDevice.errno(), &hdr);
-                    } else {
-                        push_lo_newlink(out, 0, seq, port_id);
-                        if want_ack {
-                            push_nlmsg_error(out, seq, port_id, 0, &hdr);
-                        }
-                    }
-                }
-            }
-            RTM_GETADDR => {
-                if is_dump {
-                    if req_family == AF_UNSPEC || req_family == AF_INET {
-                        push_lo_newaddr_v4(out, reply_flags, seq, port_id);
-                    }
-                    if req_family == AF_UNSPEC || req_family == AF_INET6 {
-                        push_lo_newaddr_v6(out, reply_flags, seq, port_id);
-                    }
-                    push_nlmsg_done(out, seq, port_id);
-                } else {
-                    if req_family == AF_UNSPEC || req_family == AF_INET {
-                        push_lo_newaddr_v4(out, 0, seq, port_id);
-                    } else if req_family == AF_INET6 {
-                        push_lo_newaddr_v6(out, 0, seq, port_id);
-                    }
-                    if want_ack {
-                        push_nlmsg_error(out, seq, port_id, 0, &hdr);
-                    }
-                }
-            }
-            RTM_GETROUTE => {
-                if is_dump {
-                    if req_family == AF_UNSPEC || req_family == AF_INET {
-                        push_lo_route_v4(out, reply_flags, seq, port_id, [127, 0, 0, 0], 8);
-                        push_lo_route_v4(out, reply_flags, seq, port_id, [127, 0, 0, 1], 32);
-                    }
-                    if req_family == AF_UNSPEC || req_family == AF_INET6 {
-                        push_lo_route_v6(out, reply_flags, seq, port_id);
-                    }
-                    push_nlmsg_done(out, seq, port_id);
-                } else {
-                    if req_family == AF_UNSPEC || req_family == AF_INET {
-                        push_lo_route_v4(out, 0, seq, port_id, [127, 0, 0, 1], 32);
-                    } else if req_family == AF_INET6 {
-                        push_lo_route_v6(out, 0, seq, port_id);
-                    }
-                    if want_ack {
-                        push_nlmsg_error(out, seq, port_id, 0, &hdr);
-                    }
-                }
-            }
+            RTM_GETLINK => handle_getlink(&hdr, payload, is_dump, want_ack, port_id, out),
+            RTM_GETADDR => handle_getaddr(&hdr, req_family, is_dump, want_ack, port_id, out),
+            RTM_GETROUTE => handle_getroute(&hdr, req_family, is_dump, want_ack, port_id, out),
             RTM_GETNEIGH | RTM_GETRULE => {
                 if is_dump {
                     push_nlmsg_done(out, seq, port_id);
@@ -682,9 +716,8 @@ impl NetlinkSocketTable {
                 entry.passcred = v32 != 0;
                 Ok(())
             }
-            (SOL_SOCKET, SO_REUSEADDR) => Ok(()),
             // Common `SOL_NETLINK` options accepted cleanly as no-ops by `iproute2`/BusyBox.
-            (SOL_NETLINK, 1..=12) => Ok(()),
+            (SOL_SOCKET, SO_REUSEADDR) | (SOL_NETLINK, 1..=12) => Ok(()),
             _ => Err(NetError::NoProtoOpt),
         }
     }
@@ -710,11 +743,11 @@ impl NetlinkSocketTable {
                 entry.so_error = 0;
                 e
             }
-            (SOL_SOCKET, SO_SNDBUF) => entry.sndbuf as i32,
-            (SOL_SOCKET, SO_RCVBUF) => entry.rcvbuf as i32,
+            (SOL_SOCKET, SO_SNDBUF) => i32::try_from(entry.sndbuf).unwrap_or(i32::MAX),
+            (SOL_SOCKET, SO_RCVBUF) => i32::try_from(entry.rcvbuf).unwrap_or(i32::MAX),
             (SOL_SOCKET, SO_PASSCRED) => i32::from(entry.passcred),
             (SOL_SOCKET, SO_DOMAIN) => i32::from(AF_NETLINK),
-            (SOL_SOCKET, SO_PROTOCOL) => entry.protocol as i32,
+            (SOL_SOCKET, SO_PROTOCOL) => i32::try_from(entry.protocol).unwrap_or(i32::MAX),
             _ => return Err(NetError::NoProtoOpt),
         };
         out[0..4].copy_from_slice(&val.to_ne_bytes());

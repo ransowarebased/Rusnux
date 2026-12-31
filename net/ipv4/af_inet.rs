@@ -1157,8 +1157,8 @@ impl InetSocketTable {
                 e.so_error = 0;
                 err
             }
-            (SOL_SOCKET, SO_SNDBUF) => e.sndbuf as i32,
-            (SOL_SOCKET, SO_RCVBUF) => e.rcvbuf as i32,
+            (SOL_SOCKET, SO_SNDBUF) => i32::try_from(e.sndbuf).unwrap_or(i32::MAX),
+            (SOL_SOCKET, SO_RCVBUF) => i32::try_from(e.rcvbuf).unwrap_or(i32::MAX),
             (SOL_SOCKET, SO_KEEPALIVE) => i32::from(e.keepalive),
             (SOL_SOCKET, SO_ACCEPTCONN) => i32::from(matches!(e.state, InetState::Listening { .. })),
             (SOL_SOCKET, SO_PROTOCOL) => e.protocol,

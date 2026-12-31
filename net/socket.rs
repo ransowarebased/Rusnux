@@ -118,7 +118,8 @@ pub(crate) fn install_socket<C: NetHost>(
     status_flags: i32,
 ) -> Result<usize, Errno> {
     let file = Arc::new(File::new(Box::new(socket), None, status_flags));
-    cx.fd_install(file, fd_flags).map(|fd| fd as usize)
+    cx.fd_install(file, fd_flags)
+        .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF))
 }
 
 /// Implements `socket(2)`.
