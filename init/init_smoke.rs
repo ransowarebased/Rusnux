@@ -112,7 +112,7 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch::Gic>
         return false;
     };
     let (text, rodata) = (sections::text(), sections::rodata());
-    if rusnux_arch::map_ram_wx(&mut pt, base, size, Some(text), Some(rodata)).is_err() {
+    if rusnux_arch::map_ram_wx(&mut pt, base, size, Some(text), &[rodata]).is_err() {
         log_warn!("el0", "RAM identity map failed");
         return false;
     }
@@ -187,7 +187,9 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch::Gic>
         let mut guard = RUNTIME.lock();
         if let Some(ref mut rt) = *guard {
             let mmap_base = loaded.brk_base.saturating_add(0x10_0000);
-            rt.set_map_page_cb(map_user_page_cb::<StaticPtAlloc>);
+            rt.set_map_page_cb(|va, pa, flags| {
+                map_user_page_cb::<StaticPtAlloc>(va, pa, flags).map_err(|_| ())
+            });
             // SAFETY: `[pool_base, pool_base + pool_size)` is the `'static`, 4 KiB-aligned,
             // identity-mapped tail of `USER_BACKING` detached under lock (`state.next` set
             // to `USER_PAGE_POOL_PAGES`), so it is writable, directly addressable, and unaliased.

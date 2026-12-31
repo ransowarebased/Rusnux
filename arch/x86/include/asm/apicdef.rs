@@ -16,8 +16,6 @@ pub const APIC_SPIV_APIC_ENABLED: u32 = 1 << 8;
 pub const APIC_LVTT: u32 = 0x320;
 /// `APIC_LVTT`: interrupt masked.
 pub const APIC_LVT_MASKED: u32 = 1 << 16;
-/// `APIC_LVTT`: the timer reloads its initial count.
-pub const APIC_LVT_TIMER_PERIODIC: u32 = 1 << 17;
 /// Timer initial count. Writing it starts the timer, and zero stops it.
 pub const APIC_TMICT: u32 = 0x380;
 /// Timer current count.

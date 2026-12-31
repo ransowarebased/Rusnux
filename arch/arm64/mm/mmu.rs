@@ -762,7 +762,7 @@ mod tests {
                 Layout::from_size_align(cap * core::mem::size_of::<TranslationTable>(), PAGE_SIZE)
                     .expect("valid table layout");
             // SAFETY: `layout` has non-zero size and 4 KiB alignment matching `TranslationTable`.
-            let ptr = unsafe { alloc_zeroed(layout) as *mut TranslationTable };
+            let ptr = unsafe { alloc_zeroed(layout).cast::<TranslationTable>() };
             assert!(!ptr.is_null(), "failed to allocate test page-table arena");
             Self {
                 ptr,
@@ -777,7 +777,7 @@ mod tests {
         fn drop(&mut self) {
             // SAFETY: `self.ptr` was allocated with `self.layout` in `TestArena::new`.
             unsafe {
-                dealloc(self.ptr as *mut u8, self.layout);
+                dealloc(self.ptr.cast::<u8>(), self.layout);
             }
         }
     }

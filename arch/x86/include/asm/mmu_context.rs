@@ -53,17 +53,13 @@ pub unsafe fn switch_mm(root_pa: usize) -> bool {
     }
 }
 
-/// Physical address of the active root table, `None` on hosted builds.
-pub(crate) fn current_root() -> Option<usize> {
-    #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
-    {
-        let cr3: u64;
-        // SAFETY: Reading `CR3` at ring 0 has no side effects.
-        unsafe {
-            core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
-        }
-        Some((cr3 & crate::mmu::ADDR_MASK) as usize)
+/// Physical address of the active root page table.
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+pub(crate) fn current_root() -> usize {
+    let cr3: u64;
+    // SAFETY: Reading `CR3` at ring 0 has no side effects.
+    unsafe {
+        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
     }
-    #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
-    None
+    (cr3 & crate::mmu::ADDR_MASK) as usize
 }

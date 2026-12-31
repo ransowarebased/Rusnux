@@ -234,7 +234,7 @@ impl TrapFrame {
 
     /// Reads the syscall return value from the frame.
     pub const fn return_val(&self) -> isize {
-        self.rax as isize
+        (self.rax as usize).cast_signed()
     }
 
     /// Captures the state needed to retry the emulated system call.
@@ -293,7 +293,7 @@ impl TrapFrame {
     /// Writes the syscall return value into `rax`.
     #[inline]
     pub fn set_return_val(&mut self, val: isize) {
-        self.rax = val as u64;
+        self.rax = val.cast_unsigned() as u64;
     }
 
     fn is_exception(&self) -> bool {

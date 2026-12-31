@@ -647,12 +647,11 @@ fn run_secondary(logical_id: usize, mpidr: u64) -> ! {
         // SAFETY: Only `register_secondary_entry` writes `SecondaryEntryFn` pointers to `SECONDARY_ENTRY`.
         let entry: SecondaryEntryFn = unsafe { core::mem::transmute(ptr) };
         entry(logical_id, mpidr)
-    } else {
-        barrier::dsb_sy();
-        barrier::sev();
-        loop {
-            barrier::wfi();
-        }
+    }
+    barrier::dsb_sy();
+    barrier::sev();
+    loop {
+        barrier::wfi();
     }
 }
 

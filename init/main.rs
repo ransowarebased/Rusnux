@@ -66,7 +66,7 @@ fn run_init_process(
                 ram,
                 mmio,
                 Some(memory::sections::text()),
-                Some(memory::sections::rodata()),
+                alloc::vec![memory::sections::rodata()],
             ),
             initramfs::mount(fs)?,
             bytes,
@@ -161,11 +161,163 @@ fn kernel_init(memory: &memory::BootMemory, label: &str, args: &str) -> bool {
                     false
                 }
             };
-        } else {
-            platform::report_storage(&disk);
         }
+        platform::report_storage(&disk);
     }
     false
+}
+
+fn register_boot_pmm(memory: &memory::BootMemory, supervised_boot: bool) {
+    let (total_ram, reserved_bytes) = {
+        let mut pmm = rusnux_kernel_core::mm::pmm::PMM.lock();
+        for r in &memory.ram {
+            pmm.add_ram_region(r.base, r.size);
+        }
+        pmm.reserve_region(memory.image.base, memory.image.size);
+        if memory.dtb.size != 0 {
+            pmm.reserve_region(memory.dtb.base, memory.dtb.size);
+        }
+        for r in &memory.reserved {
+            pmm.reserve_region(r.base, r.size);
+        }
+        let stats = pmm.stats();
+        (stats.total_ram_bytes, stats.reserved_bytes)
+    };
+    if supervised_boot {
+        paging::enable_early_mmu(memory);
+        watchdog::progress();
+    }
+    let heap_stats = GLOBAL_HEAP.stats();
+    log_info!(
+        "mm",
+        "image=0x{:x}..0x{:x} ({} KiB) ram={} MiB reserved={} KiB heap={} KiB",
+        memory.image.base,
+        memory.image.end(),
+        memory.image.size / 1024,
+        total_ram / (1024 * 1024),
+        reserved_bytes / 1024,
+        heap_stats.total_bytes / 1024
+    );
+}
+
+#[cfg(feature = "selftests")]
+fn run_boot_selftests(dtb_ptr: usize) -> selftest::SelfTestSummary {
+    let dtb_opt = (dtb_ptr != 0).then_some(dtb_ptr);
+    let summary = selftest::run_selftests(dtb_opt);
+    for r in &summary.results {
+        if r.passed {
+            log_info!("selftest", "PASS {:<8} - {}", r.name, r.detail);
+        } else {
+            log_warn!("selftest", "FAIL {:<8} - {}", r.name, r.detail);
+        }
+    }
+    watchdog::progress();
+    selftests::run_driver_smoke_checks();
+    watchdog::progress();
+    summary
+}
+
+fn locate_boot_initrd(
+    load_initrd: bool,
+    tree: &Fdt<'_>,
+    memory: &mut memory::BootMemory,
+) -> Option<memory::PhysRegion> {
+    if !load_initrd {
+        return None;
+    }
+    let initrd = match initramfs::locate(tree, memory) {
+        Ok(found) => found,
+        Err(e) => {
+            log_warn!("initramfs", "{}", e);
+            power::system_off();
+        }
+    };
+    if let Some(r) = initrd {
+        memory.reserved.push(r);
+    }
+    initrd
+}
+
+fn init_supervised_devices(
+    has_button_observer: bool,
+    heartbeat_test: Option<u64>,
+    args: &str,
+) {
+    // SAFETY: The observer CPU waits for enable_buttons before accessing polled buses.
+    unsafe { platform::init_devices() };
+    if has_button_observer && !reboot::enable_buttons() {
+        panic!("button CPU did not respond");
+    }
+    watchdog::progress();
+    log_info!(
+        "recovery",
+        "buttons active, heartbeat timeout 3s, hardware backup 6s"
+    );
+    if let Some(seconds) = heartbeat_test {
+        watchdog_tests::test_heartbeat(seconds);
+    }
+    if args.split_ascii_whitespace().any(|s| s == "rusnux.wdt-test=1") {
+        watchdog_tests::test_hardware();
+    }
+}
+
+fn run_block_workload(memory: &memory::BootMemory, args: &str) -> Option<bool> {
+    let el0_test = args.split_ascii_whitespace().any(|s| s == "rusnux.el0-test=1");
+    let root = do_mounts::root_label(args);
+    if root.is_none() && !el0_test {
+        // SAFETY: Verified platform, identity-mapped device registers, boot CPU only.
+        unsafe { platform::probe_platform() };
+        return None;
+    }
+    if let Err(e) = exec::probe_recovery(memory) {
+        log_warn!("recovery", "EL0 blocked: {}", e);
+        return Some(false);
+    }
+    if el0_test {
+        return Some(true);
+    }
+    root.map(|label| kernel_init(memory, label, args))
+}
+
+fn finish_boot(
+    supervised_boot: bool,
+    auto_reset_seconds: Option<u64>,
+    heartbeat_test: Option<u64>,
+    args: &str,
+) -> ! {
+    let option = |key: &str| args.split_ascii_whitespace().any(|s| s == key);
+    if !supervised_boot {
+        if let Some(seconds) = heartbeat_test {
+            watchdog_tests::test_heartbeat(seconds);
+        }
+        if option("rusnux.panic-test=1") {
+            let _runtime = RUNTIME.lock();
+            panic!("injected kernel panic");
+        }
+        if option("rusnux.fault-test=1") {
+            power::debug_break();
+            log_warn!("recovery", "FAILED fatal trap returned");
+        }
+        log_info!("power", "requesting PSCI SYSTEM_OFF");
+        power::system_off();
+    }
+
+    if let Some(secs) = auto_reset_seconds {
+        log_info!("power", "auto-reset armed: rebooting in {}s", secs);
+        for rem in (1..=secs).rev() {
+            kprintln!("[AUTO-RESET] rebooting in {}s (storage read-only)...", rem);
+            watchdog::progress();
+            platform::wait_ms(1000);
+        }
+        platform::flush_persistent_logs();
+        log_info!("power", "requesting PSCI SYSTEM_RESET now");
+        reboot::emergency_restart();
+    }
+
+    log_info!("idle", "entering low-power WFI loop");
+    loop {
+        power::idle_cpu();
+    }
 }
 
 /// Primary Rust entry point invoked from the ARM64 boot stub in EL1.
@@ -288,71 +440,14 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         psci_min
     );
 
-    let initrd = if plat.load_initrd {
-        match initramfs::locate(&tree, &memory) {
-            Ok(found) => found,
-            Err(e) => {
-                log_warn!("initramfs", "{}", e);
-                power::system_off();
-            }
-        }
-    } else {
-        None
-    };
-    if let Some(r) = initrd {
-        memory.reserved.push(r);
-    }
+    let initrd = locate_boot_initrd(plat.load_initrd, &tree, &mut memory);
     watchdog::progress();
-    let (total_ram, reserved_bytes) = {
-        let mut pmm = rusnux_kernel_core::mm::pmm::PMM.lock();
-        for r in &memory.ram {
-            pmm.add_ram_region(r.base, r.size);
-        }
-        pmm.reserve_region(memory.image.base, memory.image.size);
-        if memory.dtb.size != 0 {
-            pmm.reserve_region(memory.dtb.base, memory.dtb.size);
-        }
-        for r in &memory.reserved {
-            pmm.reserve_region(r.base, r.size);
-        }
-        let stats = pmm.stats();
-        (stats.total_ram_bytes, stats.reserved_bytes)
-    };
-    if plat.supervised_boot {
-        paging::enable_early_mmu(&memory);
-        watchdog::progress();
-    }
-    let heap_stats = GLOBAL_HEAP.stats();
-    log_info!(
-        "mm",
-        "image=0x{:x}..0x{:x} ({} KiB) ram={} MiB reserved={} KiB heap={} KiB",
-        memory.image.base,
-        memory.image.end(),
-        memory.image.size / 1024,
-        total_ram / (1024 * 1024),
-        reserved_bytes / 1024,
-        heap_stats.total_bytes / 1024
-    );
+    register_boot_pmm(&memory, plat.supervised_boot);
 
     platform::init_irq(&machine);
     watchdog::progress();
     if plat.supervised_boot {
-        // SAFETY: The observer CPU waits for enable_buttons before accessing polled buses.
-        unsafe { platform::init_devices() };
-        if plat.has_button_observer && !reboot::enable_buttons() {
-            panic!("button CPU did not respond");
-        }
-        watchdog::progress();
-        log_info!(
-            "recovery",
-            "buttons active, heartbeat timeout 3s, hardware backup 6s"
-        );
-        if let Some(seconds) = heartbeat_test {
-            watchdog_tests::test_heartbeat(seconds);
-        }
-        if option("rusnux.wdt-test=1") {
-            watchdog_tests::test_hardware();
-        }
+        init_supervised_devices(plat.has_button_observer, heartbeat_test, args);
     }
     log_info!(
         "irq",
@@ -367,26 +462,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     init_task::init_task();
 
     #[cfg(feature = "selftests")]
-    let summary = {
-        let dtb_opt = if boot.dtb_ptr() != 0 {
-            Some(boot.dtb_ptr())
-        } else {
-            None
-        };
-        let summary = selftest::run_selftests(dtb_opt);
-        for r in &summary.results {
-            if r.passed {
-                log_info!("selftest", "PASS {:<8} - {}", r.name, r.detail);
-            } else {
-                log_warn!("selftest", "FAIL {:<8} - {}", r.name, r.detail);
-            }
-        }
-
-        watchdog::progress();
-        selftests::run_driver_smoke_checks();
-        watchdog::progress();
-        summary
-    };
+    let summary = run_boot_selftests(boot.dtb_ptr());
 
     let smoke_result = if plat.load_initrd {
         if let Some(r) = initrd {
@@ -423,22 +499,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
             None
         }
     } else {
-        let el0_test = option("rusnux.el0-test=1");
-        let root = do_mounts::root_label(args);
-        if root.is_some() || el0_test {
-            if let Err(e) = exec::probe_recovery(&memory) {
-                log_warn!("recovery", "EL0 blocked: {}", e);
-                Some(false)
-            } else if el0_test {
-                Some(true)
-            } else {
-                root.map(|label| kernel_init(&memory, label, args))
-            }
-        } else {
-            // SAFETY: Verified platform, identity-mapped device registers, boot CPU only.
-            unsafe { platform::probe_platform() };
-            None
-        }
+        run_block_workload(&memory, args)
     };
 
     #[cfg(feature = "selftests")]
@@ -461,38 +522,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         log_warn!("init", "boot smoke failed (init_smoke={:?})", smoke_result);
     }
 
-    if !plat.supervised_boot {
-        if let Some(seconds) = heartbeat_test {
-            watchdog_tests::test_heartbeat(seconds);
-        }
-        if option("rusnux.panic-test=1") {
-            let _runtime = RUNTIME.lock();
-            panic!("injected kernel panic");
-        }
-        if option("rusnux.fault-test=1") {
-            power::debug_break();
-            log_warn!("recovery", "FAILED fatal trap returned");
-        }
-        log_info!("power", "requesting PSCI SYSTEM_OFF");
-        power::system_off();
-    }
-
-    if let Some(secs) = plat.auto_reset_seconds {
-        log_info!("power", "auto-reset armed: rebooting in {}s", secs);
-        for rem in (1..=secs).rev() {
-            kprintln!("[AUTO-RESET] rebooting in {}s (storage read-only)...", rem);
-            watchdog::progress();
-            platform::wait_ms(1000);
-        }
-        platform::flush_persistent_logs();
-        log_info!("power", "requesting PSCI SYSTEM_RESET now");
-        reboot::emergency_restart();
-    }
-
-    log_info!("idle", "entering low-power WFI loop");
-    loop {
-        power::idle_cpu();
-    }
+    finish_boot(plat.supervised_boot, plat.auto_reset_seconds, heartbeat_test, args)
 }
 
 #[panic_handler]

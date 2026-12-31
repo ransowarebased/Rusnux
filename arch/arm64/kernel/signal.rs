@@ -269,7 +269,7 @@ unsafe fn write_sigframe_at(
     unsafe {
         // Populate `siginfo_t`.
         let info = ptr::addr_of_mut!((*sf).info);
-        ptr::write(ptr::addr_of_mut!((*info).si_signo), sig as i32);
+        ptr::write(ptr::addr_of_mut!((*info).si_signo), sig.cast_signed());
         ptr::write(ptr::addr_of_mut!((*info).si_errno), 0);
         ptr::write(ptr::addr_of_mut!((*info).si_code), si_code);
         if si_addr != 0 {
@@ -529,11 +529,13 @@ mod tests {
         };
         let prev_mask = 0x0000_0000_0000_4201;
 
+        // SAFETY: `buf` is aligned and holds a whole signal frame.
         unsafe {
             write_sigframe_at(buf.0.as_mut_ptr(), &frame, 11, prev_mask, altstack);
         }
 
         let sf_ptr = buf.0.as_ptr().cast::<RtSigFrame>();
+        // SAFETY: `write_sigframe_at` initialized the frame and its record in `buf`.
         unsafe {
             let info = &(*sf_ptr).info;
             assert_eq!(info.si_signo, 11);
@@ -576,6 +578,7 @@ mod tests {
         let mut frame = sample_trap_frame();
         frame.esr = u64::from(EC_SVC_AARCH64) << 26;
 
+        // SAFETY: `buf` is aligned, holds a whole signal frame and is written first.
         unsafe {
             write_sigframe_at(buf.0.as_mut_ptr(), &frame, 11, 0, SigAltStack::default());
             let sf = &*buf.0.as_ptr().cast::<RtSigFrame>();
@@ -594,6 +597,7 @@ mod tests {
         // Zeroed buffer (missing fpsimd_context) must fail.
         let mut res = ReservedBuf([0u8; SIGCONTEXT_RESERVED_SIZE]);
         assert_eq!(
+            // SAFETY: `res` is an aligned, initialized reserved area.
             unsafe { read_fpsimd_from_reserved(res.0.as_ptr()) },
             Err(Errno::EINVAL)
         );
@@ -603,6 +607,7 @@ mod tests {
             magic: FPSIMD_MAGIC,
             size: 512,
         };
+        // SAFETY: `res` is an aligned, initialized reserved area.
         unsafe {
             ptr::write(res.0.as_mut_ptr().cast::<Aarch64Ctx>(), bad_head);
             assert_eq!(
@@ -613,6 +618,7 @@ mod tests {
 
         // Write valid unknown extension (32 bytes) followed by valid fpsimd_context + terminator.
         res.0.fill(0);
+        // SAFETY: `res` is an aligned, initialized reserved area that holds every record.
         unsafe {
             ptr::write(
                 res.0.as_mut_ptr().cast::<Aarch64Ctx>(),

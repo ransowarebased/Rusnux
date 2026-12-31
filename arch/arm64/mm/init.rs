@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use rusnux_arch::{barrier, tlbflush};
 use rusnux_arch_aarch64::mmu::{
-    PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits,
+    MmuError, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits,
 };
 pub use rusnux_arch_aarch64::sections;
 use rusnux_kernel_core::mm::pmm::{MAX_RAM_REGIONS, MAX_RESERVED_REGIONS};
@@ -146,17 +146,24 @@ impl BootMemory {
     }
 }
 
+/// Failure returned by [`map_user_page_cb`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapUserPageError {
+    /// Active root page table physical address has not been installed yet.
+    RootTableUnset,
+    /// Page-table mapping failed with the underlying MMU error.
+    Mmu(MmuError),
+}
+
 /// Maps one user page into the active root page table and invalidates TLBs.
-// Preserves the `MapPageFn` callback ABI (`fn(usize, usize, PageFlags) -> Result<(), ()>`).
-#[allow(clippy::result_unit_err)]
 pub fn map_user_page_cb<A: PageTableAllocator + Default>(
     va: usize,
     pa: usize,
     flags: PageFlags,
-) -> Result<(), ()> {
+) -> Result<(), MapUserPageError> {
     let root_pa = ROOT_PT_PA.load(Ordering::Acquire);
     if root_pa == 0 {
-        return Err(());
+        return Err(MapUserPageError::RootTableUnset);
     }
     let mut alloc = A::default();
     // SAFETY: `root_pa` points to the live, 4 KiB-aligned L1 table installed at boot,
@@ -164,7 +171,8 @@ pub fn map_user_page_cb<A: PageTableAllocator + Default>(
     let mut pt = unsafe {
         PageTableBuilder::new(root_pa as *mut TranslationTable, VaBits::Bits39, &mut alloc)
     };
-    pt.map_user_page(va, pa, flags).map_err(|_| ())?;
+    pt.map_user_page(va, pa, flags)
+        .map_err(MapUserPageError::Mmu)?;
     barrier::dsb_ish();
     tlbflush::tlbi_vmalle1is();
     Ok(())

@@ -33,11 +33,11 @@ pub const fn pa_range_bits(mmfr0: u64) -> u8 {
     match mmfr0 & 0x0f {
         0b0000 => 32,
         0b0001 => 36,
-        0b0010 => 40,
         0b0011 => 42,
         0b0100 => 44,
         0b0101 => 48,
         0b0110 => 52,
+        // `0b0010` and reserved encodings default to 40-bit PA.
         _ => 40,
     }
 }
@@ -48,11 +48,11 @@ pub const fn ips_from_pa_bits(pa_bits: u8) -> u64 {
     match pa_bits {
         32 => 0b000,
         36 => 0b001,
-        40 => 0b010,
         42 => 0b011,
         44 => 0b100,
         48 => 0b101,
         52 => 0b110,
+        // 40-bit PA and unrecognized widths encode `IPS = 0b010`.
         _ => 0b010,
     }
 }

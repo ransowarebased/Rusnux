@@ -47,23 +47,19 @@ pub fn set_protect_page_cb(cb: ProtectPageFn) {
 }
 
 /// Clears one L3 user PTE via the registered unmap callback.
-// Preserves the `UnmapPageFn` callback ABI used by `mm/mprotect.rs` and arch callers.
-#[allow(clippy::result_unit_err)]
-pub fn unmap_user_page_hw(va: usize) -> Result<Option<usize>, ()> {
+pub fn unmap_user_page_hw(va: usize) -> Result<Option<usize>, Errno> {
     let cb = *UNMAP_PAGE_CB.lock();
     match cb {
-        Some(f) => f(va),
+        Some(f) => f(va).map_err(|()| Errno::ENOMEM),
         None => Ok(None),
     }
 }
 
 /// Updates permissions on one L3 user PTE via the registered protect callback.
-// Preserves the `ProtectPageFn` callback ABI used by `mm/mprotect.rs` and arch callers.
-#[allow(clippy::result_unit_err)]
-pub fn protect_user_page_hw(va: usize, flags: PageFlags) -> Result<bool, ()> {
+pub fn protect_user_page_hw(va: usize, flags: PageFlags) -> Result<bool, Errno> {
     let cb = *PROTECT_PAGE_CB.lock();
     match cb {
-        Some(f) => f(va, flags),
+        Some(f) => f(va, flags).map_err(|()| Errno::ENOMEM),
         None => Ok(false),
     }
 }
@@ -496,7 +492,7 @@ fn unmap_backed_pages<C: MmapHost>(cx: &mut C, start: u64, end: u64) -> Result<(
     let ranges = cx.mm().lock().backed_overlap_ranges(start, end);
     for (a, b) in ranges {
         for page in (a..b).step_by(page_size) {
-            if let Some(pa) = unmap_user_page_hw(page as usize).map_err(|()| Errno::ENOMEM)? {
+            if let Some(pa) = unmap_user_page_hw(page as usize)? {
                 cx.mm().lock().fallback_pool.release(pa);
             }
         }

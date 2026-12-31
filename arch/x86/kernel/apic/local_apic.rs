@@ -40,7 +40,7 @@ mod timing {
         Some(elapsed / CALIBRATION_MS)
     }
 
-    /// Initial count for a period of `us` microseconds: `None` if it is zero or
+    /// Initial count for a wait of `us` microseconds: `None` if it is zero or
     /// does not fit the 32-bit register.
     pub(super) const fn timer_initial_count(ticks_per_ms: u32, us: u64) -> Option<u32> {
         match (ticks_per_ms as u64).checked_mul(us) {
@@ -103,11 +103,11 @@ mod imp {
             unsafe { self.mode.write(reg, value) };
         }
 
-        fn arm(&self, lvt: u32, us: u64) -> bool {
+        fn arm(&self, us: u64) -> bool {
             let Some(count) = timer_initial_count(self.ticks_per_ms, us) else {
                 return false;
             };
-            self.write(APIC_LVTT, lvt | u32::from(LOCAL_TIMER_VECTOR));
+            self.write(APIC_LVTT, u32::from(LOCAL_TIMER_VECTOR));
             self.write(APIC_TMICT, count);
             true
         }
@@ -125,11 +125,6 @@ mod imp {
             Some(ApicMode::Xapic(base)) => Some(base),
             _ => None,
         }
-    }
-
-    /// Returns whether [`setup_boot_apic_clock`] calibrated the timer.
-    pub fn timer_calibrated() -> bool {
-        APIC.is_initialized()
     }
 
     /// Masks the 8259 PICs, enables the local APIC and calibrates its timer
@@ -181,17 +176,11 @@ mod imp {
         }
     }
 
-    /// Starts the timer with a period of `us` microseconds, restarting a running
-    /// one. Returns `false`, leaving the timer as it was, if it is uncalibrated
-    /// or `us` is out of range.
-    pub(crate) fn arm_periodic(us: u64) -> bool {
-        APIC.get()
-            .is_some_and(|a| a.arm(APIC_LVT_TIMER_PERIODIC, us))
-    }
-
-    /// As [`arm_periodic`], for one interrupt `us` microseconds from now.
+    /// Sets the timer to interrupt once, `us` microseconds from now, replacing
+    /// what it was set to. Returns `false`, leaving it as it was, if it is
+    /// uncalibrated or `us` is out of range.
     pub(crate) fn arm_oneshot(us: u64) -> bool {
-        APIC.get().is_some_and(|a| a.arm(0, us))
+        APIC.get().is_some_and(|a| a.arm(us))
     }
 
     /// Masks and stops the timer. An interrupt already pending is still
@@ -214,21 +203,12 @@ mod imp {
         None
     }
 
-    /// Always `false`.
-    pub fn timer_calibrated() -> bool {
-        false
-    }
-
     /// Always `None`.
     ///
     /// # Safety
     /// No-op on hosted builds.
     pub unsafe fn setup_boot_apic_clock(_tsc_hz: u64) -> Option<ApicMode> {
         None
-    }
-
-    pub(crate) fn arm_periodic(_us: u64) -> bool {
-        false
     }
 
     pub(crate) fn arm_oneshot(_us: u64) -> bool {
@@ -240,8 +220,8 @@ mod imp {
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
 pub(crate) use imp::eoi;
-pub(crate) use imp::{arm_oneshot, arm_periodic, stop_timer};
-pub use imp::{setup_boot_apic_clock, timer_calibrated, xapic_page};
+pub(crate) use imp::{arm_oneshot, stop_timer};
+pub use imp::{setup_boot_apic_clock, xapic_page};
 
 #[cfg(test)]
 mod tests {
@@ -281,8 +261,6 @@ mod tests {
         assert_eq!(xapic_page(), None);
         // SAFETY: The hosted stub touches no hardware.
         assert_eq!(unsafe { setup_boot_apic_clock(2_000_000_000) }, None);
-        assert!(!timer_calibrated());
-        assert!(!arm_periodic(10_000));
         assert!(!arm_oneshot(1_000));
         stop_timer();
     }

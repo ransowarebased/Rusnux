@@ -134,19 +134,10 @@ unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> u
                         };
                         // SAFETY: firmware has released the CPU; mm_init owns the new stack,
                         // heap, PMM, and boot W^X page tables.
-                        unsafe {
-                            mm_init::enter(
-                                screen,
-                                clock,
-                                loaded,
-                                descriptors,
-                                stride,
-                            )
-                        }
+                        unsafe { mm_init::enter(screen, clock, loaded, descriptors, stride) }
                     }
-                } else {
-                    serial(b"No conventional RAM\r\n");
                 }
+                serial(b"No conventional RAM\r\n");
                 halt()
             }
             INVALID_PARAMETER => continue,

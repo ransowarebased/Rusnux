@@ -212,7 +212,7 @@ impl TrapFrame {
 
     /// Reads the syscall return value from the frame.
     pub const fn return_val(&self) -> isize {
-        self.x[0] as isize
+        (self.x[0] as usize).cast_signed()
     }
 
     /// Captures the state needed to retry the current system call.
@@ -293,7 +293,7 @@ impl TrapFrame {
     /// Writes a syscall return value into `x0`.
     #[inline(always)]
     pub fn set_return_val(&mut self, val: isize) {
-        self.x[0] = val as u64;
+        self.x[0] = val.cast_unsigned() as u64;
     }
 }
 

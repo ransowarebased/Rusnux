@@ -1,6 +1,6 @@
-//! UEFI PE32+ code and constant sections and `EFI_LOADED_IMAGE_PROTOCOL` layout.
+//! UEFI PE32+ code and data sections and `EFI_LOADED_IMAGE_PROTOCOL` layout.
 //!
-//! Used during early boot to discover the exact `.text` and `.rdata` ranges of
+//! Used during early boot to discover the exact `.text` and `.data` ranges of
 //! `BOOTX64.EFI` for hardware W^X page-table mapping without hardcoding linker
 //! addresses.
 
@@ -185,31 +185,26 @@ pub fn pe_text_range(image_base: usize, image_bytes: &[u8]) -> Option<(usize, us
 }
 
 /// Parses a PE32+ image in memory and returns the page-aligned `(base, len)`
-/// virtual address range of its constants (`.rdata`): the largest section that
-/// is neither writable nor executable.
+/// virtual address range covering its writable (`.data`) section(s).
 ///
 /// Fails closed (returns `None`) if the headers are invalid, no such section
-/// exists, or another section shares a page with it.
-pub fn pe_rodata_range(image_base: usize, image_bytes: &[u8]) -> Option<(usize, usize)> {
+/// exists, or the headers or a section that is not writable lie in the range.
+pub fn pe_data_range(image_base: usize, image_bytes: &[u8]) -> Option<(usize, usize)> {
     let sections = Sections::parse(image_bytes)?;
-    let rodata = sections
-        .iter()
-        .filter(|s| !s.is_writable() && !s.is_executable())
-        .max_by_key(|s| s.end - s.start)?;
-    let sharing = sections
-        .iter()
-        .filter(|s| s.overlaps(rodata.start, rodata.end))
-        .count();
-    if sharing != 1 {
+    let data = || sections.iter().filter(Section::is_writable);
+    let start = data().map(|s| s.start).min()?;
+    let end = data().map(|s| s.end).max()?;
+    if start == 0
+        || sections
+            .iter()
+            .any(|s| !s.is_writable() && s.overlaps(start, end))
+    {
         return None;
     }
-    Some((
-        image_base.checked_add(rodata.start)?,
-        rodata.end - rodata.start,
-    ))
+    Some((image_base.checked_add(start)?, end - start))
 }
 
-/// Loaded PE32+ image bounds and page-aligned `.text` and `.rdata` ranges.
+/// Loaded PE32+ image bounds and page-aligned code and data ranges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadedImageInfo {
     /// Base virtual address where UEFI loaded the image.
@@ -220,14 +215,36 @@ pub struct LoadedImageInfo {
     pub text_base: usize,
     /// Page-aligned length of the executable `.text` section(s) in bytes.
     pub text_len: usize,
-    /// Page-aligned base virtual address of the `.rdata` section.
-    pub rodata_base: usize,
-    /// Page-aligned length of the `.rdata` section in bytes.
-    pub rodata_len: usize,
+    /// Page-aligned base virtual address of the writable `.data` section(s).
+    pub data_base: usize,
+    /// Page-aligned length of the writable `.data` section(s) in bytes.
+    pub data_len: usize,
+}
+
+impl LoadedImageInfo {
+    /// The `(base, len)` ranges of the image that are neither code nor writable
+    /// data: the PE headers, `.rdata`, `.eh_frame`, `.reloc` and any gap. Empty
+    /// ranges have a `len` of zero.
+    pub fn rodata(&self) -> [(usize, usize); 3] {
+        let start = self.image_base & !(PAGE_SIZE - 1);
+        let end = self.image_base.saturating_add(self.image_size);
+        let end = end.saturating_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let mut used = [
+            (self.text_base, self.text_base + self.text_len),
+            (self.data_base, self.data_base + self.data_len),
+        ];
+        used.sort_unstable();
+        let gap = |from: usize, to: usize| (from, to.saturating_sub(from));
+        [
+            gap(start, used[0].0),
+            gap(used[0].1, used[1].0),
+            gap(used[1].1, end),
+        ]
+    }
 }
 
 /// Queries `EFI_LOADED_IMAGE_PROTOCOL` for `image_handle` and extracts the
-/// loaded image bounds and page-aligned `.text` and `.rdata` ranges.
+/// loaded image bounds and page-aligned code and data ranges.
 ///
 /// # Safety
 /// Must be called before `ExitBootServices` with valid `handle_protocol` and
@@ -257,14 +274,14 @@ pub unsafe fn loaded_image_info(
     // SAFETY: Loaded image spans `[image_base, image_base + image_size)`.
     let bytes = unsafe { core::slice::from_raw_parts(info.image_base as *const u8, size) };
     let (text_base, text_len) = pe_text_range(info.image_base, bytes)?;
-    let (rodata_base, rodata_len) = pe_rodata_range(info.image_base, bytes)?;
+    let (data_base, data_len) = pe_data_range(info.image_base, bytes)?;
     Some(LoadedImageInfo {
         image_base: info.image_base,
         image_size: size,
         text_base,
         text_len,
-        rodata_base,
-        rodata_len,
+        data_base,
+        data_len,
     })
 }
 
@@ -366,9 +383,8 @@ mod tests {
         assert_eq!(pe_text_range(0, &no_exec), None);
     }
 
-    #[test]
-    fn extracts_rdata_between_text_and_data() {
-        // The layout of `BOOTX64.EFI`.
+    /// The section layout of `BOOTX64.EFI`, mapped at 0x1000_0000.
+    fn bootx64() -> LoadedImageInfo {
         let img = build_pe(&[
             (
                 *b".text\0\0\0",
@@ -386,27 +402,72 @@ mod tests {
             (*b".eh_fram", 0x0040, 0x8000, 0x4000_0040),
             (*b".reloc\0\0", 0x0d04, 0x9000, 0x4200_0040),
         ]);
-        assert_eq!(
-            pe_rodata_range(0x1000_0000, &img),
-            Some((0x1000_4000, 0x2000))
-        );
+        let image_base = 0x1000_0000;
+        let (text_base, text_len) = pe_text_range(image_base, &img).unwrap();
+        let (data_base, data_len) = pe_data_range(image_base, &img).unwrap();
+        LoadedImageInfo {
+            image_base,
+            image_size: 0xa000,
+            text_base,
+            text_len,
+            data_base,
+            data_len,
+        }
     }
 
     #[test]
-    fn rejects_missing_or_shared_rdata() {
+    fn everything_but_text_and_data_is_rodata() {
+        let info = bootx64();
+        assert_eq!((info.data_base, info.data_len), (0x1000_6000, 0x2000));
+        assert_eq!(
+            info.rodata(),
+            [
+                (0x1000_0000, 0x1000), // headers
+                (0x1000_4000, 0x2000), // .rdata
+                (0x1000_8000, 0x2000), // .eh_frame, .reloc
+            ]
+        );
+        // Every page belongs to exactly one range.
+        let mut ranges = info.rodata().to_vec();
+        ranges.push((info.text_base, info.text_len));
+        ranges.push((info.data_base, info.data_len));
+        for page in (0x1000_0000..0x1000_a000).step_by(PAGE_SIZE) {
+            let owners = ranges.iter().filter(|(b, l)| (*b..b + l).contains(&page));
+            assert_eq!(owners.count(), 1, "{page:#x}");
+        }
+
+        // Data first and directly before the code, ending the image.
+        let info = LoadedImageInfo {
+            image_size: 0x4000,
+            data_base: 0x1000_1000,
+            data_len: 0x1000,
+            text_base: 0x1000_2000,
+            text_len: 0x2000,
+            ..info
+        };
+        assert_eq!(info.rodata()[0], (0x1000_0000, 0x1000));
+        assert!(info.rodata()[1..].iter().all(|r| r.1 == 0));
+    }
+
+    #[test]
+    fn rejects_missing_or_shared_data() {
         let none = build_pe(&[
             (*b".text\0\0\0", 0x1000, 0x1000, IMAGE_SCN_MEM_EXECUTE),
-            (*b".rdata\0\0", 0, 0x2000, 0x4000_0040),
-            (*b".data\0\0\0", 0x1000, 0x2000, IMAGE_SCN_MEM_WRITE),
+            (*b".data\0\0\0", 0, 0x2000, IMAGE_SCN_MEM_WRITE),
         ]);
-        assert_eq!(pe_rodata_range(0, &none), None);
-        for flags in [IMAGE_SCN_MEM_WRITE, IMAGE_SCN_MEM_EXECUTE] {
+        assert_eq!(pe_data_range(0, &none), None);
+        // A page shared with constants, and constants between two data sections.
+        for (size, rva) in [(0x0800, 0x2800), (0x1000, 0x3000)] {
             let shared = build_pe(&[
-                (*b".rdata\0\0", 0x1800, 0x1000, 0x4000_0040),
-                (*b".other\0\0", 0x0800, 0x2800, flags),
+                (*b".data\0\0\0", 0x1800, 0x1000, IMAGE_SCN_MEM_WRITE),
+                (*b".rdata\0\0", size, rva, 0x4000_0040),
+                (*b".data2\0\0", 0x1000, 0x4000, IMAGE_SCN_MEM_WRITE),
             ]);
-            assert_eq!(pe_rodata_range(0, &shared), None);
+            assert_eq!(pe_data_range(0, &shared), None);
         }
-        assert_eq!(pe_rodata_range(0, b"NOPE"), None);
+        // Over the headers.
+        let headers = build_pe(&[(*b".data\0\0\0", 0x1000, 0x0800, IMAGE_SCN_MEM_WRITE)]);
+        assert_eq!(pe_data_range(0, &headers), None);
+        assert_eq!(pe_data_range(0, b"NOPE"), None);
     }
 }

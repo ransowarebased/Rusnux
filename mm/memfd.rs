@@ -112,7 +112,7 @@ impl Default for MemfdTable {
     }
 }
 
-/// Kernel operations required by [`sys_memfd_create`] and [`MemfdFile`].
+/// Kernel operations required by [`sys_memfd_create`] and `MemfdFile`.
 pub trait MemfdHost: MmapHost {
     /// Labels the newly created memfd slot `id` in the security subsystem.
     fn label_memfd(&mut self, id: usize);
@@ -131,7 +131,8 @@ pub fn sys_memfd_create<C: MemfdHost>(
     let id = MEMFDS.lock().create()?;
     cx.label_memfd(id);
     let file = Arc::new(File::new(Box::new(MemfdFile(id)), None, 0));
-    cx.fd_install(file, fd_flags).map(|fd| fd as usize)
+    cx.fd_install(file, fd_flags)
+        .and_then(|fd| usize::try_from(fd).map_err(|_| Errno::EBADF))
 }
 
 /// The open file of memfd `0`.
@@ -173,7 +174,9 @@ impl<C: MemfdHost> FileOperations<C> for MemfdFile {
         offset: isize,
         whence: i32,
     ) -> Result<usize, Errno> {
-        fs::generic_file_llseek(file, offset, whence, || Ok(MEMFDS.lock().size(self.0)? as isize))
+        fs::generic_file_llseek(file, offset, whence, || {
+            isize::try_from(MEMFDS.lock().size(self.0)?).map_err(|_| Errno::EOVERFLOW)
+        })
     }
 
     fn bytes_available(&self, file: &File<C>, _cx: &mut C) -> Result<usize, Errno> {
@@ -204,7 +207,7 @@ impl<C: MemfdHost> FileOperations<C> for MemfdFile {
     ) -> Result<(), Errno> {
         stat.st_ino = 3000 + self.0 as u64;
         stat.st_mode = 0o100_600; // S_IFREG | 0600
-        stat.st_size = MEMFDS.lock().size(self.0)? as i64;
+        stat.st_size = i64::try_from(MEMFDS.lock().size(self.0)?).map_err(|_| Errno::EOVERFLOW)?;
         Ok(())
     }
 

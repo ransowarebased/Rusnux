@@ -123,7 +123,7 @@ pub fn setup_rt_frame(ksig: &KSignal, set: u64, frame: &mut TrapFrame) -> Result
             uc_sigmask: set,
         },
         info: SigInfo {
-            si_signo: sig as i32,
+            si_signo: sig.cast_signed(),
             si_errno: 0,
             si_code,
             _pad: 0,

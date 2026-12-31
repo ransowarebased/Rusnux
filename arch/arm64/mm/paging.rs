@@ -168,8 +168,8 @@ fn map_kernel<A: PageTableAllocator>(
     for_each_mmio: impl FnOnce(&mut dyn FnMut(usize, usize)),
     for_each_non_cacheable: impl FnOnce(&mut dyn FnMut(usize, usize)),
 ) -> Result<(usize, usize), &'static str> {
-    let range = |r: &PhysRegion| Some((r.base as usize, r.size as usize));
-    let segments = KernelSegments::new(range(&memory.text), range(&memory.rodata))
+    let range = |r: &PhysRegion| (r.base as usize, r.size as usize);
+    let segments = KernelSegments::new(Some(range(&memory.text)), &[range(&memory.rodata)])
         .map_err(|_| "invalid kernel text or rodata region")?;
 
     let mut mmio_ok = true;

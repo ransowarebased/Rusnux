@@ -102,47 +102,55 @@ pub enum WxKind {
     Rodata,
 }
 
+/// Most ranges of constants a kernel image may have.
+pub const MAX_RODATA: usize = 3;
+
 /// The parts of the kernel image that are not plain writable memory, as
-/// page-aligned `(start, end)` ranges.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KernelSegments {
-    text: Option<(usize, usize)>,
-    rodata: Option<(usize, usize)>,
-}
+/// disjoint page-aligned `(kind, start, end)` ranges in ascending order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelSegments([Option<(WxKind, usize, usize)>; 1 + MAX_RODATA]);
 
 impl KernelSegments {
     /// Validates the `(base, length)` of the kernel code and constants.
     ///
-    /// Both are rounded outward to page boundaries, so neither may share a page
-    /// with writable data, nor with each other.
-    pub fn new(
-        text: Option<(usize, usize)>,
-        rodata: Option<(usize, usize)>,
-    ) -> Result<Self, Errno> {
+    /// All are rounded outward to page boundaries, so none may share a page with
+    /// writable data, nor with another. There may be up to [`MAX_RODATA`] ranges
+    /// of constants.
+    pub fn new(text: Option<(usize, usize)>, rodata: &[(usize, usize)]) -> Result<Self, Errno> {
+        if rodata.len() > MAX_RODATA {
+            return Err(Errno::EINVAL);
+        }
         let mask = mmu::PAGE_SIZE - 1;
-        let pages = |(base, len): (usize, usize)| {
+        let pages = |kind, (base, len): (usize, usize)| {
             let end = base.checked_add(len).and_then(|e| e.checked_add(mask));
             match end {
-                Some(end) if len > 0 => Ok((base & !mask, end & !mask)),
+                Some(end) if len > 0 => Ok((kind, base & !mask, end & !mask)),
                 _ => Err(Errno::EINVAL),
             }
         };
-        let text = text.map(pages).transpose()?;
-        let rodata = rodata.map(pages).transpose()?;
-        if let (Some(t), Some(r)) = (text, rodata) {
-            if t.0 < r.1 && r.0 < t.1 {
+        let mut segments = [None; 1 + MAX_RODATA];
+        let ranges = text.map(|t| (WxKind::Text, t)).into_iter();
+        let ranges = ranges.chain(rodata.iter().map(|&r| (WxKind::Rodata, r)));
+        for (slot, (kind, range)) in segments.iter_mut().zip(ranges) {
+            *slot = Some(pages(kind, range)?);
+        }
+        segments.sort_unstable_by_key(|s| s.map(|(_, start, _)| start));
+        let mut end = 0;
+        for (_, start, stop) in segments.into_iter().flatten() {
+            if start < end {
                 return Err(Errno::EINVAL);
             }
+            end = stop;
         }
-        Ok(Self { text, rodata })
+        Ok(Self(segments))
     }
 
     /// Whether every segment lies in `[start, end)`.
     fn within(&self, start: usize, end: usize) -> bool {
-        [self.text, self.rodata]
-            .into_iter()
+        self.0
+            .iter()
             .flatten()
-            .all(|(s, e)| s >= start && e <= end)
+            .all(|&(_, s, e)| s >= start && e <= end)
     }
 
     /// Calls `map` with the disjoint `(kind, base, length)` pieces covering
@@ -155,13 +163,8 @@ impl KernelSegments {
         mut map: impl FnMut(WxKind, usize, usize) -> Result<(), E>,
     ) -> Result<(), E> {
         let end = base.saturating_add(len);
-        let mut segments = [
-            self.text.map(|(s, e)| (WxKind::Text, s, e)),
-            self.rodata.map(|(s, e)| (WxKind::Rodata, s, e)),
-        ];
-        segments.sort_unstable_by_key(|s| s.map(|(_, start, _)| start));
         let mut cursor = base;
-        for (kind, start, stop) in segments.into_iter().flatten() {
+        for &(kind, start, stop) in self.0.iter().flatten() {
             let (start, stop) = (start.max(cursor), stop.min(end));
             if start >= stop {
                 continue;
@@ -183,7 +186,7 @@ fn map_ram_wx_ops(
     ram_base: usize,
     ram_len: usize,
     text: Option<(usize, usize)>,
-    rodata: Option<(usize, usize)>,
+    rodata: &[(usize, usize)],
     map: impl FnMut(WxKind, usize, usize) -> Result<(), mmu::MmuError>,
 ) -> Result<(), Errno> {
     let ram_end = ram_base.checked_add(ram_len).ok_or(Errno::EINVAL)?;
@@ -214,7 +217,7 @@ fn map_ram_wx_ops(
 /// Identity-maps the kernel's RAM, with its code read-only and executable and
 /// its constants read-only (Linux `map_kernel` and `mark_rodata_ro`).
 ///
-/// `text` and `rodata` are the `(base, length)` of the code and of the
+/// `text` and `rodata` are the `(base, length)` of the code and of each range of
 /// constants, as [`KernelSegments::new`] takes them. The window is split into
 /// disjoint regions, because x86-64 rejects overlapping mappings with different
 /// attributes. Kernel targets (`aarch64` and `x86-64`) require `text`.
@@ -223,7 +226,7 @@ pub fn map_ram_wx<A: mmu::PageTableAllocator>(
     ram_base: usize,
     ram_len: usize,
     text: Option<(usize, usize)>,
-    rodata: Option<(usize, usize)>,
+    rodata: &[(usize, usize)],
 ) -> Result<(), Errno> {
     map_ram_wx_ops(
         ram_base,
@@ -270,7 +273,7 @@ mod map_ram_wx_tests {
         text: Option<(usize, usize)>,
     ) -> Result<Vec<(WxKind, usize, usize)>, Errno> {
         let mut ops = Vec::new();
-        map_ram_wx_ops(ram_base, ram_len, text, None, |kind, base, len| {
+        map_ram_wx_ops(ram_base, ram_len, text, &[], |kind, base, len| {
             ops.push((kind, base, len));
             Ok(())
         })?;
@@ -387,9 +390,9 @@ mod map_ram_wx_tests {
         let ram_base = 0x1000_0000;
         let ram_len = 0x0020_0000;
         let text = Some((ram_base + 0x2000, 0x3000));
-        let record = |rodata| {
+        let record = |rodata: &[(usize, usize)]| {
             let mut ops = Vec::new();
-            map_ram_wx_ops(ram_base, ram_len, text, Some(rodata), |kind, base, len| {
+            map_ram_wx_ops(ram_base, ram_len, text, rodata, |kind, base, len| {
                 ops.push((kind, base, len));
                 Ok(())
             })
@@ -397,7 +400,7 @@ mod map_ram_wx_tests {
         };
         // Directly after the code, as the ARM64 image is linked.
         assert_eq!(
-            record((ram_base + 0x5000, 0x1800)).unwrap(),
+            record(&[(ram_base + 0x5000, 0x1800)]).unwrap(),
             vec![
                 (WxKind::Ram, ram_base, 0x2000),
                 (WxKind::Text, ram_base + 0x2000, 0x3000),
@@ -407,7 +410,7 @@ mod map_ram_wx_tests {
         );
         // Before the code, with writable memory in between.
         assert_eq!(
-            record((ram_base, 0x1000)).unwrap(),
+            record(&[(ram_base, 0x1000)]).unwrap(),
             vec![
                 (WxKind::Rodata, ram_base, 0x1000),
                 (WxKind::Ram, ram_base + 0x1000, 0x1000),
@@ -415,16 +418,42 @@ mod map_ram_wx_tests {
                 (WxKind::Ram, ram_base + 0x5000, ram_len - 0x5000),
             ]
         );
-        // Sharing a page with the code, empty, and outside RAM.
-        assert_eq!(record((ram_base + 0x4800, 0x1000)), Err(Errno::EINVAL));
-        assert_eq!(record((ram_base + 0x5000, 0)), Err(Errno::EINVAL));
-        assert_eq!(record((ram_base + ram_len, 0x1000)), Err(Errno::EINVAL));
+        // Around the code and after the data, as x86-64 has it, in any order.
+        assert_eq!(
+            record(&[
+                (ram_base + 0x9000, 0x2000),
+                (ram_base + 0x1000, 0x1000),
+                (ram_base + 0x5000, 0x1000),
+            ])
+            .unwrap(),
+            vec![
+                (WxKind::Ram, ram_base, 0x1000),
+                (WxKind::Rodata, ram_base + 0x1000, 0x1000),
+                (WxKind::Text, ram_base + 0x2000, 0x3000),
+                (WxKind::Rodata, ram_base + 0x5000, 0x1000),
+                (WxKind::Ram, ram_base + 0x6000, 0x3000),
+                (WxKind::Rodata, ram_base + 0x9000, 0x2000),
+                (WxKind::Ram, ram_base + 0xb000, ram_len - 0xb000),
+            ]
+        );
+        // Sharing a page with the code or with each other, empty, outside RAM,
+        // and too many.
+        let page = |n: usize| (ram_base + 0x5000 + n * 0x1000, 0x1000);
+        for bad in [
+            &[(ram_base + 0x4800, 0x1000)][..],
+            &[page(0), (ram_base + 0x5800, 0x1000)],
+            &[(ram_base + 0x5000, 0)],
+            &[(ram_base + ram_len, 0x1000)],
+            &[page(0), page(1), page(2), page(3)],
+        ] {
+            assert_eq!(record(bad), Err(Errno::EINVAL), "{bad:x?}");
+        }
     }
 
     #[test]
     fn split_clips_segments_to_the_window() {
         let segments =
-            KernelSegments::new(Some((0x101f_e000, 0x4000)), Some((0x1020_2000, 0x1000))).unwrap();
+            KernelSegments::new(Some((0x101f_e000, 0x4000)), &[(0x1020_2000, 0x1000)]).unwrap();
         let split = |base, len| {
             let mut ops = Vec::new();
             let done: Result<(), ()> = segments.split(base, len, |kind, base, len| {

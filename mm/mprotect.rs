@@ -114,7 +114,7 @@ pub fn sys_mprotect<C: MprotectHost>(
             }
         } else {
             for page in (cursor..next).step_by(page_size) {
-                protect_user_page_hw(page as usize, flags).map_err(|()| Errno::ENOMEM)?;
+                protect_user_page_hw(page as usize, flags)?;
             }
         }
         cursor = next;

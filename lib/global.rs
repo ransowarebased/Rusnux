@@ -16,7 +16,7 @@
 //! 4. Subsystem globals (leaf locks unless noted):
 //!    - `SCHEDULER` (`kernel/sched/core.rs`)
 //!    - `NS_TABLES` / `PIDS` (`kernel/nsproxy.rs`)
-//!    - `CGROUPS` (`kernel/cgroup/cgroup.rs`)
+//!    - `CGROUPS` (`kernel/cgroup/cgroup_core.rs`)
 //!    - `BPF` (`kernel/bpf/syscall.rs`) / `INET_META` (`net/core/filter.rs`)
 //!    - `SELINUX` / `OBJECT_LABELS` (`security/selinux/hooks.rs`)
 //!    - `RO_FS` (`fs/ext4/file.rs`)

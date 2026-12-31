@@ -1,9 +1,9 @@
 //! Early x86-64 memory setup: heap, PMM, `UserLayout`, and boot W^X `CR3`.
 //!
 //! Replaces the legacy `linked_list_allocator` wrapper with `rusnux-mm`'s
-//! `GLOBAL_HEAP` and `PMM`, mapping the real PE32+ `.text` section read-only
-//! and executable (`RO+X`) and `.rdata` read-only (`RO+NX`) while keeping data,
-//! stack, heap, and RAM `RW+NX`.
+//! `GLOBAL_HEAP` and `PMM`, mapping the PE32+ `.text` section read-only and
+//! executable (`RO+X`), `.data`, stack, heap, and RAM `RW+NX`, and the rest of the
+//! image (headers, `.rdata`, `.eh_frame`, `.reloc`) read-only (`RO+NX`).
 
 use crate::kernel::{self, console::Screen, Clock};
 use crate::{halt, hex, serial};
@@ -169,7 +169,7 @@ fn build_boot_cr3(layout: &UserLayout) -> usize {
     for &(b, l) in &layout.extra_ram {
         pt.identity_map_ram(b, l).expect("boot extra_ram map");
     }
-    rusnux_arch::map_ram_wx(&mut pt, layout.ram.0, layout.ram.1, layout.text, layout.rodata)
+    rusnux_arch::map_ram_wx(&mut pt, layout.ram.0, layout.ram.1, layout.text, &layout.rodata)
         .expect("boot ram W^X map");
     base
 }
@@ -192,10 +192,12 @@ unsafe extern "sysv64" fn run(args_ptr: *const EnterArgs) -> ! {
         end: args.loaded.text_base.saturating_add(args.loaded.text_len),
     };
 
-    let rodata = Range {
-        start: args.loaded.rodata_base,
-        end: args.loaded.rodata_base.saturating_add(args.loaded.rodata_len),
+    let data = Range {
+        start: args.loaded.data_base,
+        end: args.loaded.data_base.saturating_add(args.loaded.data_len),
     };
+    let mut rodata = args.loaded.rodata().to_vec();
+    rodata.retain(|r| r.1 != 0);
 
     // Split merged RAM spans into the primary `ram` (covering `.text` and image) and `extra_ram`.
     let mut primary = None;
@@ -264,11 +266,11 @@ unsafe extern "sysv64" fn run(args_ptr: *const EnterArgs) -> ! {
         mmio,
         normal_nc,
         text: Some((text.start, text.len())),
-        rodata: Some((rodata.start, rodata.len())),
+        rodata,
     };
 
-    // Build and activate the boot kernel CR3 enforcing PE32+ .text RO+X, .rdata RO+NX
-    // and RAM/stack/heap RW+NX.
+    // Build and activate the boot kernel CR3 enforcing PE32+ .text RO+X, .data and
+    // RAM/stack/heap RW+NX, and the rest of the image RO+NX.
     let boot_cr3 = build_boot_cr3(&layout);
     // SAFETY: `boot_cr3` identity-maps all running code, stack, heap, RAM, and MMIO.
     if !unsafe { mmu_context::switch_mm(boot_cr3) } {
@@ -281,6 +283,9 @@ unsafe extern "sysv64" fn run(args_ptr: *const EnterArgs) -> ! {
     let stack_local = 0u64;
     let stack_probe = core::ptr::addr_of!(stack_local) as usize;
     // `(present, writable, executable)` of every page of the range.
+    const RX: (bool, bool, bool) = (true, false, true);
+    const RO: (bool, bool, bool) = (true, false, false);
+    const RW: (bool, bool, bool) = (true, true, false);
     let check = |label: &[u8], range: Range, expected: (bool, bool, bool)| {
         for page in (range.start..range.end).step_by(PAGE_SIZE) {
             if mmu::current_pte_flags(page) != Some(expected) {
@@ -294,12 +299,20 @@ unsafe extern "sysv64" fn run(args_ptr: *const EnterArgs) -> ! {
         start: align_down(addr),
         end: align_down(addr) + PAGE_SIZE,
     };
-    check(b"text", text, (true, false, true));
-    check(b"rodata", rodata, (true, false, false));
-    check(b"data", page_of(core::ptr::addr_of!(ROOT_PT_PA) as usize), (true, true, false));
-    check(b"stack", page_of(stack_probe), (true, true, false));
-    check(b"heap", page_of(args.heap_base), (true, true, false));
-    serial(b"x86_64 W^X verified (text RX, rodata RO+NX, data/stack/heap RW+NX)\r\n");
+    // Every page of the image, headers included.
+    for page in (img.start..img.end).step_by(PAGE_SIZE) {
+        let page = page_of(page);
+        if page.overlaps(text) {
+            check(b"text", page, RX);
+        } else if page.overlaps(data) {
+            check(b"data", page, RW);
+        } else {
+            check(b"rodata", page, RO);
+        }
+    }
+    check(b"stack", page_of(stack_probe), RW);
+    check(b"heap", page_of(args.heap_base), RW);
+    serial(b"x86_64 W^X verified (text RX, data/stack/heap RW+NX, rest of the image RO+NX)\r\n");
 
     kernel::run(args.screen, args.clock, layout, boot_cr3)
 }

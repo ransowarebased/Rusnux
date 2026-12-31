@@ -27,8 +27,8 @@ pub struct UserLayout {
     pub normal_nc: Vec<(usize, usize)>,
     /// Kernel code `(base, length)`, mapped as [`rusnux_arch::map_ram_wx`] says.
     pub text: Option<(usize, usize)>,
-    /// Kernel constants `(base, length)`, if the image keeps them apart from its data.
-    pub rodata: Option<(usize, usize)>,
+    /// Read-only, non-executable parts of the kernel image, as `(base, length)` pairs.
+    pub rodata: Vec<(usize, usize)>,
 }
 
 impl UserLayout {
@@ -37,7 +37,7 @@ impl UserLayout {
         ram: (usize, usize),
         mmio: Vec<(usize, usize)>,
         text: Option<(usize, usize)>,
-        rodata: Option<(usize, usize)>,
+        rodata: Vec<(usize, usize)>,
     ) -> Self {
         Self {
             ram,
@@ -282,7 +282,7 @@ impl Space {
             pt.identity_map_ram(base, len).map_err(|_| Errno::ENOMEM)?;
         }
         let (start, len) = layout.ram;
-        rusnux_arch::map_ram_wx(&mut pt, start, len, layout.text, layout.rodata)?;
+        rusnux_arch::map_ram_wx(&mut pt, start, len, layout.text, &layout.rodata)?;
         let mut next = self.base + TABLES * PAGE_SIZE;
         let end = self.base + SIZE;
         // Every segment and stack page gets a distinct frame outside the table prefix.
@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn release_to_pmm_recycles_inactive_arena_and_skips_active_root() {
-        let layout = UserLayout::new((0x4000_0000, 0x4000_0000), Vec::new(), None, None);
+        let layout = UserLayout::new((0x4000_0000, 0x4000_0000), Vec::new(), None, Vec::new());
         let prev_root = ROOT_PT_PA.load(Ordering::Acquire);
         let base = 0x4200_0000;
 

@@ -5,7 +5,9 @@
 //! live tree do it through `tlbflush`. Non-executable leaves set NX, which
 //! needs `EFER.NXE`: `mmu_context::switch_mm` turns it on before loading `CR3`.
 
-use crate::mmu_context::{current_root, switch_mm};
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+use crate::mmu_context::current_root;
+use crate::mmu_context::switch_mm;
 
 /// Base translation page size (4 KiB).
 pub const PAGE_SIZE: usize = 4096;
@@ -285,6 +287,10 @@ fn leaf_pa(entry: u64, level: u32, va: usize) -> usize {
 ///
 /// # Safety
 /// Same contract as [`walk`].
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))
+))]
 unsafe fn user_pa(root: *const TranslationTable, va: usize, write: bool) -> Option<usize> {
     let need = if write { USER | WRITE } else { USER };
     // SAFETY: Forwarded caller contract.
@@ -543,9 +549,17 @@ pub fn is_mmu_enabled() -> bool {
 }
 
 fn current_user_pa(va: usize, write: bool) -> Option<usize> {
-    let root = current_root()? as *const TranslationTable;
-    // SAFETY: The live `CR3` tree sits in identity-mapped RAM.
-    unsafe { user_pa(root, va, write) }
+    #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+    {
+        let root = current_root() as *const TranslationTable;
+        // SAFETY: The live `CR3` tree sits in identity-mapped RAM.
+        unsafe { user_pa(root, va, write) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
+    {
+        let _ = (va, write);
+        None
+    }
 }
 
 /// Whether user mode may read `va` under the current `CR3`.
@@ -573,6 +587,10 @@ pub fn translate_user_pa(va: usize) -> Option<u64> {
 ///
 /// # Safety
 /// `root` must head a table tree whose tables are all readable at their physical address.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))
+))]
 unsafe fn pte_flags_in(root: *const TranslationTable, va: usize) -> Option<(bool, bool, bool)> {
     // SAFETY: Forwarded caller contract.
     let (_entry, _level, perms) = unsafe { walk(root, va) }?;
@@ -584,9 +602,17 @@ unsafe fn pte_flags_in(root: *const TranslationTable, va: usize) -> Option<(bool
 ///
 /// Intended for hardware W^X self-verification at boot.
 pub fn current_pte_flags(va: usize) -> Option<(bool, bool, bool)> {
-    let root = current_root()? as *const TranslationTable;
-    // SAFETY: The live `CR3` tree sits in identity-mapped RAM.
-    unsafe { pte_flags_in(root, va) }
+    #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+    {
+        let root = current_root() as *const TranslationTable;
+        // SAFETY: The live `CR3` tree sits in identity-mapped RAM.
+        unsafe { pte_flags_in(root, va) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
+    {
+        let _ = va;
+        None
+    }
 }
 
 /// Moves table pointers and user leaves of a copied arena from

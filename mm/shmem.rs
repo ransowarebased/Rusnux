@@ -805,13 +805,15 @@ impl Filesystem for TmpFs {
         let ffree = files.saturating_sub(inner.inodes.len() as u64);
         Ok(VfsStatFs {
             fs_type: TMPFS_MAGIC,
-            block_size: BLOCK_SIZE as i64,
+            // `BLOCK_SIZE` is 4096, well within `i64::MAX`.
+            block_size: BLOCK_SIZE.cast_signed(),
             blocks: total_blocks,
             bfree: free_blocks,
             bavail: free_blocks,
             files,
             ffree,
-            namelen: TMPFS_MAX_NAME_LEN as i64,
+            // `TMPFS_MAX_NAME_LEN` is 255, well within `i64::MAX`.
+            namelen: TMPFS_MAX_NAME_LEN.cast_signed() as i64,
             flags: 0,
         })
     }

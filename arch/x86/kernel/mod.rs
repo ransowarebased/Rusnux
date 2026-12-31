@@ -14,6 +14,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use rusnux_arch_x86::apic::{self, ApicMode};
 use rusnux_arch_x86::exceptions::TrapFrame;
+use rusnux_arch_x86::irq;
 use rusnux_arch_x86::timer::{self, rdtsc};
 use rusnux_arch_x86::usermode::{
     self, enter_user_mode_with_spsr, install_tables, register_fault_handler,
@@ -135,7 +136,7 @@ fn clone_layout(layout: &UserLayout) -> UserLayout {
         mmio: layout.mmio.clone(),
         normal_nc: layout.normal_nc.clone(),
         text: layout.text,
-        rodata: layout.rodata,
+        rodata: layout.rodata.clone(),
     }
 }
 
@@ -152,7 +153,7 @@ fn run_one_process(
         Ok(i) => i,
         Err(e) => {
             serial(b"FAILED prepare_init ");
-            hex(e.as_isize() as usize);
+            hex(e.as_isize().cast_unsigned());
             serial(b"\r\n");
             halt();
         }
@@ -394,6 +395,10 @@ pub(crate) fn run(screen: console::Screen, clock: Clock, layout: UserLayout, boo
             serial(b"FAILED APIC timer\r\n");
             halt();
         }
+    }
+    if !irq::probe() {
+        serial(b"FAILED timer tick while idle\r\n");
+        halt();
     }
     let _ = usermode::is_user_mode_active();
 
