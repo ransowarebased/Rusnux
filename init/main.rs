@@ -9,9 +9,11 @@ extern crate alloc;
 use core::panic::PanicInfo;
 
 use rusnux_arch::{
-    boot::park_cpu, cputype::MidrInfo, irq, mmu, paging, power, process, psci_ctl as psci, timer,
-    BootInfo,
+    boot::park_cpu, cputype::MidrInfo, irq, mmu, power, psci_ctl as psci, timer, BootInfo,
 };
+use rusnux_arm64_mm::{init as memory, paging, ptdump};
+use rusnux_arm64_process as process;
+use rusnux_arm64_traps as traps;
 use rusnux_kernel_core::fdt::Fdt;
 use rusnux_kernel_core::log::{self, LogLevel};
 use rusnux_kernel_core::mm::heap::GLOBAL_HEAP;
@@ -22,11 +24,6 @@ use rusnux_platform as platform;
 #[cfg(feature = "selftests")]
 use rusnux_kernel_selftests::kernel as selftest;
 use rusnux_kernel_selftests::watchdog as watchdog_tests;
-
-mod memory {
-    pub(crate) use rusnux_arch::memory::*;
-    pub(crate) use rusnux_kernel_core::ROOT_PT_PA;
-}
 
 extern "C" {
     static __heap_start: u8;
@@ -41,7 +38,6 @@ mod init_task;
 mod initramfs;
 #[cfg(feature = "selftests")]
 mod selftests;
-mod setup;
 
 fn run_init_process(
     fs: initramfs::RamFs,
@@ -63,26 +59,22 @@ fn run_init_process(
     let ram = platform::info().ram_window.ok_or(Errno::ENOMEM)?;
     let mut mmio = alloc::vec::Vec::new();
     platform::for_each_mmio(|base, len| mmio.push((base, len)));
-    extern "C" {
-        static __text_start: u8;
-        static __text_end: u8;
-    }
-    let text_start = core::ptr::addr_of!(__text_start) as usize;
-    let text_end = core::ptr::addr_of!(__text_end) as usize;
-    let text = text_end
-        .checked_sub(text_start)
-        .filter(|&len| len > 0)
-        .map(|len| (text_start, len));
     // SAFETY: The boot CPU uses the same platform windows as early paging.
     let init = unsafe {
         rusnux_kernel_core::prepare_init(
-            rusnux_kernel_core::UserLayout::new(ram, mmio, text),
+            rusnux_kernel_core::UserLayout::new(
+                ram,
+                mmio,
+                Some(memory::sections::text()),
+                Some(memory::sections::rodata()),
+            ),
             initramfs::mount(fs)?,
             bytes,
             &[path],
             &["PATH=/sbin:/bin", "HOME=/"],
         )?
     };
+    ptdump::check_wx().map_err(|_| Errno::EFAULT)?;
     let preempt_enabled = match (preempt_gic, timer_ppis) {
         (Some(gic), Some(ppis)) => {
             irq::init_preempt_route(gic, ppis)
@@ -182,7 +174,8 @@ fn kernel_init(memory: &memory::BootMemory, label: &str, args: &str) -> bool {
 /// self-tests, optional SMP and block-device boot, and finally powers off, resets, or parks in WFI.
 #[no_mangle]
 pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
-    setup::install_arch_hooks();
+    process::register_timeout_frame_hooks();
+    traps::trap_init();
 
     init_early_heap();
     if boot.dtb_ptr() == 0 {

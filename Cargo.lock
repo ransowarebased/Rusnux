@@ -7,6 +7,9 @@ name = "rusnux"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch",
+ "rusnux-arm64-mm",
+ "rusnux-arm64-process",
+ "rusnux-arm64-traps",
  "rusnux-board-sm6125-ginkgo",
  "rusnux-drivers",
  "rusnux-drv-android",
@@ -43,9 +46,6 @@ version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
  "rusnux-arch-x86",
- "rusnux-arm64-mm",
- "rusnux-arm64-process",
- "rusnux-arm64-traps",
  "rusnux-asm-generic",
  "rusnux-uapi",
 ]
@@ -80,7 +80,9 @@ dependencies = [
 name = "rusnux-arm64-mm"
 version = "0.1.0"
 dependencies = [
+ "rusnux-arch",
  "rusnux-arch-aarch64",
+ "rusnux-kernel-core",
  "rusnux-of",
 ]
 
@@ -90,6 +92,7 @@ version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
  "rusnux-arm64-mm",
+ "rusnux-kernel-core",
 ]
 
 [[package]]
@@ -97,6 +100,7 @@ name = "rusnux-arm64-traps"
 version = "0.1.0"
 dependencies = [
  "rusnux-arch-aarch64",
+ "rusnux-kernel-core",
 ]
 
 [[package]]
@@ -157,11 +161,9 @@ dependencies = [
  "rusnux-isofs",
  "rusnux-kernel-core",
  "rusnux-linux",
- "rusnux-linux-compat",
  "rusnux-mm",
  "rusnux-overlayfs",
  "rusnux-tty",
- "rusnux-uapi",
 ]
 
 [[package]]

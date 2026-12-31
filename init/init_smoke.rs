@@ -1,6 +1,7 @@
 //! Boot an EL0 ELF64 image loaded from initramfs using statically allocated backing pages.
 
-use crate::memory::{map_user_page_cb, ROOT_PT_PA};
+use crate::memory::{map_user_page_cb, sections};
+use crate::ptdump;
 use crate::platform;
 use core::sync::atomic::Ordering;
 
@@ -9,7 +10,7 @@ use rusnux_arch::mmu::{
 };
 use rusnux_arch::{usermode, IrqSafeSpinLock};
 use rusnux_kernel_core::runtime::{self, DEFAULT_USER_STACK_PAGES, DEFAULT_USER_STACK_TOP};
-use rusnux_kernel_core::{log_info, log_warn};
+use rusnux_kernel_core::{log_info, log_warn, ROOT_PT_PA};
 
 use super::RUNTIME;
 
@@ -110,17 +111,8 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch::Gic>
         log_warn!("el0", "RAM window unavailable");
         return false;
     };
-    extern "C" {
-        static __text_start: u8;
-        static __text_end: u8;
-    }
-    let text_start = core::ptr::addr_of!(__text_start) as usize;
-    let text_end = core::ptr::addr_of!(__text_end) as usize;
-    let text = text_end
-        .checked_sub(text_start)
-        .filter(|&len| len > 0)
-        .map(|len| (text_start, len));
-    if rusnux_arch::map_ram_wx(&mut pt, base, size, text).is_err() {
+    let (text, rodata) = (sections::text(), sections::rodata());
+    if rusnux_arch::map_ram_wx(&mut pt, base, size, Some(text), Some(rodata)).is_err() {
         log_warn!("el0", "RAM identity map failed");
         return false;
     }
@@ -159,6 +151,11 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch::Gic>
         loaded.entry,
         loaded.stack_top
     );
+
+    if let Err(e) = ptdump::check_wx() {
+        log_warn!("el0", "{}", e);
+        return false;
+    }
 
     if let Some(gic) = gic {
         let Some(ppis) = platform::timer_ppis() else {

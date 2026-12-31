@@ -2,15 +2,56 @@
 use crate::entry::SyscallEntry;
 use crate::log_info;
 use crate::nsproxy;
-use crate::runtime::KernelSyscallRuntime;
+use crate::runtime::{KernelSyscallRuntime, RUNTIME};
 use crate::signal;
 use crate::task::{self, RunQueue, WaitReason, WaitRequest, RUN_QUEUE};
-use rusnux_arch::{abi, exceptions::TrapFrame, timer};
+use rusnux_arch::{abi, exceptions::TrapFrame, timer, usermode};
 use rusnux_linux_compat::{errno::Errno, syscall_nr::*};
+
+/// Runs the syscall in `frame` on the active runtime and stores its result there
+/// (Linux `do_syscall_64` and `do_el0_svc`). Does not return if the call ended
+/// the first process: it unwinds to the caller of `enter_user_mode`.
+///
+/// `sole_owner` says that only this CPU takes the runtime lock. Finding it held
+/// is then a recursive syscall, which panics instead of spinning forever with
+/// interrupts masked.
+pub fn do_syscall(frame: &mut TrapFrame, sole_owner: bool) -> isize {
+    let nr = frame.syscall_number();
+    let args = frame.syscall_args();
+    let mut guard = if sole_owner {
+        RUNTIME.try_lock().expect("recursive syscall runtime lock")
+    } else {
+        RUNTIME.lock()
+    };
+    let Some(ref mut rt) = *guard else {
+        let ret = Errno::ENOSYS.as_isize();
+        frame.set_return_val(ret);
+        return ret;
+    };
+    // Defer the assembly unwind until both spinlocks have been released.
+    let unwind = core::mem::replace(&mut rt.unwind_on_exit, false);
+    rt.current_user_sp = frame.user_stack_pointer() as u64;
+    let ret = user_syscall(frame, rt).unwrap_or_else(|| {
+        let ret = rusnux_linux_compat::dispatch::dispatch_syscall(rt, nr, args);
+        frame.set_return_val(ret);
+        ret
+    });
+    rt.current_user_sp = 0;
+    rt.unwind_on_exit = unwind;
+    if let Some(status) = rt.exit_status {
+        drop(guard);
+        // SAFETY: The active user process requested exit and all runtime locks are released.
+        unsafe { usermode::exit_user_mode(status) };
+    }
+    if rt.trace_enabled() {
+        rt.record_syscall_trace(nr, args, ret);
+    }
+    ret
+}
 
 /// Handle a syscall that may replace the active trap frame. Return None when
 /// there is no userspace run queue, so the normal ABI dispatcher can service the call.
-pub fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Option<isize> {
+fn user_syscall(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> Option<isize> {
     let prev_sp = core::mem::replace(&mut rt.current_user_sp, frame.user_stack_pointer() as u64);
     let ret = user_syscall_inner(frame, rt);
     rt.current_user_sp = prev_sp;

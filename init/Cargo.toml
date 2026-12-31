@@ -42,6 +42,9 @@ selftests = [
 
 [dependencies]
 rusnux-arch = { path = "../arch" }
+rusnux-arm64-mm = { path = "../arch/arm64/mm" }
+rusnux-arm64-process = { path = "../arch/arm64/process" }
+rusnux-arm64-traps = { path = "../arch/arm64/traps" }
 rusnux-platform = { path = "../arch/arm64/boards" }
 rusnux-kernel-selftests = { path = "../tools/testing/selftests" }
 rusnux-kernel-core = { path = "../kernel", default-features = false, features = ["global-alloc"] }

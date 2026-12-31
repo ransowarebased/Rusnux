@@ -60,7 +60,7 @@ def verify(log, args):
                     r"^ *(?:[2-9]|[1-9]\d+) +root +\d+:\d+ ps$", r"^/etc$", r"^root:x:0:0:",
                     r"^KERNEL$", r"^delayed-writer$", r"^nested-child$", r"(?m)^group(?:\s|$)", r"^status=1$",
                     r"^shebang-ok script-arg$", r"^signal-handled$", r"^signal-returned$",
-                    r"shell exit=Ok\(0\)", r"\[SELFTEST\] ALL PASSED"):
+                    r"arm64 W\^X verified", r"shell exit=Ok\(0\)", r"\[SELFTEST\] ALL PASSED"):
         if not re.search(pattern, clean, re.MULTILINE):
             raise SystemExit(f"Missing serial result: {pattern}")
     if args.trace:

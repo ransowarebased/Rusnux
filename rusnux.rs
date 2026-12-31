@@ -32,7 +32,7 @@ pub(crate) use kernel::{
 pub use fork::prepare_init;
 pub use task::{end_init, end_init_with_root};
 pub use exit::child_fault;
-pub use user_entry::{user_syscall, user_syscall as el0_syscall};
+pub use user_entry::do_syscall;
 pub use rusnux_mm::memory::{UserLayout, ROOT_PT_PA};
 
 // The syscall implementations share process state inside this crate.

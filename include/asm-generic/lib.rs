@@ -1222,6 +1222,11 @@ pub mod mmu {
             Err(MmuError::Unsupported)
         }
 
+        /// Identity-maps kernel constants (`.rodata`) as read-only and non-executable (stub returns `Err(MmuError::Unsupported)`).
+        pub fn identity_map_rodata(&mut self, _base: usize, _size: usize) -> Result<(), MmuError> {
+            Err(MmuError::Unsupported)
+        }
+
         /// Maps a single page (stub returns `Err(MmuError::Unsupported)`).
         pub fn map_page(
             &mut self,
@@ -1283,6 +1288,11 @@ pub mod mmu {
     /// Returns `true` if paging is active (`false` on fallback).
     pub fn is_mmu_enabled() -> bool {
         false
+    }
+
+    /// Returns the `(present, writable, executable)` kernel rights on `va` (`None` on fallback).
+    pub fn current_pte_flags(_va: usize) -> Option<(bool, bool, bool)> {
+        None
     }
 
     /// Checks whether user VA `va` is readable (`false` on fallback).

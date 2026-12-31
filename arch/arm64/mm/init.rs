@@ -1,17 +1,15 @@
 //! Early ARM64 memory discovery and the live EL0 page-table callback.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
+use rusnux_arch::{barrier, tlbflush};
 use rusnux_arch_aarch64::mmu::{
     PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits,
 };
-use rusnux_arch_aarch64::{barrier, tlbflush};
+pub use rusnux_arch_aarch64::sections;
+use rusnux_kernel_core::mm::pmm::{MAX_RAM_REGIONS, MAX_RESERVED_REGIONS};
+use rusnux_kernel_core::ROOT_PT_PA;
 use rusnux_of::fdt::{Fdt, MemRange, ReservedMemRange};
-
-/// Maximum RAM regions discovered from FDT (must match `rusnux_mm::pmm::MAX_RAM_REGIONS`).
-pub const MAX_RAM_REGIONS: usize = 16;
-/// Maximum reserved memory regions discovered from FDT (must match `rusnux_mm::pmm::MAX_RESERVED_REGIONS`).
-pub const MAX_RESERVED_REGIONS: usize = 64;
 
 /// Half-open physical address interval `[base, base + size)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,50 +37,14 @@ impl PhysRegion {
     }
 }
 
-static ROOT_PT_BINDING: AtomicPtr<AtomicUsize> = AtomicPtr::new(core::ptr::null_mut());
-
-/// Binds the shared kernel root page-table physical address slot.
-pub fn register_root_pt(slot: &'static AtomicUsize) {
-    ROOT_PT_BINDING.store(core::ptr::from_ref(slot).cast_mut(), Ordering::Release);
-}
-
-/// Loads the active root page-table physical address, or `0` if unbound.
-#[inline]
-pub fn load_root_pt_pa() -> usize {
-    let ptr = ROOT_PT_BINDING.load(Ordering::Acquire);
-    if ptr.is_null() {
-        0
-    } else {
-        // SAFETY: `register_root_pt` accepts only `'static` references.
-        unsafe { (*ptr).load(Ordering::Acquire) }
-    }
-}
-
-/// Stores the active root page-table physical address into the bound slot.
-#[inline]
-pub fn store_root_pt_pa(root_pa: usize) {
-    let ptr = ROOT_PT_BINDING.load(Ordering::Acquire);
-    if !ptr.is_null() {
-        // SAFETY: `register_root_pt` accepts only `'static` references.
-        unsafe { (*ptr).store(root_pa, Ordering::Release) };
-    }
-}
-
-extern "C" {
-    static __image_start: u8;
-    static __image_end: u8;
-    #[cfg(not(test))]
-    static __text_start: u8;
-    #[cfg(not(test))]
-    static __text_end: u8;
-}
-
 /// One snapshot feeds both the frame allocator and the initial translation tables.
 pub struct BootMemory {
     /// Physical region occupied by the kernel image.
     pub image: PhysRegion,
     /// Physical region occupied by the kernel executable code (`.text`).
     pub text: PhysRegion,
+    /// Physical region occupied by the kernel constants (`.rodata` and relocated constants).
+    pub rodata: PhysRegion,
     /// Usable physical RAM regions.
     pub ram: Vec<PhysRegion>,
     /// Reserved physical memory regions.
@@ -100,17 +62,10 @@ impl BootMemory {
         mmio: impl FnOnce(&mut dyn FnMut(u64, u64)),
         buffers: impl FnOnce(&mut dyn FnMut(u64, u64)),
     ) -> Option<Self> {
-        let start = core::ptr::addr_of!(__image_start) as u64;
-        let end = core::ptr::addr_of!(__image_end) as u64;
-        let image = PhysRegion::new(start, end.checked_sub(start)?);
-        #[cfg(not(test))]
-        let text = {
-            let text_start = core::ptr::addr_of!(__text_start) as u64;
-            let text_end = core::ptr::addr_of!(__text_end) as u64;
-            PhysRegion::new(text_start, text_end.checked_sub(text_start)?)
-        };
-        #[cfg(test)]
-        let text = image;
+        let region = |(base, len): (usize, usize)| PhysRegion::new(base as u64, len as u64);
+        let image = region(sections::image());
+        let text = region(sections::text());
+        let rodata = region(sections::rodata());
         let dtb = PhysRegion::new(dtb_ptr as u64, fdt.totalsize() as u64);
         let mut regions = [MemRange::default(); MAX_RAM_REGIONS + 1];
         let count = fdt.memory_regions(&mut regions);
@@ -183,6 +138,7 @@ impl BootMemory {
         Some(Self {
             image,
             text,
+            rodata,
             dtb,
             ram,
             reserved,
@@ -198,7 +154,7 @@ pub fn map_user_page_cb<A: PageTableAllocator + Default>(
     pa: usize,
     flags: PageFlags,
 ) -> Result<(), ()> {
-    let root_pa = load_root_pt_pa();
+    let root_pa = ROOT_PT_PA.load(Ordering::Acquire);
     if root_pa == 0 {
         return Err(());
     }

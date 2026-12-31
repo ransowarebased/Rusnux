@@ -5,19 +5,32 @@
 //! Targets ARMv8-A EL1/EL2 execution on generic AArch64 platforms.
 //! Zero dependency on `rusnux-lib`, `rusnux-linux`, `rusnux-uapi`, or
 //! `rusnux-locking` so the crate graph remains strictly acyclic.
+//!
+//! Hosted builds see only the translation-table code (`mmu`, `pgalloc`, `pgd`),
+//! which needs no ARM64 instruction, so its unit tests run on the build machine.
 
 mod include;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 mod kernel;
 mod mm;
 
-pub use include::asm::{mmu_context, pgalloc, processor as context};
+pub use include::asm::{pgalloc, sections};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use include::asm::{mmu_context, processor as context};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use kernel::{entry as exceptions, head as boot, irq, psci as psci_ctl, smp, usermode};
 pub use mm::{mmu, pgd};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use rusnux_arm_smccc as smccc;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use rusnux_asm::{arch_timer, barrier, cacheflush, cputype, io, irqflags, sysreg, tlbflush};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use rusnux_asm_generic::{archrandom, once};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use rusnux_drv_clocksource as timer;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use rusnux_drv_irqchip as gic;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use rusnux_drv_psci as psci;
 
 /// Page-size constants and flag re-exports.
@@ -26,6 +39,7 @@ pub mod page {
 }
 
 /// Processor context switching and user-mode TLS helpers.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod processor {
     pub use crate::context::{switch_context, TaskContext};
 
@@ -47,6 +61,7 @@ pub mod processor {
 }
 
 /// Power management, idle, parking, and debug-trap hooks.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod power {
     /// Configures the firmware PSCI reset conduit from a DT method string.
     pub fn set_reset_method(method: &str) -> bool {
@@ -91,8 +106,10 @@ pub mod power {
 }
 
 /// AArch64 IRQ operations backend wired into the shared generic spinlocks.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub struct Arm64IrqOps;
 
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 impl rusnux_asm_generic::spinlock::IrqOps for Arm64IrqOps {
     #[inline(always)]
     fn disable_irq() -> u64 {
@@ -111,6 +128,7 @@ impl rusnux_asm_generic::spinlock::IrqOps for Arm64IrqOps {
 }
 
 /// Spinlocks bound to [`Arm64IrqOps`].
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod spinlock {
     /// AArch64 spinlock.
     pub type SpinLock<T> = rusnux_asm_generic::spinlock::GenericSpinLock<T, super::Arm64IrqOps>;
@@ -126,12 +144,14 @@ pub mod spinlock {
 }
 
 /// Synchronization primitives exposed through the original architecture API.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod sync {
     pub use crate::once::Once;
     pub use crate::spinlock::{IrqSafeSpinLock, IrqSafeSpinLockGuard, SpinLock, SpinLockGuard};
 }
 
 /// Original register helper paths for out-of-tree users of this crate.
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub mod sysregs {
     pub use crate::mmu::{at_s1e0r_ok, at_s1e0w_ok};
     pub use crate::{
@@ -140,16 +160,25 @@ pub mod sysregs {
     };
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use boot::BootInfo;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use context::TaskContext;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use exceptions::{ExceptionSource, TrapFrame};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use gic::{Gic, GicV2, GicV3, InterruptController, TriggerMode, SPURIOUS_IRQ_ID};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use once::Once;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use psci::{Conduit, PsciClient, PsciError, SmcccResult};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use smp::{
     bring_up_secondaries, cpu_id, mpidr_affinity_key, online_cpu_count, online_cpu_mask,
     secondary_entry_addr, selftest_smp_layout, set_secondary_vbar, SmpReport, MAX_CPUS,
     ONLINE_CPU_COUNT, ONLINE_CPU_MASK, SECONDARY_STACK_SIZE,
 };
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use spinlock::{IrqSafeSpinLock, SpinLock};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use usermode::{enter_user_mode, enter_user_mode_with_spsr, exit_user_mode, set_user_ttbr0};

@@ -23,9 +23,7 @@ uefi-boot = ["dep:rusnux-fonts"]
 userspace = [
     "uefi-boot",
     "dep:rusnux-arch",
-    "dep:rusnux-uapi",
     "dep:rusnux-kernel-core",
-    "dep:rusnux-linux-compat",
     "dep:rusnux-mm",
     "dep:rusnux-fs",
     "dep:rusnux-linux",
@@ -43,9 +41,7 @@ disk-root = [
 rusnux-arch-x86 = { path = ".." }
 rusnux-arch = { path = "../..", optional = true }
 rusnux-fonts = { path = "../../../lib/fonts", optional = true }
-rusnux-uapi = { path = "../../../include/uapi", optional = true }
 rusnux-kernel-core = { path = "../../../kernel", optional = true }
-rusnux-linux-compat = { path = "../../../kernel/compat", optional = true }
 rusnux-mm = { path = "../../../mm", features = ["global-alloc"], optional = true }
 rusnux-fs = { path = "../../../fs", optional = true }
 rusnux-linux = { path = "../../../include/linux", features = ["alloc"], optional = true }

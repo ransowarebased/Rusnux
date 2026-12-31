@@ -5,3 +5,4 @@ extern crate alloc;
 
 pub mod init;
 pub mod paging;
+pub mod ptdump;

@@ -91,69 +91,151 @@ pub mod signal {
     }
 }
 
+/// Rights of a piece of the kernel identity map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WxKind {
+pub enum WxKind {
+    /// Writable and non-executable.
     Ram,
+    /// Read-only and executable.
     Text,
+    /// Read-only and non-executable.
+    Rodata,
+}
+
+/// The parts of the kernel image that are not plain writable memory, as
+/// page-aligned `(start, end)` ranges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelSegments {
+    text: Option<(usize, usize)>,
+    rodata: Option<(usize, usize)>,
+}
+
+impl KernelSegments {
+    /// Validates the `(base, length)` of the kernel code and constants.
+    ///
+    /// Both are rounded outward to page boundaries, so neither may share a page
+    /// with writable data, nor with each other.
+    pub fn new(
+        text: Option<(usize, usize)>,
+        rodata: Option<(usize, usize)>,
+    ) -> Result<Self, Errno> {
+        let mask = mmu::PAGE_SIZE - 1;
+        let pages = |(base, len): (usize, usize)| {
+            let end = base.checked_add(len).and_then(|e| e.checked_add(mask));
+            match end {
+                Some(end) if len > 0 => Ok((base & !mask, end & !mask)),
+                _ => Err(Errno::EINVAL),
+            }
+        };
+        let text = text.map(pages).transpose()?;
+        let rodata = rodata.map(pages).transpose()?;
+        if let (Some(t), Some(r)) = (text, rodata) {
+            if t.0 < r.1 && r.0 < t.1 {
+                return Err(Errno::EINVAL);
+            }
+        }
+        Ok(Self { text, rodata })
+    }
+
+    /// Whether every segment lies in `[start, end)`.
+    fn within(&self, start: usize, end: usize) -> bool {
+        [self.text, self.rodata]
+            .into_iter()
+            .flatten()
+            .all(|(s, e)| s >= start && e <= end)
+    }
+
+    /// Calls `map` with the disjoint `(kind, base, length)` pieces covering
+    /// `[base, base + len)` in ascending order. Segment parts outside the window
+    /// are skipped.
+    pub fn split<E>(
+        &self,
+        base: usize,
+        len: usize,
+        mut map: impl FnMut(WxKind, usize, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let end = base.saturating_add(len);
+        let mut segments = [
+            self.text.map(|(s, e)| (WxKind::Text, s, e)),
+            self.rodata.map(|(s, e)| (WxKind::Rodata, s, e)),
+        ];
+        segments.sort_unstable_by_key(|s| s.map(|(_, start, _)| start));
+        let mut cursor = base;
+        for (kind, start, stop) in segments.into_iter().flatten() {
+            let (start, stop) = (start.max(cursor), stop.min(end));
+            if start >= stop {
+                continue;
+            }
+            if start > cursor {
+                map(WxKind::Ram, cursor, start - cursor)?;
+            }
+            map(kind, start, stop - start)?;
+            cursor = stop;
+        }
+        if cursor < end {
+            map(WxKind::Ram, cursor, end - cursor)?;
+        }
+        Ok(())
+    }
 }
 
 fn map_ram_wx_ops(
     ram_base: usize,
     ram_len: usize,
     text: Option<(usize, usize)>,
-    mut map: impl FnMut(WxKind, usize, usize) -> Result<(), mmu::MmuError>,
+    rodata: Option<(usize, usize)>,
+    map: impl FnMut(WxKind, usize, usize) -> Result<(), mmu::MmuError>,
 ) -> Result<(), Errno> {
     let ram_end = ram_base.checked_add(ram_len).ok_or(Errno::EINVAL)?;
-    let mask = mmu::PAGE_SIZE - 1;
-    if (ram_base | ram_len) & mask != 0 {
+    if (ram_base | ram_len) & (mmu::PAGE_SIZE - 1) != 0 {
         return Err(Errno::EINVAL);
     }
-    let Some((text_base, text_len)) = text else {
-        // Kernel targets never map RAM without an explicit read-only executable `.text` range.
-        if cfg!(any(
+    // Kernel targets never map RAM without an explicit read-only executable `.text` range.
+    if text.is_none()
+        && cfg!(any(
             all(target_arch = "aarch64", target_os = "none"),
-            all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))
-        )) {
-            return Err(Errno::EINVAL);
-        }
-        return map(WxKind::Ram, ram_base, ram_len).map_err(|_| Errno::ENOMEM);
-    };
-    if text_len == 0 {
+            all(
+                target_arch = "x86_64",
+                any(target_os = "none", target_os = "uefi")
+            )
+        ))
+    {
         return Err(Errno::EINVAL);
     }
-    let text_raw_end = text_base.checked_add(text_len).ok_or(Errno::EINVAL)?;
-    let text_start = text_base & !mask;
-    let text_end = text_raw_end.checked_add(mask).ok_or(Errno::EINVAL)? & !mask;
-    if text_start < ram_base || text_end > ram_end || text_start >= text_end {
+    let segments = KernelSegments::new(text, rodata)?;
+    if !segments.within(ram_base, ram_end) {
         return Err(Errno::EINVAL);
     }
-    if text_start > ram_base {
-        map(WxKind::Ram, ram_base, text_start - ram_base).map_err(|_| Errno::ENOMEM)?;
-    }
-    map(WxKind::Text, text_start, text_end - text_start).map_err(|_| Errno::ENOMEM)?;
-    if ram_end > text_end {
-        map(WxKind::Ram, text_end, ram_end - text_end).map_err(|_| Errno::ENOMEM)?;
-    }
-    Ok(())
+    segments
+        .split(ram_base, ram_len, map)
+        .map_err(|_| Errno::ENOMEM)
 }
 
-/// Identity-maps the kernel's RAM, with its code read-only and executable
-/// (Linux `map_kernel` and `mark_rodata_ro`).
+/// Identity-maps the kernel's RAM, with its code read-only and executable and
+/// its constants read-only (Linux `map_kernel` and `mark_rodata_ro`).
 ///
-/// `text` is the `(base, length)` of the code. The window is split into up to
-/// three disjoint regions, because x86-64 rejects overlapping mappings with
-/// different attributes. `text` is rounded outward to page boundaries, so it
-/// must not share a page with writable data. Kernel targets (`aarch64` and `x86-64`) require it.
+/// `text` and `rodata` are the `(base, length)` of the code and of the
+/// constants, as [`KernelSegments::new`] takes them. The window is split into
+/// disjoint regions, because x86-64 rejects overlapping mappings with different
+/// attributes. Kernel targets (`aarch64` and `x86-64`) require `text`.
 pub fn map_ram_wx<A: mmu::PageTableAllocator>(
     pt: &mut mmu::PageTableBuilder<'_, A>,
     ram_base: usize,
     ram_len: usize,
     text: Option<(usize, usize)>,
+    rodata: Option<(usize, usize)>,
 ) -> Result<(), Errno> {
-    map_ram_wx_ops(ram_base, ram_len, text, |kind, base, len| match kind {
-        WxKind::Ram => pt.identity_map_ram(base, len),
-        WxKind::Text => pt.identity_map_text(base, len),
-    })
+    map_ram_wx_ops(
+        ram_base,
+        ram_len,
+        text,
+        rodata,
+        |kind, base, len| match kind {
+            WxKind::Ram => pt.identity_map_ram(base, len),
+            WxKind::Text => pt.identity_map_text(base, len),
+            WxKind::Rodata => pt.identity_map_rodata(base, len),
+        },
+    )
 }
 
 pub use backend::{
@@ -176,13 +258,6 @@ pub use smp::{
 pub use spinlock::{IrqSafeSpinLock, SpinLock};
 pub use usermode::{enter_user_mode, enter_user_mode_with_spsr, exit_user_mode, set_user_ttbr0};
 
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub use rusnux_arm64_mm::{init as memory, paging};
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub use rusnux_arm64_process as process;
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub use rusnux_arm64_traps as traps;
-
 #[cfg(test)]
 mod map_ram_wx_tests {
     use super::*;
@@ -195,7 +270,7 @@ mod map_ram_wx_tests {
         text: Option<(usize, usize)>,
     ) -> Result<Vec<(WxKind, usize, usize)>, Errno> {
         let mut ops = Vec::new();
-        map_ram_wx_ops(ram_base, ram_len, text, |kind, base, len| {
+        map_ram_wx_ops(ram_base, ram_len, text, None, |kind, base, len| {
             ops.push((kind, base, len));
             Ok(())
         })?;
@@ -304,6 +379,79 @@ mod map_ram_wx_tests {
         assert_eq!(
             record_wx(ram_base, ram_len, None).unwrap(),
             vec![(WxKind::Ram, ram_base, ram_len)]
+        );
+    }
+
+    #[test]
+    fn rodata_is_split_from_text_and_data() {
+        let ram_base = 0x1000_0000;
+        let ram_len = 0x0020_0000;
+        let text = Some((ram_base + 0x2000, 0x3000));
+        let record = |rodata| {
+            let mut ops = Vec::new();
+            map_ram_wx_ops(ram_base, ram_len, text, Some(rodata), |kind, base, len| {
+                ops.push((kind, base, len));
+                Ok(())
+            })
+            .map(|()| ops)
+        };
+        // Directly after the code, as the ARM64 image is linked.
+        assert_eq!(
+            record((ram_base + 0x5000, 0x1800)).unwrap(),
+            vec![
+                (WxKind::Ram, ram_base, 0x2000),
+                (WxKind::Text, ram_base + 0x2000, 0x3000),
+                (WxKind::Rodata, ram_base + 0x5000, 0x2000),
+                (WxKind::Ram, ram_base + 0x7000, ram_len - 0x7000),
+            ]
+        );
+        // Before the code, with writable memory in between.
+        assert_eq!(
+            record((ram_base, 0x1000)).unwrap(),
+            vec![
+                (WxKind::Rodata, ram_base, 0x1000),
+                (WxKind::Ram, ram_base + 0x1000, 0x1000),
+                (WxKind::Text, ram_base + 0x2000, 0x3000),
+                (WxKind::Ram, ram_base + 0x5000, ram_len - 0x5000),
+            ]
+        );
+        // Sharing a page with the code, empty, and outside RAM.
+        assert_eq!(record((ram_base + 0x4800, 0x1000)), Err(Errno::EINVAL));
+        assert_eq!(record((ram_base + 0x5000, 0)), Err(Errno::EINVAL));
+        assert_eq!(record((ram_base + ram_len, 0x1000)), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn split_clips_segments_to_the_window() {
+        let segments =
+            KernelSegments::new(Some((0x101f_e000, 0x4000)), Some((0x1020_2000, 0x1000))).unwrap();
+        let split = |base, len| {
+            let mut ops = Vec::new();
+            let done: Result<(), ()> = segments.split(base, len, |kind, base, len| {
+                ops.push((kind, base, len));
+                Ok(())
+            });
+            done.unwrap();
+            ops
+        };
+        assert_eq!(
+            split(0x1000_0000, 0x0020_0000),
+            vec![
+                (WxKind::Ram, 0x1000_0000, 0x001f_e000),
+                (WxKind::Text, 0x101f_e000, 0x2000),
+            ]
+        );
+        assert_eq!(
+            split(0x1020_0000, 0x0020_0000),
+            vec![
+                (WxKind::Text, 0x1020_0000, 0x2000),
+                (WxKind::Rodata, 0x1020_2000, 0x1000),
+                (WxKind::Ram, 0x1020_3000, 0x001f_d000),
+            ]
+        );
+        assert_eq!(
+            split(0x1040_0000, 0x0020_0000),
+            vec![(WxKind::Ram, 0x1040_0000, 0x0020_0000)]
         );
     }
 }

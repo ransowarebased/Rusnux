@@ -1,12 +1,12 @@
 //! AArch64 4 KiB granule MMU & translation-table builder.
 //!
 //! Supports both 3-level (`VA_BITS = 39`) and 4-level (`VA_BITS = 48`) page
-//! tables. Does NOT enable the MMU automatically during early boot — platforms
-//! explicitly invoke [`enable_mmu_el1`].
+//! tables. Everything here is plain memory manipulation, so it builds and is
+//! unit tested on the host. The register accesses live in `proc.rs` (turning the
+//! MMU on) and `fault.rs` (asking the MMU about an address), re-exported below.
 
-use core::arch::asm;
-use crate::irqflags::{disable_all_exceptions, restore_daif};
-use crate::{barrier, cacheflush, sysreg, tlbflush};
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub use super::{fault::*, proc::*};
 
 /// 4 KiB translation granule.
 pub const PAGE_SIZE: usize = 4096;
@@ -233,12 +233,7 @@ impl PageFlags {
             ATTR_PXN | ATTR_UXN
         };
         let ng = if self.global { 0 } else { ATTR_NG };
-        (self.attr.mair_index() << 2)
-            | ap
-            | self.attr.default_shareability()
-            | ATTR_AF
-            | ng
-            | xn
+        (self.attr.mair_index() << 2) | ap | self.attr.default_shareability() | ATTR_AF | ng | xn
     }
 }
 
@@ -265,7 +260,9 @@ impl PageDesc {
 
     /// Creates a 4 KiB (L3) page descriptor mapping `pa` with `flags`.
     pub const fn page(pa: usize, flags: PageFlags) -> Self {
-        Self(((pa as u64) & DESC_ADDR_MASK) | flags.encode_attrs() | DESC_TABLE_OR_PAGE | DESC_VALID)
+        Self(
+            ((pa as u64) & DESC_ADDR_MASK) | flags.encode_attrs() | DESC_TABLE_OR_PAGE | DESC_VALID,
+        )
     }
 
     /// Returns `true` if the valid bit (bit 0) is set.
@@ -323,17 +320,6 @@ impl VaBits {
     }
 }
 
-/// Builds a `TCR_EL1` value for 4 KiB granule, Inner-Shareable WB table walks.
-pub const fn build_tcr_el1(va_bits: VaBits, pa_bits: u8) -> u64 {
-    let tsz = va_bits.tsz();
-    let ips = sysreg::ips_from_pa_bits(pa_bits);
-    // T0SZ, IRGN0=WBWA, ORGN0=WBWA, SH0=IS, TG0=4K (0b00 in bits [15:14]).
-    let ttbr0 = tsz | (0b01 << 8) | (0b01 << 10) | (0b11 << 12);
-    // T1SZ, IRGN1=WBWA, ORGN1=WBWA, SH1=IS, TG1=4K (0b10)
-    let ttbr1 = (tsz << 16) | (0b01 << 24) | (0b01 << 26) | (0b11 << 28) | (0b10 << 30);
-    ttbr0 | ttbr1 | (ips << 32)
-}
-
 /// Error returned by [`PageTableBuilder`] mapping operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MmuError {
@@ -364,11 +350,7 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
     /// # Safety
     /// `root` must point to a valid, uniquely owned, zeroed 4 KiB-aligned table
     /// reachable at its physical address (identity-mapped during build).
-    pub unsafe fn new(
-        root: *mut TranslationTable,
-        va_bits: VaBits,
-        alloc: &'a mut A,
-    ) -> Self {
+    pub unsafe fn new(root: *mut TranslationTable, va_bits: VaBits, alloc: &'a mut A) -> Self {
         Self {
             root,
             va_bits,
@@ -458,7 +440,9 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
         if size == 0 {
             return Ok(());
         }
-        if (va & (PAGE_SIZE - 1)) != 0 || (pa & (PAGE_SIZE - 1)) != 0 || (size & (PAGE_SIZE - 1)) != 0
+        if (va & (PAGE_SIZE - 1)) != 0
+            || (pa & (PAGE_SIZE - 1)) != 0
+            || (size & (PAGE_SIZE - 1)) != 0
         {
             return Err(MmuError::UnalignedAddress);
         }
@@ -577,11 +561,7 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
     /// not currently mapped, or [`MmuError::ConflictWithBlock`] if mapped by an
     /// L1/L2 block. Caller must issue TLB maintenance when modifying an active
     /// table.
-    pub fn protect_user_page(
-        &mut self,
-        va: usize,
-        mut flags: PageFlags,
-    ) -> Result<bool, MmuError> {
+    pub fn protect_user_page(&mut self, va: usize, mut flags: PageFlags) -> Result<bool, MmuError> {
         self.check_va(va)?;
         if (va & (PAGE_SIZE - 1)) != 0 {
             return Err(MmuError::UnalignedAddress);
@@ -654,6 +634,12 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
         self.map_range(base, base, size, PageFlags::kernel_rx())
     }
 
+    /// Identity-maps kernel constants (`.rodata`) as read-only and
+    /// non-executable (`RO`, `PXN = 1`, `UXN = 1`; Linux `PAGE_KERNEL_RO`).
+    pub fn identity_map_rodata(&mut self, base: usize, size: usize) -> Result<(), MmuError> {
+        self.map_range(base, base, size, PageFlags::kernel_ro())
+    }
+
     /// Identity-maps Device-nGnRnE MMIO register space (`RW`, non-exec).
     pub fn identity_map_mmio(&mut self, base: usize, size: usize) -> Result<(), MmuError> {
         self.map_range(base, base, size, PageFlags::mmio())
@@ -702,123 +688,33 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
     }
 }
 
-/// Programs `MAIR_EL1`, `TCR_EL1`, `TTBR0_EL1`, `TTBR1_EL1`, invalidates TLB,
-/// and enables MMU + caches in `SCTLR_EL1`.
+/// Walks the 3-level tree at `root` and returns the `(present, writable,
+/// executable)` rights of EL1 on `va`, or `None` if unmapped.
 ///
 /// # Safety
-/// The caller must ensure the currently executing PC, stack, and active MMIO
-/// regions are validly mapped (typically identity-mapped in `ttbr0_pa`).
-pub unsafe fn enable_mmu(ttbr0_pa: usize, ttbr1_pa: usize, tcr: u64, mair: u64) {
-    barrier::dsb_sy();
-    // SAFETY: The caller provides the EL1 translation regime and valid page tables.
-    unsafe {
-        sysreg::write_mair_el1(mair);
-        sysreg::write_tcr_el1(tcr);
-        sysreg::write_ttbr0_el1(ttbr0_pa as u64);
-        sysreg::write_ttbr1_el1(ttbr1_pa as u64);
-    }
-    barrier::isb();
-    tlbflush::tlbi_vmalle1();
-
-    let mut sctlr = sysreg::read_sctlr_el1();
-    sctlr |= sysreg::sctlr::M | sysreg::sctlr::C | sysreg::sctlr::I;
-    // SAFETY: The caller provides the EL1 translation regime and valid page tables.
-    unsafe { sysreg::write_sctlr_el1(sctlr) };
-    barrier::dsb_sy();
-    barrier::isb();
-}
-
-/// Enables the EL1 MMU using a single unified `TTBR0_EL1` table (setting
-/// `TTBR1_EL1 = 0` and checking `CurrentEL == 1`).
-///
-/// # Safety
-/// The caller must ensure `ttbr0_pa` identity-maps all executing kernel text,
-/// data, stack, and active MMIO peripherals before calling.
-pub unsafe fn enable_mmu_el1(ttbr0_pa: usize, tcr: u64, mair: u64) -> bool {
-    if sysreg::current_el() != 1 {
-        return false;
-    }
-    barrier::dsb_sy();
-    cacheflush::icache_inv_all();
-    // SAFETY: The caller provides the EL1 translation regime and valid page tables.
-    unsafe {
-        sysreg::write_mair_el1(mair);
-        sysreg::write_tcr_el1(tcr);
-        sysreg::write_ttbr0_el1(ttbr0_pa as u64);
-        sysreg::write_ttbr1_el1(0);
-    }
-    barrier::isb();
-    tlbflush::tlbi_vmalle1();
-
-    let mut sctlr = sysreg::read_sctlr_el1();
-    // Ensure WXN is clear when using early RWX mappings, enable M/C/I.
-    sctlr &= !sysreg::sctlr::WXN;
-    sctlr |= sysreg::sctlr::M | sysreg::sctlr::C | sysreg::sctlr::I;
-    // SAFETY: The caller provides the EL1 translation regime and valid page tables.
-    unsafe { sysreg::write_sctlr_el1(sctlr) };
-    barrier::dsb_sy();
-    barrier::isb();
-    true
-}
-
-/// Returns `true` if the EL1 MMU (`SCTLR_EL1.M`) is currently enabled.
-#[inline]
-pub fn is_mmu_enabled() -> bool {
-    (sysreg::read_sctlr_el1() & sysreg::sctlr::M) != 0
-}
-
-/// Returns the architectural paging status register (`SCTLR_EL1`).
-#[inline]
-pub fn paging_status() -> u64 {
-    sysreg::read_sctlr_el1()
-}
-
-/// Enables EL1 stage-1 paging using `root_pa` with default 39-bit VA and `MAIR_DEFAULT`.
-///
-/// # Safety
-/// `root_pa` must reference a valid identity-mapped 4 KiB-aligned page table tree.
-pub unsafe fn enable_kernel_mmu(root_pa: usize) -> bool {
-    let pa_bits = sysreg::pa_range_bits(sysreg::read_id_aa64mmfr0_el1());
-    let tcr = build_tcr_el1(VaBits::Bits39, pa_bits);
-    // SAFETY: Caller guarantees `root_pa` holds valid identity mappings.
-    unsafe { enable_mmu_el1(root_pa, tcr, MAIR_DEFAULT) }
-}
-
-/// Translates an active user-mode virtual address to a physical address via `AT S1E0R`.
-///
-/// Returns `None` if user mode is inactive or the translation faults (`PAR_EL1.F == 1`).
-#[inline]
-pub fn translate_user_pa(va: usize) -> Option<u64> {
-    if !crate::usermode::is_user_mode_active() {
+/// `root` must head a [`VaBits::Bits39`] tree whose tables are all readable at
+/// their physical address.
+pub unsafe fn pte_flags_in(
+    root: *const TranslationTable,
+    va: usize,
+) -> Option<(bool, bool, bool)> {
+    if va >= 1usize << 39 {
         return None;
     }
-    let prev = disable_all_exceptions();
-    let par: u64;
-    // SAFETY: `AT S1E0R` performs a hardware address-translation lookup without
-    // faulting on unmapped `va` (recording fault status in `PAR_EL1.F`). `DAIF`
-    // is masked until `PAR_EL1` is read so no exception can clobber it.
-    unsafe {
-        asm!("at s1e0r, {}", in(reg) va as u64, options(nostack, preserves_flags));
-        barrier::isb();
-        asm!("mrs {}, par_el1", out(reg) par, options(nomem, nostack, preserves_flags));
+    let mut table = root;
+    for shift in [30, 21, 12] {
+        // SAFETY: Caller guarantees every linked table is readable; the index is below 512.
+        let desc = unsafe { (*table).entries[(va >> shift) & 0x1ff] };
+        if !desc.is_valid() || (shift == 12 && !desc.is_table()) {
+            return None;
+        }
+        if shift == 12 || !desc.is_table() {
+            // AP[2] makes the mapping read-only.
+            return Some((true, desc.0 & AP_RO_EL1 == 0, desc.0 & ATTR_PXN == 0));
+        }
+        table = desc.addr() as *const TranslationTable;
     }
-    restore_daif(prev);
-    if (par & 1) == 0 {
-        Some((par & 0x0000_FFFF_FFFF_F000) | ((va as u64) & 0x0FFF))
-    } else {
-        None
-    }
-}
-
-/// Checks whether user-space virtual page `va` is mapped for read (`write = false`)
-/// or write (`write = true`) access under the active EL0 translation tables.
-#[inline]
-pub fn user_page_ok(va: usize, write: bool) -> bool {
-    if write {
-        at_s1e0w_ok(va)
-    } else {
-        at_s1e0r_ok(va)
-    }
+    None
 }
 
 /// Rebases internal table-pointer descriptors in a copied user page-table arena
@@ -834,9 +730,8 @@ pub unsafe fn rebase_user_tables(
     old_end: usize,
 ) {
     // SAFETY: Caller guarantees exclusive ownership of `table_count` aligned tables at `new_base`.
-    let tables = unsafe {
-        core::slice::from_raw_parts_mut(new_base as *mut TranslationTable, table_count)
-    };
+    let tables =
+        unsafe { core::slice::from_raw_parts_mut(new_base as *mut TranslationTable, table_count) };
     for table in tables {
         for d in &mut table.entries {
             let old = d.addr();
@@ -845,48 +740,6 @@ pub unsafe fn rebase_user_tables(
             }
         }
     }
-}
-
-/// Checks via Stage-1 EL0 read translation (`AT S1E0R`) whether `va` is mapped
-/// readable from EL0 under the active `TTBR0_EL1` / `TCR_EL1` regime.
-///
-/// Masks `DAIF` around the instruction and `PAR_EL1` read so an asynchronous
-/// exception cannot clobber `PAR_EL1` mid-check. Assumes execution at EL1 or higher.
-#[inline]
-pub fn at_s1e0r_ok(va: usize) -> bool {
-    let prev = disable_all_exceptions();
-    let par: u64;
-    // SAFETY: `AT S1E0R` performs a hardware address-translation lookup without
-    // faulting on unmapped `va` (recording fault status in `PAR_EL1.F`). Assumes
-    // caller executes at EL1 or higher; `DAIF` is masked until `PAR_EL1` is read.
-    unsafe {
-        asm!("at s1e0r, {}", in(reg) va as u64, options(nostack, preserves_flags));
-        barrier::isb();
-        asm!("mrs {}, par_el1", out(reg) par, options(nomem, nostack, preserves_flags));
-    }
-    restore_daif(prev);
-    (par & 1) == 0
-}
-
-/// Checks via Stage-1 EL0 write translation (`AT S1E0W`) whether `va` is mapped
-/// writable from EL0 under the active `TTBR0_EL1` / `TCR_EL1` regime.
-///
-/// Masks `DAIF` around the instruction and `PAR_EL1` read so an asynchronous
-/// exception cannot clobber `PAR_EL1` mid-check. Assumes execution at EL1 or higher.
-#[inline]
-pub fn at_s1e0w_ok(va: usize) -> bool {
-    let prev = disable_all_exceptions();
-    let par: u64;
-    // SAFETY: `AT S1E0W` performs a hardware address-translation lookup without
-    // faulting on unmapped `va` (recording fault status in `PAR_EL1.F`). Assumes
-    // caller executes at EL1 or higher; `DAIF` is masked until `PAR_EL1` is read.
-    unsafe {
-        asm!("at s1e0w, {}", in(reg) va as u64, options(nostack, preserves_flags));
-        barrier::isb();
-        asm!("mrs {}, par_el1", out(reg) par, options(nomem, nostack, preserves_flags));
-    }
-    restore_daif(prev);
-    (par & 1) == 0
 }
 
 #[cfg(test)]
@@ -905,11 +758,9 @@ mod tests {
 
     impl TestArena {
         fn new(cap: usize) -> Self {
-            let layout = Layout::from_size_align(
-                cap * core::mem::size_of::<TranslationTable>(),
-                PAGE_SIZE,
-            )
-            .expect("valid table layout");
+            let layout =
+                Layout::from_size_align(cap * core::mem::size_of::<TranslationTable>(), PAGE_SIZE)
+                    .expect("valid table layout");
             // SAFETY: `layout` has non-zero size and 4 KiB alignment matching `TranslationTable`.
             let ptr = unsafe { alloc_zeroed(layout) as *mut TranslationTable };
             assert!(!ptr.is_null(), "failed to allocate test page-table arena");
@@ -1106,6 +957,34 @@ mod tests {
         assert_eq!(lvl_pg, 3);
         assert_ro_x(desc_pg, tail_va);
         assert_not_rwx(desc_pg, tail_va);
+    }
+
+    #[test]
+    fn identity_map_rodata_is_neither_writable_nor_executable() {
+        let mut arena = TestArena::new(16);
+        let root = arena.alloc_table().unwrap();
+        // SAFETY: `root` comes from a freshly zeroed, 4 KiB-aligned `TestArena`.
+        let mut pt = unsafe { PageTableBuilder::new(root, VaBits::Bits39, &mut arena) };
+
+        let text = 0x4000_0000;
+        let rodata = text + PAGE_SIZE;
+        let data = rodata + 2 * PAGE_SIZE;
+        pt.identity_map_text(text, PAGE_SIZE).unwrap();
+        pt.identity_map_rodata(rodata, 2 * PAGE_SIZE).unwrap();
+        pt.identity_map_ram(data, PAGE_SIZE).unwrap();
+        // One 2 MiB block, to cover a leaf above the last level.
+        pt.identity_map_rodata(text + BLOCK_2M, BLOCK_2M).unwrap();
+
+        // SAFETY: `root` and its children live in `arena`.
+        let flags = |va| unsafe { pte_flags_in(root, va) };
+        assert_eq!(flags(text), Some((true, false, true)));
+        assert_eq!(flags(rodata), Some((true, false, false)));
+        assert_eq!(flags(rodata + PAGE_SIZE), Some((true, false, false)));
+        assert_eq!(flags(data), Some((true, true, false)));
+        assert_eq!(flags(text + BLOCK_2M), Some((true, false, false)));
+        assert_eq!(flags(data + PAGE_SIZE), None);
+        assert_eq!(flags(text + BLOCK_1G), None);
+        assert_eq!(flags(USER_VA_LIMIT), None);
     }
 
     #[test]

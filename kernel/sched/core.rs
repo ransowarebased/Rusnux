@@ -1016,7 +1016,7 @@ mod tests {
     }
 
     fn test_layout() -> UserLayout {
-        UserLayout::new((TEST_RAM_BASE, TEST_RAM_LEN), Vec::new(), None)
+        UserLayout::new((TEST_RAM_BASE, TEST_RAM_LEN), Vec::new(), None, None)
     }
 
     fn alloc_space(layout: &UserLayout) -> Space {
@@ -1241,7 +1241,12 @@ mod tests {
     }
 
     fn layout_clone(layout: &UserLayout) -> UserLayout {
-        UserLayout::new(layout.ram, layout.mmio.clone(), layout.text)
+        UserLayout::new(
+            layout.ram,
+            layout.mmio.clone(),
+            layout.text,
+            layout.rodata,
+        )
     }
 
     #[test]

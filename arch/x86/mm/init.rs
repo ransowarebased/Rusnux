@@ -169,7 +169,7 @@ fn build_boot_cr3(layout: &UserLayout) -> usize {
     for &(b, l) in &layout.extra_ram {
         pt.identity_map_ram(b, l).expect("boot extra_ram map");
     }
-    rusnux_arch::map_ram_wx(&mut pt, layout.ram.0, layout.ram.1, layout.text)
+    rusnux_arch::map_ram_wx(&mut pt, layout.ram.0, layout.ram.1, layout.text, layout.rodata)
         .expect("boot ram W^X map");
     base
 }
@@ -259,6 +259,8 @@ unsafe extern "sysv64" fn run(args_ptr: *const EnterArgs) -> ! {
         mmio,
         normal_nc,
         text: Some((text.start, text.len())),
+        // The PE sections after `.text` stay writable.
+        rodata: None,
     };
 
     // Build and activate the boot kernel CR3 enforcing PE32+ .text RO+X and RAM/stack/heap RW+NX.

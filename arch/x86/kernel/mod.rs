@@ -16,7 +16,7 @@ use rusnux_arch_x86::apic;
 use rusnux_arch_x86::exceptions::TrapFrame;
 use rusnux_arch_x86::timer::{self, rdtsc};
 use rusnux_arch_x86::usermode::{
-    self, enter_user_mode_with_spsr, exit_user_mode, install_tables, register_fault_handler,
+    self, enter_user_mode_with_spsr, install_tables, register_fault_handler,
     register_syscall_handler, SPSR_EL0T_IRQ_UNMASKED,
 };
 #[cfg(not(feature = "disk-root"))]
@@ -25,10 +25,9 @@ use rusnux_fs::vfs::{read_slice_at, DirEntry, Filesystem, NodeKind, Stat, Vfs, V
 use rusnux_fs::vfs::{Filesystem, Vfs};
 use rusnux_kernel_core::runtime::{self, KernelSyscallRuntime, RUNTIME};
 use rusnux_kernel_core::{
-    child_fault, el0_syscall, prepare_init, set_wall_clock_epoch, tick, UserLayout,
+    child_fault, do_syscall, prepare_init, set_wall_clock_epoch, tick, UserLayout,
 };
 use rusnux_tty::TTY;
-use rusnux_uapi::errno::Errno;
 
 #[cfg(not(feature = "disk-root"))]
 include!(env!("RUSNUX_X86_FIXTURES"));
@@ -98,27 +97,8 @@ impl Clock {
 }
 
 fn on_syscall(frame: &mut TrapFrame) {
-    let nr = frame.syscall_number();
-    let args = frame.syscall_args();
-    let mut guard = RUNTIME.try_lock().expect("recursive SYSCALL runtime lock");
-    let Some(ref mut rt) = *guard else {
-        frame.set_return_val(Errno::ENOSYS.as_isize());
-        return;
-    };
-    let unwind = rt.unwind_on_exit;
-    rt.unwind_on_exit = false;
-    rt.current_user_sp = frame.user_stack_pointer() as u64;
-    if el0_syscall(frame, rt).is_none() {
-        let ret = rusnux_linux_compat::dispatch::dispatch_syscall(rt, nr, args);
-        frame.set_return_val(ret);
-    }
-    rt.current_user_sp = 0;
-    rt.unwind_on_exit = unwind;
-    if let Some(status) = rt.exit_status.take() {
-        drop(guard);
-        // SAFETY: Active Ring-3 task exited and RUNTIME lock is released.
-        unsafe { exit_user_mode(status) };
-    }
+    // One CPU runs every task, so nobody else can hold the runtime lock.
+    do_syscall(frame, true);
 }
 
 fn on_fault(frame: &mut TrapFrame, trap_nr: usize, error_code: u64, cr2: u64) -> bool {
@@ -155,6 +135,7 @@ fn clone_layout(layout: &UserLayout) -> UserLayout {
         mmio: layout.mmio.clone(),
         normal_nc: layout.normal_nc.clone(),
         text: layout.text,
+        rodata: layout.rodata,
     }
 }
 

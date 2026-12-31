@@ -24,6 +24,8 @@ SECTIONS
     . = ALIGN(4096);
     __text_end = .;
 
+    /* Read-only once the MMU is on. `_start` relocates it with the MMU off. */
+    __start_rodata = .;
     .rodata : ALIGN(4096) {
         *(.rodata .rodata.*)
     }
@@ -47,6 +49,8 @@ SECTIONS
     .dynamic : ALIGN(8) {
         *(.dynamic)
     }
+    . = ALIGN(4096);
+    __end_rodata = .;
 
     .data : ALIGN(4096) {
         *(.data .data.*)

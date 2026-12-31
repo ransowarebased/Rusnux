@@ -9,7 +9,8 @@ license = "MIT OR Apache-2.0"
 default = ["boot-stub"]
 boot-stub = []
 
-[dependencies]
+# ARM64 instructions: hosted unit tests cannot assemble them.
+[target.'cfg(all(target_arch = "aarch64", target_os = "none"))'.dependencies]
 rusnux-asm-generic = { path = "../../include/asm-generic" }
 rusnux-asm = { path = "include/asm" }
 rusnux-arm-smccc = { path = "kernel" }

@@ -405,6 +405,14 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
         self.identity_map(base, size, PageFlags::kernel_rx())
     }
 
+    /// Identity-maps kernel constants (`.rodata`) as read-only and
+    /// non-executable, with 2 MiB pages where aligned.
+    ///
+    /// Must not overlap writable windows, as with [`Self::identity_map_text`].
+    pub fn identity_map_rodata(&mut self, base: usize, size: usize) -> Result<(), MmuError> {
+        self.identity_map(base, size, PageFlags::kernel_ro())
+    }
+
     /// Maps one 4 KiB page, refusing to replace a different mapping.
     pub fn map_page(&mut self, va: usize, pa: usize, flags: PageFlags) -> Result<(), MmuError> {
         Self::check(va, pa)?;
