@@ -89,7 +89,7 @@ def main():
         listener.settimeout(8)
         port = listener.getsockname()[1]
         cmd = [QEMU, "-M", "virt,gic-version=" + args.gic, "-cpu", "cortex-a53",
-               "-m", "512M", "-display", "none", "-monitor", "none", "-no-reboot",
+               "-m", "512M", "-display", "none", "-monitor", "none", "-no-reboot", "-nic", "none",
                "-kernel", "out/rusnux.Image", "-initrd", "out/initramfs.cpio",
                "-serial", f"tcp:127.0.0.1:{port}"]
         if args.trace:

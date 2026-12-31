@@ -14,7 +14,7 @@ def run(qemu, image, cpus, mode, *, healthy=0, panic=None, initrd=None):
         command = [
             qemu, "-M", "virt,gic-version=3", "-cpu", "cortex-a53", "-smp", str(cpus),
             "-m", "512M", "-display", "none", "-serial", f"file:{serial}",
-            "-monitor", "none", "-qmp", "stdio", "-no-reboot", "-kernel", image,
+            "-monitor", "none", "-qmp", "stdio", "-no-reboot", "-nic", "none", "-kernel", image,
             "-append", f"rusnux.{mode}",
         ]
         if initrd and healthy:

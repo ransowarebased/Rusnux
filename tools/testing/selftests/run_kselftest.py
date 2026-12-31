@@ -66,8 +66,8 @@ def boot(qemu: str, cpio: Path, machine: str, log: Path) -> bool:
     try:
         run = subprocess.run(
             [qemu, "-M", machine, "-cpu", "cortex-a53", "-m", "512M",
-             "-nographic", "-no-reboot", "-kernel", str(REPO / "out" / "rusnux.Image"),
-             "-initrd", str(cpio)],
+             "-nographic", "-no-reboot", "-nic", "none",
+             "-kernel", str(REPO / "out" / "rusnux.Image"), "-initrd", str(cpio)],
             capture_output=True, timeout=60,
         )
         output = run.stdout

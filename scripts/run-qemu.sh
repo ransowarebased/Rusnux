@@ -96,6 +96,7 @@ for ver in "${GICS[@]}"; do
         -m "$MEMORY" \
         -nographic \
         -no-reboot \
+        -nic none \
         -kernel "$IMAGE" \
         -initrd "$INITRD" \
         -append "rusnux.el0-probe=1" > "$TMP_LOG" 2>&1; then

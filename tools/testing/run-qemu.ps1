@@ -47,6 +47,7 @@ foreach ($Ver in $GicVersions) {
         "-m", $Memory,
         "-nographic",
         "-no-reboot",
+        "-nic", "none",
         "-kernel", $Image,
         "-initrd", $SmokeInitrd,
         "-append", "rusnux.el0-probe=1"

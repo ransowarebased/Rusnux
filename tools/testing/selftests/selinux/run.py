@@ -142,6 +142,8 @@ def boot(qemu, image, initrd, gic):
         "512M",
         "-nographic",
         "-no-reboot",
+        "-nic",
+        "none",
         "-kernel",
         str(image),
         "-initrd",
