@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 rusnux-block = { path = "../../block" }
+rusnux-xz = { path = "../../lib/xz" }
 ruzstd = { version = "0.9.1", default-features = false }
 
 [lib]

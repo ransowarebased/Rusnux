@@ -115,6 +115,7 @@ version = "0.1.0"
 name = "rusnux-block"
 version = "0.1.0"
 dependencies = [
+ "rusnux-crc32",
  "rusnux-uapi",
 ]
 
@@ -200,6 +201,10 @@ dependencies = [
  "rusnux-printk",
  "rusnux-uapi",
 ]
+
+[[package]]
+name = "rusnux-crc32"
+version = "0.1.0"
 
 [[package]]
 name = "rusnux-crypto-msm"
@@ -606,6 +611,7 @@ name = "rusnux-squashfs"
 version = "0.1.0"
 dependencies = [
  "rusnux-block",
+ "rusnux-xz",
  "ruzstd",
 ]
 
@@ -622,6 +628,13 @@ dependencies = [
 [[package]]
 name = "rusnux-uapi"
 version = "0.1.0"
+
+[[package]]
+name = "rusnux-xz"
+version = "0.1.0"
+dependencies = [
+ "rusnux-crc32",
+]
 
 [[package]]
 name = "ruzstd"

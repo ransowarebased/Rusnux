@@ -9,25 +9,8 @@ pub const GPT_HEADER_MIN_SIZE: usize = 92;
 /// Minimum valid GPT partition entry size in bytes per the UEFI specification.
 pub const GPT_ENTRY_MIN_SIZE: usize = 128;
 
-/// Reflected IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`) used by GPT headers/arrays.
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    crc32_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
-}
-
-/// Continues an incremental reflected IEEE 802.3 CRC32 calculation over `data`.
-pub fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    crc
-}
+/// The CRC32 of GPT headers and entry arrays.
+pub use rusnux_crc32::{crc32_ieee, crc32_update};
 
 /// Parsed and CRC32-verified GUID Partition Table header (LBA 1 for primary GPT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

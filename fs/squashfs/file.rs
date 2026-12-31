@@ -3,6 +3,7 @@ impl<B: BlockDevice> Reader<B> {
     fn data(&mut self, layer: usize, at: u64, tag: u32) -> Result<Rc<Vec<u8>>> {
         let sfs = &self.layers[layer];
         let len = (tag & (RAW - 1)) as usize;
+        let (block_size, compression) = (sfs.block_size, sfs.compression);
         if tag >= 2 * RAW
             || len == 0
             || len > sfs.block_size
@@ -21,7 +22,7 @@ impl<B: BlockDevice> Reader<B> {
         let buf = Rc::new(if tag & RAW != 0 {
             src
         } else {
-            decode(&src, sfs.block_size)?
+            compression.decode(&src, block_size)?
         });
         if self.data.len() == 12 {
             self.data.remove(0);

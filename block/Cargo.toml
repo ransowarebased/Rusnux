@@ -5,6 +5,7 @@ edition = "2021"
 license.workspace = true
 
 [dependencies]
+rusnux-crc32 = { path = "../lib/crc32" }
 rusnux-uapi = { path = "../include/uapi" }
 
 [lib]

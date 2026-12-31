@@ -1,0 +1,12 @@
+[package]
+name = "rusnux-crc32"
+version = "0.1.0"
+edition = "2021"
+description = "Dependency-free IEEE 802.3 CRC32 (Linux lib/crc32)"
+license.workspace = true
+
+[lib]
+path = "crc32.rs"
+
+[lints]
+workspace = true

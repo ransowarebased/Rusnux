@@ -73,7 +73,32 @@ const RAW: u32 = 1 << 24;
 const MAX_DIR: usize = 1024 * 1024;
 const NO_FRAGMENT: u32 = u32::MAX;
 const MAX_BLOCK: usize = 1024 * 1024;
-const MAX_TABLE: usize = 8 * 1024 * 1024;
+const MAX_TABLE: usize = 16 * 1024 * 1024;
+
+/// Compressor of every metadata and data block of an image.
+#[derive(Clone, Copy)]
+enum Compression {
+    Xz,
+    Zstd,
+}
+
+impl Compression {
+    fn from_id(id: u16) -> Result<Self> {
+        match id {
+            4 => Ok(Self::Xz),
+            6 => Ok(Self::Zstd),
+            _ => Err(Error::UnsupportedVersion),
+        }
+    }
+
+    /// Expands one block to at most `limit` bytes.
+    fn decode(self, src: &[u8], limit: usize) -> Result<Vec<u8>> {
+        match self {
+            Self::Xz => xz_wrapper::decode(src, limit),
+            Self::Zstd => zstd_wrapper::decode(src, limit),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Id {
@@ -125,6 +150,7 @@ impl Cursor {
 struct Layer {
     extent: Extent,
     block_size: usize,
+    compression: Compression,
     root: u64,
     inode_table: u64,
     dir_table: u64,
@@ -138,18 +164,18 @@ struct Layer {
 }
 type Children = BTreeMap<String, u64>;
 
+mod xz_wrapper;
 mod zstd_wrapper;
-use zstd_wrapper::decode;
 impl Layer {
     fn open<B: BlockDevice>(media: &mut Media<B>, mut extent: Extent) -> Result<Self> {
         let sb = extent.read(media, 0, 96)?;
         if &sb[..4] != b"hsqs"
             || u16le(&sb, 28)? != 4
             || u16le(&sb, 30)? != 0
-            || u16le(&sb, 20)? != 6
         {
             return Err(Error::UnsupportedVersion);
         }
+        let compression = Compression::from_id(u16le(&sb, 20)?)?;
         let block_size = u32le(&sb, 12)? as usize;
         if !block_size.is_power_of_two()
             || !(4096..=MAX_BLOCK).contains(&block_size)
@@ -179,6 +205,7 @@ impl Layer {
         let mut layer = Self {
             extent,
             block_size,
+            compression,
             root: u64le(&sb, 32)?,
             inode_table,
             dir_table,
@@ -230,7 +257,7 @@ impl Layer {
         let data = if header & 0x8000 != 0 {
             raw.to_vec()
         } else {
-            decode(raw, META)?
+            self.compression.decode(raw, META)?
         };
         let ret = (pos + 2 + n as u64, Rc::new(data));
         if self.metadata.len() >= 96 {

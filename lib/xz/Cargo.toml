@@ -1,0 +1,15 @@
+[package]
+name = "rusnux-xz"
+version = "0.1.0"
+edition = "2021"
+description = "Single-call .xz decoder (Linux lib/xz)"
+license.workspace = true
+
+[dependencies]
+rusnux-crc32 = { path = "../crc32" }
+
+[lib]
+path = "xz_dec_stream.rs"
+
+[lints]
+workspace = true
