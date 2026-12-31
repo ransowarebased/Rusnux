@@ -61,11 +61,17 @@ fn caller(list: &[Process]) -> Option<&Process> {
 
 /// Mount table of the last process that opened a `mounts` file.
 static MOUNTS: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
+/// Mountinfo table of the last process that opened a `mountinfo` file.
+static MOUNTINFO: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
 
 pub fn update_mounts(mut mounts: String) {
     // The syscall layer serves selinuxfs, so the VFS mount table lacks it.
     mounts.push_str("selinuxfs /sys/fs/selinux selinuxfs rw,relatime 0 0\n");
     *MOUNTS.lock() = mounts;
+}
+
+pub fn update_mountinfo(info: String) {
+    *MOUNTINFO.lock() = info;
 }
 
 pub fn set_task_security(pid: u64, security: TaskSecurity) {
@@ -241,6 +247,22 @@ fn task_file(path: &str) -> Option<(Stat, String)> {
         "auxv" => return Some((
             Stat::new(ino + 13, NodeKind::Regular, 0o400, 0, 0), String::new(),
         )),
+        "mounts" => {
+            drop(list);
+            let data = MOUNTS.lock().clone();
+            return Some((
+                Stat::new(ino + 14, NodeKind::Regular, 0o444, 0, data.len() as u64),
+                data,
+            ));
+        }
+        "mountinfo" => {
+            drop(list);
+            let data = MOUNTINFO.lock().clone();
+            return Some((
+                Stat::new(ino + 15, NodeKind::Regular, 0o444, 0, data.len() as u64),
+                data,
+            ));
+        }
         "cwd" => {
             return Some((
                 Stat::new(ino + 5, NodeKind::Symlink, 0o777, 0, 1),
@@ -297,6 +319,14 @@ impl ProcFs {
         }
     }
 
+    /// Sets the contents exposed by `/proc/version` (appending a trailing newline if absent).
+    pub fn set_version(&mut self, version: &str) {
+        self.version = version.to_string();
+        if !self.version.ends_with('\n') {
+            self.version.push('\n');
+        }
+    }
+
     /// Sets the contents exposed by `/proc/self/maps`.
     pub fn set_self_maps(&mut self, maps: &str) {
         self.self_maps = maps.to_string();
@@ -325,6 +355,7 @@ impl ProcFs {
             "version" => Ok(self.version.clone()),
             "cmdline" => Ok(self.cmdline.clone()),
             "mounts" => Ok(MOUNTS.lock().clone()),
+            "mountinfo" => Ok(MOUNTINFO.lock().clone()),
             "filesystems" => Ok(render_filesystems()),
             "diskstats" => Ok(String::new()),
             "partitions" => Ok("major minor  #blocks  name\n\n".to_string()),
@@ -350,7 +381,7 @@ impl Default for ProcFs {
 }
 
 fn render_filesystems() -> String {
-    "nodev\trootfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tselinuxfs\n\text4\n\tf2fs\n"
+    "nodev\trootfs\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tproc\nnodev\tsysfs\nnodev\tselinuxfs\nnodev\toverlay\n\tiso9660\n\tsquashfs\n\text4\n\tf2fs\n"
         .to_string()
 }
 
@@ -548,6 +579,13 @@ impl Filesystem for ProcFs {
                 0o444,
                 0,
                 MOUNTS.lock().len() as u64,
+            )),
+            "mountinfo" => Ok(Stat::new(
+                27,
+                NodeKind::Regular,
+                0o444,
+                0,
+                MOUNTINFO.lock().len() as u64,
             )),
             "cpuinfo" => Ok(Stat::new(13, NodeKind::Regular, 0o444, 0, 0)),
             "meminfo" => Ok(Stat::new(14, NodeKind::Regular, 0o444, 0, 0)),
@@ -749,8 +787,19 @@ impl Filesystem for ProcFs {
             dir if task_file(dir).is_some_and(|(st, _)| st.kind == NodeKind::Directory) => {
                 let mut entries = Vec::new();
                 for key in [
-                    "stat", "cmdline", "status", "comm", "maps", "smaps", "exe", "auxv", "cwd",
-                    "fd", "attr",
+                    "stat",
+                    "cmdline",
+                    "status",
+                    "comm",
+                    "maps",
+                    "smaps",
+                    "exe",
+                    "auxv",
+                    "cwd",
+                    "fd",
+                    "attr",
+                    "mounts",
+                    "mountinfo",
                 ] {
                     if let Ok(st) = self.lookup(&format!("{dir}/{key}")) {
                         entries.push(DirEntry {

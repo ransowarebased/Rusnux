@@ -226,6 +226,7 @@ impl<B: BlockDevice + Send + Sync, D: BlockDevice + Send + Sync> Filesystem for 
         let abs = normalize_abs(rel_path);
         let off = usize::try_from(offset).map_err(|_| VfsError::NoSpace)?;
         let mut inner = self.inner.lock();
+        self.refresh_time(&mut inner.0);
         let node = inner
             .0
             .open(
@@ -278,6 +279,7 @@ impl<B: BlockDevice + Send + Sync, D: BlockDevice + Send + Sync> Filesystem for 
         self.writable()?;
         let abs = normalize_abs(rel_path);
         let mut inner = self.inner.lock();
+        self.refresh_time(&mut inner.0);
         let node = inner
             .0
             .open(
@@ -298,6 +300,7 @@ impl<B: BlockDevice + Send + Sync, D: BlockDevice + Send + Sync> Filesystem for 
         self.writable()?;
         let abs = normalize_abs(rel_path);
         let mut inner = self.inner.lock();
+        self.refresh_time(&mut inner.0);
         inner
             .0
             .mkdir(&abs, mode & 0o7777)
@@ -341,6 +344,7 @@ impl<B: BlockDevice + Send + Sync, D: BlockDevice + Send + Sync> Filesystem for 
         self.writable()?;
         let link_abs = normalize_abs(link_rel);
         let mut inner = self.inner.lock();
+        self.refresh_time(&mut inner.0);
         inner
             .0
             .symlink(&link_abs, target)
@@ -369,6 +373,7 @@ impl<B: BlockDevice + Send + Sync, D: BlockDevice + Send + Sync> Filesystem for 
         let abs = normalize_abs(rel_path);
         let target_len = usize::try_from(size).map_err(|_| VfsError::NoSpace)?;
         let mut inner = self.inner.lock();
+        self.refresh_time(&mut inner.0);
         let node = inner
             .0
             .open(
@@ -619,11 +624,13 @@ mod tests {
 
     #[test]
     fn overlay_vfs_lookup_read_write_copy_up_and_persist() {
+        fn fixed_clock() -> u32 {
+            1_700_000_000
+        }
         let save = MemSave::new();
-        let fs = mount_fs(save.clone());
+        let fs = mount_fs(save.clone()).with_clock(fixed_clock);
         assert_eq!(fs.fs_type(), "overlay");
         assert_eq!(fs.generation(), 0);
-        fs.set_time(1_700_000_000);
 
         let root_st = fs.lookup("").unwrap();
         assert_eq!(root_st.kind, NodeKind::Directory);

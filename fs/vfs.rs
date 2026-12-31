@@ -30,6 +30,8 @@ pub struct MountPoint {
     pub path: String,
     /// Mounted filesystem, shared between mount namespaces and bind mounts.
     pub fs: Arc<dyn Filesystem>,
+    /// Optional mount options string overriding [`Filesystem::mount_opts`].
+    pub opts: Option<String>,
 }
 
 /// Mount-table VFS dispatching absolute paths by longest mount prefix with
@@ -53,6 +55,7 @@ impl Vfs {
         self.mounts.push(MountPoint {
             path: normalized,
             fs: Arc::from(fs),
+            opts: None,
         });
         Ok(())
     }
@@ -74,6 +77,7 @@ impl Vfs {
         self.mounts.push(MountPoint {
             path,
             fs: Arc::from(fs),
+            opts: None,
         });
         Ok(())
     }
@@ -83,7 +87,22 @@ impl Vfs {
         self.mounts.push(MountPoint {
             path: normalize_mount_path(mount_path),
             fs: Arc::from(fs),
+            opts: None,
         });
+    }
+
+    /// Overrides the options text emitted in `/proc/mounts` and `/proc/self/mountinfo`
+    /// for the topmost mount at `mount_path`.
+    pub fn set_mount_opts(&mut self, mount_path: &str, opts: String) -> Result<(), VfsError> {
+        let target = normalize_mount_path(mount_path);
+        let mp = self
+            .mounts
+            .iter_mut()
+            .rev()
+            .find(|m| m.path == target)
+            .ok_or(VfsError::NotFound)?;
+        mp.opts = Some(opts);
+        Ok(())
     }
 
     /// Copies the mount table for a new mount namespace.
@@ -95,6 +114,7 @@ impl Vfs {
                 .map(|m| MountPoint {
                     path: m.path.clone(),
                     fs: Arc::clone(&m.fs),
+                    opts: m.opts.clone(),
                 })
                 .collect(),
         }
@@ -513,14 +533,38 @@ impl Vfs {
     pub fn format_mounts(&self) -> String {
         let mut out = String::new();
         for mp in &self.mounts {
+            let opts = mp.opts.as_deref().unwrap_or_else(|| mp.fs.mount_opts());
             out.push_str(mp.fs.fs_type());
             out.push(' ');
             out.push_str(&mp.path);
             out.push(' ');
             out.push_str(mp.fs.fs_type());
             out.push(' ');
-            out.push_str(mp.fs.mount_opts());
+            out.push_str(opts);
             out.push_str(" 0 0\n");
+        }
+        out
+    }
+
+    /// Formats active mounts in `/proc/self/mountinfo` format.
+    pub fn format_mountinfo(&self) -> String {
+        use core::fmt::Write;
+        let mut out = String::new();
+        for (idx, mp) in self.mounts.iter().enumerate() {
+            let id = idx + 1;
+            let parent = if mp.path == "/" { 0 } else { 1 };
+            let opts = mp.opts.as_deref().unwrap_or_else(|| mp.fs.mount_opts());
+            let rw = if mp.fs.is_read_only() || opts == "ro" || opts.starts_with("ro,") {
+                "ro"
+            } else {
+                "rw"
+            };
+            let fs_type = mp.fs.fs_type();
+            let _ = writeln!(
+                out,
+                "{id} {parent} 0:{id} / {} {rw} - {fs_type} {fs_type} {opts}",
+                mp.path
+            );
         }
         out
     }
@@ -559,4 +603,56 @@ fn join_abs(base: &str, rel: &str) -> String {
     }
     out.push_str(rel);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyFs(&'static str, bool);
+    impl Filesystem for DummyFs {
+        fn fs_type(&self) -> &'static str {
+            self.0
+        }
+        fn lookup(&self, _: &str) -> Result<Stat, VfsError> {
+            Ok(Stat::new(1, NodeKind::Directory, 0o755, 0, 0))
+        }
+        fn read(&self, _: &str, _: u64, _: &mut [u8]) -> Result<usize, VfsError> {
+            Ok(0)
+        }
+        fn write(&self, _: &str, _: u64, _: &[u8]) -> Result<usize, VfsError> {
+            Err(VfsError::ReadOnly)
+        }
+        fn ioctl(&self, _: &str, _: u32, _: usize) -> Result<isize, VfsError> {
+            Err(VfsError::NotSupported)
+        }
+        fn readdir(&self, _: &str) -> Result<Vec<DirEntry>, VfsError> {
+            Ok(Vec::new())
+        }
+        fn is_read_only(&self) -> bool {
+            self.1
+        }
+    }
+
+    #[test]
+    fn format_mountinfo_emits_expected_lines_with_opt_overrides() {
+        let mut vfs = Vfs::new();
+        vfs.mount("/", Box::new(DummyFs("overlay", false))).unwrap();
+        vfs.set_mount_opts(
+            "/",
+            "rw,lowerdir=a.sfs:b.sfs,upperdir=sata0.2".to_string(),
+        )
+        .unwrap();
+        vfs.mount("/proc", Box::new(DummyFs("proc", false))).unwrap();
+        vfs.set_mount_opts("/proc", "ro".to_string()).unwrap();
+        assert_eq!(
+            vfs.format_mountinfo(),
+            "1 0 0:1 / / rw - overlay overlay rw,lowerdir=a.sfs:b.sfs,upperdir=sata0.2\n\
+             2 1 0:2 / /proc ro - proc proc ro\n"
+        );
+        assert_eq!(
+            vfs.set_mount_opts("/missing", "ro".to_string()),
+            Err(VfsError::NotFound)
+        );
+    }
 }

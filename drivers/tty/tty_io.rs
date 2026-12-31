@@ -11,6 +11,7 @@ use rusnux_lib::global::Global;
 use rusnux_linux::console;
 use rusnux_linux::fs::{File, FileContext, FileOperations, MmapRequest, POLLIN, POLLOUT};
 use rusnux_linux::vfs::{DirEntry, NodeKind};
+use rusnux_uapi::asm_generic::fcntl::O_NONBLOCK;
 use rusnux_uapi::asm_generic::termbits::{ECHO, ICANON, ICRNL};
 use rusnux_uapi::errno::Errno;
 use rusnux_uapi::types::Stat;
@@ -30,6 +31,8 @@ pub trait TtyHost: FileContext {
     fn vfs_node_rdev(&self, path: &str) -> Option<(NodeKind, u64)>;
     /// Fills `stat` for standard input/output/error console descriptors.
     fn tty_stat(&self, fd: i32, stat: &mut Stat);
+    /// Delivers `SIGINT` to the foreground process group when `ISIG` sees `VINTR`.
+    fn send_tty_sigint(&self) {}
 }
 
 /// Console/controlling TTY state shared across processes.
@@ -285,14 +288,32 @@ pub fn tty_ioctl<C: TtyHost>(cx: &C, cmd: u32, arg: usize) -> Result<usize, Errn
 }
 
 /// Line discipline of `read(2)`: fill `chunk` with console input.
-fn tty_read<C: TtyHost>(cx: &C, chunk: &mut [u8]) -> usize {
-    let icanon = (TTY.lock().termios.c_lflag & ICANON) != 0;
-    let echo = (TTY.lock().termios.c_lflag & ECHO) != 0;
-    let icrnl = (TTY.lock().termios.c_iflag & ICRNL) != 0;
+fn tty_read<C: TtyHost>(cx: &C, chunk: &mut [u8], non_block: bool) -> Result<usize, Errno> {
+    let (icanon, echo, isig, icrnl, vintr, verase, vkill, veof) = {
+        let tty = TTY.lock();
+        let t = tty.termios;
+        (
+            (t.c_lflag & ICANON) != 0,
+            (t.c_lflag & ECHO) != 0,
+            (t.c_lflag & 0x0001) != 0, // ISIG
+            (t.c_iflag & ICRNL) != 0,
+            t.c_cc[0], // VINTR (^C)
+            t.c_cc[2], // VERASE (DEL)
+            t.c_cc[3], // VKILL (^U)
+            t.c_cc[4], // VEOF (^D)
+        )
+    };
     let mut n = 0usize;
     while n < chunk.len() {
         if let Some(b) = stdin_next_byte() {
             if TTY.lock().serial_shell {
+                if isig && vintr != 0 && b == vintr {
+                    if echo {
+                        console::write_str("^C\n");
+                    }
+                    cx.send_tty_sigint();
+                    return Ok(0);
+                }
                 if !icanon {
                     let out = if icrnl && b == 13 { 10 } else { b };
                     if echo {
@@ -311,17 +332,28 @@ fn tty_read<C: TtyHost>(cx: &C, chunk: &mut [u8]) -> usize {
                     }
                     continue;
                 }
-                match b {
-                    4 => break,
-                    8 | 127 => {
-                        if n > 0 {
-                            n -= 1;
-                            if echo {
-                                console::write_str("\x08 \x08");
-                            }
+                if veof != 0 && b == veof {
+                    break;
+                }
+                if b == 8 || (verase != 0 && b == verase) {
+                    if n > 0 {
+                        n -= 1;
+                        if echo {
+                            console::write_str("\x08 \x08");
                         }
-                        continue;
                     }
+                    continue;
+                }
+                if vkill != 0 && b == vkill {
+                    while n > 0 {
+                        n -= 1;
+                        if echo {
+                            console::write_str("\x08 \x08");
+                        }
+                    }
+                    continue;
+                }
+                match b {
                     13 | 10 => {
                         if echo {
                             console::write_str("\n");
@@ -344,6 +376,11 @@ fn tty_read<C: TtyHost>(cx: &C, chunk: &mut [u8]) -> usize {
             if TTY.lock().serial_shell && (b == 10 || b == 13) {
                 break;
             }
+        } else if non_block {
+            if n == 0 {
+                return Err(Errno::EAGAIN);
+            }
+            break;
         } else if cx.user_mode_active() && TTY.lock().serial_shell {
             if n > 0 && !icanon {
                 break;
@@ -353,7 +390,7 @@ fn tty_read<C: TtyHost>(cx: &C, chunk: &mut [u8]) -> usize {
             break;
         }
     }
-    n
+    Ok(n)
 }
 
 fn tty_input_ready() -> bool {
@@ -380,10 +417,11 @@ pub struct TtyOutput;
 pub struct ConsoleFile<F>(pub F);
 
 impl<C: TtyHost> FileOperations<C> for TtyInput {
-    fn read(&self, _file: &File<C>, cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
+    fn read(&self, file: &File<C>, cx: &mut C, buf: usize, count: usize) -> Result<usize, Errno> {
         // The serial console returns what one read gathered.
         let one_shot = TTY.lock().serial_shell;
-        uio::read_to_user(buf, count, one_shot, |chunk| Ok(tty_read(cx, chunk)))
+        let non_block = (file.flags() & O_NONBLOCK) != 0;
+        uio::read_to_user(buf, count, one_shot, |chunk| tty_read(cx, chunk, non_block))
     }
 
     fn poll(&self, _file: &File<C>, _cx: &mut C, requested: i16) -> i16 {

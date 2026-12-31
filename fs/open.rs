@@ -78,9 +78,10 @@ pub fn sys_openat<C: Current>(
     if path.starts_with("/proc/") && (path.ends_with("/maps") || path.ends_with("/smaps")) {
         crate::procfs::update_maps(rt.current_pid(), rt.mm().lock().vmm.format_proc_maps());
     }
-    if path.starts_with("/proc/") && path.ends_with("/mounts") {
+    if path.starts_with("/proc/") && (path.ends_with("/mounts") || path.ends_with("/mountinfo")) {
         if let Some(vfs) = rt.vfs() {
             crate::procfs::update_mounts(vfs.format_mounts());
+            crate::procfs::update_mountinfo(vfs.format_mountinfo());
         }
     }
     let OpenFlags {

@@ -84,7 +84,7 @@ mod imp {
     const EFLAGS_IF: u64 = 1 << 9;
     /// ARM64 `SPSR.I` mask bit, reused in the facade signature to control `RFLAGS.IF`.
     const SPSR_I_MASK: u64 = 1 << 7;
-    /// `RFLAGS` bits cleared on `SYSCALL`: TF, IF, DF, IOPL, NT, RF, AC.
+    /// `RFLAGS` bits cleared on `SYSCALL`: TF, IF, DF, IOPL, NT, AC.
     const SYSCALL_RFLAGS_MASK: u64 = 0x4_7700;
     const APIC_TIMER_VECTOR: u32 = 48;
     const APIC_SPURIOUS_VECTOR: u32 = 255;

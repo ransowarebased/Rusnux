@@ -279,6 +279,7 @@ unsafe impl<B: Send, D: Send> Send for OverlayInner<B, D> {}
 pub struct OverlayFs<B, D> {
     pub(crate) inner: IrqSafeSpinLock<OverlayInner<B, D>>,
     pub(crate) read_only: bool,
+    pub(crate) clock: Option<fn() -> u32>,
 }
 
 impl<B: BlockDevice + Send, D: BlockDevice + Send> OverlayFs<B, D> {
@@ -287,6 +288,7 @@ impl<B: BlockDevice + Send, D: BlockDevice + Send> OverlayFs<B, D> {
         Self {
             inner: IrqSafeSpinLock::new(OverlayInner(root)),
             read_only: false,
+            clock: None,
         }
     }
 
@@ -300,6 +302,18 @@ impl<B: BlockDevice + Send, D: BlockDevice + Send> OverlayFs<B, D> {
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
+    }
+
+    /// Installs a whole-second wall-clock source consulted before mutations.
+    pub fn with_clock(mut self, clock: fn() -> u32) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    pub(crate) fn refresh_time(&self, root: &mut Root<B, D>) {
+        if let Some(clock) = self.clock {
+            root.set_time(clock());
+        }
     }
 
     /// Sets the whole-second Unix timestamp recorded on subsequent writes.
