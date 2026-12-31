@@ -147,20 +147,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build unified ARM64 Image (release)
+        id: build
         run: bash scripts/build.sh --release
 
+      # The test steps are independent: run each one whenever the image built.
       - name: Boot pinned Alpine static BusyBox in QEMU (GICv2, syscall trace)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash scripts/run-busybox.sh --test --no-build --trace --gic 2
 
       - name: Boot pinned Alpine static BusyBox in QEMU (GICv3)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash scripts/run-busybox.sh --test --no-build --gic 3
 
-      - name: Run ARM64 SELinux userspace enforcement tests (GICv2 & GICv3)
-        run: |
-          python3 tools/testing/selftests/selinux/run.py --gic 2
-          python3 tools/testing/selftests/selinux/run.py --gic 3
+      - name: Run ARM64 SELinux userspace enforcement tests (GICv2)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tools/testing/selftests/selinux/run.py --gic 2
+
+      - name: Run ARM64 SELinux userspace enforcement tests (GICv3)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tools/testing/selftests/selinux/run.py --gic 3
 
       - name: Run ARM64 C selftests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 tools/testing/selftests/run_kselftest.py
 
       # Note: scripts/run-qemu.sh (tools/testing/run-qemu.ps1) requires
@@ -179,4 +187,36 @@ jobs:
             out/selinux-e2e/
             out/kselftest/
             out/qemu-boot.log
+          if-no-files-found: ignore
+
+  x86_64-qemu:
+    name: x86-64 Build & QEMU Verification
+    runs-on: ubuntu-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM, QEMU, OVMF and Python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm qemu-system-x86 seabios ovmf python3
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Boot the ISO-free userspace suite in QEMU (x2APIC and xAPIC CPUs)
+        run: python3 tools/testing/test-x86_64.py --abi-only
+
+      - name: Upload QEMU serial logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x86_64-qemu-logs
+          path: |
+            out/x86_64/**/serial.log
+            out/x86_64/**/qemu.log
           if-no-files-found: ignore
