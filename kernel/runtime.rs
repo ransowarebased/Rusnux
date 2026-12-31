@@ -688,7 +688,7 @@ impl TtyHost for KernelSyscallRuntime {
             stat.st_mode = 0o020_000 | (vst.mode & 0o7777);
             stat.st_rdev = vst.rdev;
         } else {
-            stat.st_ino = (fd + 1) as u64;
+            stat.st_ino = u64::try_from(fd).map_or(0, |f| f + 1);
             stat.st_mode = 0o020_666; // S_IFCHR | 0666
             stat.st_rdev = 0x0501; // /dev/console (5, 1)
         }

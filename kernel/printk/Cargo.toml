@@ -6,7 +6,7 @@ description = "Multi-sink kernel logger and ring buffer (Linux kernel/printk)"
 license.workspace = true
 
 [lib]
-path = "printk.rs"
+path = "lib.rs"
 
 [dependencies]
 rusnux-arch = { path = "../../arch" }

@@ -150,7 +150,7 @@ pub(super) fn sys_prlimit64(
     new_limit: usize,
     old_limit: usize,
 ) -> Result<usize, Errno> {
-    if pid != 0 && pid as u64 != rt.pid {
+    if pid != 0 && u64::try_from(pid).ok() != Some(rt.pid) {
         return Err(Errno::ESRCH);
     }
     if old_limit != 0 {
@@ -185,42 +185,43 @@ pub(super) fn sys_uname(rt: &mut KernelSyscallRuntime, buf: usize) -> Result<usi
     Ok(0)
 }
 
-pub(super) fn sys_getpid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    Ok(rt.pid as usize)
+pub(super) fn sys_getpid(rt: &mut KernelSyscallRuntime) -> usize {
+    rt.pid as usize
 }
 
-pub(super) fn sys_getppid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    Ok(rt.ppid as usize)
+pub(super) fn sys_getppid(rt: &mut KernelSyscallRuntime) -> usize {
+    rt.ppid as usize
 }
 
-pub(super) fn sys_gettid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    Ok(rt.tid as usize)
+pub(super) fn sys_gettid(rt: &mut KernelSyscallRuntime) -> usize {
+    rt.tid as usize
 }
 
-pub(super) fn sys_getuid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    Ok(rt.cred.uid as usize)
+pub(super) fn sys_getuid(rt: &mut KernelSyscallRuntime) -> usize {
+    rt.cred.uid as usize
 }
 
-pub(super) fn sys_geteuid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    Ok(rt.cred.euid as usize)
+pub(super) fn sys_geteuid(rt: &mut KernelSyscallRuntime) -> usize {
+    rt.cred.euid as usize
 }
 
-pub(super) fn sys_getgid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    Ok(rt.cred.gid as usize)
+pub(super) fn sys_getgid(rt: &mut KernelSyscallRuntime) -> usize {
+    rt.cred.gid as usize
 }
 
-pub(super) fn sys_getegid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    Ok(rt.cred.egid as usize)
+pub(super) fn sys_getegid(rt: &mut KernelSyscallRuntime) -> usize {
+    rt.cred.egid as usize
 }
 
-pub(super) fn sys_umask(rt: &mut KernelSyscallRuntime, mask: u32) -> Result<usize, Errno> {
+pub(super) fn sys_umask(rt: &mut KernelSyscallRuntime, mask: u32) -> usize {
     let prev = rt.fs.lock().umask;
     rt.fs.lock().umask = mask & 0o777;
-    Ok(prev as usize)
+    prev as usize
 }
 
 pub(super) fn sys_times(_rt: &mut KernelSyscallRuntime, buf: usize) -> Result<usize, Errno> {
-    let ticks = (timer::uptime_ms() / 10) as i64;
+    let ticks_u64 = timer::uptime_ms() / 10;
+    let ticks = ticks_u64.cast_signed();
     if buf != 0 {
         uaccess::write_user_val(
             buf,
@@ -232,7 +233,7 @@ pub(super) fn sys_times(_rt: &mut KernelSyscallRuntime, buf: usize) -> Result<us
             },
         )?;
     }
-    Ok(ticks as usize)
+    Ok(ticks_u64 as usize)
 }
 
 pub(super) fn sys_getrusage(
@@ -249,8 +250,8 @@ pub(super) fn sys_getrusage(
     let ns = timer::uptime_ns();
     let ru = Rusage {
         ru_utime: Timeval {
-            tv_sec: (ns / 1_000_000_000) as i64,
-            tv_usec: ((ns % 1_000_000_000) / 1_000) as i64,
+            tv_sec: i64::try_from(ns / 1_000_000_000).unwrap_or(i64::MAX),
+            tv_usec: i64::try_from((ns % 1_000_000_000) / 1_000).unwrap_or(0),
         },
         ..Rusage::default()
     };
@@ -267,7 +268,7 @@ pub(super) fn sys_getpriority(
         return Err(Errno::EINVAL);
     }
     // Linux syscall returns (20 - nice) in [1..=40].
-    Ok((20 - rt.nice).clamp(1, 40) as usize)
+    usize::try_from((20 - rt.nice).clamp(1, 40)).map_err(|_| Errno::EINVAL)
 }
 
 pub(super) fn sys_setpriority(
@@ -291,35 +292,33 @@ pub(super) fn sys_setpgid(
     pid: i32,
     pgid: i32,
 ) -> Result<usize, Errno> {
-    if pid != 0 && pid as u64 != rt.pid {
+    if pid != 0 && u64::try_from(pid).ok() != Some(rt.pid) {
         return Err(Errno::ESRCH);
     }
-    if pgid < 0 {
-        return Err(Errno::EINVAL);
-    }
-    rt.signal.lock().pgid = if pgid == 0 { rt.pid } else { pgid as u64 };
+    let pgid = u64::try_from(pgid).map_err(|_| Errno::EINVAL)?;
+    rt.signal.lock().pgid = if pgid == 0 { rt.pid } else { pgid };
     Ok(0)
 }
 
 pub(super) fn sys_getpgid(rt: &mut KernelSyscallRuntime, pid: i32) -> Result<usize, Errno> {
-    if pid != 0 && pid as u64 != rt.pid {
+    if pid != 0 && u64::try_from(pid).ok() != Some(rt.pid) {
         return Err(Errno::ESRCH);
     }
     Ok(rt.signal.lock().pgid as usize)
 }
 
 pub(super) fn sys_getsid(rt: &mut KernelSyscallRuntime, pid: i32) -> Result<usize, Errno> {
-    if pid != 0 && pid as u64 != rt.pid {
+    if pid != 0 && u64::try_from(pid).ok() != Some(rt.pid) {
         return Err(Errno::ESRCH);
     }
     Ok(rt.signal.lock().sid as usize)
 }
 
-pub(super) fn sys_setsid(rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
+pub(super) fn sys_setsid(rt: &mut KernelSyscallRuntime) -> usize {
     rt.signal.lock().pgid = rt.pid;
     rt.signal.lock().sid = rt.pid;
     crate::tty_io::TTY.lock().tty_pgid = rt.pid;
-    Ok(rt.pid as usize)
+    rt.pid as usize
 }
 
 pub(super) fn sys_setuid(rt: &mut KernelSyscallRuntime, uid: u32) -> Result<usize, Errno> {
@@ -470,20 +469,20 @@ pub(super) fn sys_getresgid(
     Ok(0)
 }
 
-pub(super) fn sys_setfsuid(rt: &mut KernelSyscallRuntime, fsuid: u32) -> Result<usize, Errno> {
+pub(super) fn sys_setfsuid(rt: &mut KernelSyscallRuntime, fsuid: u32) -> usize {
     let prev = rt.cred.fsuid;
     if rt.cred.euid == 0 || fsuid == rt.cred.uid || fsuid == rt.cred.euid || fsuid == rt.cred.suid {
         rt.cred_mut().fsuid = fsuid;
     }
-    Ok(prev as usize)
+    prev as usize
 }
 
-pub(super) fn sys_setfsgid(rt: &mut KernelSyscallRuntime, fsgid: u32) -> Result<usize, Errno> {
+pub(super) fn sys_setfsgid(rt: &mut KernelSyscallRuntime, fsgid: u32) -> usize {
     let prev = rt.cred.fsgid;
     if rt.cred.euid == 0 || fsgid == rt.cred.gid || fsgid == rt.cred.egid || fsgid == rt.cred.sgid {
         rt.cred_mut().fsgid = fsgid;
     }
-    Ok(prev as usize)
+    prev as usize
 }
 
 pub(super) fn sys_sethostname(
@@ -551,7 +550,7 @@ pub(super) fn sys_sysinfo(_rt: &mut KernelSyscallRuntime, info: usize) -> Result
         .saturating_add(ps.allocated_frames.saturating_mul(PAGE_SIZE as u64));
     let freeram = ps.total_ram_bytes.saturating_sub(used);
     let si = Sysinfo {
-        uptime: (timer::uptime_ns() / 1_000_000_000) as i64,
+        uptime: i64::try_from(timer::uptime_ns() / 1_000_000_000).unwrap_or(i64::MAX),
         loads: [0; 3],
         totalram: ps.total_ram_bytes,
         freeram,

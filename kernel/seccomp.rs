@@ -97,7 +97,7 @@ impl KernelSyscallRuntime {
                     return SECCOMP_RET_ALLOW;
                 };
                 let data = SeccompData {
-                    nr: nr as i32,
+                    nr: (nr as u32).cast_signed(),
                     arch: AUDIT_ARCH,
                     instruction_pointer: 0,
                     args: [
@@ -324,7 +324,7 @@ pub const fn seccomp_ret_errno(errno: u16) -> u32 {
 /// `KILL_PROCESS < KILL_THREAD < TRAP < ERRNO < USER_NOTIF < TRACE < LOG < ALLOW`.
 #[inline]
 pub const fn seccomp_action_rank(ret: u32) -> i32 {
-    (ret & SECCOMP_RET_ACTION_FULL) as i32
+    (ret & SECCOMP_RET_ACTION_FULL).cast_signed()
 }
 
 /// ABI-exact `struct seccomp_data` passed to classic BPF seccomp filters.
@@ -630,7 +630,7 @@ pub fn validate_program(insns: &[SockFilter]) -> Result<(), SeccompError> {
                         return Err(SeccompError::InvalidOpcode);
                     }
                     // Treat negative signed 32-bit offsets explicitly as backward jumps.
-                    if (insn.k as i32) < 0 {
+                    if insn.k.cast_signed() < 0 {
                         return Err(SeccompError::BackwardJump);
                     }
                     check_forward_jump(idx, insn.k as usize, len)?;
@@ -763,7 +763,7 @@ fn eval_validated(insns: &[SockFilter], data: &SeccompData) -> Result<u32, Secco
 
             BPF_JMP => match code & BPF_OP_MASK {
                 BPF_JA => {
-                    if (insn.k as i32) < 0 {
+                    if insn.k.cast_signed() < 0 {
                         return Err(SeccompError::BackwardJump);
                     }
                     let next = pc
@@ -944,10 +944,10 @@ impl<const MAX_FILTERS: usize, const MAX_INSNS: usize> SeccompFilterStack<MAX_FI
 /// Run an in-kernel self-test suite covering ABI layout, opcodes, validation,
 /// and stacked filter precedence. Returns `true` iff every check passes.
 pub fn selftest_seccomp() -> bool {
-    const SYS_READ: u32 = 63;
-    const SYS_WRITE: u32 = 64;
-    const SYS_PTRACE: u32 = 117;
-    const SYS_UNKNOWN: u32 = 999;
+    const SYS_READ: u16 = 63;
+    const SYS_WRITE: u16 = 64;
+    const SYS_PTRACE: u16 = 117;
+    const SYS_UNKNOWN: u16 = 999;
     const EPERM: u16 = 1;
     const EACCES: u16 = 13;
 
@@ -962,11 +962,11 @@ pub fn selftest_seccomp() -> bool {
         // [3] A = data.nr
         SockFilter::stmt(BPF_LD | BPF_W | BPF_ABS, offset_of!(SeccompData, nr) as u32),
         // [4] if A == SYS_READ goto +3 ([8])
-        SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_READ, 3, 0),
+        SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, u32::from(SYS_READ), 3, 0),
         // [5] if A == SYS_WRITE goto +2 ([8])
-        SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_WRITE, 2, 0),
+        SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, u32::from(SYS_WRITE), 2, 0),
         // [6] if A == SYS_PTRACE goto +2 ([9])
-        SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_PTRACE, 2, 0),
+        SockFilter::jump(BPF_JMP | BPF_JEQ | BPF_K, u32::from(SYS_PTRACE), 2, 0),
         // [7] unknown syscall -> KILL_THREAD
         SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_THREAD),
         // [8] ALLOW
@@ -982,28 +982,28 @@ pub fn selftest_seccomp() -> bool {
         args,
     };
 
-    if eval_program(&policy, &mk(AUDIT_ARCH, SYS_READ as i32, [0; 6]))
+    if eval_program(&policy, &mk(AUDIT_ARCH, i32::from(SYS_READ), [0; 6]))
         != Ok(SECCOMP_RET_ALLOW)
     {
         return false;
     }
-    if eval_program(&policy, &mk(AUDIT_ARCH, SYS_WRITE as i32, [0; 6]))
+    if eval_program(&policy, &mk(AUDIT_ARCH, i32::from(SYS_WRITE), [0; 6]))
         != Ok(SECCOMP_RET_ALLOW)
     {
         return false;
     }
-    if eval_program(&policy, &mk(AUDIT_ARCH, SYS_PTRACE as i32, [0; 6]))
+    if eval_program(&policy, &mk(AUDIT_ARCH, i32::from(SYS_PTRACE), [0; 6]))
         != Ok(seccomp_ret_errno(EPERM))
     {
         return false;
     }
-    if eval_program(&policy, &mk(AUDIT_ARCH, SYS_UNKNOWN as i32, [0; 6]))
+    if eval_program(&policy, &mk(AUDIT_ARCH, i32::from(SYS_UNKNOWN), [0; 6]))
         != Ok(SECCOMP_RET_KILL_THREAD)
     {
         return false;
     }
     // A different architecture must fail closed.
-    if eval_program(&policy, &mk(AUDIT_ARCH ^ 1, SYS_READ as i32, [0; 6]))
+    if eval_program(&policy, &mk(AUDIT_ARCH ^ 1, i32::from(SYS_READ), [0; 6]))
         != Ok(SECCOMP_RET_KILL_PROCESS)
     {
         return false;
@@ -1091,7 +1091,7 @@ pub fn selftest_seccomp() -> bool {
     let f_kill_thread = [SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_THREAD)];
     let f_kill_proc = [SockFilter::stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS)];
 
-    let sample = mk(AUDIT_ARCH, SYS_READ as i32, [0; 6]);
+    let sample = mk(AUDIT_ARCH, i32::from(SYS_READ), [0; 6]);
     if stack.evaluate(&sample) != SECCOMP_RET_ALLOW {
         return false;
     }

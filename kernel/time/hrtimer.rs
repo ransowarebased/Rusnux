@@ -16,12 +16,12 @@ pub(crate) fn sys_nanosleep(
 /// Reads a `struct timespec` as nanoseconds.
 pub(crate) fn read_duration(ptr: usize) -> Result<u64, Errno> {
     let ts: Timespec = uaccess::read_user_val(ptr)?;
-    if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
+    let sec = u64::try_from(ts.tv_sec).map_err(|_| Errno::EINVAL)?;
+    let nsec = u64::try_from(ts.tv_nsec).map_err(|_| Errno::EINVAL)?;
+    if nsec >= 1_000_000_000 {
         return Err(Errno::EINVAL);
     }
-    Ok((ts.tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as u64))
+    Ok(sec.saturating_mul(1_000_000_000).saturating_add(nsec))
 }
 
 /// Sleeps until `deadline_ns`. A signal ends the sleep early and stores the
@@ -60,8 +60,8 @@ pub(crate) fn write_time_left(deadline_ns: u64, rmtp: usize) -> Result<(), Errno
     uaccess::write_user_val(
         rmtp,
         Timespec {
-            tv_sec: (left / 1_000_000_000) as i64,
-            tv_nsec: (left % 1_000_000_000) as i64,
+            tv_sec: i64::try_from(left / 1_000_000_000).unwrap_or(i64::MAX),
+            tv_nsec: i64::try_from(left % 1_000_000_000).unwrap_or(0),
         },
     )
 }

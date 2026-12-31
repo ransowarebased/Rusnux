@@ -103,16 +103,19 @@ fn user_syscall_inner(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> O
         SYS_EXECVE => runner.execve(rt, frame).unwrap_or_else(Errno::as_isize),
         SYS_WAIT4 => runner.wait4(rt, args, &mut wait_child_block),
         SYS_KILL | SYS_TKILL => runner
-            .kill_call(rt, frame, args[0] as i32, args[1] as i32)
+            .kill_call(
+                rt,
+                frame,
+                (args[0] as u32).cast_signed(),
+                (args[1] as u32).cast_signed(),
+            )
             .unwrap_or_else(Errno::as_isize),
         SYS_TGKILL => {
-            let target = if args[1] as i32 > 0 {
-                args[1] as i32
-            } else {
-                args[0] as i32
-            };
+            let tgid = (args[0] as u32).cast_signed();
+            let tid = (args[1] as u32).cast_signed();
+            let target = if tid > 0 { tid } else { tgid };
             runner
-                .kill_call(rt, frame, target, args[2] as i32)
+                .kill_call(rt, frame, target, (args[2] as u32).cast_signed())
                 .unwrap_or_else(Errno::as_isize)
         }
         _ => {
@@ -123,14 +126,22 @@ fn user_syscall_inner(frame: &mut TrapFrame, rt: &mut KernelSyscallRuntime) -> O
         }
     };
     // A reaped child keeps its namespace ids only until here.
-    let reaped = (nr == SYS_WAIT4 && result > 0).then_some(result as u64);
+    let reaped = (nr == SYS_WAIT4 && result > 0)
+        .then(|| u64::try_from(result).ok())
+        .flatten();
     // Return values that are pids, in the caller's namespace. `rt` may already
     // hold another process after clone or exit, so use the saved namespace.
+    let translate_vpid = |r: isize| {
+        u64::try_from(r)
+            .ok()
+            .and_then(|p| isize::try_from(nsproxy::vpid(pidns, p)).ok())
+            .unwrap_or(r)
+    };
     let result = match nr {
         _ if result <= 0 || pidns == nsproxy::INIT_PID_NS => result,
-        _ if is_clone => nsproxy::vpid(pidns, result as u64) as isize,
+        _ if is_clone => translate_vpid(result),
         SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS | SYS_GETPPID | SYS_WAIT4 => {
-            nsproxy::vpid(pidns, result as u64) as isize
+            translate_vpid(result)
         }
         _ => result,
     };
@@ -226,7 +237,8 @@ fn refuse_syscall(
     }
     match entry {
         SyscallEntry::Kill(sig) => {
-            let sig = sig as i32;
+            // `Kill` only carries a signal number (`SIGKILL` / `SIGSYS`).
+            let sig = i32::try_from(sig).unwrap_or(31);
             // `Some` means PID 1 died; the caller unwinds on `exit_status`.
             if runner
                 .finish_current_task(rt, frame, sig, Some(128 + sig))
@@ -255,15 +267,18 @@ fn translate_pid_args(pidns: u32, nr: usize, args: &mut [usize; 6]) -> Result<()
         SYS_TGKILL => &[0, 1],
         _ => return Ok(()),
     };
+    let err = if nr == SYS_WAIT4 {
+        Errno::ECHILD
+    } else {
+        Errno::ESRCH
+    };
     for &i in which {
-        let value = args[i] as i32;
-        if value > 0 {
-            let global = nsproxy::global_pid(pidns, value as u64).ok_or(if nr == SYS_WAIT4 {
-                Errno::ECHILD
-            } else {
-                Errno::ESRCH
-            })?;
-            args[i] = global as usize;
+        let value = (args[i] as u32).cast_signed();
+        if let Ok(vpid) = u64::try_from(value) {
+            if vpid > 0 {
+                let global = nsproxy::global_pid(pidns, vpid).ok_or(err)?;
+                args[i] = usize::try_from(global).map_err(|_| err)?;
+            }
         }
     }
     Ok(())

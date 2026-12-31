@@ -12,12 +12,12 @@ fn parse_timeout_ns(timeout_ptr: usize, absolute: bool) -> Result<Option<u64>, E
         return Ok(None);
     }
     let ts: Timespec = uaccess::read_user_val(timeout_ptr)?;
-    if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+    let sec = u64::try_from(ts.tv_sec).map_err(|_| Errno::EINVAL)?;
+    let nsec = u64::try_from(ts.tv_nsec).map_err(|_| Errno::EINVAL)?;
+    if nsec >= 1_000_000_000 {
         return Err(Errno::EINVAL);
     }
-    let ns = (ts.tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as u64);
+    let ns = sec.saturating_mul(1_000_000_000).saturating_add(nsec);
     let deadline = if absolute {
         ns
     } else {
@@ -45,10 +45,8 @@ pub(crate) fn sys_get_robust_list(
     head_ptr: usize,
     len_ptr: usize,
 ) -> Result<usize, Errno> {
-    if pid < 0 {
-        return Err(Errno::EINVAL);
-    }
-    if pid != 0 && pid as u64 != rt.tid && pid as u64 != rt.pid {
+    let target = u64::try_from(pid).map_err(|_| Errno::EINVAL)?;
+    if target != 0 && target != rt.tid && target != rt.pid {
         return Err(Errno::ESRCH);
     }
     if head_ptr == 0 || len_ptr == 0 {

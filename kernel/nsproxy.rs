@@ -360,7 +360,7 @@ pub(super) fn sys_setns(
     let Some(&NsFile { kind, id }) = file.private::<NsFile>() else {
         return Err(Errno::EINVAL);
     };
-    if nstype != 0 && nstype as u32 as usize != kind.flag() {
+    if nstype != 0 && usize::try_from(nstype).ok() != Some(kind.flag()) {
         return Err(Errno::EINVAL);
     }
     if rt.cred.euid != 0 {

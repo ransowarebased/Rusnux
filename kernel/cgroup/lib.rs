@@ -8,8 +8,8 @@
 
 extern crate alloc;
 
-mod cgroup;
+mod cgroup_core;
 #[cfg(test)]
 mod tests;
 
-pub use cgroup::*;
+pub use cgroup_core::*;

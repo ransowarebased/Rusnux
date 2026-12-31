@@ -3,7 +3,7 @@ use super::{itimer, KernelSyscallRuntime};
 use rusnux_cgroup::CGROUPS;
 use crate::log_warn;
 use crate::nsproxy;
-use crate::runtime::{exit_devices, RUNTIME};
+use crate::runtime::{exit_devices, ParentState, RUNTIME};
 use crate::signal::SIGSEGV;
 use crate::task::{RunQueue, TaskState, WaitReason, RUN_QUEUE};
 use crate::vfs::procfs;
@@ -11,12 +11,20 @@ use crate::wait::apply_wakeup_result;
 use rusnux_arch::usermode;
 use rusnux_arch::{exceptions::TrapFrame, irq, processor, timer};
 use rusnux_linux_compat::errno::Errno;
+use rusnux_mm::memory::Space;
 
 fn on_process_exit(rt: &mut KernelSyscallRuntime, status: i32) {
     rt.exit_status = Some(status);
     exit_devices(rt.pid as i32);
     let _ = rt.pid;
     itimer::clear_itimers_on_exit(rt.pid);
+}
+
+fn release_exiting_resources(rt: &mut KernelSyscallRuntime, exiting_pid: u64) {
+    rt.close_process_fds();
+    exit_devices(exiting_pid as i32);
+    rt.clear_itimers_on_exit(exiting_pid);
+    procfs::remove_process(exiting_pid);
 }
 
 pub(super) fn sys_wait4(
@@ -29,7 +37,7 @@ pub(super) fn sys_wait4(
     let i = rt
         .zombies
         .iter()
-        .position(|(p, _)| pid == -1 || pid == 0 || *p == pid as u64)
+        .position(|(p, _)| pid == -1 || pid == 0 || u64::try_from(pid) == Ok(*p))
         .ok_or(Errno::ECHILD)?;
     let (child, status) = rt.zombies[i];
     if wstatus != 0 {
@@ -39,24 +47,24 @@ pub(super) fn sys_wait4(
     Ok(child as usize)
 }
 
-pub(super) fn sys_exit(rt: &mut KernelSyscallRuntime, status: i32) -> Result<usize, Errno> {
+pub(super) fn sys_exit(rt: &mut KernelSyscallRuntime, status: i32) -> usize {
     on_process_exit(rt, status);
     if rt.unwind_on_exit && usermode::is_user_mode_active() {
         // SAFETY: `is_user_mode_active()` is true, indicating an active
         // `enter_user_mode` frame on this CPU to unwind back into kernel mode.
         unsafe { usermode::exit_user_mode(status) };
     }
-    Ok(0)
+    0
 }
 
-pub(super) fn sys_exit_group(rt: &mut KernelSyscallRuntime, status: i32) -> Result<usize, Errno> {
+pub(super) fn sys_exit_group(rt: &mut KernelSyscallRuntime, status: i32) -> usize {
     on_process_exit(rt, status);
     if rt.unwind_on_exit && usermode::is_user_mode_active() {
         // SAFETY: `is_user_mode_active()` is true, indicating an active
         // `enter_user_mode` frame on this CPU to unwind back into kernel mode.
         unsafe { usermode::exit_user_mode(status) };
     }
-    Ok(0)
+    0
 }
 
 const SIGCHLD: u32 = 17;
@@ -78,7 +86,7 @@ impl KernelSyscallRuntime {
         let idx = self
             .zombies
             .iter()
-            .position(|(p, _)| pid <= 0 || *p == pid as u64);
+            .position(|(p, _)| pid <= 0 || u64::try_from(pid) == Ok(*p));
         let Some(i) = idx else {
             return if (options & WNOHANG) != 0 {
                 Ok(0)
@@ -109,7 +117,7 @@ impl RunQueue {
         self.tasks.iter().any(|t| {
             t.ppid == ppid
                 && t.state != TaskState::Zombie
-                && (target_pid <= 0 || t.pid == target_pid as u64)
+                && (target_pid <= 0 || u64::try_from(target_pid) == Ok(t.pid))
         })
     }
 
@@ -120,10 +128,10 @@ impl RunQueue {
         wait_child_block: &mut Option<i32>,
     ) -> isize {
         const WNOHANG: i32 = 1;
-        let target_pid = args[0] as i32;
-        let options = args[2] as i32;
+        let target_pid = (args[0] as u32).cast_signed();
+        let options = (args[2] as u32).cast_signed();
         match rt.copy_out_wait_status(target_pid, args[1], options, args[3]) {
-            Ok(v) => v as isize,
+            Ok(v) => isize::try_from(v).unwrap_or(Errno::EOVERFLOW.as_isize()),
             Err(Errno::ECHILD) if self.has_live_child(rt.pid, target_pid) => {
                 if (options & WNOHANG) != 0 {
                     0
@@ -136,39 +144,14 @@ impl RunQueue {
         }
     }
 
-    /// Terminates the active task. Returns `Some(exit_code)` only when PID 1 itself exits.
-    pub(crate) fn finish_current_task(
+    fn notify_exit_dependents(
         &mut self,
-        rt: &mut KernelSyscallRuntime,
-        frame: &mut TrapFrame,
+        exiting_pid: u64,
+        exiting_ppid: u64,
+        doomed: &[u64],
+        vfork_parent_pid: Option<u64>,
         wait_status: i32,
-        root_exit_code: Option<i32>,
-    ) -> Option<i32> {
-        let cur = self.active_idx;
-        let exiting_pid = rt.pid;
-        let exiting_ppid = rt.ppid;
-
-        if self.tasks.len() <= 1 || exiting_pid == 1 {
-            let code = root_exit_code.unwrap_or((wait_status >> 8) & 0xff);
-            rt.close_process_fds();
-            exit_devices(exiting_pid as i32);
-            rt.clear_itimers_on_exit(exiting_pid);
-            procfs::remove_process(exiting_pid);
-            rt.exit_status = Some(code);
-            return Some(code);
-        }
-
-        rt.close_process_fds();
-        exit_devices(exiting_pid as i32);
-        rt.clear_itimers_on_exit(exiting_pid);
-        procfs::remove_process(exiting_pid);
-        crate::task::SCHEDULER.lock().exit_current(wait_status);
-
-        let dead = self.tasks.remove(cur);
-        CGROUPS.lock().exit(exiting_pid);
-        nsproxy::NS_TABLES.lock().put_proxy(rt.ns);
-        // The init of a pid namespace takes its whole namespace with it.
-        let doomed = nsproxy::exit_process(exiting_pid);
+    ) -> Option<usize> {
         for task in self.tasks.iter_mut().filter(|t| doomed.contains(&t.pid)) {
             task.pending_kill = true;
             if !task.vfork_waiting && matches!(task.state, TaskState::Blocked | TaskState::Sleeping)
@@ -181,7 +164,7 @@ impl RunQueue {
 
         // If this was a vfork child that exited before execve, return the shared Space to its parent.
         let mut vfork_parent_idx: Option<usize> = None;
-        if let Some(vparent_pid) = dead.vfork_parent_pid {
+        if let Some(vparent_pid) = vfork_parent_pid {
             if let Some(pidx) = self.tasks.iter().position(|t| t.pid == vparent_pid) {
                 let parent = &mut self.tasks[pidx];
                 parent.vfork_waiting = false;
@@ -205,7 +188,7 @@ impl RunQueue {
                 && matches!(parent.state, TaskState::Blocked | TaskState::Sleeping)
             {
                 if let WaitReason::WaitChild { target_pid } = parent.wait_reason {
-                    if target_pid <= 0 || target_pid as u64 == exiting_pid {
+                    if target_pid <= 0 || u64::try_from(target_pid) == Ok(exiting_pid) {
                         parent.state = TaskState::Ready;
                         let _ = crate::task::SCHEDULER.lock().wake_by_id(parent.sched_id);
                     }
@@ -213,32 +196,45 @@ impl RunQueue {
             }
         }
 
-        // Pick next runnable task (waiting briefly for deadlines if all peers are blocked).
-        let (next_idx, next_mem_opt, next_rt) = loop {
+        vfork_parent_idx
+    }
+
+    fn adjust_vfork_idx(vfork_parent_idx: &mut Option<usize>, removed_idx: usize) {
+        if let Some(vp) = vfork_parent_idx.as_mut() {
+            if removed_idx < *vp {
+                *vp -= 1;
+            }
+        }
+    }
+
+    fn pick_next_after_exit(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        vfork_parent_idx: &mut Option<usize>,
+        wait_status: i32,
+        exiting_pid: u64,
+    ) -> Result<(usize, Option<Space>, ParentState), i32> {
+        loop {
             let candidate = self.tasks.iter().enumerate().position(|(i, t)| {
                 t.state == TaskState::Ready
-                    && (t.memory.is_some() || vfork_parent_idx == Some(i))
+                    && (t.memory.is_some() || *vfork_parent_idx == Some(i))
                     && CGROUPS.lock().runnable(t.pid, timer::uptime_ns())
             });
             if let Some(idx) = candidate {
                 let Some(next_rt) = self.tasks[idx].runtime.take() else {
-                    if vfork_parent_idx == Some(idx) {
+                    if *vfork_parent_idx == Some(idx) {
                         log_warn!(
                             "exit",
                             "vfork parent pid={} missing saved runtime; unwinding to EL1",
                             self.tasks[idx].pid
                         );
-                        return Some(wait_status);
+                        return Err(wait_status);
                     }
                     self.quarantine_task(rt, false, idx, "missing saved runtime state");
-                    if let Some(vp) = vfork_parent_idx.as_mut() {
-                        if idx < *vp {
-                            *vp -= 1;
-                        }
-                    }
+                    Self::adjust_vfork_idx(vfork_parent_idx, idx);
                     continue;
                 };
-                if vfork_parent_idx == Some(idx) {
+                if *vfork_parent_idx == Some(idx) {
                     if let Err(err) = self.active_mem.activate() {
                         self.tasks[idx].runtime = Some(next_rt);
                         log_warn!(
@@ -247,18 +243,14 @@ impl RunQueue {
                             self.tasks[idx].pid,
                             err
                         );
-                        return Some(wait_status);
+                        return Err(wait_status);
                     }
-                    break (idx, None, next_rt);
+                    return Ok((idx, None, next_rt));
                 }
                 let Some(next_mem) = self.tasks[idx].memory.take() else {
                     self.tasks[idx].runtime = Some(next_rt);
                     self.quarantine_task(rt, false, idx, "missing address space");
-                    if let Some(vp) = vfork_parent_idx.as_mut() {
-                        if idx < *vp {
-                            *vp -= 1;
-                        }
-                    }
+                    Self::adjust_vfork_idx(vfork_parent_idx, idx);
                     continue;
                 };
                 self.active_mem.sync_tables();
@@ -267,11 +259,7 @@ impl RunQueue {
                     self.tasks[idx].memory = Some(next_mem);
                     self.tasks[idx].runtime = Some(next_rt);
                     self.quarantine_task(rt, false, idx, "failed to activate address space");
-                    if let Some(vp) = vfork_parent_idx.as_mut() {
-                        if idx < *vp {
-                            *vp -= 1;
-                        }
-                    }
+                    Self::adjust_vfork_idx(vfork_parent_idx, idx);
                     log_warn!(
                         "exit",
                         "TTBR0 activate failed for pid={} (err={:?})",
@@ -280,7 +268,7 @@ impl RunQueue {
                     );
                     continue;
                 }
-                break (idx, Some(next_mem), next_rt);
+                return Ok((idx, Some(next_mem), next_rt));
             }
             if !self.tasks.iter().any(|t| t.state != TaskState::Zombie) {
                 log_warn!(
@@ -288,18 +276,60 @@ impl RunQueue {
                     "no non-zombie task remains after pid={} exit; unwinding to EL1",
                     exiting_pid
                 );
-                return Some(wait_status);
+                return Err(wait_status);
             }
             self.pump_wakeups_inner(rt, timer::uptime_ns(), None);
             if self.tasks.iter().enumerate().any(|(i, t)| {
                 t.state == TaskState::Ready
-                    && (t.memory.is_some() || vfork_parent_idx == Some(i))
+                    && (t.memory.is_some() || *vfork_parent_idx == Some(i))
                     && CGROUPS.lock().runnable(t.pid, timer::uptime_ns())
             }) {
                 continue;
             }
             irq::idle_us(self.idle_us(timer::uptime_ns()));
-        };
+        }
+    }
+
+    /// Terminates the active task. Returns `Some(exit_code)` only when PID 1 itself exits.
+    pub(crate) fn finish_current_task(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+        wait_status: i32,
+        root_exit_code: Option<i32>,
+    ) -> Option<i32> {
+        let cur = self.active_idx;
+        let exiting_pid = rt.pid;
+        let exiting_ppid = rt.ppid;
+
+        if self.tasks.len() <= 1 || exiting_pid == 1 {
+            let code = root_exit_code.unwrap_or((wait_status >> 8) & 0xff);
+            release_exiting_resources(rt, exiting_pid);
+            rt.exit_status = Some(code);
+            return Some(code);
+        }
+
+        release_exiting_resources(rt, exiting_pid);
+        crate::task::SCHEDULER.lock().exit_current(wait_status);
+
+        let dead = self.tasks.remove(cur);
+        CGROUPS.lock().exit(exiting_pid);
+        nsproxy::NS_TABLES.lock().put_proxy(rt.ns);
+        // The init of a pid namespace takes its whole namespace with it.
+        let doomed = nsproxy::exit_process(exiting_pid);
+        let mut vfork_parent_idx = self.notify_exit_dependents(
+            exiting_pid,
+            exiting_ppid,
+            &doomed,
+            dead.vfork_parent_pid,
+            wait_status,
+        );
+
+        let (next_idx, next_mem_opt, next_rt) =
+            match self.pick_next_after_exit(rt, &mut vfork_parent_idx, wait_status, exiting_pid) {
+                Ok(next) => next,
+                Err(code) => return Some(code),
+            };
 
         if let Some(next_mem) = next_mem_opt {
             let old_active = core::mem::replace(&mut self.active_mem, next_mem);

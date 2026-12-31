@@ -20,10 +20,10 @@ pub(crate) fn syscall_count() -> u64 {
     SYSCALL_COUNT.load(Ordering::Relaxed)
 }
 
-const SIGKILL: u32 = 9;
-const SIGSYS: u32 = 31;
+const SIGKILL: u8 = 9;
+const SIGSYS: u8 = 31;
 /// Largest `errno` that `SECCOMP_RET_ERRNO` can return.
-const MAX_ERRNO: u32 = 4095;
+const MAX_ERRNO: i16 = 4095;
 
 /// What the entry code must do with a syscall once `seccomp` has seen it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,13 +52,16 @@ impl KernelSyscallRuntime {
                 return SyscallEntry::Run;
             }
             SECCOMP_RET_ERRNO => {
-                let errno = seccomp_ret_data(verdict).min(MAX_ERRNO);
-                SyscallEntry::Skip(-(errno as isize))
+                let max_errno = isize::from(MAX_ERRNO);
+                let errno = isize::try_from(seccomp_ret_data(verdict))
+                    .unwrap_or(max_errno)
+                    .min(max_errno);
+                SyscallEntry::Skip(-errno)
             }
             SECCOMP_RET_TRAP => {
-                self.force_signal(SIGSYS);
-                // Preserve the first argument as the return value.
-                SyscallEntry::Skip(args[0] as isize)
+                self.force_signal(u32::from(SIGSYS));
+                // Preserve the first argument register bit pattern as the return value.
+                SyscallEntry::Skip(args[0].cast_signed())
             }
             // No tracer or notification listener can be attached.
             SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF => {
@@ -72,8 +75,8 @@ impl KernelSyscallRuntime {
                 } else {
                     SIGSYS
                 };
-                self.exit_status = Some(128 + sig as i32);
-                SyscallEntry::Kill(sig)
+                self.exit_status = Some(128 + i32::from(sig));
+                SyscallEntry::Kill(u32::from(sig))
             }
         };
         self.seccomp.denials = self.seccomp.denials.saturating_add(1);

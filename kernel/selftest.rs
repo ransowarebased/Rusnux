@@ -41,15 +41,17 @@ pub fn enter_syscall(rt: &mut KernelSyscallRuntime, nr: usize, args: [usize; 6])
 
 /// Count the references without cloning the file handle.
 pub fn file_refs(rt: &KernelSyscallRuntime, fd: i32) -> Option<usize> {
+    let idx = usize::try_from(fd).ok()?;
     let files = rt.files.lock();
-    let entry = files.fds.get(fd as usize)?.as_ref()?;
+    let entry = files.fds.get(idx)?.as_ref()?;
     Some(alloc::sync::Arc::strong_count(&entry.file))
 }
 
 /// Locate the ashmem region associated with a descriptor.
 pub fn ashmem_id(rt: &KernelSyscallRuntime, fd: i32) -> Option<usize> {
+    let idx = usize::try_from(fd).ok()?;
     let files = rt.files.lock();
-    let entry = files.fds.get(fd as usize)?.as_ref()?;
+    let entry = files.fds.get(idx)?.as_ref()?;
     Some(entry.file.private::<crate::ashmem_file::AshmemFile>()?.id)
 }
 

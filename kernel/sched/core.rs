@@ -600,7 +600,7 @@ fn wake_wait_child(parent: &mut UserTask, child_pid: u64) {
         return;
     }
     if let WaitReason::WaitChild { target_pid } = parent.wait_reason {
-        if target_pid <= 0 || target_pid as u64 == child_pid {
+        if target_pid <= 0 || u64::try_from(target_pid) == Ok(child_pid) {
             parent.state = TaskState::Ready;
             // Preserve wait_reason so apply_wakeup_result restarts wait4().
             let _ = SCHEDULER.lock().wake_by_id(parent.sched_id);
@@ -1017,7 +1017,7 @@ mod tests {
     }
 
     fn test_layout() -> UserLayout {
-        UserLayout::new((TEST_RAM_BASE, TEST_RAM_LEN), Vec::new(), None, None)
+        UserLayout::new((TEST_RAM_BASE, TEST_RAM_LEN), Vec::new(), None, Vec::new())
     }
 
     fn alloc_space(layout: &UserLayout) -> Space {
@@ -1246,7 +1246,7 @@ mod tests {
             layout.ram,
             layout.mmio.clone(),
             layout.text,
-            layout.rodata,
+            layout.rodata.clone(),
         )
     }
 

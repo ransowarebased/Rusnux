@@ -23,8 +23,8 @@ pub(crate) fn sys_gettimeofday(
         uaccess::write_user_val(
             tv,
             Timeval {
-                tv_sec: sec as i64,
-                tv_usec: ((ns % 1_000_000_000) / 1_000) as i64,
+                tv_sec: i64::try_from(sec).unwrap_or(i64::MAX),
+                tv_usec: i64::try_from((ns % 1_000_000_000) / 1_000).unwrap_or(0),
             },
         )?;
     }

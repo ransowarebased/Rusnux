@@ -8,9 +8,7 @@ pub(crate) mod itimer;
 pub(crate) mod posix_timers;
 pub mod tick_common;
 pub use tick_common as tick;
-// Matches the upstream `kernel/time/time.rs` filename without renaming or `#[path]`.
-#[allow(clippy::module_inception)]
-pub(crate) mod time;
+pub(crate) mod time_syscalls;
 
 pub use self::posix_timers::{set_wall_clock_epoch, wall_clock_epoch};
-pub(crate) use self::time::{sys_adjtimex, sys_gettimeofday};
+pub(crate) use self::time_syscalls::{sys_adjtimex, sys_gettimeofday};

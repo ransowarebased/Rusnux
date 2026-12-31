@@ -16,8 +16,12 @@ pub(crate) fn sys_ptrace(
     if matches!(request, PTRACE_TRACEME | PTRACE_ATTACH | PTRACE_SEIZE) {
         let current = rt.cred.security.sid;
         let traceme = request == PTRACE_TRACEME;
-        let other = if traceme { rt.ppid as i64 } else { i64::from(pid) };
-        let other = crate::vfs::procfs::task_sid(&alloc::format!("{other}"));
+        let other = if traceme {
+            alloc::format!("{}", rt.ppid)
+        } else {
+            alloc::format!("{pid}")
+        };
+        let other = crate::vfs::procfs::task_sid(&other);
         let other = match other {
             Some(sid) => sid,
             None if traceme => crate::selinux_hooks::or_kernel(0),

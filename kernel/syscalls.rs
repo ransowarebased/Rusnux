@@ -26,6 +26,17 @@ macro_rules! forward {
     };
 }
 
+macro_rules! forward_infallible {
+    ($($module:ident::$name:ident($($arg:ident: $ty:ty),* $(,)?);)*) => {
+        $(
+            #[inline]
+            fn $name(&mut self, $($arg: $ty),*) -> Result<usize, Errno> {
+                Ok(super::$module::$name(self, $($arg),*))
+            }
+        )*
+    };
+}
+
 impl SyscallHandler for KernelSyscallRuntime {
     fn on_syscall_enter(&mut self, event: SyscallTraceEvent) -> Option<isize> {
         match self.enter_syscall(event.nr, event.args) {
@@ -46,10 +57,12 @@ impl SyscallHandler for KernelSyscallRuntime {
 
     fn sys_unhandled(&mut self, nr: usize, args: [usize; 6]) -> Result<usize, Errno> {
         match nr {
-            SYS_FTRUNCATE => self.sys_ftruncate(args[0] as i32, args[1] as isize),
+            SYS_FTRUNCATE => {
+                self.sys_ftruncate((args[0] as u32).cast_signed(), args[1].cast_signed())
+            }
             SYS_UMASK => self.sys_umask(args[0] as u32),
             SYS_PERSONALITY => self.sys_personality(args[0] as u64),
-            SYS_PTRACE => crate::ptrace::sys_ptrace(self, args[0], args[1] as i32),
+            SYS_PTRACE => crate::ptrace::sys_ptrace(self, args[0], (args[1] as u32).cast_signed()),
             _ => Err(Errno::ENOSYS),
         }
     }
@@ -274,14 +287,9 @@ impl SyscallHandler for KernelSyscallRuntime {
         capability::sys_capget(hdrp: usize, datap: usize);
         capability::sys_capset(hdrp: usize, datap: usize);
 
-        exec_domain::sys_personality(persona: u64);
-
-        exit::sys_exit(status: i32);
-        exit::sys_exit_group(status: i32);
         exit::sys_wait4(pid: i32, wstatus: usize, _options: i32, _rusage: usize);
 
         fork::sys_clone(_flags: usize, stack: usize, ptid: usize, _tls: usize, ctid: usize);
-        fork::sys_set_tid_address(tidptr: usize);
 
         futex::sys_futex(
             uaddr: usize,
@@ -302,12 +310,8 @@ impl SyscallHandler for KernelSyscallRuntime {
         sched::sys_sched_get_priority_min(policy: i32);
         sched::sys_sched_getaffinity(_pid: i32, len: usize, mask: usize);
         sched::sys_sched_getparam(_pid: i32, param: usize);
-        sched::sys_sched_getscheduler(_pid: i32);
         sched::sys_sched_rr_get_interval(_pid: i32, interval: usize);
-        sched::sys_sched_setaffinity(_pid: i32, _len: usize, _mask: usize);
-        sched::sys_sched_setparam(_pid: i32, _param: usize);
         sched::sys_sched_setscheduler(_pid: i32, policy: i32, _param: usize);
-        sched::sys_sched_yield();
 
         rseq::sys_rseq(rseq: usize, rseq_len: u32, flags: i32, sig: u32);
 
@@ -321,25 +325,16 @@ impl SyscallHandler for KernelSyscallRuntime {
         signal::sys_tkill(tid: i32, sig: i32);
 
         sys::sys_getcpu(cpu: usize, node: usize, _tcache: usize);
-        sys::sys_getegid();
-        sys::sys_geteuid();
-        sys::sys_getgid();
         sys::sys_getpgid(pid: i32);
-        sys::sys_getpid();
-        sys::sys_getppid();
         sys::sys_getpriority(which: i32, _who: i32);
         sys::sys_getresgid(rgid: usize, egid: usize, sgid: usize);
         sys::sys_getresuid(ruid: usize, euid: usize, suid: usize);
         sys::sys_getrlimit(resource: u32, rlim: usize);
         sys::sys_getrusage(who: i32, usage: usize);
         sys::sys_getsid(pid: i32);
-        sys::sys_gettid();
-        sys::sys_getuid();
         sys::sys_prctl(option: i32, arg2: usize, arg3: usize, _arg4: usize, _arg5: usize);
         sys::sys_prlimit64(pid: i32, resource: u32, new_limit: usize, old_limit: usize);
         sys::sys_setdomainname(name: usize, len: usize);
-        sys::sys_setfsgid(fsgid: u32);
-        sys::sys_setfsuid(fsuid: u32);
         sys::sys_setgid(gid: u32);
         sys::sys_sethostname(name: usize, len: usize);
         sys::sys_setpgid(pid: i32, pgid: i32);
@@ -349,11 +344,9 @@ impl SyscallHandler for KernelSyscallRuntime {
         sys::sys_setresuid(ruid: u32, euid: u32, suid: u32);
         sys::sys_setreuid(ruid: u32, euid: u32);
         sys::sys_setrlimit(resource: u32, rlim: usize);
-        sys::sys_setsid();
         sys::sys_setuid(uid: u32);
         sys::sys_sysinfo(info: usize);
         sys::sys_times(buf: usize);
-        sys::sys_umask(mask: u32);
         sys::sys_uname(buf: usize);
 
         hrtimer::sys_nanosleep(req: usize, rem: usize);
@@ -406,5 +399,31 @@ impl SyscallHandler for KernelSyscallRuntime {
         socket::sys_shutdown(sockfd: i32, how: i32);
         socket::sys_socket(domain: i32, ty: i32, protocol: i32);
         socket::sys_socketpair(domain: i32, ty: i32, _protocol: i32, sv: usize);
+    }
+
+    forward_infallible! {
+        exec_domain::sys_personality(persona: u64);
+
+        exit::sys_exit(status: i32);
+        exit::sys_exit_group(status: i32);
+
+        fork::sys_set_tid_address(tidptr: usize);
+
+        sched::sys_sched_getscheduler(_pid: i32);
+        sched::sys_sched_setaffinity(_pid: i32, _len: usize, _mask: usize);
+        sched::sys_sched_setparam(_pid: i32, _param: usize);
+        sched::sys_sched_yield();
+
+        sys::sys_getegid();
+        sys::sys_geteuid();
+        sys::sys_getgid();
+        sys::sys_getpid();
+        sys::sys_getppid();
+        sys::sys_gettid();
+        sys::sys_getuid();
+        sys::sys_setfsgid(fsgid: u32);
+        sys::sys_setfsuid(fsuid: u32);
+        sys::sys_setsid();
+        sys::sys_umask(mask: u32);
     }
 }

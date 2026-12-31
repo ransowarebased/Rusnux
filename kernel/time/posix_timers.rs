@@ -49,8 +49,8 @@ pub(crate) fn sys_clock_gettime(
                 sec = sec.saturating_add(wall_clock_epoch());
             }
             let ts = Timespec {
-                tv_sec: sec as i64,
-                tv_nsec: (ns % 1_000_000_000) as i64,
+                tv_sec: i64::try_from(sec).unwrap_or(i64::MAX),
+                tv_nsec: i64::try_from(ns % 1_000_000_000).unwrap_or(0),
             };
             uaccess::write_user_val(tp, ts)?;
             Ok(0)
@@ -68,7 +68,8 @@ pub(crate) fn sys_clock_getres(
         return Ok(0);
     }
     let freq = timer::frequency_hz();
-    let res_ns = 1_000_000_000u64.checked_div(freq).unwrap_or(1).max(1) as i64;
+    let res_ns =
+        i64::try_from(1_000_000_000u64.checked_div(freq).unwrap_or(1).max(1)).unwrap_or(i64::MAX);
     let ts = Timespec {
         tv_sec: 0,
         tv_nsec: res_ns,
@@ -90,11 +91,12 @@ pub(crate) fn sys_clock_settime(
         return Err(Errno::EINVAL);
     }
     let ts: Timespec = uaccess::read_user_val(tp)?;
-    if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+    let sec = u64::try_from(ts.tv_sec).map_err(|_| Errno::EINVAL)?;
+    if ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
         return Err(Errno::EINVAL);
     }
     let uptime_sec = timer::uptime_ns() / 1_000_000_000;
-    set_wall_clock_epoch((ts.tv_sec as u64).saturating_sub(uptime_sec));
+    set_wall_clock_epoch(sec.saturating_sub(uptime_sec));
     Ok(0)
 }
 

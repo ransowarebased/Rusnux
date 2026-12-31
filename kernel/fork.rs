@@ -133,15 +133,12 @@ impl ParentState {
 pub(crate) fn has_matching_zombie(zombies: &[(u64, i32)], target_pid: i32) -> bool {
     zombies
         .iter()
-        .any(|&(pid, _)| target_pid <= 0 || pid == target_pid as u64)
+        .any(|&(pid, _)| target_pid <= 0 || u64::try_from(target_pid) == Ok(pid))
 }
 
-pub(super) fn sys_set_tid_address(
-    rt: &mut KernelSyscallRuntime,
-    tidptr: usize,
-) -> Result<usize, Errno> {
+pub(super) fn sys_set_tid_address(rt: &mut KernelSyscallRuntime, tidptr: usize) -> usize {
     rt.clear_child_tid = tidptr;
-    Ok(rt.tid as usize)
+    rt.tid as usize
 }
 
 pub(super) fn sys_clone(
@@ -507,7 +504,9 @@ impl RunQueue {
             let parent_state = unsafe { rt.fork_process_with_flags(base, base, flags) };
             let child_pid = rt.pid;
             let parent_pid = rt.ppid;
-            parent_frame.set_return_val(child_pid as isize);
+            parent_frame.set_return_val(
+                isize::try_from(child_pid).unwrap_or(Errno::EOVERFLOW.as_isize()),
+            );
             let parent_ns = rt.ns.pid;
             procfs::fork_process(child_pid, parent_pid);
             // Cannot fail: check_new_process() already validated the flags.
@@ -639,7 +638,7 @@ impl RunQueue {
                 TaskState::Ready,
             )
         });
-        Ok(child_pid as isize)
+        isize::try_from(child_pid).map_err(|_| Errno::EOVERFLOW)
     }
 }
 

@@ -29,6 +29,7 @@ const SS_FLAG_BITS: i32 = SS_AUTODISARM;
 const MAX_SIG: u32 = 64;
 
 const SIGKILL: u32 = 9;
+const SIGKILL_I32: i32 = 9;
 pub(crate) const SIGSEGV: i32 = 11;
 const SIGCHLD: u32 = 17;
 const SIGCONT: u32 = 18;
@@ -188,10 +189,10 @@ pub(super) fn sys_rt_sigaction(
     if sigsetsize != 8 {
         return Err(Errno::EINVAL);
     }
-    if !(1..=MAX_SIG as i32).contains(&sig) {
+    let signum = u32::try_from(sig).map_err(|_| Errno::EINVAL)?;
+    if !(1..=MAX_SIG).contains(&signum) {
         return Err(Errno::EINVAL);
     }
-    let signum = sig as u32;
     if act != 0 && (signum == SIGKILL || signum == SIGSTOP) {
         return Err(Errno::EINVAL);
     }
@@ -413,7 +414,7 @@ pub(super) fn sys_rt_sigtimedwait(
         let sig = bit + 1;
         if info != 0 {
             let mut siginfo = [0u8; 128];
-            siginfo[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+            siginfo[0..4].copy_from_slice(&sig.to_le_bytes());
             uaccess::copy_to_user(info, &siginfo)?;
         }
         return Ok(sig as usize);
@@ -431,15 +432,16 @@ pub(super) fn sys_rt_sigtimedwait(
 }
 
 pub(super) fn sys_tkill(rt: &mut KernelSyscallRuntime, tid: i32, sig: i32) -> Result<usize, Errno> {
-    if !(0..=MAX_SIG as i32).contains(&sig) {
+    let signum = u32::try_from(sig).map_err(|_| Errno::EINVAL)?;
+    if signum > MAX_SIG {
         return Err(Errno::EINVAL);
     }
-    if tid != 0 && tid as u64 != rt.tid {
+    if tid != 0 && u64::try_from(tid).ok() != Some(rt.tid) {
         return Err(Errno::ESRCH);
     }
-    rt.mac_signal(rt.cred.security.sid, sig as u32)?;
-    if sig > 0 {
-        rt.sig_pending |= 1u64 << ((sig - 1) as u32);
+    rt.mac_signal(rt.cred.security.sid, signum)?;
+    if signum > 0 {
+        rt.sig_pending |= 1u64 << (signum - 1);
     }
     Ok(0)
 }
@@ -526,7 +528,7 @@ impl RunQueue {
     ) -> Option<i32> {
         if self.tasks[self.active_idx].pending_kill {
             self.tasks[self.active_idx].pending_kill = false;
-            return self.finish_current_task(rt, frame, SIGKILL as i32, Some(128 + SIGKILL as i32));
+            return self.finish_current_task(rt, frame, SIGKILL_I32, Some(128 + SIGKILL_I32));
         }
         if !rt.has_unmasked_pending_signal() {
             rt.restore_suspend_mask();
@@ -537,7 +539,7 @@ impl RunQueue {
                 // There is no job control stop state yet.
                 SignalDisposition::Ignore | SignalDisposition::Stop => {}
                 SignalDisposition::Terminate => {
-                    let sig = sig as i32;
+                    let sig = i32::try_from(sig).unwrap_or(SIGKILL_I32);
                     return self.finish_current_task(rt, frame, sig, Some(128 + sig));
                 }
                 SignalDisposition::Handle(act) => {
@@ -566,16 +568,19 @@ impl RunQueue {
         target: i32,
         sig: i32,
     ) -> Result<isize, Errno> {
-        if !(0..=64).contains(&sig) {
+        let signum = u32::try_from(sig).map_err(|_| Errno::EINVAL)?;
+        if signum > 64 {
             return Err(Errno::EINVAL);
         }
-        let target_pid = target as u64;
+        let target_pid = u64::try_from(target).ok();
         // Per POSIX kill(2), kill(-1, sig) never signals the calling process or PID 1.
         let is_broadcast = target == -1;
-        let is_self = target == 0 || (target > 0 && target_pid == rt.pid);
-        let is_zombie = target > 0 && rt.has_zombie(target_pid);
-        let target_idx = if target > 0 && !is_self {
-            self.tasks.iter().position(|t| t.pid == target_pid)
+        let is_self = target == 0 || target_pid == Some(rt.pid);
+        let is_zombie = target_pid.is_some_and(|p| p > 0 && rt.has_zombie(p));
+        let target_idx = if !is_self {
+            target_pid
+                .filter(|&p| p > 0)
+                .and_then(|p| self.tasks.iter().position(|t| t.pid == p))
         } else {
             None
         };
@@ -586,37 +591,38 @@ impl RunQueue {
             let security = if is_self {
                 Some(rt.cred.security)
             } else {
-                crate::vfs::procfs::task_security(&alloc::format!("{target_pid}"))
+                let pid = target_pid.unwrap_or(0);
+                crate::vfs::procfs::task_security(&alloc::format!("{pid}"))
             };
             let sid = security.map_or_else(|| crate::selinux_hooks::or_kernel(0), |s| s.sid);
-            rt.mac_signal(sid, sig as u32)?;
+            rt.mac_signal(sid, signum)?;
         }
-        if sig == 0 || is_broadcast {
+        if signum == 0 || is_broadcast {
             return Ok(0);
         }
         if is_self {
-            if sig == SIGKILL as i32 {
+            if signum == SIGKILL {
                 if self
-                    .finish_current_task(rt, frame, SIGKILL as i32, Some(128 + SIGKILL as i32))
+                    .finish_current_task(rt, frame, SIGKILL_I32, Some(128 + SIGKILL_I32))
                     .is_some()
                 {
                     return Ok(0);
                 }
                 return Ok(frame.return_val());
             }
-            if !sig_ignored(&rt.sighand, rt.sig_mask, sig as u32) {
-                rt.add_sig_pending(sig as u32);
+            if !sig_ignored(&rt.sighand, rt.sig_mask, signum) {
+                rt.add_sig_pending(signum);
             }
             return Ok(0);
         }
         if let Some(idx) = target_idx {
-            if sig == SIGKILL as i32 {
+            if signum == SIGKILL {
                 self.tasks[idx].pending_kill = true;
             } else if let Some(t_rt) = self.tasks[idx].runtime.as_mut() {
-                if sig_ignored(t_rt.sighand(), t_rt.sig_mask(), sig as u32) {
+                if sig_ignored(t_rt.sighand(), t_rt.sig_mask(), signum) {
                     return Ok(0);
                 }
-                t_rt.set_pending_signal(sig as u32);
+                t_rt.set_pending_signal(signum);
             }
         }
         Ok(0)
@@ -639,13 +645,13 @@ mod tests {
     };
 
     fn set(rt: &mut KernelSyscallRuntime, next: SigAltStack, sp: usize) -> Result<usize, Errno> {
-        sys_sigaltstack(rt, &next as *const _ as usize, 0, sp)
+        sys_sigaltstack(rt, core::ptr::from_ref(&next) as usize, 0, sp)
     }
 
     fn get(rt: &mut KernelSyscallRuntime, sp: usize) -> SigAltStack {
         let mut old = SigAltStack::default();
         assert_eq!(
-            sys_sigaltstack(rt, 0, &mut old as *mut _ as usize, sp),
+            sys_sigaltstack(rt, 0, core::ptr::from_mut(&mut old) as usize, sp),
             Ok(0)
         );
         old
@@ -732,7 +738,7 @@ mod tests {
             sa_mask: u64::MAX,
             ..KernelSigAction::default()
         };
-        let p = &mut act as *mut _ as usize;
+        let p = core::ptr::from_mut(&mut act) as usize;
         assert_eq!(sys_rt_sigaction(&mut rt, 10, p, p, 8), Ok(0));
         assert_eq!(act.sa_handler, SIG_DFL);
         let now = get_sigaction(&rt.sighand, 10);
@@ -751,7 +757,7 @@ mod tests {
             invoke_syscall(
                 &mut rt,
                 SYS_SIGALTSTACK,
-                [&ALT as *const _ as usize, 0, 0, 0, 0, 0],
+                [core::ptr::from_ref(&ALT) as usize, 0, 0, 0, 0, 0],
             ),
             0
         );
@@ -762,7 +768,7 @@ mod tests {
             invoke_syscall(
                 &mut rt,
                 SYS_SIGALTSTACK,
-                [0, &mut old as *mut _ as usize, 0, 0, 0, 0],
+                [0, core::ptr::from_mut(&mut old) as usize, 0, 0, 0, 0],
             ),
             0
         );
@@ -778,7 +784,7 @@ mod tests {
             invoke_syscall(
                 &mut rt,
                 SYS_SIGALTSTACK,
-                [&disable as *const _ as usize, 0, 0, 0, 0, 0],
+                [core::ptr::from_ref(&disable) as usize, 0, 0, 0, 0, 0],
             ),
             Errno::EPERM.as_isize()
         );
@@ -792,7 +798,7 @@ mod tests {
             invoke_syscall(
                 &mut rt,
                 SYS_SIGALTSTACK,
-                [&replacement as *const _ as usize, 0, 0, 0, 0, 0],
+                [core::ptr::from_ref(&replacement) as usize, 0, 0, 0, 0, 0],
             ),
             Errno::EPERM.as_isize()
         );

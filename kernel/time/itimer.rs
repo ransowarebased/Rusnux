@@ -28,15 +28,16 @@ fn timeval_to_ns(tv: Timeval) -> u64 {
     if tv.tv_sec <= 0 && tv.tv_usec <= 0 {
         return 0;
     }
-    (tv.tv_sec.max(0) as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add((tv.tv_usec.max(0) as u64).saturating_mul(1_000))
+    let sec = u64::try_from(tv.tv_sec).unwrap_or(0);
+    let usec = u64::try_from(tv.tv_usec).unwrap_or(0);
+    sec.saturating_mul(1_000_000_000)
+        .saturating_add(usec.saturating_mul(1_000))
 }
 
 fn ns_to_timeval(ns: u64) -> Timeval {
     Timeval {
-        tv_sec: (ns / 1_000_000_000) as i64,
-        tv_usec: ((ns % 1_000_000_000) / 1_000) as i64,
+        tv_sec: i64::try_from(ns / 1_000_000_000).unwrap_or(i64::MAX),
+        tv_usec: i64::try_from((ns % 1_000_000_000) / 1_000).unwrap_or(0),
     }
 }
 
@@ -89,13 +90,13 @@ pub(crate) fn sys_getitimer(
     which: i32,
     curr_value: usize,
 ) -> Result<usize, Errno> {
-    if !(0..3).contains(&which) {
+    let idx = usize::try_from(which).map_err(|_| Errno::EINVAL)?;
+    if idx >= 3 {
         return Err(Errno::EINVAL);
     }
     if curr_value == 0 {
         return Err(Errno::EFAULT);
     }
-    let idx = which as usize;
     let mut val = rt.signal.lock().itimers[idx];
     if let Some(dl) = get_deadline(rt.pid, idx) {
         val.it_value = ns_to_timeval(dl.saturating_sub(timer::uptime_ns()));
@@ -110,10 +111,10 @@ pub(crate) fn sys_setitimer(
     new_value: usize,
     old_value: usize,
 ) -> Result<usize, Errno> {
-    if !(0..3).contains(&which) {
+    let idx = usize::try_from(which).map_err(|_| Errno::EINVAL)?;
+    if idx >= 3 {
         return Err(Errno::EINVAL);
     }
-    let idx = which as usize;
     if old_value != 0 {
         let mut prev = rt.signal.lock().itimers[idx];
         if let Some(dl) = get_deadline(rt.pid, idx) {

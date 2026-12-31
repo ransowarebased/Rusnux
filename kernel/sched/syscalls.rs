@@ -10,16 +10,16 @@ const SCHED_MAX_POLICY: i32 = 6;
 const _: () = assert!(size_of::<SchedParam>() == 4);
 
 /// The run queue switches to the next task when this call returns.
-pub(crate) fn sys_sched_yield(_rt: &mut KernelSyscallRuntime) -> Result<usize, Errno> {
-    Ok(0)
+pub(crate) fn sys_sched_yield(_rt: &mut KernelSyscallRuntime) -> usize {
+    0
 }
 
 pub(crate) fn sys_sched_setparam(
     _rt: &mut KernelSyscallRuntime,
     _pid: i32,
     _param: usize,
-) -> Result<usize, Errno> {
-    Ok(0)
+) -> usize {
+    0
 }
 
 pub(crate) fn sys_sched_setscheduler(
@@ -34,11 +34,8 @@ pub(crate) fn sys_sched_setscheduler(
     Ok(0)
 }
 
-pub(crate) fn sys_sched_getscheduler(
-    _rt: &mut KernelSyscallRuntime,
-    _pid: i32,
-) -> Result<usize, Errno> {
-    Ok(SCHED_NORMAL as usize)
+pub(crate) fn sys_sched_getscheduler(_rt: &mut KernelSyscallRuntime, _pid: i32) -> usize {
+    SCHED_NORMAL as usize
 }
 
 pub(crate) fn sys_sched_getparam(
@@ -132,6 +129,6 @@ pub(crate) fn sys_sched_setaffinity(
     _pid: i32,
     _len: usize,
     _mask: usize,
-) -> Result<usize, Errno> {
-    Ok(0)
+) -> usize {
+    0
 }

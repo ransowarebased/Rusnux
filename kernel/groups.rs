@@ -14,7 +14,8 @@ pub(super) fn sys_getgroups(
     if size == 0 {
         return Ok(n);
     }
-    if size < 0 || (size as usize) < n {
+    let size = usize::try_from(size).map_err(|_| Errno::EINVAL)?;
+    if size < n {
         return Err(Errno::EINVAL);
     }
     if n > 0 {
@@ -43,7 +44,7 @@ pub(super) fn sys_setgroups(
     if !(0..=64).contains(&size) {
         return Err(Errno::EINVAL);
     }
-    let n = size as usize;
+    let n = usize::try_from(size).map_err(|_| Errno::EINVAL)?;
     if n > 0 && list == 0 {
         return Err(Errno::EFAULT);
     }
