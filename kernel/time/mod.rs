@@ -12,4 +12,5 @@ pub use tick_common as tick;
 #[allow(clippy::module_inception)]
 pub(crate) mod time;
 
+pub use self::posix_timers::{set_wall_clock_epoch, wall_clock_epoch};
 pub(crate) use self::time::{sys_adjtimex, sys_gettimeofday};

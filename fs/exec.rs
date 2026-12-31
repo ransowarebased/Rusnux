@@ -24,7 +24,7 @@ pub struct ExecArgs {
 }
 
 pub fn read_owned(vfs: &Vfs, path: &str) -> Result<Vec<u8>, Errno> {
-    const MAX_EXEC_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_EXEC_BYTES: u64 = 8 * 1024 * 1024;
     let stat = vfs.stat(path).map_err(vfs_to_errno)?;
     if stat.kind != NodeKind::Regular || (stat.mode & 0o111) == 0 {
         return Err(Errno::EACCES);
@@ -100,14 +100,16 @@ impl<'a> Executable<'a> {
         } else {
             0
         };
-        elf.validate_exec(bias, 0x0200_0000)
+        elf.validate_exec(bias, USER_BASE + 0x0200_0000)
             .map_err(|_| Errno::ENOEXEC)?;
         let interpreter = if let Some(path) = elf.interp() {
             interpreters.push(absolute(path));
             let data = read_executable(vfs, &absolute(path))?;
             let ld = Elf64Image::parse(&data).map_err(|_| Errno::ELIBBAD)?;
             let bias = if ld.is_pie() { INTERP_BIAS } else { 0 };
-            if ld.interp().is_some() || ld.validate_exec(bias, 0x0780_0000).is_err() {
+            if ld.interp().is_some()
+                || ld.validate_exec(bias, USER_BASE + 0x0780_0000).is_err()
+            {
                 return Err(Errno::ELIBBAD);
             }
             Some(data)
@@ -135,7 +137,7 @@ impl<'a> Executable<'a> {
             exe_load_bias: DEFAULT_EXE_LOAD_BIAS,
             interp_bytes: self.interpreter.as_deref(),
             interp_load_bias: INTERP_BIAS,
-            stack_top: 0x07f0_0000,
+            stack_top: USER_BASE + 0x07f0_0000,
             stack_pages: 128,
             argv,
             envp,
@@ -149,8 +151,9 @@ impl<'a> Executable<'a> {
     }
 }
 
+const USER_BASE: u64 = rusnux_arch::mmu::USER_WINDOW_BASE as u64;
 // Within the private 128 MiB user window, above the normal mmap cursor.
-const INTERP_BIAS: u64 = 0x0600_0000;
+const INTERP_BIAS: u64 = USER_BASE + 0x0600_0000;
 
 fn strings(ptr: usize) -> Result<Vec<String>, Errno> {
     let mut result = Vec::new();

@@ -21,7 +21,8 @@ pub mod rng {
     pub use rusnux_char::getrandom::getrandom;
     pub use rusnux_char::random::*;
 }
-pub use kernel::{platform_ops, reboot, runtime, seccomp, task, tick, watchdog};
+pub use kernel::{platform_ops, reboot, rseq, runtime, seccomp, task, tick, watchdog};
+pub use kernel::time::{set_wall_clock_epoch, wall_clock_epoch};
 #[cfg(feature = "selftests")]
 pub use kernel::selftest;
 pub(crate) use kernel::{

@@ -78,7 +78,7 @@ pub use rusnux_net::af_unix::UnixSocketTable;
 /// Maximum number of open file descriptors per process runtime.
 pub const MAX_FDS: usize = 128;
 /// Default starting virtual address for anonymous `mmap` allocations.
-pub const DEFAULT_USER_MMAP_BASE: u64 = 0x0070_0000;
+pub const DEFAULT_USER_MMAP_BASE: u64 = (rusnux_arch::mmu::USER_WINDOW_BASE as u64) + 0x0070_0000;
 
 // `rlimit` slots.
 pub(crate) const RLIM_NLIMITS: usize = 16;
@@ -224,6 +224,10 @@ pub struct KernelSyscallRuntime {
     /// User stack pointer captured from the active trap frame on syscall entry
     /// (`0` outside trap-frame syscall dispatch).
     pub current_user_sp: u64,
+    /// Registered `rseq(2)` descriptor address (`0` when unregistered).
+    pub rseq_addr: usize,
+    /// Signature word registered with `rseq(2)`.
+    pub rseq_sig: u32,
     /// Process address space (Linux `struct mm_struct`), shared on `CLONE_VM`.
     pub mm: Arc<IrqSafeSpinLock<MmStruct>>,
     /// Optional mounted VFS for the active mount namespace.
@@ -369,6 +373,8 @@ impl KernelSyscallRuntime {
             unwind_on_exit: true,
             may_block: false,
             current_user_sp: 0,
+            rseq_addr: 0,
+            rseq_sig: 0,
             mm: Arc::new(IrqSafeSpinLock::new(MmStruct::new(
                 DEFAULT_USER_BRK_BASE,
                 DEFAULT_USER_MMAP_BASE,

@@ -866,6 +866,15 @@ pub mod sysreg {
     }
 }
 
+/// Generic CPU random-number fallback.
+pub mod archrandom {
+    /// Fills `dst` with hardware random bytes when available (`false` on fallback).
+    #[inline(always)]
+    pub fn arch_get_random_bytes(_dst: &mut [u8]) -> bool {
+        false
+    }
+}
+
 /// Low-level architectural timer register fallbacks.
 pub mod arch_timer {
     /// Reads counter frequency in Hz (`0` on generic fallback).
@@ -1511,6 +1520,16 @@ pub mod exceptions {
         /// Updates the stack pointer used when returning to userspace.
         pub fn set_user_stack_pointer(&mut self, stack_top: usize) {
             self.sp_el0 = stack_top as u64;
+        }
+
+        /// Returns the saved instruction pointer (`ELR_EL1`).
+        pub const fn instruction_pointer(&self) -> u64 {
+            self.elr
+        }
+
+        /// Updates the instruction pointer (`ELR_EL1`) used when returning.
+        pub fn set_instruction_pointer(&mut self, pc: u64) {
+            self.elr = pc;
         }
 
         /// Masks IRQ delivery after restoring this frame.

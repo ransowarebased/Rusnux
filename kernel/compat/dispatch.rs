@@ -315,6 +315,7 @@ pub fn invoke_syscall<H: SyscallHandler + ?Sized>(
         SYS_BPF => handler.sys_bpf(args[0] as i32, args[1], args[2] as u32),
         SYS_UNSHARE => handler.sys_unshare(args[0]),
         SYS_SETNS => handler.sys_setns(args[0] as i32, args[1] as i32),
+        SYS_RSEQ => handler.sys_rseq(args[0], args[1] as u32, args[2] as i32, args[3] as u32),
         SYS_BRK => handler.sys_brk(args[0]),
         SYS_MMAP => handler.sys_mmap(
             args[0],

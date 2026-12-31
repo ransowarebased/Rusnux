@@ -59,6 +59,7 @@ pub struct ParentState {
     comm: [u8; 16],
     clear_tid: usize,
     robust: (usize, usize),
+    rseq: (usize, u32),
     zombies: Vec<(u64, i32)>,
     exit_status: Option<i32>,
     nice: i32,
@@ -215,6 +216,7 @@ impl KernelSyscallRuntime {
             comm: self.comm,
             clear_tid: self.clear_child_tid,
             robust: (self.robust_list_head, self.robust_list_len),
+            rseq: (self.rseq_addr, self.rseq_sig),
             zombies: core::mem::take(&mut self.zombies),
             exit_status: self.exit_status,
             nice: self.nice,
@@ -266,6 +268,8 @@ impl KernelSyscallRuntime {
         self.pid = alloc_pid();
         self.tid = self.pid;
         self.clear_child_tid = 0;
+        self.rseq_addr = 0;
+        self.rseq_sig = 0;
         self.exit_status = None;
         // Pending signals are not inherited across fork(2).
         self.sig_pending = 0;
@@ -305,6 +309,8 @@ impl KernelSyscallRuntime {
         core::mem::swap(&mut self.clear_child_tid, &mut other.clear_tid);
         core::mem::swap(&mut self.robust_list_head, &mut other.robust.0);
         core::mem::swap(&mut self.robust_list_len, &mut other.robust.1);
+        core::mem::swap(&mut self.rseq_addr, &mut other.rseq.0);
+        core::mem::swap(&mut self.rseq_sig, &mut other.rseq.1);
         core::mem::swap(&mut self.zombies, &mut other.zombies);
         core::mem::swap(&mut self.exit_status, &mut other.exit_status);
         core::mem::swap(&mut self.nice, &mut other.nice);
@@ -347,6 +353,7 @@ impl KernelSyscallRuntime {
         self.comm = state.comm;
         self.clear_child_tid = state.clear_tid;
         (self.robust_list_head, self.robust_list_len) = state.robust;
+        (self.rseq_addr, self.rseq_sig) = state.rseq;
         self.zombies = state.zombies;
         self.exit_status = state.exit_status;
         self.nice = state.nice;
@@ -412,6 +419,7 @@ impl KernelSyscallRuntime {
         self.comm = state.comm;
         self.clear_child_tid = state.clear_tid;
         (self.robust_list_head, self.robust_list_len) = state.robust;
+        (self.rseq_addr, self.rseq_sig) = state.rseq;
         self.zombies = state.zombies;
         self.zombies.push((child, status));
         self.exit_status = None;
@@ -742,6 +750,8 @@ impl KernelSyscallRuntime {
         }
         self.exit_status = None;
         self.current_user_sp = 0;
+        self.rseq_addr = 0;
+        self.rseq_sig = 0;
     }
 
     /// Replaces the address space with the image loaded into `space`.
@@ -771,7 +781,10 @@ impl KernelSyscallRuntime {
         self.robust_list_head = 0;
         self.robust_list_len = 0;
         self.sig_altstack = crate::signal::NO_ALTSTACK;
-        self.reset_for_process(brk, 0x0200_0000);
+        let default_mmap_base =
+            (rusnux_arch::mmu::USER_WINDOW_BASE as u64).saturating_add(0x0200_0000);
+        let mmap_base = brk.saturating_add(0x0010_0000).max(default_mmap_base);
+        self.reset_for_process(brk, mmap_base);
     }
 }
 

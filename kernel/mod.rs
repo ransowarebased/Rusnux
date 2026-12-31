@@ -25,6 +25,7 @@ pub(crate) mod nsproxy;
 pub mod platform_ops;
 pub(crate) mod ptrace;
 pub mod reboot;
+pub mod rseq;
 pub mod runtime;
 pub(crate) mod sched;
 pub mod seccomp;

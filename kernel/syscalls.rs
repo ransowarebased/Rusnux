@@ -308,6 +308,8 @@ impl SyscallHandler for KernelSyscallRuntime {
         sched::sys_sched_setscheduler(_pid: i32, policy: i32, _param: usize);
         sched::sys_sched_yield();
 
+        rseq::sys_rseq(rseq: usize, rseq_len: u32, flags: i32, sig: u32);
+
         seccomp::sys_seccomp(op: u32, flags: u32, args: usize);
 
         signal::sys_rt_sigaction(_sig: i32, _act: usize, oldact: usize, _sigsetsize: usize);

@@ -430,6 +430,8 @@ pub trait SyscallHandler {
     fn sys_unshare(&mut self, _flags: usize) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
     /// Handle `setns(fd, nstype)`: join the namespace behind `fd`.
     fn sys_setns(&mut self, _fd: i32, _nstype: i32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
+    /// Handle `rseq(rseq, rseq_len, flags, sig)`: register or unregister restartable sequences.
+    fn sys_rseq(&mut self, _rseq: usize, _rseq_len: u32, _flags: i32, _sig: u32) -> Result<usize, Errno> { Err(Errno::ENOSYS) }
 
     // ---- Memory ----
     /// Handle `brk(brk)`: query or adjust the process program break.

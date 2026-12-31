@@ -19,16 +19,44 @@ pub static ROOT_PT_PA: AtomicUsize = AtomicUsize::new(0);
 pub struct UserLayout {
     /// Physical RAM base and length.
     pub ram: (usize, usize),
+    /// Additional non-contiguous RAM windows mapped `RW+NX`, as `(base, length)` pairs.
+    pub extra_ram: Vec<(usize, usize)>,
     /// Device windows discovered at boot, as (base, length) pairs.
     pub mmio: Vec<(usize, usize)>,
+    /// Normal non-cacheable windows (e.g. GOP framebuffer), as `(base, length)` pairs.
+    pub normal_nc: Vec<(usize, usize)>,
     /// Kernel code `(base, length)`, mapped as [`rusnux_arch::map_ram_wx`] says.
     pub text: Option<(usize, usize)>,
 }
 
+impl UserLayout {
+    /// Creates a [`UserLayout`] with empty `extra_ram` and `normal_nc` lists.
+    pub fn new(
+        ram: (usize, usize),
+        mmio: Vec<(usize, usize)>,
+        text: Option<(usize, usize)>,
+    ) -> Self {
+        Self {
+            ram,
+            extra_ram: Vec::new(),
+            mmio,
+            normal_nc: Vec::new(),
+            text,
+        }
+    }
+}
+
 const SIZE: usize = 32 * 1024 * 1024;
-const TABLES: usize = 128;
+const TABLES: usize = 256;
+/// Inclusive base of the user window holding images, stacks and mappings.
+pub const USER_BASE: usize = mmu::USER_WINDOW_BASE;
 /// Exclusive end of the user window holding images, stacks and mappings.
-pub const USER_END: usize = 0x0800_0000;
+pub const USER_END: usize = mmu::USER_WINDOW_END;
+const USER_MIN_VA: usize = if USER_BASE < PAGE_SIZE {
+    PAGE_SIZE
+} else {
+    USER_BASE
+};
 static USED: AtomicUsize = AtomicUsize::new(0);
 
 /// Page tables taken from the prefix of an arena.
@@ -51,7 +79,7 @@ impl PageTableAllocator for Alloc {
 
 fn map(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()> {
     let base = ROOT_PT_PA.load(Ordering::Acquire);
-    if !(PAGE_SIZE..USER_END).contains(&va)
+    if !(USER_MIN_VA..USER_END).contains(&va)
         || (va & (PAGE_SIZE - 1)) != 0
         || (pa & (PAGE_SIZE - 1)) != 0
     {
@@ -80,7 +108,7 @@ fn map(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()> {
 }
 
 fn unmap_at(base: usize, count: usize, va: usize) -> Result<Option<usize>, ()> {
-    if !(PAGE_SIZE..USER_END).contains(&va) || (va & (PAGE_SIZE - 1)) != 0 {
+    if !(USER_MIN_VA..USER_END).contains(&va) || (va & (PAGE_SIZE - 1)) != 0 {
         return Err(());
     }
     let mut a = Alloc { base, count };
@@ -94,7 +122,7 @@ fn unmap_at(base: usize, count: usize, va: usize) -> Result<Option<usize>, ()> {
 }
 
 fn protect_at(base: usize, count: usize, va: usize, flags: PageFlags) -> Result<bool, ()> {
-    if !(PAGE_SIZE..USER_END).contains(&va) || (va & (PAGE_SIZE - 1)) != 0 {
+    if !(USER_MIN_VA..USER_END).contains(&va) || (va & (PAGE_SIZE - 1)) != 0 {
         return Err(());
     }
     let mut a = Alloc { base, count };
@@ -141,8 +169,15 @@ impl Space {
             .lock()
             .alloc_contiguous(SIZE / PAGE_SIZE)
             .ok_or(Errno::ENOMEM)? as usize;
-        let (start, len) = layout.ram;
-        if base < start || base + SIZE > start + len {
+        let arena_end = base.checked_add(SIZE).ok_or(Errno::ENOMEM)?;
+        let in_ram = core::iter::once(&layout.ram)
+            .chain(&layout.extra_ram)
+            .any(|&(start, len)| {
+                start
+                    .checked_add(len)
+                    .is_some_and(|end| base >= start && arena_end <= end)
+            });
+        if !in_ram {
             return Err(Errno::ENOMEM);
         }
         Ok(Self {
@@ -167,8 +202,22 @@ impl Space {
             &mut dyn FnMut() -> Option<usize>,
         ) -> Result<T, E>,
     ) -> Result<T, Errno> {
-        let mut windows = layout.mmio.iter().chain(core::iter::once(&layout.ram));
-        if !windows.all(|&(base, len)| pgalloc::kernel_window_ok(base, len, USER_END)) {
+        let window_disjoint = |&(base, len): &(usize, usize)| -> bool {
+            if len == 0 {
+                return false;
+            }
+            let Some(end) = base.checked_add(len) else {
+                return false;
+            };
+            end <= USER_MIN_VA || base >= USER_END
+        };
+        let mut windows = layout
+            .mmio
+            .iter()
+            .chain(&layout.normal_nc)
+            .chain(&layout.extra_ram)
+            .chain(core::iter::once(&layout.ram));
+        if !windows.all(window_disjoint) {
             return Err(Errno::EINVAL);
         }
         let mut alloc = Alloc {
@@ -180,6 +229,21 @@ impl Space {
         let mut pt = unsafe { PageTableBuilder::new(root, VaBits::Bits39, &mut alloc) };
         for &(base, len) in &layout.mmio {
             pt.identity_map_mmio(base, len).map_err(|_| Errno::ENOMEM)?;
+        }
+        for &(base, len) in &layout.normal_nc {
+            if (base | len) & (PAGE_SIZE - 1) != 0 {
+                return Err(Errno::EINVAL);
+            }
+            let end = base.checked_add(len).ok_or(Errno::EINVAL)?;
+            let mut va = base;
+            while va < end {
+                pt.map_page(va, va, PageFlags::normal_nc())
+                    .map_err(|_| Errno::ENOMEM)?;
+                va += PAGE_SIZE;
+            }
+        }
+        for &(base, len) in &layout.extra_ram {
+            pt.identity_map_ram(base, len).map_err(|_| Errno::ENOMEM)?;
         }
         let (start, len) = layout.ram;
         rusnux_arch::map_ram_wx(&mut pt, start, len, layout.text)?;

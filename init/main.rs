@@ -76,7 +76,7 @@ fn run_init_process(
     // SAFETY: The boot CPU uses the same platform windows as early paging.
     let init = unsafe {
         rusnux_kernel_core::prepare_init(
-            rusnux_kernel_core::UserLayout { ram, mmio, text },
+            rusnux_kernel_core::UserLayout::new(ram, mmio, text),
             initramfs::mount(fs)?,
             bytes,
             &[path],

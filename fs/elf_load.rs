@@ -11,17 +11,19 @@ use rusnux_arch::mmu::{PageFlags, PageTableAllocator, PageTableBuilder, PAGE_SIZ
 use rusnux_mm::align_up as align_up_u64;
 use rusnux_mm::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 
-/// Default initial program break virtual address (`6 MiB`).
-pub const DEFAULT_USER_BRK_BASE: u64 = 0x0060_0000;
-/// Default top virtual address of the initial EL0 stack (`8 MiB`).
-pub const DEFAULT_USER_STACK_TOP: u64 = 0x0080_0000;
+const USER_BASE: u64 = rusnux_arch::mmu::USER_WINDOW_BASE as u64;
+
+/// Default initial program break virtual address (`USER_BASE + 6 MiB`).
+pub const DEFAULT_USER_BRK_BASE: u64 = USER_BASE + 0x0060_0000;
+/// Default top virtual address of the initial EL0 stack (`USER_BASE + 8 MiB`).
+pub const DEFAULT_USER_STACK_TOP: u64 = USER_BASE + 0x0080_0000;
 /// Default number of 4 KiB pages mapped for the initial EL0 stack.
 pub const DEFAULT_USER_STACK_PAGES: usize = 4;
 
 /// Default load bias applied to `ET_DYN` main executables.
-pub const DEFAULT_EXE_LOAD_BIAS: u64 = 0x0040_0000;
+pub const DEFAULT_EXE_LOAD_BIAS: u64 = USER_BASE + 0x0040_0000;
 /// Default load bias applied to `ET_DYN` dynamic linkers (`PT_INTERP`, e.g. `linker64`).
-pub const DEFAULT_INTERP_LOAD_BIAS: u64 = 0x2000_0000;
+pub const DEFAULT_INTERP_LOAD_BIAS: u64 = USER_BASE + 0x2000_0000;
 
 /// Result of loading an ELF64 AArch64 image into EL0-mapped memory.
 #[derive(Clone, Copy, Debug)]
@@ -108,7 +110,11 @@ pub unsafe fn load_elf_user_image<A: PageTableAllocator>(
     stack_pages: usize,
 ) -> Result<LoadedUserImage, &'static str> {
     let image = Elf64Image::parse(elf_bytes).map_err(|_| "invalid ELF64 AArch64 image")?;
-    let load_bias = if image.is_pie() { 0x0040_0000u64 } else { 0 };
+    let load_bias = if image.is_pie() {
+        DEFAULT_EXE_LOAD_BIAS
+    } else {
+        0
+    };
     let mut highest_end = DEFAULT_USER_BRK_BASE;
     let mut lowest_start = u64::MAX;
 
@@ -228,7 +234,11 @@ pub unsafe fn load_elf_user_image_with_backing<
     mut alloc_pa: F,
 ) -> Result<LoadedUserImage, &'static str> {
     let image = Elf64Image::parse(elf_bytes).map_err(|_| "invalid ELF64 AArch64 image")?;
-    let load_bias = if image.is_pie() { 0x0040_0000u64 } else { 0 };
+    let load_bias = if image.is_pie() {
+        DEFAULT_EXE_LOAD_BIAS
+    } else {
+        0
+    };
     let mut highest_end = 0u64;
 
     for seg in image.load_segments() {

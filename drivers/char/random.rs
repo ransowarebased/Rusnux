@@ -121,7 +121,7 @@ impl ChaCha20Rng {
         }
     }
 
-    /// Mixes hardware entropy (`timer::ticks()`, `MIDR_EL1`) into the state.
+    /// Mixes hardware entropy (`timer::ticks()`, `MIDR_EL1`, `archrandom`) into the state.
     fn mix_hw_entropy(&mut self) {
         let ticks = timer::ticks();
         let midr = cputype::read_midr_el1();
@@ -129,6 +129,17 @@ impl ChaCha20Rng {
         self.key[1] ^= (ticks >> 32) as u32;
         self.key[2] ^= midr as u32;
         self.key[3] ^= (midr >> 32) as u32;
+        let mut hw = [0u8; 32];
+        if rusnux_arch::archrandom::arch_get_random_bytes(&mut hw) {
+            for i in 0..8 {
+                self.key[i] ^= u32::from_le_bytes([
+                    hw[i * 4],
+                    hw[i * 4 + 1],
+                    hw[i * 4 + 2],
+                    hw[i * 4 + 3],
+                ]);
+            }
+        }
         self.nonce[0] ^= (ticks.rotate_left(17)) as u32;
         self.nonce[1] ^= (midr.rotate_right(9)) as u32;
         self.nonce[2] = self.nonce[2].wrapping_add(1);

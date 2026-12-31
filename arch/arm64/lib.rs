@@ -15,7 +15,7 @@ pub use kernel::{entry as exceptions, head as boot, irq, psci as psci_ctl, smp, 
 pub use mm::{mmu, pgd};
 pub use rusnux_arm_smccc as smccc;
 pub use rusnux_asm::{arch_timer, barrier, cacheflush, cputype, io, irqflags, sysreg, tlbflush};
-pub use rusnux_asm_generic::once;
+pub use rusnux_asm_generic::{archrandom, once};
 pub use rusnux_drv_clocksource as timer;
 pub use rusnux_drv_irqchip as gic;
 pub use rusnux_drv_psci as psci;

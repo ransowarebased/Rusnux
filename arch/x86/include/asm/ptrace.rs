@@ -217,6 +217,16 @@ impl TrapFrame {
         self.rsp = stack_top as u64;
     }
 
+    /// Returns the saved userspace instruction pointer (`RIP`).
+    pub const fn instruction_pointer(&self) -> u64 {
+        self.rip
+    }
+
+    /// Updates the instruction pointer (`RIP`) used when returning to userspace.
+    pub fn set_instruction_pointer(&mut self, pc: u64) {
+        self.rip = pc;
+    }
+
     /// Masks IRQ delivery after restoring this frame.
     pub fn mask_return_irq(&mut self) {
         self.eflags &= !EFLAGS_IF;

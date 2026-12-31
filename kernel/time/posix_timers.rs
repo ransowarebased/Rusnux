@@ -2,6 +2,7 @@ use rusnux_security::selinux::hooks::MacHooks;
 use rusnux_linux::uaccess;
 use super::hrtimer::{hrtimer_nanosleep, read_duration};
 use super::KernelSyscallRuntime;
+use core::sync::atomic::{AtomicU64, Ordering};
 use rusnux_arch::timer;
 use rusnux_linux_compat::errno::Errno;
 use rusnux_linux_compat::types::Timespec;
@@ -9,9 +10,23 @@ use rusnux_linux_compat::types::Timespec;
 const CLOCK_REALTIME: i32 = 0;
 const CLOCK_MONOTONIC: i32 = 1;
 const CLOCK_MONOTONIC_RAW: i32 = 4;
+const CLOCK_REALTIME_COARSE: i32 = 5;
+const CLOCK_MONOTONIC_COARSE: i32 = 6;
 const CLOCK_BOOTTIME: i32 = 7;
 // `clock_nanosleep` flags.
 const TIMER_ABSTIME: i32 = 1;
+
+static WALL_EPOCH_SEC: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the boot wall-clock epoch offset in seconds added to realtime clocks.
+pub fn set_wall_clock_epoch(epoch_sec: u64) {
+    WALL_EPOCH_SEC.store(epoch_sec, Ordering::Relaxed);
+}
+
+/// Returns the boot wall-clock epoch offset in seconds.
+pub fn wall_clock_epoch() -> u64 {
+    WALL_EPOCH_SEC.load(Ordering::Relaxed)
+}
 
 pub(crate) fn sys_clock_gettime(
     _rt: &mut KernelSyscallRuntime,
@@ -22,10 +37,19 @@ pub(crate) fn sys_clock_gettime(
         return Err(Errno::EFAULT);
     }
     match clockid {
-        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME => {
+        CLOCK_REALTIME
+        | CLOCK_REALTIME_COARSE
+        | CLOCK_MONOTONIC
+        | CLOCK_MONOTONIC_RAW
+        | CLOCK_MONOTONIC_COARSE
+        | CLOCK_BOOTTIME => {
             let ns = timer::uptime_ns();
+            let mut sec = ns / 1_000_000_000;
+            if matches!(clockid, CLOCK_REALTIME | CLOCK_REALTIME_COARSE) {
+                sec = sec.saturating_add(wall_clock_epoch());
+            }
             let ts = Timespec {
-                tv_sec: (ns / 1_000_000_000) as i64,
+                tv_sec: sec as i64,
                 tv_nsec: (ns % 1_000_000_000) as i64,
             };
             uaccess::write_user_val(tp, ts)?;
@@ -69,6 +93,8 @@ pub(crate) fn sys_clock_settime(
     if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
         return Err(Errno::EINVAL);
     }
+    let uptime_sec = timer::uptime_ns() / 1_000_000_000;
+    set_wall_clock_epoch((ts.tv_sec as u64).saturating_sub(uptime_sec));
     Ok(0)
 }
 

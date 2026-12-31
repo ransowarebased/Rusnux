@@ -864,16 +864,26 @@ pub fn on_timer_tick(frame: &mut TrapFrame) {
         };
         let now = timer::uptime_ns();
         runner.pump_wakeups(rt, now);
-        let (expired, need_resched) = {
-            let mut sched = SCHEDULER.lock();
-            let expired = sched.on_timer_tick();
-            (expired, sched.need_resched())
+        let exit_root = if !crate::rseq::rseq_preempt(rt, frame) {
+            runner.finish_current_task(
+                rt,
+                frame,
+                crate::signal::SIGSEGV,
+                Some(128 + crate::signal::SIGSEGV),
+            )
+        } else {
+            let (expired, need_resched) = {
+                let mut sched = SCHEDULER.lock();
+                let expired = sched.on_timer_tick();
+                (expired, sched.need_resched())
+            };
+            if (expired || need_resched) && runner.pick_next_ready_idx().is_some() {
+                let _ = runner.switch_next(rt, frame);
+            }
+            runner.enforce_cgroup(rt, frame);
+            runner.maybe_deliver_signal(rt, frame)
         };
-        if (expired || need_resched) && runner.pick_next_ready_idx().is_some() {
-            let _ = runner.switch_next(rt, frame);
-        }
-        runner.enforce_cgroup(rt, frame);
-        runner.maybe_deliver_signal(rt, frame)
+        exit_root
     };
     if let Some(code) = exit_root {
         // SAFETY: Both runtime and runner locks were released above, and PID 1 terminated.
@@ -935,11 +945,7 @@ mod tests {
     }
 
     fn test_layout() -> UserLayout {
-        UserLayout {
-            ram: (TEST_RAM_BASE, TEST_RAM_LEN),
-            mmio: Vec::new(),
-            text: None,
-        }
+        UserLayout::new((TEST_RAM_BASE, TEST_RAM_LEN), Vec::new(), None)
     }
 
     fn alloc_space(layout: &UserLayout) -> Space {
@@ -1164,11 +1170,7 @@ mod tests {
     }
 
     fn layout_clone(layout: &UserLayout) -> UserLayout {
-        UserLayout {
-            ram: layout.ram,
-            mmio: layout.mmio.clone(),
-            text: layout.text,
-        }
+        UserLayout::new(layout.ram, layout.mmio.clone(), layout.text)
     }
 
     #[test]

@@ -157,9 +157,9 @@ pub fn map_ram_wx<A: mmu::PageTableAllocator>(
 }
 
 pub use backend::{
-    arch_timer, barrier, boot, cacheflush, context, cputype, exceptions, gic, io, irq, irqflags,
-    mmu, mmu_context, once, page, pgalloc, power, processor, psci, psci_ctl, smccc, smp, spinlock,
-    sync, sysreg, timer, tlbflush, usermode,
+    arch_timer, archrandom, barrier, boot, cacheflush, context, cputype, exceptions, gic, io, irq,
+    irqflags, mmu, mmu_context, once, page, pgalloc, power, processor, psci, psci_ctl, smccc, smp,
+    spinlock, sync, sysreg, timer, tlbflush, usermode,
 };
 
 pub use boot::BootInfo;

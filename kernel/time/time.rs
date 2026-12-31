@@ -19,10 +19,11 @@ pub(crate) fn sys_gettimeofday(
 ) -> Result<usize, Errno> {
     if tv != 0 {
         let ns = timer::uptime_ns();
+        let sec = (ns / 1_000_000_000).saturating_add(super::wall_clock_epoch());
         uaccess::write_user_val(
             tv,
             Timeval {
-                tv_sec: (ns / 1_000_000_000) as i64,
+                tv_sec: sec as i64,
                 tv_usec: ((ns % 1_000_000_000) / 1_000) as i64,
             },
         )?;
