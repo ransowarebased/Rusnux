@@ -1,7 +1,5 @@
 #![no_std]
-//! ISO9660 primary volume and root directory for contiguous file extents.
-extern crate alloc;
-use alloc::{collections::BTreeMap, string::String};
+//! ISO9660 primary volume lookup of files with contiguous extents.
 use rusnux_block::{
     bio::{Extent, Media},
     BlockDevice, StorageError as Error,
@@ -28,6 +26,8 @@ fn component(name: &str) -> bool {
 }
 
 const SECTOR: u64 = 2048;
+/// Largest directory read into memory.
+const MAX_DIRECTORY: u64 = 1 << 20;
 fn both(b: &[u8], i: usize) -> Result<u32> {
     let le = u32le(b, i)?;
     if le != u32::from_be_bytes(field(b, i + 4)?) {
@@ -46,8 +46,10 @@ fn extent(b: &[u8], capacity: u64) -> Result<Extent> {
     }
     Ok(Extent { base, len })
 }
-/// Return primary-volume file names and their bounded extents.
-pub fn index<B: BlockDevice>(dev: &mut Media<B>) -> Result<BTreeMap<String, Extent>> {
+/// Return the extent of the file at `path` on the primary volume. Components are
+/// separated by `/` and compare with the recorded names in lowercase, without
+/// their version and trailing dot.
+pub fn lookup<B: BlockDevice>(dev: &mut Media<B>, path: &str) -> Result<Extent> {
     let pvd = dev.read(16 * SECTOR, SECTOR as usize)?;
     if &pvd[..7] != b"\x01CD001\x01"
         || u16le(&pvd, 128)? != 2048
@@ -62,9 +64,30 @@ pub fn index<B: BlockDevice>(dev: &mut Media<B>) -> Result<BTreeMap<String, Exte
     if pvd[156] < 34 || pvd[181] & 2 == 0 {
         return Err(Error::CorruptMetadata);
     }
-    let root = extent(&pvd[156..], cap)?;
-    let bytes = root.read(dev, 0, root.len as usize)?;
-    let mut files = BTreeMap::new();
+    let mut found = extent(&pvd[156..], cap)?;
+    let mut names = path.split('/').peekable();
+    while let Some(name) = names.next() {
+        if !component(name) {
+            return Err(Error::InvalidPath);
+        }
+        found = child(dev, found, name, names.peek().is_some(), cap)?;
+    }
+    Ok(found)
+}
+
+/// Find `name` in `directory`, as a directory or as a file.
+fn child<B: BlockDevice>(
+    dev: &mut Media<B>,
+    directory: Extent,
+    name: &str,
+    wants_directory: bool,
+    cap: u64,
+) -> Result<Extent> {
+    if directory.len > MAX_DIRECTORY {
+        return Err(Error::TableFull);
+    }
+    let bytes = directory.read(dev, 0, directory.len as usize)?;
+    let mut found = None;
     let mut pos = 0;
     while pos < bytes.len() {
         let size = usize::from(bytes[pos]);
@@ -80,22 +103,21 @@ pub fn index<B: BlockDevice>(dev: &mut Media<B>) -> Result<BTreeMap<String, Exte
         if size < 34 {
             return Err(Error::CorruptMetadata);
         }
-        if record[25] & 2 != 0 {
+        if (record[25] & 2 != 0) != wants_directory {
             continue;
         }
-        let name = record
+        let recorded = record
             .get(33..33 + record[32] as usize)
             .ok_or(Error::CorruptMetadata)?;
-        let raw = core::str::from_utf8(name).map_err(|_| Error::CorruptMetadata)?;
-        let key = raw
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if !component(&key) || files.insert(key, extent(record, cap)?).is_some() {
+        // The entries for the directory itself and its parent.
+        if recorded == [0] || recorded == [1] {
+            continue;
+        }
+        let raw = core::str::from_utf8(recorded).map_err(|_| Error::CorruptMetadata)?;
+        let recorded = raw.split(';').next().unwrap_or("").trim_end_matches('.');
+        if recorded.eq_ignore_ascii_case(name) && found.replace(extent(record, cap)?).is_some() {
             return Err(Error::CorruptMetadata);
         }
     }
-    Ok(files)
+    found.ok_or(Error::NotFound)
 }

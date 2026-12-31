@@ -38,8 +38,10 @@ fn mount(order: &[&str], save: Disk) -> Root<Disc, Disk> {
 }
 fn try_mount(order: &[&str], save: Disk) -> Result<Root<Disc, Disk>, Error> {
     let mut dev = Media::open(disc()).unwrap();
-    let idx = rusnux_isofs::index(&mut dev).unwrap();
-    let extents: Vec<_> = order.iter().map(|s| idx[*s]).collect();
+    let extents: Vec<_> = order
+        .iter()
+        .map(|s| rusnux_isofs::lookup(&mut dev, s).unwrap())
+        .collect();
     Root::mount(dev, &extents, save)
 }
 #[test]
@@ -436,8 +438,10 @@ fn small_image() -> Image {
 
 fn small_mount(disk: Disk, reverse: bool) -> Result<Root<Image, Disk>, Error> {
     let mut media = Media::open(small_image())?;
-    let entries = rusnux_isofs::index(&mut media)?;
-    let mut extents = [entries["one.sfs"], entries["two.sfs"]];
+    let mut extents = [
+        rusnux_isofs::lookup(&mut media, "one.sfs")?,
+        rusnux_isofs::lookup(&mut media, "two.sfs")?,
+    ];
     if reverse {
         extents.reverse()
     }
@@ -477,7 +481,7 @@ fn malformed_extents_and_short_reads() {
     raw.0[17 * 2048 + 6] ^= 1;
     let mut dev = Media::open(raw).unwrap();
     assert!(matches!(
-        rusnux_isofs::index(&mut dev),
+        rusnux_isofs::lookup(&mut dev, "one.sfs"),
         Err(StorageError::CorruptMetadata)
     ));
     assert_eq!(dev.read(u64::MAX, 1), Err(StorageError::CorruptMetadata));
@@ -488,13 +492,13 @@ fn malformed_extents_and_short_reads() {
     let mut raw = small_image();
     both(&mut raw.0, 17 * 2048 + 2, 23);
     assert!(matches!(
-        rusnux_isofs::index(&mut Media::open(raw).unwrap()),
+        rusnux_isofs::lookup(&mut Media::open(raw).unwrap(), "one.sfs"),
         Err(StorageError::CorruptMetadata)
     ));
     let mut raw = small_image();
     put32(&mut raw.0, 18 * 2048 + 40, 4097);
     let mut dev = Media::open(raw).unwrap();
-    let extent = rusnux_isofs::index(&mut dev).unwrap()["one.sfs"];
+    let extent = rusnux_isofs::lookup(&mut dev, "one.sfs").unwrap();
     assert!(matches!(
         Root::mount(dev, &[extent], Disk::new()),
         Err(Error::Corrupt)

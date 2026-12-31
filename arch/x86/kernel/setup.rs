@@ -42,7 +42,6 @@ pub(super) fn mount(clock: &Clock) -> (OverlayFs<Port, Port>, String) {
     let save = required("ATA", hba.attach(2, false, trace));
     trace("ATA sectors", save.block_count() as usize);
     let mut media = required("optical media", Media::open(cd));
-    let index = required("ISO9660", rusnux_isofs::index(&mut media));
     let mut layers = Vec::new();
     let mut sources = Vec::new();
     for name in include_str!(env!("RUSNUX_SFS"))
@@ -50,7 +49,7 @@ pub(super) fn mount(clock: &Clock) -> (OverlayFs<Port, Port>, String) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let extent = *required(name, index.get(name).ok_or("missing layer"));
+        let extent = required(name, rusnux_isofs::lookup(&mut media, name));
         trace(name, extent.len as usize);
         sources.push(name);
         layers.push(extent);
