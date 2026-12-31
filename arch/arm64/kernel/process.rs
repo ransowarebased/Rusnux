@@ -24,12 +24,17 @@ pub struct UserLaunchInfo {
     pub exe_load_bias: u64,
 }
 
+/// Watchdog abort code meaning no abort occurred.
+pub const ABORT_NONE: u8 = 0;
+/// Watchdog abort code for EL0 timer timeout.
+pub const ABORT_TIMER_TIMEOUT: u8 = 3;
+/// Watchdog abort code for EL0 timer storm.
+pub const ABORT_TIMER_STORM: u8 = 5;
+/// Watchdog abort code when guard CPUs are unavailable.
+pub const ABORT_GUARD_UNAVAILABLE: u8 = 6;
+
 /// Watchdog, platform, logging, and runtime hooks registered by the kernel image.
 pub struct ProcessHooks {
-    /// Installs EL0 timeout-frame capture hooks into the watchdog subsystem.
-    pub install_timeout_frame_hooks: fn(),
-    /// Installs timer IRQ watchdog hooks.
-    pub install_irq_hooks: fn(),
     /// Returns whether the platform monitors a hardware reset-button observer CPU.
     pub has_button_observer: fn() -> bool,
     /// Returns whether the platform runs the stuck-loop EL0 timeout probe.
@@ -48,14 +53,6 @@ pub struct ProcessHooks {
     pub log_info: fn(&'static str, core::fmt::Arguments<'_>),
     /// Logs a warning message.
     pub log_warn: fn(&'static str, core::fmt::Arguments<'_>),
-    /// Watchdog abort code meaning no abort occurred.
-    pub abort_none: u8,
-    /// Watchdog abort code for EL0 timer timeout.
-    pub abort_timer_timeout: u8,
-    /// Watchdog abort code for EL0 timer storm.
-    pub abort_timer_storm: u8,
-    /// Watchdog abort code when guard CPUs are unavailable.
-    pub abort_guard_unavailable: u8,
 }
 
 static PROCESS_HOOKS: AtomicPtr<ProcessHooks> = AtomicPtr::new(core::ptr::null_mut());
@@ -76,13 +73,6 @@ fn hooks() -> Option<&'static ProcessHooks> {
     }
 }
 
-/// Installs EL0 timeout-frame capture hooks via the registered kernel hook.
-pub fn install_timeout_frame_hooks() {
-    if let Some(h) = hooks() {
-        (h.install_timeout_frame_hooks)();
-    }
-}
-
 /// Exercise the live GIC, EL0 transition and SYS_EXIT before attaching any
 /// filesystem. The test pages are reserved for this one-shot boot session.
 ///
@@ -96,8 +86,6 @@ pub unsafe fn probe<A: PageTableAllocator>(
     ppis: (u32, u32),
 ) -> Result<(), &'static str> {
     let h = hooks().ok_or("process hooks unavailable")?;
-    (h.install_timeout_frame_hooks)();
-    (h.install_irq_hooks)();
     const CODE: usize = 0x0011_0000_0000;
     const STACK: usize = CODE + PAGE_SIZE;
     const STATUS: i32 = 73;
@@ -156,12 +144,12 @@ pub unsafe fn probe<A: PageTableAllocator>(
     };
     let result = enter(CODE)?;
     let status = (h.take_exit_status)();
-    if result != (STATUS, h.abort_none) || status != Some(STATUS) {
+    if result != (STATUS, ABORT_NONE) || status != Some(STATUS) {
         return Err("EL0 exit probe failed");
     }
     (h.log_info)("recovery", format_args!("EL0 SYS_EXIT verified"));
     if (h.probe_el0_timeout)() {
-        if enter(CODE + 12)? != (-3, h.abort_timer_timeout) || irq::irq_tick_count() < 2 {
+        if enter(CODE + 12)? != (-3, ABORT_TIMER_TIMEOUT) || irq::irq_tick_count() < 2 {
             return Err("EL0 timeout failed");
         }
         (h.log_info)("recovery", format_args!("EL0 timeout verified"));
@@ -176,7 +164,6 @@ pub unsafe fn run(loaded: UserLaunchInfo, root_pa: usize) -> (i32, u8, u64) {
     let Some(h) = hooks() else {
         return (-4, 0, 0);
     };
-    (h.install_timeout_frame_hooks)();
     // No console I/O between the final timer check and eret. A slow USB
     // transfer can otherwise consume the whole first timer interval.
     (h.progress)();
@@ -185,7 +172,7 @@ pub unsafe fn run(loaded: UserLaunchInfo, root_pa: usize) -> (i32, u8, u64) {
             "el0-init",
             format_args!("skipped: reset CPU, buttons or timer unavailable"),
         );
-        return (-4, h.abort_guard_unavailable, 0);
+        return (-4, ABORT_GUARD_UNAVAILABLE, 0);
     }
     let rc = {
         // SAFETY: EL1 MMU is enabled, `RUNTIME` lock is dropped with `unwind_on_exit = true`,
@@ -228,7 +215,7 @@ pub unsafe fn run(loaded: UserLaunchInfo, root_pa: usize) -> (i32, u8, u64) {
     }
 
     // Capture the stall before detaching the read-only backend.
-    if abort_reason == h.abort_timer_timeout || abort_reason == h.abort_timer_storm {
+    if abort_reason == ABORT_TIMER_TIMEOUT || abort_reason == ABORT_TIMER_STORM {
         if let Some(snap) = take_el0_timeout_frame() {
             let rel =
                 if snap.elr >= loaded.interp_base && snap.elr < loaded.interp_base + 0x2000_0000 {
