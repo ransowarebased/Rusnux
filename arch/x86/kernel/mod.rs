@@ -12,7 +12,7 @@ use alloc::string::{String, ToString};
 #[cfg(feature = "disk-root")]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use rusnux_arch_x86::apic;
+use rusnux_arch_x86::apic::{self, ApicMode};
 use rusnux_arch_x86::exceptions::TrapFrame;
 use rusnux_arch_x86::timer::{self, rdtsc};
 use rusnux_arch_x86::usermode::{
@@ -381,16 +381,20 @@ pub(crate) fn run(screen: console::Screen, clock: Clock, layout: UserLayout, boo
     unsafe { console::install(screen) };
 
     // SAFETY: Boot CPU with interrupts masked.
-    unsafe {
+    let apic_mode = unsafe {
         install_tables();
         register_syscall_handler(on_syscall);
         register_fault_handler(on_fault);
-        if !apic::setup_boot_apic_clock(clock.hz) {
-            serial(b"FAILED xAPIC timer\r\n");
+        apic::setup_boot_apic_clock(clock.hz)
+    };
+    match apic_mode {
+        Some(ApicMode::X2apic) => serial(b"x2APIC timer enabled\r\n"),
+        Some(ApicMode::Xapic(_)) => serial(b"xAPIC timer enabled\r\n"),
+        None => {
+            serial(b"FAILED APIC timer\r\n");
             halt();
         }
     }
-    serial(b"xAPIC timer enabled\r\n");
     let _ = usermode::is_user_mode_active();
 
     #[cfg(not(feature = "disk-root"))]

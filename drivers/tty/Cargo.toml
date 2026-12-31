@@ -9,6 +9,7 @@ description = "TTY line discipline and console file operations (Linux drivers/tt
 path = "tty_io.rs"
 
 [dependencies]
+rusnux-arch = { path = "../../arch", default-features = false }
 rusnux-lib = { path = "../../lib", features = ["global"] }
 rusnux-linux = { path = "../../include/linux", features = ["alloc"] }
 rusnux-uapi = { path = "../../include/uapi" }

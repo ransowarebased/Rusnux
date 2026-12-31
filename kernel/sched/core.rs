@@ -10,7 +10,7 @@ use rusnux_cgroup::CGROUPS;
 use rusnux_mm::memory::{Space, UserLayout};
 use rusnux_arch::{
     exceptions::{SyscallRestart, TrapFrame},
-    processor, timer, usermode, IrqSafeSpinLock, TaskContext,
+    irq, processor, timer, usermode, IrqSafeSpinLock, SpinLock, TaskContext,
 };
 use rusnux_linux_compat::errno::Errno;
 
@@ -446,7 +446,7 @@ pub(crate) struct RunQueue {
 /// Global scheduler tracking task descriptors and run queue state.
 pub(crate) static SCHEDULER: Global<Scheduler> = Global::new(Scheduler::new);
 
-pub(crate) static RUN_QUEUE: IrqSafeSpinLock<Option<RunQueue>> = IrqSafeSpinLock::new(None);
+pub(crate) static RUN_QUEUE: SpinLock<Option<RunQueue>> = SpinLock::new(None);
 
 impl UserTask {
     pub(crate) fn new(
@@ -657,7 +657,7 @@ impl RunQueue {
             if self.switch_next(rt, frame) {
                 return;
             }
-            timer::delay_us(500);
+            irq::idle_us(500);
             self.charged_until_ns = timer::uptime_ns();
         }
     }
@@ -893,7 +893,7 @@ impl RunQueue {
 
         if req.reason == WaitReason::Poll && self.pick_next_ready_idx().is_none() {
             // Nothing else runs: do not look again at once.
-            timer::delay_us(self.idle_us(timer::uptime_ns()));
+            irq::idle_us(self.idle_us(timer::uptime_ns()));
         }
         loop {
             let now = timer::uptime_ns();
@@ -914,14 +914,15 @@ impl RunQueue {
                 apply_wakeup_result(rt, &mut self.tasks[idx], frame);
                 return;
             }
-            timer::delay_us(self.idle_us(now));
+            irq::idle_us(self.idle_us(now));
         }
     }
 }
 
 /// Called on a timer tick that can preempt userspace.
 ///
-/// Uses `try_lock()` so an IRQ can never deadlock if a lock is contended.
+/// Uses `try_lock()` so an IRQ can never deadlock if a lock is contended. That is
+/// also why `RUNTIME` and `RUN_QUEUE` need not mask interrupts.
 pub fn on_timer_tick(frame: &mut TrapFrame) {
     let exit_root = {
         let Some(mut rt_guard) = RUNTIME.try_lock() else {

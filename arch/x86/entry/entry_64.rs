@@ -2,7 +2,8 @@
 //! `arch/x86/entry/entry_64.S` + `arch/x86/kernel/idt.c`).
 //!
 //! Operates directly on [`TrapFrame`] with no intermediate context struct. The
-//! timer interrupt is handed to [`irq::on_irq`](crate::irq::on_irq).
+//! timer interrupt is handed to [`irq::on_irq`](crate::irq::on_irq). System calls
+//! run with interrupts enabled; exception and interrupt handlers do not.
 //!
 //! Public entry signatures match `rusnux_asm_generic::usermode` so the generic
 //! `rusnux-arch` facade and `rusnux-kernel-core` compile unchanged across
@@ -66,7 +67,8 @@ mod imp {
 
     use crate::exceptions::{FxState, TrapFrame, USER_CS, USER_SS};
     use crate::msr::{rdmsr, wrmsr};
-    use crate::kernel::apic::{LOCAL_TIMER_VECTOR, SPURIOUS_APIC_VECTOR};
+    use crate::kernel::apic::{self, LOCAL_TIMER_VECTOR, SPURIOUS_APIC_VECTOR};
+    use crate::kernel::irq;
     use crate::msr_index::{EFER_NXE, EFER_SCE, MSR_EFER, MSR_LSTAR, MSR_STAR, MSR_SYSCALL_MASK};
     use crate::{irqflags, processor};
 
@@ -285,21 +287,26 @@ mod imp {
         }
         // SAFETY: `register_syscall_handler` only stores valid `fn(&mut TrapFrame)`.
         let handler: fn(&mut TrapFrame) = unsafe { core::mem::transmute(p) };
+        // The entry code is on the kernel stack, which can take an interrupt. The
+        // way back to ring 3 is not: it restores from `frame` as a stack.
+        irqflags::enable_irq();
         handler(frame);
+        irqflags::disable_irq();
+        irq::run_deferred_tick(frame);
     }
 
     #[no_mangle]
-    extern "sysv64" fn rusnux_x86_timer_dispatch(frame: &mut TrapFrame) {
-        crate::kernel::irq::on_irq(frame);
-    }
-
-    #[no_mangle]
-    extern "sysv64" fn rusnux_x86_fault_dispatch(
+    extern "sysv64" fn rusnux_x86_trap_dispatch(
         frame: &mut TrapFrame,
         trap_nr: usize,
         error_code: u64,
         cr2: u64,
     ) -> bool {
+        if trap_nr == usize::from(LOCAL_TIMER_VECTOR) {
+            apic::eoi();
+            irq::on_irq(frame);
+            return true;
+        }
         let p = FAULT_HANDLER.load(Ordering::Acquire);
         if p == 0 {
             return false;
@@ -464,71 +471,23 @@ rusnux_x86_spurious:
 
 .globl rusnux_x86_timer_entry
 rusnux_x86_timer_entry:
-    push rax
-    push rdx
-    mov rax, [rip + RUSNUX_X86_APIC_EOI]
-    test rax, rax
-    jz 1f
-    mov dword ptr [rax], 0
-1:
-    test byte ptr [rsp + 24], 3
-    jnz 2f
-    pop rdx
-    pop rax
-    iretq
-2:
-    cld
-    mov rax, [rip + RUSNUX_X86_USER_FRAME]
-    mov [rax + 0],   r15
-    mov [rax + 8],   r14
-    mov [rax + 16],  r13
-    mov [rax + 24],  r12
-    mov [rax + 32],  rbp
-    mov [rax + 40],  rbx
-    mov [rax + 48],  r11
-    mov [rax + 56],  r10
-    mov [rax + 64],  r9
-    mov [rax + 72],  r8
-    mov rdx, [rsp + 8]
-    mov [rax + 80],  rdx
-    mov [rax + 88],  rcx
-    mov rdx, [rsp + 0]
-    mov [rax + 96],  rdx
-    mov [rax + 104], rsi
-    mov [rax + 112], rdi
-    mov qword ptr [rax + 120], -1
-    mov rdx, [rsp + 16]
-    mov [rax + 128], rdx
-    mov rdx, [rsp + 24]
-    mov [rax + 136], rdx
-    mov rdx, [rsp + 32]
-    mov [rax + 144], rdx
-    mov rdx, [rsp + 40]
-    mov [rax + 152], rdx
-    mov rdx, [rsp + 48]
-    mov [rax + 160], rdx
-    mov qword ptr [rax + 168], 48
-    mov qword ptr [rax + 176], 0
-    mov qword ptr [rax + 184], 0
-    fxsave64 [rax + 192]
-    add rsp, 56
-    mov rdi, rax
-    call rusnux_x86_timer_dispatch
-    jmp rusnux_x86_return_to_user
+    push 0
+    push 48
+    jmp rusnux_x86_trap_common
 
 .macro FAULT_NOERR vec
 .globl rusnux_x86_fault_stub_\vec
 rusnux_x86_fault_stub_\vec:
     push 0
     push \vec
-    jmp rusnux_x86_fault_common
+    jmp rusnux_x86_trap_common
 .endm
 
 .macro FAULT_ERR vec
 .globl rusnux_x86_fault_stub_\vec
 rusnux_x86_fault_stub_\vec:
     push \vec
-    jmp rusnux_x86_fault_common
+    jmp rusnux_x86_trap_common
 .endm
 
 FAULT_NOERR 0
@@ -564,13 +523,14 @@ FAULT_ERR   29
 FAULT_ERR   30
 FAULT_NOERR 31
 
-rusnux_x86_fault_common:
+rusnux_x86_trap_common:
     cld
     push rax
     push rdx
     test byte ptr [rsp + 40], 3
     jnz 3f
-    // Ring-0 fault: materialize a temporary TrapFrame on IST1 stack.
+    // From ring 0: build a temporary TrapFrame on the current stack, which is
+    // IST1 for exceptions and the interrupted one for the timer.
     mov rax, rsp
     sub rsp, 704
     and rsp, -16
@@ -614,7 +574,7 @@ rusnux_x86_fault_common:
     mov [rsp + 184], rcx
     fxsave64 [rsp + 192]
     mov rdi, rsp
-    call rusnux_x86_fault_dispatch
+    call rusnux_x86_trap_dispatch
     test al, al
     jz 4f
     fxrstor64 [rsp + 192]
@@ -636,7 +596,7 @@ rusnux_x86_fault_common:
     add rsp, 128
     iretq
 3:
-    // Ring-3 fault: save directly into CURRENT_FRAME.
+    // From ring 3: save directly into CURRENT_FRAME.
     mov rax, [rip + RUSNUX_X86_USER_FRAME]
     mov [rax + 0],   r15
     mov [rax + 8],   r14
@@ -679,7 +639,7 @@ rusnux_x86_fault_common:
     fxsave64 [rax + 192]
     add rsp, 72
     mov rdi, rax
-    call rusnux_x86_fault_dispatch
+    call rusnux_x86_trap_dispatch
     test al, al
     jnz rusnux_x86_return_to_user
     mov edi, -1

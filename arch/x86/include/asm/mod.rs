@@ -1,5 +1,6 @@
 //! Low-level x86-64 header modules (`arch/x86/include/asm`).
 
+pub mod apicdef;
 pub mod archrandom;
 pub mod barrier;
 pub mod cacheflush;

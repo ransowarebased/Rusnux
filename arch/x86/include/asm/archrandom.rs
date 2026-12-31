@@ -28,40 +28,12 @@ const fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
-#[inline]
-fn cpuid(leaf: u32) -> (u32, u32, u32) {
-    let eax: u32;
-    let ecx: u32;
-    let edx: u32;
-    // SAFETY: `CPUID` is unprivileged on all x86-64 CPUs; `rbx` is preserved
-    // because LLVM reserves it.
-    unsafe {
-        core::arch::asm!(
-            "mov {tmp}, rbx",
-            "cpuid",
-            "mov rbx, {tmp}",
-            tmp = out(reg) _,
-            inout("eax") leaf => eax,
-            lateout("ecx") ecx,
-            lateout("edx") edx,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    (eax, ecx, edx)
-}
-
 /// Returns `true` if the CPU advertises `RDRAND` on bare-metal/UEFI x86-64.
 #[inline]
 pub fn has_rdrand() -> bool {
     #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
     {
-        let (max_leaf, _, _) = cpuid(0);
-        if max_leaf < 1 {
-            return false;
-        }
-        let (_, ecx, _) = cpuid(1);
-        ecx & CPUID_01H_ECX_RDRAND != 0
+        crate::processor::cpuid_1_ecx() & CPUID_01H_ECX_RDRAND != 0
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
     false

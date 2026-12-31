@@ -49,7 +49,7 @@ pub fn disable_irq() -> u64 {
         let flags = read_daif();
         // SAFETY: Runs at ring 0 on bare-metal/UEFI x86_64 targets.
         unsafe {
-            core::arch::asm!("cli", options(nomem, nostack));
+            core::arch::asm!("cli", options(nostack));
         }
         flags
     }
@@ -63,7 +63,19 @@ pub fn enable_irq() {
     #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
     // SAFETY: Runs at ring 0 on bare-metal/UEFI x86_64 targets.
     unsafe {
-        core::arch::asm!("sti", options(nomem, nostack));
+        core::arch::asm!("sti", options(nostack));
+    }
+}
+
+/// Halts until the next interrupt, with interrupts enabled only meanwhile. An
+/// interrupt already pending ends the halt at once. No-op on host builds.
+#[inline(always)]
+pub(crate) fn safe_halt() {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+    // SAFETY: Runs at ring 0. `sti` takes effect after the next instruction, so
+    // no interrupt can be handled before `hlt` and leave the CPU halted.
+    unsafe {
+        core::arch::asm!("sti", "hlt", "cli", options(nostack));
     }
 }
 

@@ -1,212 +1,252 @@
-//! Local APIC in xAPIC mode and its timer (Linux `arch/x86/kernel/apic/apic.c`).
+//! Local APIC and its timer (Linux `arch/x86/kernel/apic/apic.c`).
 //!
-//! [`setup_boot_apic_clock`] masks the legacy 8259 PICs, enables the local APIC
-//! and calibrates its timer against the TSC. The timer stays stopped until
-//! [`irq`](crate::irq) arms it. x2APIC mode is not supported.
-// Hosted builds keep only the arithmetic, which their tests exercise.
-#![cfg_attr(
-    not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))),
-    allow(dead_code)
-)]
+//! [`setup_boot_apic_clock`] masks the legacy 8259 PICs, enables the local APIC,
+//! in x2APIC mode if the CPU has it, and calibrates the APIC timer against the
+//! TSC. The timer stays stopped until [`irq`](crate::irq) arms it.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use super::ApicMode;
 
 /// IDT vector of the APIC timer.
 pub const LOCAL_TIMER_VECTOR: u8 = 48;
 /// IDT vector of spurious APIC interrupts.
 pub const SPURIOUS_APIC_VECTOR: u8 = 255;
 
-/// `IA32_APIC_BASE`: x2APIC mode enabled.
-const APICBASE_X2APIC: u64 = 1 << 10;
-/// `IA32_APIC_BASE`: APIC globally enabled.
-const APICBASE_ENABLE: u64 = 1 << 11;
-const APICBASE_ADDR_MASK: u64 = 0xffff_f000;
+/// Timer arithmetic, apart from the hardware so that hosted tests can run it.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))
+))]
+mod timing {
+    /// Length of the calibration window.
+    const CALIBRATION_MS: u32 = 10;
+    /// Fewer timer counts in the window than this mean the timer is not running.
+    pub(super) const MIN_CALIBRATION_COUNT: u32 = 100;
 
-const APIC_EOI: usize = 0xb0;
-const APIC_SPIV: usize = 0xf0;
-const APIC_SPIV_APIC_ENABLED: u32 = 0x100;
-const APIC_LVTT: usize = 0x320;
-const APIC_LVT_MASKED: u32 = 0x1_0000;
-const APIC_LVT_TIMER_PERIODIC: u32 = 0x2_0000;
-const APIC_TMICT: usize = 0x380;
-const APIC_TMCCT: usize = 0x390;
-const APIC_TDCR: usize = 0x3e0;
-const APIC_TDR_DIV_16: u32 = 3;
-
-/// Length of the calibration window.
-const CALIBRATION_MS: u32 = 10;
-/// Fewer timer counts in the window than this mean the timer is not running.
-const MIN_CALIBRATION_COUNT: u32 = 100;
-
-/// Address of the EOI register, read by the timer entry in `entry_64.rs`.
-#[no_mangle]
-static RUSNUX_X86_APIC_EOI: AtomicUsize = AtomicUsize::new(0);
-/// Register page; zero until the timer is calibrated.
-static APIC_MMIO: AtomicUsize = AtomicUsize::new(0);
-static TICKS_PER_MS: AtomicU32 = AtomicU32::new(0);
-
-/// Register page address for an `IA32_APIC_BASE` value: `None` unless the APIC
-/// is enabled in xAPIC mode with its page below 4 GiB.
-pub const fn decode_xapic_base(apicbase: u64) -> Option<usize> {
-    if apicbase >> 32 != 0 || apicbase & (APICBASE_ENABLE | APICBASE_X2APIC) != APICBASE_ENABLE {
-        return None;
-    }
-    Some((apicbase & APICBASE_ADDR_MASK) as usize)
-}
-
-/// TSC ticks in the calibration window: `None` if `tsc_hz` is too low to time it.
-const fn calibration_window(tsc_hz: u64) -> Option<u64> {
-    match tsc_hz / (1000 / CALIBRATION_MS as u64) {
-        0 => None,
-        ticks => Some(ticks),
-    }
-}
-
-/// Timer counts per millisecond, from the counts `elapsed` over the calibration
-/// window. `u32::MAX` means the countdown ran out.
-const fn calibrate_ticks_per_ms(elapsed: u32) -> Option<u32> {
-    if elapsed < MIN_CALIBRATION_COUNT || elapsed == u32::MAX {
-        return None;
-    }
-    Some(elapsed / CALIBRATION_MS)
-}
-
-/// Initial count for a period of `ms`: `None` if it is zero or does not fit the
-/// 32-bit register.
-const fn timer_initial_count(ticks_per_ms: u32, ms: u64) -> Option<u32> {
-    match (ticks_per_ms as u64).checked_mul(ms) {
-        Some(count) if count != 0 && count <= u32::MAX as u64 => Some(count as u32),
-        _ => None,
-    }
-}
-
-/// Physical address of this CPU's xAPIC register page (`None` on host builds).
-pub fn xapic_base() -> Option<usize> {
-    #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
-    {
-        // SAFETY: Ring-0 code; `IA32_APIC_BASE` exists on every x86-64 CPU.
-        decode_xapic_base(unsafe { crate::msr::rdmsr(crate::msr_index::MSR_IA32_APICBASE) })
-    }
-    #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
-    None
-}
-
-/// Returns whether [`setup_boot_apic_clock`] calibrated the timer.
-pub fn timer_calibrated() -> bool {
-    TICKS_PER_MS.load(Ordering::Acquire) != 0
-}
-
-/// Masks the 8259 PICs, enables the local APIC and calibrates its timer against
-/// a TSC running at `tsc_hz`. The timer is left stopped.
-///
-/// Returns `false` if `tsc_hz` is zero, xAPIC mode is inactive or the timer
-/// does not count.
-///
-/// # Safety
-/// Must run at ring 0 on the sole CPU with interrupts masked. The IDT must hold
-/// gates for [`LOCAL_TIMER_VECTOR`] and [`SPURIOUS_APIC_VECTOR`], and the xAPIC
-/// page must stay identity-mapped uncached in every address space used later.
-#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
-pub unsafe fn setup_boot_apic_clock(tsc_hz: u64) -> bool {
-    use crate::io::outb;
-    use crate::timer::rdtsc;
-
-    let (Some(window), Some(base)) = (calibration_window(tsc_hz), xapic_base()) else {
-        return false;
-    };
-    let register = |offset: usize| (base + offset) as *mut u32;
-    // SAFETY: Ring 0 with interrupts masked owns the PICs, and the caller keeps
-    // the register page mapped.
-    let elapsed = unsafe {
-        outb(0x21, 0xff);
-        outb(0xa1, 0xff);
-        RUSNUX_X86_APIC_EOI.store(base + APIC_EOI, Ordering::Release);
-        register(APIC_SPIV)
-            .write_volatile(APIC_SPIV_APIC_ENABLED | u32::from(SPURIOUS_APIC_VECTOR));
-        register(APIC_LVTT).write_volatile(APIC_LVT_MASKED | u32::from(LOCAL_TIMER_VECTOR));
-        register(APIC_TDCR).write_volatile(APIC_TDR_DIV_16);
-        register(APIC_TMICT).write_volatile(u32::MAX);
-        let start = rdtsc();
-        while rdtsc().wrapping_sub(start) < window {
-            crate::barrier::cpu_relax();
+    /// TSC ticks in the calibration window: `None` if `tsc_hz` is too low to
+    /// time it.
+    pub(super) const fn calibration_window(tsc_hz: u64) -> Option<u64> {
+        match tsc_hz / (1000 / CALIBRATION_MS as u64) {
+            0 => None,
+            ticks => Some(ticks),
         }
-        let elapsed = u32::MAX - register(APIC_TMCCT).read_volatile();
-        register(APIC_TMICT).write_volatile(0);
-        elapsed
-    };
-    let Some(ticks_per_ms) = calibrate_ticks_per_ms(elapsed) else {
-        return false;
-    };
-    APIC_MMIO.store(base, Ordering::Release);
-    TICKS_PER_MS.store(ticks_per_ms, Ordering::Release);
-    true
+    }
+
+    /// Timer counts per millisecond, from the counts `elapsed` over the
+    /// calibration window. `u32::MAX` means the countdown ran out.
+    pub(super) const fn calibrate_ticks_per_ms(elapsed: u32) -> Option<u32> {
+        if elapsed < MIN_CALIBRATION_COUNT || elapsed == u32::MAX {
+            return None;
+        }
+        Some(elapsed / CALIBRATION_MS)
+    }
+
+    /// Initial count for a period of `us` microseconds: `None` if it is zero or
+    /// does not fit the 32-bit register.
+    pub(super) const fn timer_initial_count(ticks_per_ms: u32, us: u64) -> Option<u32> {
+        match (ticks_per_ms as u64).checked_mul(us) {
+            Some(n) if n >= 1_000 && n / 1_000 <= u32::MAX as u64 => Some((n / 1_000) as u32),
+            _ => None,
+        }
+    }
 }
 
-/// Host stub: there is no APIC to set up.
-///
-/// # Safety
-/// No-op on hosted builds.
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+mod imp {
+    use super::{
+        timing::{calibrate_ticks_per_ms, calibration_window, timer_initial_count},
+        ApicMode, LOCAL_TIMER_VECTOR, SPURIOUS_APIC_VECTOR,
+    };
+    use crate::apicdef::*;
+    use crate::kernel::apic::{apic_flat_64, probe_64::select_mode, x2apic_phys};
+    use crate::msr::rdmsr;
+    use crate::msr_index::MSR_IA32_APICBASE;
+    use crate::{io::outb, processor, timer::rdtsc, Once};
+
+    struct Apic {
+        mode: ApicMode,
+        ticks_per_ms: u32,
+    }
+
+    /// Set once the timer is calibrated.
+    static APIC: Once<Apic> = Once::new();
+
+    impl ApicMode {
+        /// # Safety
+        /// The APIC must be in this mode, and an xAPIC page must be mapped.
+        unsafe fn write(self, reg: u32, value: u32) {
+            // SAFETY: Forwarded caller contract.
+            unsafe {
+                match self {
+                    Self::Xapic(base) => apic_flat_64::write(base, reg, value),
+                    Self::X2apic => x2apic_phys::write(reg, value),
+                }
+            }
+        }
+
+        /// # Safety
+        /// As for [`Self::write`].
+        unsafe fn read(self, reg: u32) -> u32 {
+            // SAFETY: Forwarded caller contract.
+            unsafe {
+                match self {
+                    Self::Xapic(base) => apic_flat_64::read(base, reg),
+                    Self::X2apic => x2apic_phys::read(reg),
+                }
+            }
+        }
+    }
+
+    impl Apic {
+        fn write(&self, reg: u32, value: u32) {
+            // SAFETY: `APIC` is set only after `setup_boot_apic_clock` entered
+            // `mode`, and its caller keeps an xAPIC page mapped.
+            unsafe { self.mode.write(reg, value) };
+        }
+
+        fn arm(&self, lvt: u32, us: u64) -> bool {
+            let Some(count) = timer_initial_count(self.ticks_per_ms, us) else {
+                return false;
+            };
+            self.write(APIC_LVTT, lvt | u32::from(LOCAL_TIMER_VECTOR));
+            self.write(APIC_TMICT, count);
+            true
+        }
+    }
+
+    fn detect_mode() -> Option<ApicMode> {
+        // SAFETY: Ring-0 code; `IA32_APIC_BASE` exists on every x86-64 CPU.
+        select_mode(unsafe { rdmsr(MSR_IA32_APICBASE) }, processor::has_x2apic())
+    }
+
+    /// Physical address of the xAPIC register page, which must be mapped, or
+    /// `None` if the APIC is used in x2APIC mode or not at all.
+    pub fn xapic_page() -> Option<usize> {
+        match detect_mode() {
+            Some(ApicMode::Xapic(base)) => Some(base),
+            _ => None,
+        }
+    }
+
+    /// Returns whether [`setup_boot_apic_clock`] calibrated the timer.
+    pub fn timer_calibrated() -> bool {
+        APIC.is_initialized()
+    }
+
+    /// Masks the 8259 PICs, enables the local APIC and calibrates its timer
+    /// against a TSC running at `tsc_hz`. The timer is left stopped.
+    ///
+    /// Returns the mode in use, or `None` if `tsc_hz` is too low, no mode is
+    /// usable or the timer does not count.
+    ///
+    /// # Safety
+    /// Must run once at ring 0 on the sole CPU with interrupts masked. The IDT
+    /// must hold gates for [`LOCAL_TIMER_VECTOR`] and [`SPURIOUS_APIC_VECTOR`].
+    /// The [`xapic_page`], if any, must stay identity-mapped uncached in every
+    /// address space used later.
+    pub unsafe fn setup_boot_apic_clock(tsc_hz: u64) -> Option<ApicMode> {
+        let window = calibration_window(tsc_hz)?;
+        let mode = detect_mode()?;
+        // SAFETY: Ring 0 with interrupts masked owns the PICs and the APIC, and
+        // the caller keeps the register page mapped.
+        let elapsed = unsafe {
+            outb(0x21, 0xff);
+            outb(0xa1, 0xff);
+            if mode == ApicMode::X2apic {
+                x2apic_phys::enable();
+            }
+            mode.write(
+                APIC_SPIV,
+                APIC_SPIV_APIC_ENABLED | u32::from(SPURIOUS_APIC_VECTOR),
+            );
+            mode.write(APIC_LVTT, APIC_LVT_MASKED | u32::from(LOCAL_TIMER_VECTOR));
+            mode.write(APIC_TDCR, APIC_TDR_DIV_16);
+            mode.write(APIC_TMICT, u32::MAX);
+            let start = rdtsc();
+            while rdtsc().wrapping_sub(start) < window {
+                crate::barrier::cpu_relax();
+            }
+            let elapsed = u32::MAX - mode.read(APIC_TMCCT);
+            mode.write(APIC_TMICT, 0);
+            elapsed
+        };
+        let ticks_per_ms = calibrate_ticks_per_ms(elapsed)?;
+        APIC.call_once(|| Apic { mode, ticks_per_ms });
+        Some(mode)
+    }
+
+    /// Acknowledges the interrupt being handled.
+    pub(crate) fn eoi() {
+        if let Some(apic) = APIC.get() {
+            apic.write(APIC_EOI, 0);
+        }
+    }
+
+    /// Starts the timer with a period of `us` microseconds, restarting a running
+    /// one. Returns `false`, leaving the timer as it was, if it is uncalibrated
+    /// or `us` is out of range.
+    pub(crate) fn arm_periodic(us: u64) -> bool {
+        APIC.get()
+            .is_some_and(|a| a.arm(APIC_LVT_TIMER_PERIODIC, us))
+    }
+
+    /// As [`arm_periodic`], for one interrupt `us` microseconds from now.
+    pub(crate) fn arm_oneshot(us: u64) -> bool {
+        APIC.get().is_some_and(|a| a.arm(0, us))
+    }
+
+    /// Masks and stops the timer. An interrupt already pending is still
+    /// delivered when interrupts are next enabled.
+    pub(crate) fn stop_timer() {
+        if let Some(apic) = APIC.get() {
+            apic.write(APIC_LVTT, APIC_LVT_MASKED | u32::from(LOCAL_TIMER_VECTOR));
+            apic.write(APIC_TMICT, 0);
+        }
+    }
+}
+
+/// Hosted stubs: there is no APIC.
 #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
-pub unsafe fn setup_boot_apic_clock(_tsc_hz: u64) -> bool {
-    false
-}
+mod imp {
+    use super::ApicMode;
 
-fn write(base: usize, offset: usize, value: u32) {
-    // SAFETY: `APIC_MMIO` is non-zero only after `setup_boot_apic_clock`, whose
-    // caller keeps the register page mapped.
-    unsafe { ((base + offset) as *mut u32).write_volatile(value) };
-}
-
-/// Starts the timer with a period of `ms`, restarting a running one. Returns
-/// `false`, leaving the timer as it was, if it is uncalibrated or `ms` is out of
-/// range.
-pub(crate) fn arm_periodic(ms: u64) -> bool {
-    let base = APIC_MMIO.load(Ordering::Acquire);
-    let Some(count) = timer_initial_count(TICKS_PER_MS.load(Ordering::Acquire), ms) else {
-        return false;
-    };
-    if base == 0 {
-        return false;
+    /// Always `None`.
+    pub fn xapic_page() -> Option<usize> {
+        None
     }
-    write(
-        base,
-        APIC_LVTT,
-        APIC_LVT_TIMER_PERIODIC | u32::from(LOCAL_TIMER_VECTOR),
-    );
-    write(base, APIC_TMICT, count);
-    true
+
+    /// Always `false`.
+    pub fn timer_calibrated() -> bool {
+        false
+    }
+
+    /// Always `None`.
+    ///
+    /// # Safety
+    /// No-op on hosted builds.
+    pub unsafe fn setup_boot_apic_clock(_tsc_hz: u64) -> Option<ApicMode> {
+        None
+    }
+
+    pub(crate) fn arm_periodic(_us: u64) -> bool {
+        false
+    }
+
+    pub(crate) fn arm_oneshot(_us: u64) -> bool {
+        false
+    }
+
+    pub(crate) fn stop_timer() {}
 }
 
-/// Masks and stops the timer. An interrupt already pending is still delivered
-/// when interrupts are next enabled.
-pub(crate) fn stop_timer() {
-    let base = APIC_MMIO.load(Ordering::Acquire);
-    if base != 0 {
-        write(
-            base,
-            APIC_LVTT,
-            APIC_LVT_MASKED | u32::from(LOCAL_TIMER_VECTOR),
-        );
-        write(base, APIC_TMICT, 0);
-    }
-}
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+pub(crate) use imp::eoi;
+pub(crate) use imp::{arm_oneshot, arm_periodic, stop_timer};
+pub use imp::{setup_boot_apic_clock, timer_calibrated, xapic_page};
 
 #[cfg(test)]
 mod tests {
+    use super::timing::*;
     use super::*;
-
-    #[test]
-    fn xapic_base_needs_enabled_xapic_mode_below_4gib() {
-        // Reset value on the boot CPU: enabled, BSP flag set.
-        assert_eq!(decode_xapic_base(0xfee0_0900), Some(0xfee0_0000));
-        assert_eq!(decode_xapic_base(0xfee0_0800), Some(0xfee0_0000));
-        // Disabled, x2APIC, x2APIC bit alone and a base above 4 GiB.
-        assert_eq!(decode_xapic_base(0xfee0_0100), None);
-        assert_eq!(decode_xapic_base(0xfee0_0d00), None);
-        assert_eq!(decode_xapic_base(0xfee0_0500), None);
-        assert_eq!(decode_xapic_base(0x1_fee0_0900), None);
-        assert_eq!(decode_xapic_base(0), None);
-    }
 
     #[test]
     fn calibration_arithmetic() {
@@ -225,21 +265,25 @@ mod tests {
 
     #[test]
     fn initial_count_rejects_zero_and_overflow() {
-        assert_eq!(timer_initial_count(62_500, 10), Some(625_000));
-        assert_eq!(timer_initial_count(1, u64::from(u32::MAX)), Some(u32::MAX));
-        assert_eq!(timer_initial_count(1, u64::from(u32::MAX) + 1), None);
+        let max = u64::from(u32::MAX);
+        assert_eq!(timer_initial_count(62_500, 10_000), Some(625_000));
+        assert_eq!(timer_initial_count(62_500, 50), Some(3_125));
+        assert_eq!(timer_initial_count(1_000, max), Some(u32::MAX));
+        assert_eq!(timer_initial_count(1_000, max + 1), None);
         assert_eq!(timer_initial_count(62_500, u64::MAX), None);
-        assert_eq!(timer_initial_count(0, 10), None);
+        assert_eq!(timer_initial_count(10, 99), None);
+        assert_eq!(timer_initial_count(0, 10_000), None);
         assert_eq!(timer_initial_count(62_500, 0), None);
     }
 
     #[test]
     fn host_has_no_apic() {
-        assert_eq!(xapic_base(), None);
+        assert_eq!(xapic_page(), None);
         // SAFETY: The hosted stub touches no hardware.
-        assert!(!unsafe { setup_boot_apic_clock(2_000_000_000) });
+        assert_eq!(unsafe { setup_boot_apic_clock(2_000_000_000) }, None);
         assert!(!timer_calibrated());
-        assert!(!arm_periodic(10));
+        assert!(!arm_periodic(10_000));
+        assert!(!arm_oneshot(1_000));
         stop_timer();
     }
 }

@@ -68,6 +68,10 @@ impl Default for TtyState {
     }
 }
 
+/// How often a blocked read looks for input: well within the time that a 16-byte
+/// UART FIFO takes to fill at 115200 baud.
+const INPUT_POLL_US: u64 = 500;
+
 /// Global controlling TTY state.
 pub static TTY: Global<TtyState> = Global::new(TtyState::new);
 
@@ -385,7 +389,7 @@ fn tty_read<C: TtyHost>(cx: &C, chunk: &mut [u8], non_block: bool) -> Result<usi
             if n > 0 && !icanon {
                 break;
             }
-            core::hint::spin_loop();
+            rusnux_arch::irq::idle_us(INPUT_POLL_US);
         } else {
             break;
         }

@@ -200,6 +200,12 @@ pub fn stop_timer() {
     }
 }
 
+/// Waits in the kernel for `us` microseconds. IRQs stay masked in EL1, so this
+/// polls the counter.
+pub fn idle_us(us: u64) {
+    timer::delay_us(us);
+}
+
 /// Registers the interrupt controller and timer PPI pair used for preemptive EL0 ticks.
 pub fn init_preempt_route(gic: Gic, (vt, pt): (u32, u32)) -> bool {
     if timer::frequency_hz() == 0 {

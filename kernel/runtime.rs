@@ -313,9 +313,10 @@ pub struct Task {
 }
 
 /// Active syscall state shared by SVC, the timer IRQ and boot code.
-/// Acquire this lock before taking the EL0 run queue lock.
-pub static RUNTIME: crate::arch::IrqSafeSpinLock<Option<KernelSyscallRuntime>> =
-    crate::arch::IrqSafeSpinLock::new(None);
+/// Acquire this lock before taking the EL0 run queue lock. It is held for whole
+/// syscalls and does not mask interrupts: the timer IRQ only tries to take it.
+pub static RUNTIME: crate::arch::SpinLock<Option<KernelSyscallRuntime>> =
+    crate::arch::SpinLock::new(None);
 
 impl SignalStruct {
     fn new() -> Self {

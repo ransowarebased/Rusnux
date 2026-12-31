@@ -12,7 +12,7 @@ mod entry {
 }
 // `kernel/mod.rs` belongs to the `BOOTX64` binary rooted at `mod.rs`.
 mod kernel {
-    pub mod apic;
+    pub(crate) mod apic;
     pub mod irq;
     pub(crate) mod process;
     pub(crate) mod reboot;
@@ -25,13 +25,15 @@ mod mm {
 /// x86-64 trap frame (`pt_regs`) and syscall register convention.
 pub use include::asm::ptrace as exceptions;
 pub use include::asm::{
-    archrandom, barrier, cacheflush, io, irqflags, mmu_context, msr, msr_index, pgalloc, processor,
+    apicdef, archrandom, barrier, cacheflush, io, irqflags, mmu_context, msr, msr_index, pgalloc, processor,
     spinlock, tlbflush,
 };
 /// Real x86-64 Ring-3 transition and `SYSCALL`/IDT tables.
 pub use entry::entry_64 as usermode;
-/// Local APIC and its timer.
-pub use kernel::apic;
+/// Local APIC, in xAPIC or x2APIC mode, and its timer.
+pub mod apic {
+    pub use crate::kernel::apic::*;
+}
 /// Tick and watchdog IRQ layer (the hooks take the x86-64 trap frame).
 pub use kernel::irq;
 /// TSC-backed timer primitives.

@@ -2203,6 +2203,11 @@ pub mod irq {
     /// Stops timer (no-op fallback).
     pub fn stop_timer() {}
 
+    /// Waits in the kernel for at most about `us` microseconds.
+    pub fn idle_us(us: u64) {
+        crate::timer::delay_us(us);
+    }
+
     /// Returns valid timer tick count (`0` on fallback).
     pub fn irq_tick_count() -> usize {
         0

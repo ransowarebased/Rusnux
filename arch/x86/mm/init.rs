@@ -212,7 +212,7 @@ unsafe extern "sysv64" fn run(args_ptr: *const EnterArgs) -> ! {
     }
 
     let mut mmio = Vec::new();
-    if let Some(b) = apic::xapic_base() {
+    if let Some(b) = apic::xapic_page() {
         let l = PAGE_SIZE;
         let r = Range {
             start: b,

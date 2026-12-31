@@ -9,7 +9,7 @@ use crate::task::{RunQueue, TaskState, WaitReason, RUN_QUEUE};
 use crate::vfs::procfs;
 use crate::wait::apply_wakeup_result;
 use rusnux_arch::usermode;
-use rusnux_arch::{exceptions::TrapFrame, processor, timer};
+use rusnux_arch::{exceptions::TrapFrame, irq, processor, timer};
 use rusnux_linux_compat::errno::Errno;
 
 fn on_process_exit(rt: &mut KernelSyscallRuntime, status: i32) {
@@ -298,7 +298,7 @@ impl RunQueue {
             }) {
                 continue;
             }
-            timer::delay_us(self.idle_us(timer::uptime_ns()));
+            irq::idle_us(self.idle_us(timer::uptime_ns()));
         };
 
         if let Some(next_mem) = next_mem_opt {

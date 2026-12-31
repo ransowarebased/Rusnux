@@ -613,6 +613,7 @@ dependencies = [
 name = "rusnux-tty"
 version = "0.1.0"
 dependencies = [
+ "rusnux-arch",
  "rusnux-lib",
  "rusnux-linux",
  "rusnux-uapi",
