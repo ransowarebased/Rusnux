@@ -10,7 +10,7 @@ linking or booting a Linux kernel.
 | Target | Working boot path |
 | --- | --- |
 | ARM64 · QEMU `virt` | Boot a static BusyBox shell as PID 1 from an initramfs, or run the embedded EL0 syscall tests with GICv2 and GICv3. |
-| x86-64 · UEFI on QEMU and VMware | Start the original TrixiePup `/bin/dash` as PID 1 from six SquashFS layers on an ISO. A separate SATA disk keeps changes across reboots. |
+| x86-64 · UEFI on QEMU and VMware | Start the original `/bin/dash` of TrixiePup (six SquashFS layers) or Linux Mint 22.3 (one XZ layer) as PID 1 from its ISO. A separate SATA disk keeps changes across reboots. |
 | ARM64 · Redmi Note 8 | Experimental SM6125 board support covers early display, USB serial diagnostics, secondary CPU bring-up and read-only eMMC probing. See the [RAM boot guide](Documentation/boards/sm6125-ginkgo/ginkgo-ram-boot.md). |
 
 Use trusted programs only. Process isolation is incomplete. The x86-64 profile

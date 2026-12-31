@@ -136,7 +136,7 @@ rusnux/
 ├── include/                  # linux/ (internal interfaces) and uapi/ (AArch64 UAPI)
 ├── init/                     # Kernel entry, mounts, initramfs, boot profiles and checks
 ├── kernel/                   # sched/, time/, futex/, locking/, printk/, trace/, entry/, bpf/, cgroup/
-├── lib/                      # Common software routines (crypto/, fonts/, kfifo, once, regio)
+├── lib/                      # Common software routines (crc32/, crypto/, fonts/, xz/, kfifo, once, regio)
 ├── mm/                       # Physical memory, heap (slob), virtual memory, address spaces, shmem
 ├── net/                      # core/, ipv4/, netlink/, unix/, socket
 ├── security/                 # SELinux

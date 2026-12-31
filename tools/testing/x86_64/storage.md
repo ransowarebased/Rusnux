@@ -1,4 +1,6 @@
-# Phase 5 — TrixiePup disk root on Rusnux x86-64
+# Phase 5 — Distribution disk root on Rusnux x86-64
+
+The sections up to [Linux Mint](#linux-mint) describe the TrixiePup profile.
 
 The Rust kernel mounts the original optical media after EFI handoff. It reads the six SquashFS images directly, resolves symlinks and launches the original dynamic `/bin/dash` as PID 1. Executables are loaded by pathname. The boot image contains neither the ISO nor extracted ELF files. An independent writable disk retains changes between boots.
 
@@ -44,9 +46,9 @@ Wait for the prompt after sync. Power off this guest in Workstation, power it ba
 The boot profile takes layer priority from [layers.txt](layers.txt), highest first. Primary ISO9660 names are folded to lowercase. R0 corresponds to adrv, bdrv, puppy, kbuild, fdrv and zdrv. The higher layer selects sha256sum-FULL at /usr/bin/sha256sum. The main image alone selects /bin/busybox. The kernel never loads Linux modules from these images.
 
 - [PCI discovery](../../../arch/x86/pci/direct.rs) walks buses assigned by firmware. [AHCI](../../../drivers/ata/ahci.rs) polls one DMA slot per port. [Byte reads](../../../block/bio.rs) check device and extent bounds.
-- [ISO9660](../../../fs/isofs/inode.rs) indexes contiguous primary root entries. [SquashFS](../../../fs/squashfs/super.rs) handles version 4.0, single-segment Zstandard frames, raw blocks, sparse regions, fragments and ID tables. Metadata tables are bounded and file blocks are read on demand.
+- [ISO9660](../../../fs/isofs/inode.rs) looks up paths of contiguous files on the primary volume. [SquashFS](../../../fs/squashfs/super.rs) handles version 4.0, XZ streams of one LZMA2 block ([lib/xz](../../../lib/xz/xz_dec_stream.rs)), single-segment Zstandard frames, raw blocks, sparse regions, fragments and ID tables. Metadata tables are bounded and file blocks are read on demand.
 - [Overlay lookup](../../../fs/overlayfs/namei.rs) merges directories, follows symlinks and respects whiteouts. The first writable open promotes the lower file. A new directory is opaque. Changing permissions on an existing lower directory keeps its lower children visible.
-- [Boot setup](../../../arch/x86/kernel/setup.rs) and the [unified runner](../../../arch/x86/kernel/mod.rs) mount `OverlayFs` at `/` (with clock and `SyncTarget` registration in [fs/sync.rs](../../../fs/sync.rs)) and `ProcFs` at `/proc` (serving `/proc/self/mountinfo` via [fs/proc/base.rs](../../../fs/proc/base.rs)). Shared [system calls](../../../kernel/syscalls.rs) supply file offsets after fork and dup, file-backed private mappings, `statfs`/`df`, directory enumeration, path operations and persistence.
+- [Boot setup](../../../arch/x86/kernel/setup.rs) and the [unified runner](../../../arch/x86/kernel/mod.rs) mount `OverlayFs` at `/` (with clock and `SyncTarget` registration in [fs/sync.rs](../../../fs/sync.rs)), `devtmpfs` at `/dev` and `ProcFs` at `/proc` (serving `/proc/self/mountinfo` via [fs/proc/base.rs](../../../fs/proc/base.rs)). Shared [system calls](../../../kernel/syscalls.rs) supply file offsets after fork and dup, file-backed private mappings, `statfs`/`df`, directory enumeration, path operations and persistence.
 
 ## Save format
 
@@ -93,6 +95,29 @@ QEMU additionally checks that an unmarked disk stays byte-identical and that a d
 ## Verified results
 
 QEMU and VMware Workstation 26H1 build 25388281 each completed 63 shell checks across three cold boots. Both logged checkpoint generations 0, 13 and 15 and the same ISO digest before and after the sequence. On QEMU a damaged copy of generation 15 recovered generation 14. The unmarked disk stayed unchanged. VMware ran with the Workstation window open. A separate headless attempt encountered a VM-entry error (code 7) on this host.
+
+## Linux Mint
+
+The same kernel and test boot the userspace of Linux Mint 22.3 Cinnamon, from
+`linuxmint-22.3-cinnamon-64bit.iso` with SHA-256
+a081ab202cfda17f6924128dbd2de8b63518ac0531bcfe3f1a1b88097c459bd4. The layer
+list is [mint_layers.txt](mint_layers.txt): the single XZ image
+`casper/filesystem.squashfs`. The Mint kernel, initrd, casper scripts and
+modules are not used. The ISO digest selects the profile.
+
+~~~powershell
+$iso = 'D:\Apps Essenciais\Isos\linuxmint-22.3-cinnamon-64bit.iso'
+# Three cold boots and the media checks on QEMU.
+python tools/testing/test-x86_64-storage.py --iso $iso
+# A new VMware guest left at the prompt.
+$guest = Join-Path 'N:\VMs' ("Rusnux-Mint-" + [guid]::NewGuid())
+python tools/testing/test-x86_64-storage.py --iso $iso --vmware-new $guest --interactive
+~~~
+
+QEMU and VMware Workstation each passed three cold boots. Every boot compares
+the SHA-256 of Mint's `dash`, `bash` and `libc.so.6`, read in the guest, with
+the values computed on the host. This is a shell only: `systemd`, the Cinnamon
+desktop and everything the limits below list remain unsupported.
 
 ## Boundaries
 

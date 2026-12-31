@@ -1,5 +1,9 @@
-"""Boot a fresh x86-64 disk-root guest and exercise the original ISO in place."""
+"""Boot a fresh x86-64 disk-root guest and exercise the original ISO in place.
+
+The ISO digest selects the distribution profile: TrixiePup or Linux Mint.
+"""
 import argparse
+from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
@@ -12,9 +16,59 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "out/x86_64/storage"
-DIGEST = "55b9f0dabd79863d6bb34b4234a57461fbc21968d70958f5e920bc98ad555080"
-SHELL = "a6f559e00b69a4aa4d8cb607be18d9386c5aee55c509e2c075549dcf00e00fc7"
 PROMPT = b"rusnux# "
+TRIXIE_DASH = "a6f559e00b69a4aa4d8cb607be18d9386c5aee55c509e2c075549dcf00e00fc7"
+MINT_DASH = "86d31f6fb799e91fa21bad341484564510ca287703a16e9e46c53338776f4f42"
+MINT_BASH = "bc5945feb8bd26203ebfafea5ce1878bb2e32cb8fb50ab7ae395cfb1e1aaaef1"
+MINT_LIBC = "511f825ee075610ac9c0f7f91e2c13de2000d0f7b859f6461137e809a0a009d0"
+
+
+@dataclass(frozen=True)
+class Profile:
+    """What one reference ISO holds. Checks are (command, output[, status])."""
+
+    name: str
+    layers: Path
+    hostname: str
+    dash: str
+    every_boot: tuple
+    first_boot: tuple
+
+    def layer_names(self):
+        return self.layers.read_text().split()
+
+
+PROFILES = {
+    "55b9f0dabd79863d6bb34b4234a57461fbc21968d70958f5e920bc98ad555080": Profile(
+        name="TrixiePup64 Wayland 2606",
+        layers=ROOT / "tools/testing/x86_64/layers.txt",
+        hostname="puppypc",
+        dash=TRIXIE_DASH,
+        every_boot=(("readlink /usr/bin/sha256sum", "sha256sum-FULL"),),
+        first_boot=(
+            ("/usr/bin/gtk_text_info", "Syntax: /usr/bin/gtk_text_info <input_command>", 1),
+            ("head -n 4 /etc/DISTRO_SPECS",
+             re.compile(r'[^\n]*\nDISTRO_NAME="TrixiePup64Wayland"\n[^\n]*\nDISTRO_VERSION=2606\n')),
+        ),
+    ),
+    "a081ab202cfda17f6924128dbd2de8b63518ac0531bcfe3f1a1b88097c459bd4": Profile(
+        name="Linux Mint 22.3 Cinnamon",
+        layers=ROOT / "tools/testing/x86_64/mint_layers.txt",
+        hostname="localhost.localdomain",
+        dash=MINT_DASH,
+        # Whole files, so that every XZ block they span is decoded.
+        every_boot=(
+            ("sha256sum /usr/bin/bash", f"{MINT_BASH}  /usr/bin/bash"),
+            ("sha256sum /usr/lib/x86_64-linux-gnu/libc.so.6",
+             f"{MINT_LIBC}  /usr/lib/x86_64-linux-gnu/libc.so.6"),
+        ),
+        first_boot=(
+            ("grep PRETTY_NAME /etc/os-release", 'PRETTY_NAME="Linux Mint 22.3"'),
+            ("head -n 4 /etc/linuxmint/info",
+             'RELEASE=22.3\nCODENAME=zena\nEDITION="Cinnamon"\nDESCRIPTION="Linux Mint 22.3 Zena"'),
+        ),
+    ),
+}
 
 
 def _default_iso():
@@ -159,6 +213,8 @@ def create_vm(directory, iso, qemu):
 
 
 class Guest:
+    profile: Profile
+
     def wait(self, start=0, timeout=30):
         end = time.monotonic() + timeout
         while True:
@@ -191,7 +247,9 @@ class Guest:
 
     def verify(self, boot, previous):
         transcript = self.wait()
-        for marker in ("ExitBootServices OK", "ATAPI sectors", "SquashFS layers 0000000000000006",
+        profile = self.profile
+        layers = profile.layer_names()
+        for marker in ("ExitBootServices OK", "ATAPI sectors", f"SquashFS layers {len(layers):016x}",
                        "SquashFS + writable overlay"):
             if marker not in transcript:
                 raise RuntimeError(f"Boot is missing {marker!r}")
@@ -200,11 +258,12 @@ class Guest:
             raise RuntimeError(f"Wrong generation {generation}, previous {previous}")
         print(f"Cold boot {boot} loaded generation {generation}", flush=True)
         self.check("uname -srm", "Rusnux 0.1 x86_64")
-        self.check("readlink /usr/bin/sha256sum", "sha256sum-FULL")
-        self.check("sha256sum /usr/bin/dash", f"{SHELL}  /usr/bin/dash")
+        self.check("sha256sum /usr/bin/dash", f"{profile.dash}  /usr/bin/dash")
+        for check in profile.every_boot:
+            self.check(*check)
 
         if boot == 1:
-            self.check("cat /etc/hostname", "puppypc")
+            self.check("cat /etc/hostname", profile.hostname)
             self.check("test -s /etc/issue")
             self.check("test ! -e /root/phase5")
             self.check("mkdir /root/phase5")
@@ -220,22 +279,23 @@ class Guest:
             self.check("cd /")
             self.check("getconf PAGESIZE", "4096")
             self.check("echo pipe-ok | cat", "pipe-ok")
-            self.check("/usr/bin/gtk_text_info", "Syntax: /usr/bin/gtk_text_info <input_command>", 1)
-            layers = ":".join((ROOT / "tools/testing/x86_64/layers.txt").read_text().splitlines())
+            self.check("echo discarded > /dev/null")
+            self.check("head -c 4 /dev/zero | wc -c", "4")
             self.check("cat /proc/self/mountinfo",
-                       f"1 0 0:1 / / rw - overlay overlay rw,lowerdir={layers},upperdir=sata0.2\n"
-                       "2 1 0:2 / /proc ro - proc proc ro")
+                       f"1 0 0:1 / / rw - overlay overlay rw,lowerdir={':'.join(layers)},upperdir=sata0.2\n"
+                       "2 1 0:2 / /proc ro - proc proc ro\n"
+                       "3 1 0:3 / /dev rw - devtmpfs devtmpfs rw,nosuid,relatime")
             self.check("stat -f -c %t /proc", "9fa0")
             self.check("stat -f -c %t /", "794c7630")
-            self.check("head -n 4 /etc/DISTRO_SPECS",
-                       re.compile(r'[^\n]*\nDISTRO_NAME="TrixiePup64Wayland"\n[^\n]*\nDISTRO_VERSION=2606\n'))
+            for check in profile.first_boot:
+                self.check(*check)
             self.check("df -h /", re.compile(r"Filesystem[^\n]*\noverlay\s+16M\s+.+ /\n"))
         if boot == 2:
             self.check("cat /root/phase5/link", "first")
             self.check("echo second >> /root/phase5/link")
             self.check("mv /root/phase5/large /root/phase5/block")
             self.check("bash -c 'echo bash-ok'", "bash-ok")
-        self.check("cat /etc/hostname", "puppypc\ncopy-up")
+        self.check("cat /etc/hostname", f"{profile.hostname}\ncopy-up")
         self.check("test ! -e /etc/issue && echo whiteout-ok", "whiteout-ok")
         self.check("cat /root/phase5/state", "first" if boot == 1 else "first\nsecond")
         self.check("readlink /root/phase5/link", "state")
@@ -247,13 +307,14 @@ class Guest:
             self.check("test ! -e /root/phase5/large")
             self.check("ls -1 /root/phase5", "block\nlink\nshell\nstate")
             self.check("cat /root/phase5/link", "first\nsecond")
-            self.check("sha256sum /root/phase5/shell", f"{SHELL}  /root/phase5/shell")
+            self.check("sha256sum /root/phase5/shell", f"{profile.dash}  /root/phase5/shell")
         self.check("sync")
         return generation
 
 
 class QemuGuest(Guest):
-    def __init__(self, qemu, iso, directory):
+    def __init__(self, qemu, iso, directory, profile):
+        self.profile = profile
         self.directory = directory
         self.process = None
         save = directory / "save.raw"
@@ -305,11 +366,11 @@ class QemuGuest(Guest):
         (self.directory / f"boot-{boot}.log").write_bytes(self.output)
 
 
-def media_checks(qemu, iso, directory):
+def media_checks(qemu, iso, directory, profile):
     """Reject foreign media and recover the older bank from a damaged copy."""
     refused = directory / "unmarked"
     refused.mkdir()
-    guest = QemuGuest(qemu, iso, refused)
+    guest = QemuGuest(qemu, iso, refused, profile)
     raw = refused / "save.raw"
     with raw.open("r+b") as fp:
         fp.write(b"UNRELATED-MEDIA!")
@@ -329,7 +390,7 @@ def media_checks(qemu, iso, directory):
 
     recovery = directory / "recovery"
     recovery.mkdir()
-    guest = QemuGuest(qemu, iso, recovery)
+    guest = QemuGuest(qemu, iso, recovery, profile)
     copy = recovery / "save.raw"
     shutil.copyfile(directory / "save.raw", copy)
     with copy.open("r+b") as fp:
@@ -353,7 +414,7 @@ def media_checks(qemu, iso, directory):
         boot = guest.wait()
         if f"save generation {older[0]:016x}" not in boot:
             raise RuntimeError("Did not recover the previous complete bank")
-        guest.check("cat /etc/hostname", "puppypc\ncopy-up")
+        guest.check("cat /etc/hostname", f"{profile.hostname}\ncopy-up")
         guest.check("test ! -e /etc/issue")
     finally:
         guest.stop("recovery")
@@ -363,7 +424,8 @@ def media_checks(qemu, iso, directory):
 
 
 class VMwareGuest(Guest):
-    def __init__(self, station, vmx):
+    def __init__(self, station, vmx, profile):
+        self.profile = profile
         self.vmx = vmx
         self.directory = vmx.parent
         if station is None:
@@ -416,7 +478,7 @@ class VMwareGuest(Guest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iso", type=Path, default=_default_iso(),
-                        help="Path to the TrixiePup64 Wayland 2606 ISO (or set RUSNUX_X86_ISO)")
+                        help="Path to a reference ISO of PROFILES (or set RUSNUX_X86_ISO)")
     parser.add_argument("--qemu", type=Path, default=_default_qemu_dir(),
                         help="QEMU directory (or set QEMU_DIR / add qemu-system-x86_64 to PATH)")
     parser.add_argument("--station", type=Path, default=_default_vmware_dir(),
@@ -434,27 +496,32 @@ def main():
         parser.error("--interactive requires --vmware-new")
     if opts.vmware_new and opts.vmware_new.exists():
         parser.error("Use a new VMware directory. Existing disks will not be replaced.")
-    if digest(iso) != DIGEST:
-        raise SystemExit("Unexpected TrixiePup64 Wayland 2606 ISO digest")
+    iso_digest = digest(iso)
+    profile = PROFILES.get(iso_digest)
+    if profile is None:
+        raise SystemExit(f"Unknown ISO digest {iso_digest}")
+    print(f"Profile: {profile.name}", flush=True)
     if not opts.no_build:
         ps = shutil.which("pwsh") or (shutil.which("powershell") if os.name == "nt" else None)
         if ps:
             sp.run([ps, "-NoProfile", "-File",
-                    ROOT / "scripts/build-x86_64.ps1", "-DiskRoot"], cwd=ROOT, check=True)
+                    ROOT / "scripts/build-x86_64.ps1", "-DiskRoot", "-Layers", profile.layers],
+                   cwd=ROOT, check=True)
         else:
-            sp.run(["bash", ROOT / "scripts/build-x86_64.sh", "--disk-root"], cwd=ROOT, check=True)
+            sp.run(["bash", ROOT / "scripts/build-x86_64.sh", "--disk-root", "--layers",
+                    profile.layers], cwd=ROOT, check=True)
     efi = OUT / "esp/EFI/BOOT/BOOTX64.EFI"
     if not efi.is_file():
         raise FileNotFoundError(efi)
     if opts.vmware_new:
         vmx = create_vm(opts.vmware_new, iso, opts.qemu)
-        guest = VMwareGuest(opts.station, vmx)
+        guest = VMwareGuest(opts.station, vmx, profile)
     else:
         directory = Path(tempfile.mkdtemp(prefix="qemu-", dir=OUT))
-        guest = QemuGuest(opts.qemu, iso, directory)
+        guest = QemuGuest(opts.qemu, iso, directory, profile)
     print(f"Evidence: {guest.directory}", flush=True)
     record = guest.directory / "evidence.txt"
-    record.write_text(f"ISO {DIGEST}\nEFI {digest(efi)}\n", encoding="ascii")
+    record.write_text(f"ISO {iso_digest}\nEFI {digest(efi)}\n", encoding="ascii")
     if opts.interactive:
         guest.start()
         print(guest.wait())
@@ -475,13 +542,13 @@ def main():
         with record.open("a", encoding="ascii") as out:
             out.write(f"boot {boot} generation {generation} PASS\n")
     if isinstance(guest, QemuGuest):
-        media_checks(opts.qemu, iso, guest.directory)
+        media_checks(opts.qemu, iso, guest.directory, profile)
         with record.open("a", encoding="ascii") as out:
             out.write("unmarked media and damaged checkpoint recovery PASS\n")
-    if digest(iso) != DIGEST:
+    if digest(iso) != iso_digest:
         raise RuntimeError("Original ISO changed")
     with record.open("a", encoding="ascii") as out:
-        out.write(f"ISO after three cold boots {DIGEST}\n")
+        out.write(f"ISO after three cold boots {iso_digest}\n")
     print("Disk root PASSED, three cold boots, original ISO unchanged")
 
 

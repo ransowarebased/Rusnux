@@ -57,7 +57,7 @@ declare what their system calls need from the calling task as traits, and
 | `include/` | `linux/` (kernel-internal interfaces), `uapi/` (userspace ABI) |
 | `init/` | entry point, root discovery, initramfs, first process |
 | `kernel/` | `sched/`, `time/`, `futex/`, `locking/`, `printk/`, `trace/`, `entry/`, `bpf/`, `cgroup/` and core services (fork, exit, signal, `rseq`, sys, seccomp, nsproxy) |
-| `lib/` | `crypto/`, `fonts/`, `kfifo`, `once`, `regio` |
+| `lib/` | `crc32/`, `crypto/`, `fonts/`, `xz/`, `kfifo`, `once`, `regio` |
 | `mm/` | page allocator, heap (`slob`), VMA tracker, private address spaces, `shmem` (tmpfs), memory syscalls |
 | `net/` | `core/` (skbuff, rtnetlink), `ipv4/`, `netlink/`, `unix/`, `socket` |
 | `security/` | `selinux/` |
@@ -71,7 +71,7 @@ declare what their system calls need from the calling task as traits, and
 | x86-64 EFI entry, PE `.text` W^X and ring transitions | [mod.rs](../arch/x86/mod.rs), [boot/main.rs](../arch/x86/boot/main.rs), [boot/pe.rs](../arch/x86/boot/pe.rs), [boot/tty.rs](../arch/x86/boot/tty.rs), [entry_64.rs](../arch/x86/entry/entry_64.rs), [mm/init.rs](../arch/x86/mm/init.rs) |
 | x86-64 unified runner, console, signals and entropy | [kernel/mod.rs](../arch/x86/kernel/mod.rs), [console.rs](../arch/x86/kernel/console.rs), [signal_64.rs](../arch/x86/kernel/signal_64.rs), [process_64.rs](../arch/x86/kernel/process_64.rs), [archrandom.rs](../arch/x86/include/asm/archrandom.rs) |
 | x86-64 local APIC, timer tick and preemption | [apic/](../arch/x86/kernel/apic), [irq.rs](../arch/x86/kernel/irq.rs), [tick_common.rs](../kernel/time/tick_common.rs) |
-| x86-64 storage and root filesystem | [pci/direct.rs](../arch/x86/pci/direct.rs), [ahci.rs](../drivers/ata/ahci.rs), [bio.rs](../block/bio.rs), [isofs](../fs/isofs/inode.rs), [squashfs](../fs/squashfs/super.rs), [overlayfs](../fs/overlayfs/namei.rs), [setup.rs](../arch/x86/kernel/setup.rs) |
+| x86-64 storage and root filesystem | [pci/direct.rs](../arch/x86/pci/direct.rs), [ahci.rs](../drivers/ata/ahci.rs), [bio.rs](../block/bio.rs), [isofs](../fs/isofs/inode.rs), [squashfs](../fs/squashfs/super.rs), [xz](../lib/xz/xz_dec_stream.rs), [overlayfs](../fs/overlayfs/namei.rs), [setup.rs](../arch/x86/kernel/setup.rs) |
 | Boot sequence, exception setup, root discovery and first process | [init/main.rs](../init/main.rs), [traps.rs](../arch/arm64/kernel/traps.rs), [init/do_mounts.rs](../init/do_mounts.rs), [init/exec.rs](../init/exec.rs) |
 | Initial executable, ELF parsing and loading | [init/elf_files.rs](../init/elf_files.rs), [fs/binfmt_elf.rs](../fs/binfmt_elf.rs), [fs/elf_load.rs](../fs/elf_load.rs) |
 | ARM64 system registers, CPU identification, barriers, cache and I/O | [sysreg.rs](../arch/arm64/include/asm/sysreg.rs), [include/asm](../arch/arm64/include/asm), [mm/proc.rs](../arch/arm64/mm/proc.rs) |
@@ -175,8 +175,8 @@ kernel between processes, run with interrupts masked. The RAM profile executes t
 13 embedded cases via `prepare_init` / `end_init_with_root`. The `disk-root`
 profile [finds the AHCI controller](../arch/x86/pci/direct.rs),
 [mounts the SquashFS layers and save disk](../arch/x86/kernel/setup.rs)
-(with `OverlayFs` registered as a `SyncTarget` and `ProcFs` serving
-`/proc/self/mountinfo`) and starts `/bin/dash` as PID 1. Both run on one CPU.
+(with `OverlayFs` registered as a `SyncTarget`, `ProcFs` serving
+`/proc/self/mountinfo` and `devtmpfs` on `/dev`) and starts `/bin/dash` as PID 1. Both run on one CPU.
 See the [storage guide](../tools/testing/x86_64/storage.md) for the disk layout
 and limits.
 
