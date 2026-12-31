@@ -109,10 +109,10 @@ fn map_ram_wx_ops(
         return Err(Errno::EINVAL);
     }
     let Some((text_base, text_len)) = text else {
-        // x86-64 never maps kernel code writable.
-        if cfg!(all(
-            target_arch = "x86_64",
-            any(target_os = "none", target_os = "uefi")
+        // Kernel targets never map RAM without an explicit read-only executable `.text` range.
+        if cfg!(any(
+            all(target_arch = "aarch64", target_os = "none"),
+            all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))
         )) {
             return Err(Errno::EINVAL);
         }
@@ -143,7 +143,7 @@ fn map_ram_wx_ops(
 /// `text` is the `(base, length)` of the code. The window is split into up to
 /// three disjoint regions, because x86-64 rejects overlapping mappings with
 /// different attributes. `text` is rounded outward to page boundaries, so it
-/// must not share a page with writable data. x86-64 requires it.
+/// must not share a page with writable data. Kernel targets (`aarch64` and `x86-64`) require it.
 pub fn map_ram_wx<A: mmu::PageTableAllocator>(
     pt: &mut mmu::PageTableBuilder<'_, A>,
     ram_base: usize,

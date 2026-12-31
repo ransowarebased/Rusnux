@@ -71,12 +71,18 @@ pub fn store_root_pt_pa(root_pa: usize) {
 extern "C" {
     static __image_start: u8;
     static __image_end: u8;
+    #[cfg(not(test))]
+    static __text_start: u8;
+    #[cfg(not(test))]
+    static __text_end: u8;
 }
 
 /// One snapshot feeds both the frame allocator and the initial translation tables.
 pub struct BootMemory {
     /// Physical region occupied by the kernel image.
     pub image: PhysRegion,
+    /// Physical region occupied by the kernel executable code (`.text`).
+    pub text: PhysRegion,
     /// Usable physical RAM regions.
     pub ram: Vec<PhysRegion>,
     /// Reserved physical memory regions.
@@ -97,6 +103,14 @@ impl BootMemory {
         let start = core::ptr::addr_of!(__image_start) as u64;
         let end = core::ptr::addr_of!(__image_end) as u64;
         let image = PhysRegion::new(start, end.checked_sub(start)?);
+        #[cfg(not(test))]
+        let text = {
+            let text_start = core::ptr::addr_of!(__text_start) as u64;
+            let text_end = core::ptr::addr_of!(__text_end) as u64;
+            PhysRegion::new(text_start, text_end.checked_sub(text_start)?)
+        };
+        #[cfg(test)]
+        let text = image;
         let dtb = PhysRegion::new(dtb_ptr as u64, fdt.totalsize() as u64);
         let mut regions = [MemRange::default(); MAX_RAM_REGIONS + 1];
         let count = fdt.memory_regions(&mut regions);
@@ -168,6 +182,7 @@ impl BootMemory {
         }
         Some(Self {
             image,
+            text,
             dtb,
             ram,
             reserved,

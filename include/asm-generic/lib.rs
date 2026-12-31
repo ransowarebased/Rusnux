@@ -984,6 +984,10 @@ pub mod mmu {
     pub const PAGE_SHIFT: usize = 12;
     /// Exclusive upper bound of the canonical user virtual address space.
     pub const USER_VA_LIMIT: usize = 1usize << 39;
+    /// Inclusive lower bound of the user virtual address window.
+    pub const USER_WINDOW_BASE: usize = 0;
+    /// Exclusive upper bound of the user virtual address window (128 MiB).
+    pub const USER_WINDOW_END: usize = 0x0800_0000;
     /// 2 MiB block size.
     pub const BLOCK_2M: usize = 2 * 1024 * 1024;
     /// 1 GiB block size.

@@ -14,6 +14,10 @@ pub const PAGE_SIZE: usize = 4096;
 pub const PAGE_SHIFT: usize = 12;
 /// Exclusive upper bound of the canonical user virtual address space (`VA_BITS = 39`).
 pub const USER_VA_LIMIT: usize = 1usize << 39;
+/// Inclusive lower bound of the user virtual address window.
+pub const USER_WINDOW_BASE: usize = 0;
+/// Exclusive upper bound of the user virtual address window (128 MiB).
+pub const USER_WINDOW_END: usize = 0x0800_0000;
 /// 2 MiB L2 block mapping size.
 pub const BLOCK_2M: usize = 2 * 1024 * 1024;
 /// 1 GiB L1 block mapping size.
@@ -638,9 +642,10 @@ impl<'a, A: PageTableAllocator> PageTableBuilder<'a, A> {
         self.map_range(base, base, size, flags)
     }
 
-    /// Identity-maps normal write-back RAM (`RWX` for early kernel bring-up).
+    /// Identity-maps normal write-back RAM as read/write and non-executable
+    /// (`RW`, `PXN = 1`, `UXN = 1`; Linux `PAGE_KERNEL`).
     pub fn identity_map_ram(&mut self, base: usize, size: usize) -> Result<(), MmuError> {
-        self.map_range(base, base, size, PageFlags::kernel_rwx())
+        self.map_range(base, base, size, PageFlags::kernel_rw())
     }
 
     /// Identity-maps normal write-back kernel code (`.text`) as read-only and
@@ -882,4 +887,306 @@ pub fn at_s1e0w_ok(va: usize) -> bool {
     }
     restore_daif(prev);
     (par & 1) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+
+    use super::*;
+    use alloc::alloc::{alloc_zeroed, dealloc, Layout};
+
+    struct TestArena {
+        ptr: *mut TranslationTable,
+        layout: Layout,
+        used: usize,
+        cap: usize,
+    }
+
+    impl TestArena {
+        fn new(cap: usize) -> Self {
+            let layout = Layout::from_size_align(
+                cap * core::mem::size_of::<TranslationTable>(),
+                PAGE_SIZE,
+            )
+            .expect("valid table layout");
+            // SAFETY: `layout` has non-zero size and 4 KiB alignment matching `TranslationTable`.
+            let ptr = unsafe { alloc_zeroed(layout) as *mut TranslationTable };
+            assert!(!ptr.is_null(), "failed to allocate test page-table arena");
+            Self {
+                ptr,
+                layout,
+                used: 0,
+                cap,
+            }
+        }
+    }
+
+    impl Drop for TestArena {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` was allocated with `self.layout` in `TestArena::new`.
+            unsafe {
+                dealloc(self.ptr as *mut u8, self.layout);
+            }
+        }
+    }
+
+    impl PageTableAllocator for TestArena {
+        fn alloc_table(&mut self) -> Option<*mut TranslationTable> {
+            if self.used >= self.cap {
+                return None;
+            }
+            // SAFETY: `self.used < self.cap`, so the pointer stays inside the zeroed arena.
+            let t = unsafe { self.ptr.add(self.used) };
+            self.used += 1;
+            Some(t)
+        }
+    }
+
+    fn walk_leaf(
+        root: *const TranslationTable,
+        va_bits: VaBits,
+        va: usize,
+    ) -> Option<(u8, PageDesc)> {
+        // SAFETY: `root` and all linked child tables live inside `TestArena`.
+        unsafe {
+            let l1 = match va_bits {
+                VaBits::Bits39 => root,
+                VaBits::Bits48 => {
+                    let d0 = (*root).entries[(va >> 39) & 0x1ff];
+                    if !d0.is_table() {
+                        return None;
+                    }
+                    d0.addr() as *const TranslationTable
+                }
+            };
+            let d1 = (*l1).entries[(va >> 30) & 0x1ff];
+            if !d1.is_valid() {
+                return None;
+            }
+            if !d1.is_table() {
+                return Some((1, d1));
+            }
+            let l2 = d1.addr() as *const TranslationTable;
+            let d2 = (*l2).entries[(va >> 21) & 0x1ff];
+            if !d2.is_valid() {
+                return None;
+            }
+            if !d2.is_table() {
+                return Some((2, d2));
+            }
+            let l3 = d2.addr() as *const TranslationTable;
+            let d3 = (*l3).entries[(va >> 12) & 0x1ff];
+            if !d3.is_table() {
+                return None;
+            }
+            Some((3, d3))
+        }
+    }
+
+    fn assert_rw_nx(desc: PageDesc, va: usize) {
+        assert!(desc.is_valid(), "va={va:#x} must be valid");
+        assert_eq!(
+            desc.0 & (0b11 << 6),
+            AP_RW_EL1,
+            "va={va:#x} must be AP_RW_EL1, got desc={:#x}",
+            desc.0
+        );
+        assert_ne!(
+            desc.0 & ATTR_PXN,
+            0,
+            "va={va:#x} must set PXN=1, got desc={:#x}",
+            desc.0
+        );
+        assert_ne!(
+            desc.0 & ATTR_UXN,
+            0,
+            "va={va:#x} must set UXN=1, got desc={:#x}",
+            desc.0
+        );
+    }
+
+    fn assert_ro_x(desc: PageDesc, va: usize) {
+        assert!(desc.is_valid(), "va={va:#x} must be valid");
+        assert_eq!(
+            desc.0 & (0b11 << 6),
+            AP_RO_EL1,
+            "va={va:#x} must be AP_RO_EL1, got desc={:#x}",
+            desc.0
+        );
+        assert_eq!(
+            desc.0 & ATTR_PXN,
+            0,
+            "va={va:#x} must clear PXN=0, got desc={:#x}",
+            desc.0
+        );
+        assert_ne!(
+            desc.0 & ATTR_UXN,
+            0,
+            "va={va:#x} must set UXN=1, got desc={:#x}",
+            desc.0
+        );
+    }
+
+    fn assert_not_rwx(desc: PageDesc, va: usize) {
+        let writable = (desc.0 & (1 << 7)) == 0;
+        let priv_exec = (desc.0 & ATTR_PXN) == 0;
+        assert!(
+            !(writable && priv_exec),
+            "va={va:#x} must not be RWX, got desc={:#x}",
+            desc.0
+        );
+    }
+
+    #[test]
+    fn user_window_constants_are_exported() {
+        assert_eq!(USER_WINDOW_BASE, 0);
+        assert_eq!(USER_WINDOW_END, 0x0800_0000);
+        const { assert!(USER_WINDOW_BASE < USER_WINDOW_END) };
+        const { assert!(USER_WINDOW_END <= USER_VA_LIMIT) };
+    }
+
+    #[test]
+    fn page_desc_block_and_page_enforce_wx_bits() {
+        let pa = 0x4000_0000;
+        let rw_block = PageDesc::block(pa, PageFlags::kernel_rw());
+        let rw_page = PageDesc::page(pa, PageFlags::kernel_rw());
+        assert_rw_nx(rw_block, pa);
+        assert_rw_nx(rw_page, pa);
+        assert!(!rw_block.is_table());
+        assert!(rw_page.is_table());
+
+        let rx_block = PageDesc::block(pa, PageFlags::kernel_rx());
+        let rx_page = PageDesc::page(pa, PageFlags::kernel_rx());
+        assert_ro_x(rx_block, pa);
+        assert_ro_x(rx_page, pa);
+        assert!(!rx_block.is_table());
+        assert!(rx_page.is_table());
+    }
+
+    #[test]
+    fn identity_map_ram_produces_rw_nx_descriptors() {
+        let mut arena = TestArena::new(16);
+        let root = arena.alloc_table().unwrap();
+        // SAFETY: `root` comes from a freshly zeroed, 4 KiB-aligned `TestArena`.
+        let mut pt = unsafe { PageTableBuilder::new(root, VaBits::Bits39, &mut arena) };
+
+        let base = 0x4000_0000;
+        pt.identity_map_ram(base, BLOCK_2M + PAGE_SIZE).unwrap();
+
+        let (lvl_blk, desc_blk) = walk_leaf(root, VaBits::Bits39, base).unwrap();
+        assert_eq!(lvl_blk, 2);
+        assert_rw_nx(desc_blk, base);
+        assert_not_rwx(desc_blk, base);
+
+        let tail_va = base + BLOCK_2M;
+        let (lvl_pg, desc_pg) = walk_leaf(root, VaBits::Bits39, tail_va).unwrap();
+        assert_eq!(lvl_pg, 3);
+        assert_rw_nx(desc_pg, tail_va);
+        assert_not_rwx(desc_pg, tail_va);
+    }
+
+    #[test]
+    fn identity_map_text_produces_ro_x_descriptors() {
+        let mut arena = TestArena::new(16);
+        let root = arena.alloc_table().unwrap();
+        // SAFETY: `root` comes from a freshly zeroed, 4 KiB-aligned `TestArena`.
+        let mut pt = unsafe { PageTableBuilder::new(root, VaBits::Bits39, &mut arena) };
+
+        let base = 0x4000_0000;
+        pt.identity_map_text(base, BLOCK_2M + PAGE_SIZE).unwrap();
+
+        let (lvl_blk, desc_blk) = walk_leaf(root, VaBits::Bits39, base).unwrap();
+        assert_eq!(lvl_blk, 2);
+        assert_ro_x(desc_blk, base);
+        assert_not_rwx(desc_blk, base);
+
+        let tail_va = base + BLOCK_2M;
+        let (lvl_pg, desc_pg) = walk_leaf(root, VaBits::Bits39, tail_va).unwrap();
+        assert_eq!(lvl_pg, 3);
+        assert_ro_x(desc_pg, tail_va);
+        assert_not_rwx(desc_pg, tail_va);
+    }
+
+    #[test]
+    fn split_ram_around_sub_2m_text_has_zero_rwx_and_exact_boundaries() {
+        let mut arena = TestArena::new(16);
+        let root = arena.alloc_table().unwrap();
+        // SAFETY: `root` comes from a freshly zeroed, 4 KiB-aligned `TestArena`.
+        let mut pt = unsafe { PageTableBuilder::new(root, VaBits::Bits39, &mut arena) };
+
+        let ram_base = 0x4000_0000usize;
+        let ram_len = 0x0040_0000usize;
+        let text_start = 0x4008_0000usize;
+        let text_len = 0x0012_3000usize;
+        let text_end = text_start + text_len;
+        let ram_end = ram_base + ram_len;
+
+        pt.identity_map_ram(ram_base, text_start - ram_base)
+            .unwrap();
+        pt.identity_map_text(text_start, text_len).unwrap();
+        pt.identity_map_ram(text_end, ram_end - text_end).unwrap();
+
+        // Check every single 4 KiB page across the 4 MiB window.
+        let mut va = ram_base;
+        while va < ram_end {
+            assert_eq!(pt.translate(va), Some(va));
+            let (lvl, desc) = walk_leaf(root, VaBits::Bits39, va).unwrap();
+            assert_not_rwx(desc, va);
+            if (text_start..text_end).contains(&va) {
+                assert_eq!(lvl, 3);
+                assert_ro_x(desc, va);
+            } else {
+                assert_rw_nx(desc, va);
+                if va >= ram_base + BLOCK_2M {
+                    assert_eq!(lvl, 2);
+                } else {
+                    assert_eq!(lvl, 3);
+                }
+            }
+            va += PAGE_SIZE;
+        }
+    }
+
+    #[test]
+    fn split_ram_around_text_straddling_2m_boundary() {
+        let mut arena = TestArena::new(16);
+        let root = arena.alloc_table().unwrap();
+        // SAFETY: `root` comes from a freshly zeroed, 4 KiB-aligned `TestArena`.
+        let mut pt = unsafe { PageTableBuilder::new(root, VaBits::Bits39, &mut arena) };
+
+        let ram_base = 0x4000_0000usize;
+        let ram_len = 0x0060_0000usize;
+        let text_start = 0x401f_e000usize;
+        let text_len = 0x0000_5000usize;
+        let text_end = text_start + text_len;
+        let ram_end = ram_base + ram_len;
+
+        pt.identity_map_ram(ram_base, text_start - ram_base)
+            .unwrap();
+        pt.identity_map_text(text_start, text_len).unwrap();
+        pt.identity_map_ram(text_end, ram_end - text_end).unwrap();
+
+        // Boundary pages around the 2 MiB split.
+        let (lvl, desc) = walk_leaf(root, VaBits::Bits39, text_start - PAGE_SIZE).unwrap();
+        assert_eq!(lvl, 3);
+        assert_rw_nx(desc, text_start - PAGE_SIZE);
+
+        let mut va = text_start;
+        while va < text_end {
+            let (lvl, desc) = walk_leaf(root, VaBits::Bits39, va).unwrap();
+            assert_eq!(lvl, 3);
+            assert_ro_x(desc, va);
+            va += PAGE_SIZE;
+        }
+
+        let (lvl, desc) = walk_leaf(root, VaBits::Bits39, text_end).unwrap();
+        assert_eq!(lvl, 3);
+        assert_rw_nx(desc, text_end);
+
+        let third_block = ram_base + 2 * BLOCK_2M;
+        let (lvl, desc) = walk_leaf(root, VaBits::Bits39, third_block).unwrap();
+        assert_eq!(lvl, 2);
+        assert_rw_nx(desc, third_block);
+    }
 }

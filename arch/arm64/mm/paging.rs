@@ -164,7 +164,49 @@ pub fn enable_early_mmu(memory: &BootMemory) {
     }
 }
 
+/// Maps a single 2 MiB-aligned block with W^X enforcement: blocks disjoint from
+/// `text` stay a single 2 MiB `RW+NX` block, while blocks overlapping `text`
+/// are split into 4 KiB pages (`RO+X` for `text`, `RW+NX` for non-text bytes).
+fn map_2m_block_wx<A: PageTableAllocator>(
+    pt: &mut PageTableBuilder<'_, A>,
+    addr: u64,
+    text: PhysRegion,
+) -> Result<(), &'static str> {
+    let block = PhysRegion::new(addr, BLOCK_2M as u64);
+    if !block.overlaps(&text) {
+        pt.map_block_2m(addr as usize, addr as usize, PageFlags::kernel_rw())
+            .map_err(|_| "RAM 2MiB map failed")?;
+        return Ok(());
+    }
+    let ov_start = block.base.max(text.base);
+    let ov_end = block.end().min(text.end());
+    if ov_start > block.base {
+        pt.identity_map_ram(block.base as usize, (ov_start - block.base) as usize)
+            .map_err(|_| "RAM pre-text map failed")?;
+    }
+    pt.identity_map_text(ov_start as usize, (ov_end - ov_start) as usize)
+        .map_err(|_| "kernel text map failed")?;
+    if block.end() > ov_end {
+        pt.identity_map_ram(ov_end as usize, (block.end() - ov_end) as usize)
+            .map_err(|_| "RAM post-text map failed")?;
+    }
+    Ok(())
+}
+
 fn build_page_tables(memory: &BootMemory) -> Result<Tables, &'static str> {
+    if memory.text.size == 0 {
+        return Err("kernel text region empty");
+    }
+    let text_start = align_down_u64(memory.text.base, PAGE_SIZE as u64);
+    let text_end = align_up_u64(
+        memory.text.base.saturating_add(memory.text.size),
+        PAGE_SIZE as u64,
+    );
+    if text_end <= text_start {
+        return Err("kernel text region overflow");
+    }
+    let text_region = PhysRegion::new(text_start, text_end - text_start);
+
     let mut alloc = PmmPtAlloc;
     let Some(root_ptr) = alloc.alloc_table() else {
         return Err("root PT alloc failed");
@@ -195,9 +237,10 @@ fn build_page_tables(memory: &BootMemory) -> Result<Tables, &'static str> {
         let end = align_up_u64(r.base.saturating_add(r.size), BLOCK_2M as u64);
         while addr < end && mapped_bytes < MAX_RAM_MAP_BYTES {
             let block = PhysRegion::new(addr, BLOCK_2M as u64);
-            if !memory.reserved.iter().any(|r| r.overlaps(&block)) {
-                pt.map_block_2m(addr as usize, addr as usize, PageFlags::kernel_rwx())
-                    .map_err(|_| "RAM 2MiB map failed")?;
+            if !memory.reserved.iter().any(|r| r.overlaps(&block))
+                && pt.translate(addr as usize).is_none()
+            {
+                map_2m_block_wx(&mut pt, addr, text_region)?;
                 wb_blocks += 1;
                 mapped_bytes += BLOCK_2M as u64;
             }
@@ -207,8 +250,15 @@ fn build_page_tables(memory: &BootMemory) -> Result<Tables, &'static str> {
 
     for r in [memory.image, memory.dtb] {
         if r.size > 0 {
-            wb_blocks += map_2m_range(&mut pt, r.base, r.size, PageFlags::kernel_rwx())
-                .map_err(|()| "kernel image or DTB map failed")?;
+            let mut addr = align_down_u64(r.base, BLOCK_2M as u64);
+            let end = align_up_u64(r.base.saturating_add(r.size), BLOCK_2M as u64);
+            while addr < end {
+                if pt.translate(addr as usize).is_none() {
+                    map_2m_block_wx(&mut pt, addr, text_region)?;
+                    wb_blocks += 1;
+                }
+                addr = addr.saturating_add(BLOCK_2M as u64);
+            }
         }
     }
     let mut nc_blocks = 0usize;
@@ -227,7 +277,10 @@ fn build_page_tables(memory: &BootMemory) -> Result<Tables, &'static str> {
     if !nc_ok {
         return Err("non-cacheable map failed");
     }
-    if pt.translate(root_pa).is_none() || pt.translate(memory.image.base as usize).is_none() {
+    if pt.translate(root_pa).is_none()
+        || pt.translate(memory.image.base as usize).is_none()
+        || pt.translate(memory.text.base as usize).is_none()
+    {
         return Err("PT sanity translate failed");
     }
     Ok(Tables {
