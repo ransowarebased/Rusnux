@@ -228,6 +228,25 @@ impl GicV3 {
         self.gicr_base
     }
 
+    /// Sends SGI `intid` (`0..16`) to the PE identified by `mpidr` using full
+    /// `Aff3`/`Aff2`/`Aff1`/`Aff0` (`RS` + `TargetList`) routing in `ICC_SGI1R_EL1`.
+    pub fn send_sgi_mpidr(&self, intid: u8, mpidr: u64) {
+        let aff0 = (mpidr & 0xff) as u8;
+        let aff1 = (mpidr >> 8) & 0xff;
+        let aff2 = (mpidr >> 16) & 0xff;
+        let aff3 = (mpidr >> 32) & 0xff;
+        let rs = u64::from(aff0 >> 4);
+        let target_list = 1u64 << (aff0 & 0x0f);
+        let sgi = (aff3 << 48)
+            | (rs << 44)
+            | (aff2 << 32)
+            | ((u64::from(intid) & 0x0f) << 24)
+            | (aff1 << 16)
+            | target_list;
+        barrier::dsb_ishst();
+        icc::write_sgi1r_el1(sgi);
+    }
+
     fn wake_redistributor(&self, rbase: usize) {
         // SAFETY: Assumes `rbase` is a valid, device-mapped GICv3 Redistributor RD_base frame.
         unsafe {
@@ -410,6 +429,7 @@ impl InterruptController for GicV3 {
     fn send_sgi(&self, intid: u8, target_list: u16, aff1: u8) {
         let sgi =
             (u64::from(aff1) << 16) | ((u64::from(intid) & 0x0f) << 24) | u64::from(target_list);
+        barrier::dsb_ishst();
         icc::write_sgi1r_el1(sgi);
     }
 }

@@ -8,10 +8,12 @@
 #[cfg(feature = "board-sm6125-ginkgo")]
 extern crate alloc;
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use rusnux_arch_aarch64::gic::{GicV2, GicV3, InterruptController};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use rusnux_arch_aarch64::gic::{Gic, GicV2, GicV3, InterruptController};
+use rusnux_arch_aarch64::once::Once;
 use rusnux_arch_aarch64::psci::PsciClient;
-use rusnux_arch_aarch64::{cacheflush, sysreg};
+use rusnux_arch_aarch64::smp::{self, mpidr_affinity_key, SmpReport, MAX_CPUS};
+use rusnux_arch_aarch64::{barrier, cacheflush, cputype, irq, sysreg, timer};
 use rusnux_kernel_core::fdt;
 pub use rusnux_kernel_core::platform_ops::PlatformInfo;
 use rusnux_kernel_core::platform_ops::{self, PlatformOps};
@@ -59,6 +61,12 @@ const KIND_BOARD: u8 = 2;
 
 static PLATFORM_KIND: AtomicU8 = AtomicU8::new(KIND_NONE);
 static VIRT_READY: AtomicBool = AtomicBool::new(false);
+static DISCOVERED_CPUS: Once<([u64; MAX_CPUS], usize)> = Once::new();
+
+const NO_CPU: usize = usize::MAX;
+static WATCHDOG_TIME_CPU: AtomicUsize = AtomicUsize::new(NO_CPU);
+static WATCHDOG_KEY_CPU: AtomicUsize = AtomicUsize::new(NO_CPU);
+static WATCHDOG_WORKER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 #[inline]
 pub fn clean_for_secondary<T>(val: &T) {
@@ -155,32 +163,66 @@ pub fn bind(machine: &Machine, tree: &fdt::Fdt<'_>) {
         }
     }
     platform_ops::register(&PLATFORM_OPS);
+    discover_cpus(machine, tree);
     clean_for_secondary(&PLATFORM_KIND);
     clean_for_secondary(&VIRT_READY);
 }
 
+fn discover_cpus(machine: &Machine, tree: &fdt::Fdt<'_>) {
+    let mut mpidrs = [0u64; MAX_CPUS];
+    let mut count = 0usize;
+    match machine {
+        matching::Machine::Board(_) => {
+            #[cfg(feature = "board-sm6125-ginkgo")]
+            for &m in phone::cpu_mpidrs().iter().take(MAX_CPUS) {
+                mpidrs[count] = m;
+                count += 1;
+            }
+            if count == 0 {
+                count = tree.cpu_mpidrs(&mut mpidrs);
+            }
+        }
+        matching::Machine::Virt { .. } => {
+            count = tree.cpu_mpidrs(&mut mpidrs);
+        }
+    }
+    if count == 0 {
+        mpidrs[0] = mpidr_affinity_key(cputype::read_mpidr_el1());
+        count = 1;
+    }
+    let _ = DISCOVERED_CPUS.call_once(|| (mpidrs, count));
+    clean_for_secondary(&DISCOVERED_CPUS);
+}
+
 /// Initializes the machine's interrupt controller distributor and boot CPU interface.
 pub fn init_irq(machine: &Machine) {
-    fn init(gic: impl InterruptController) {
+    fn init(gic: Gic) {
         gic.init_distributor();
         gic.init_cpu_interface();
+        let ppis = timer_ppis().unwrap_or((
+            timer::VIRTUAL_TIMER_PPI,
+            timer::PHYSICAL_TIMER_PPI,
+        ));
+        let _ = irq::init_preempt_route(gic, ppis);
+        smp::mark_cpu_ipi_ready(0);
     }
     match machine {
         matching::Machine::Board(_) => {
             #[cfg(feature = "board-sm6125-ginkgo")]
             {
-                phone::init_irq();
+                init(Gic::V3(phone::interrupt_controller()));
             }
         }
         matching::Machine::Virt { dist, cpu, v3, .. } => {
             // SAFETY: The enabled GIC node provided both register windows on virt.
-            unsafe {
+            let gic = unsafe {
                 if *v3 {
-                    init(GicV3::new(*dist, *cpu));
+                    Gic::V3(GicV3::new(*dist, *cpu))
                 } else {
-                    init(GicV2::new(*dist, *cpu));
+                    Gic::V2(GicV2::new(*dist, *cpu))
                 }
-            }
+            };
+            init(gic);
         }
     }
 }
@@ -341,31 +383,11 @@ pub fn board_name() -> &'static str {
     }
 }
 
-/// Returns the target CPU MPIDRs for early SMP recovery bring-up.
+/// Returns the firmware DT-discovered CPU MPIDRs for SMP bring-up.
 pub fn cpu_mpidrs() -> &'static [u64] {
-    match platform_kind() {
-        KIND_BOARD => {
-            #[cfg(feature = "board-sm6125-ginkgo")]
-            {
-                phone::cpu_mpidrs()
-            }
-            #[cfg(not(feature = "board-sm6125-ginkgo"))]
-            {
-                &[]
-            }
-        }
-        KIND_VIRT => {
-            #[cfg(feature = "mach-qemu-virt")]
-            {
-                &virt::cpu_mpidrs()[..2]
-            }
-            #[cfg(not(feature = "mach-qemu-virt"))]
-            {
-                &[]
-            }
-        }
-        _ => &[],
-    }
+    DISCOVERED_CPUS
+        .get()
+        .map_or(&[], |(arr, len)| &arr[..*len])
 }
 
 /// Returns virtual and physical timer PPI INTIDs for the bound platform, if known.
@@ -667,19 +689,118 @@ pub fn try_record_panic(message: &str) {
     let _ = message;
 }
 
-/// Select secondary CPUs by affinity and launch the recovery workers via PSCI.
-pub fn start_watchdog(psci: &PsciClient, boot: u64) -> rusnux_arch_aarch64::smp::SmpReport {
-    use rusnux_arch_aarch64::{smp::{self, mpidr_affinity_key}, timer};
+fn secondary_cpu_entry(cpu: usize, mpidr: u64) -> ! {
+    if cpu == WATCHDOG_TIME_CPU.load(Ordering::Acquire)
+        || cpu == WATCHDOG_KEY_CPU.load(Ordering::Acquire)
+    {
+        let ptr = WATCHDOG_WORKER.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: Only `start_watchdog` writes `SecondaryEntryFn` pointers to `WATCHDOG_WORKER`.
+            let worker: smp::SecondaryEntryFn = unsafe { core::mem::transmute(ptr) };
+            worker(cpu, mpidr)
+        }
+        rusnux_arch_aarch64::boot::park_cpu()
+    }
 
+    let root = smp::wait_and_enable_secondary_mmu();
+    rusnux_kernel_core::set_current_root_pt_for(cpu, root);
+    let gic = smp::wait_for_ipi_controller();
+    gic.init_cpu_interface();
+    timer::disable_physical_timer();
+    timer::disable_virtual_timer();
+    smp::mark_cpu_ipi_ready(cpu);
+    rusnux_kernel_core::task::secondary_sched_loop(cpu)
+}
+
+/// Select secondary CPUs by affinity and launch watchdog workers (uncached)
+/// alongside scheduler workers for any remaining CPUs via PSCI.
+pub fn start_watchdog(psci: &PsciClient, boot: u64) -> SmpReport {
     let cpus = cpu_mpidrs();
+    let mut sec = cpus
+        .iter()
+        .take(MAX_CPUS)
+        .enumerate()
+        .filter(|(_, id)| mpidr_affinity_key(**id) != mpidr_affinity_key(boot))
+        .map(|(i, _)| i);
+    let time_cpu = sec.next().unwrap_or(NO_CPU);
+    let key_cpu = if info().has_button_observer {
+        sec.next().unwrap_or(NO_CPU)
+    } else {
+        NO_CPU
+    };
     let ids = cpus
         .iter()
-        .take(smp::MAX_CPUS)
+        .take(MAX_CPUS)
         .enumerate()
         .filter(|(_, id)| mpidr_affinity_key(**id) != mpidr_affinity_key(boot))
         .map(|(i, _)| i);
     let worker = rusnux_kernel_core::watchdog::prepare(ids);
+    WATCHDOG_TIME_CPU.store(time_cpu, Ordering::Release);
+    WATCHDOG_KEY_CPU.store(key_cpu, Ordering::Release);
+    WATCHDOG_WORKER.store(worker as *mut (), Ordering::Release);
+    clean_for_secondary(&WATCHDOG_TIME_CPU);
+    clean_for_secondary(&WATCHDOG_KEY_CPU);
+    clean_for_secondary(&WATCHDOG_WORKER);
+    barrier::dsb_sy();
     smp::inherit_secondary_exception_vectors();
-    smp::register_secondary_entry(worker);
+    smp::register_secondary_entry(secondary_cpu_entry);
     smp::bring_up_secondaries(psci, boot, cpus, 20_000, timer::delay_us)
+}
+
+/// Brings up all DT-discovered secondary CPUs via PSCI to join the SMP scheduler.
+pub fn start_smp(psci: &PsciClient, boot: u64) -> SmpReport {
+    let cpus = cpu_mpidrs();
+    WATCHDOG_TIME_CPU.store(NO_CPU, Ordering::Release);
+    WATCHDOG_KEY_CPU.store(NO_CPU, Ordering::Release);
+    WATCHDOG_WORKER.store(core::ptr::null_mut(), Ordering::Release);
+    clean_for_secondary(&WATCHDOG_TIME_CPU);
+    clean_for_secondary(&WATCHDOG_KEY_CPU);
+    clean_for_secondary(&WATCHDOG_WORKER);
+    barrier::dsb_sy();
+    smp::inherit_secondary_exception_vectors();
+    smp::register_secondary_entry(secondary_cpu_entry);
+    smp::bring_up_secondaries(psci, boot, cpus, 20_000, timer::delay_us)
+}
+
+/// Returns the bitmask of online secondary CPUs assigned to the SMP scheduler
+/// (excluding CPU 0 and any uncached watchdog/button observer CPUs).
+pub fn expected_sched_cpu_mask() -> u64 {
+    let mut mask = smp::online_cpu_mask() & !1u64;
+    let time_cpu = WATCHDOG_TIME_CPU.load(Ordering::Acquire);
+    if time_cpu < MAX_CPUS {
+        mask &= !(1u64 << time_cpu);
+    }
+    let key_cpu = WATCHDOG_KEY_CPU.load(Ordering::Acquire);
+    if key_cpu < MAX_CPUS {
+        mask &= !(1u64 << key_cpu);
+    }
+    mask
+}
+
+/// Waits up to `timeout_us` for all scheduler secondary CPUs to enable their
+/// MMU and GIC CPU interfaces and report IPI-ready.
+pub fn wait_for_sched_cpus_ready(timeout_us: u64) -> u64 {
+    let expected = expected_sched_cpu_mask();
+    if expected == 0 {
+        return 0;
+    }
+    let freq = timer::frequency_hz();
+    if freq != 0 {
+        let start = timer::ticks();
+        let limit = timer::us_to_ticks(timeout_us);
+        while (smp::ipi_ready_mask() & expected) != expected {
+            if timer::ticks().wrapping_sub(start) >= limit {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    } else {
+        for _ in 0..5_000_000 {
+            if (smp::ipi_ready_mask() & expected) == expected {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    smp::ipi_ready_mask() & expected
 }

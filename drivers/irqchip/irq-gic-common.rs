@@ -76,6 +76,44 @@ impl Gic {
             Self::V3(g) => g.clear_ppi_pending(intid),
         }
     }
+
+    /// Acknowledges the highest-priority pending interrupt, returning `(intid, eoi_token)`.
+    ///
+    /// On GICv2, `eoi_token` retains the SGI source `CPUID` bits `[12:10]` required by
+    /// `GICC_EOIR`; on GICv3, `eoi_token` equals `intid`.
+    pub fn acknowledge(&self) -> (u32, u32) {
+        match self {
+            Self::V2(g) => {
+                let raw = g.acknowledge_raw();
+                (raw & 0x3ff, raw)
+            }
+            Self::V3(g) => {
+                let id = g.acknowledge_irq();
+                (id, id)
+            }
+        }
+    }
+
+    /// Signals end-of-interrupt using the raw token returned by [`Self::acknowledge`].
+    pub fn end_of_irq_token(&self, token: u32) {
+        match self {
+            Self::V2(g) => g.end_of_irq_raw(token),
+            Self::V3(g) => g.end_of_irq(token),
+        }
+    }
+
+    /// Sends SGI `intid` (`0..16`) to a specific logical CPU (`target_cpu` on GICv2,
+    /// `target_mpidr` affinity routing on GICv3).
+    pub fn send_sgi_to(&self, intid: u8, target_cpu: usize, target_mpidr: u64) {
+        match self {
+            Self::V2(g) => {
+                if target_cpu < 8 {
+                    g.send_sgi(intid, 1u16 << target_cpu, 0);
+                }
+            }
+            Self::V3(g) => g.send_sgi_mpidr(intid, target_mpidr),
+        }
+    }
 }
 
 impl InterruptController for Gic {

@@ -3,14 +3,18 @@
 use crate::memory::{map_user_page_cb, sections};
 use crate::ptdump;
 use crate::platform;
-use core::sync::atomic::Ordering;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rusnux_arch::mmu::{
     self, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
 };
-use rusnux_arch::{usermode, IrqSafeSpinLock};
+use rusnux_arch::{barrier, cacheflush, usermode};
 use rusnux_kernel_core::runtime::{self, DEFAULT_USER_STACK_PAGES, DEFAULT_USER_STACK_TOP};
-use rusnux_kernel_core::{log_info, log_warn, ROOT_PT_PA};
+use rusnux_kernel_core::{
+    kernel_root_pt, log_info, log_warn, set_current_root_pt, set_kernel_root_pt,
+    switch_to_kernel_root,
+};
 
 use super::RUNTIME;
 
@@ -21,67 +25,67 @@ use super::RUNTIME;
 const PT_POOL_COUNT: usize = 32;
 const USER_PAGE_POOL_PAGES: usize = 64;
 
+/// Static storage handed out one page at a time as raw pointers.
+///
+/// Only `next` is shared. No reference ever covers `slots`, because creating one
+/// would invalidate the pointers to pages already in use.
 #[repr(C, align(4096))]
-struct PtPool {
-    tables: [TranslationTable; PT_POOL_COUNT],
+struct PagePool<T, const N: usize> {
+    slots: UnsafeCell<[T; N]>,
+    next: AtomicUsize,
 }
 
-struct PtPoolState {
-    pool: PtPool,
-    next: usize,
+// SAFETY: `next` gives each slot to a single caller, which then owns it.
+unsafe impl<T: Send, const N: usize> Sync for PagePool<T, N> {}
+
+impl<T, const N: usize> PagePool<T, N> {
+    const fn new(slots: [T; N]) -> Self {
+        Self {
+            slots: UnsafeCell::new(slots),
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    /// Hands out the next slot.
+    fn alloc(&self) -> Option<*mut T> {
+        let idx = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < N).then_some(n + 1)
+            })
+            .ok()?;
+        // SAFETY: `idx < N`.
+        Some(unsafe { self.slots.get().cast::<T>().add(idx) })
+    }
+
+    /// Hands out every remaining slot as `(first, count)`.
+    fn take_rest(&self) -> (*mut T, usize) {
+        let used = self.next.swap(N, Ordering::Relaxed);
+        // SAFETY: `used <= N`, so the pointer is in bounds or one past the end.
+        (unsafe { self.slots.get().cast::<T>().add(used) }, N - used)
+    }
 }
 
-#[repr(C, align(4096))]
-struct UserBackingPool {
-    bytes: [u8; USER_PAGE_POOL_PAGES * PAGE_SIZE],
-}
+static PT_POOL: PagePool<TranslationTable, PT_POOL_COUNT> =
+    PagePool::new([const { TranslationTable::empty() }; PT_POOL_COUNT]);
 
-struct UserBackingState {
-    pool: UserBackingPool,
-    next: usize,
-}
-
-static PT_POOL: IrqSafeSpinLock<PtPoolState> = IrqSafeSpinLock::new(PtPoolState {
-    pool: PtPool {
-        tables: [const { TranslationTable::empty() }; PT_POOL_COUNT],
-    },
-    next: 0,
-});
-
-static USER_BACKING: IrqSafeSpinLock<UserBackingState> = IrqSafeSpinLock::new(UserBackingState {
-    pool: UserBackingPool {
-        bytes: [0u8; USER_PAGE_POOL_PAGES * PAGE_SIZE],
-    },
-    next: 0,
-});
+static USER_BACKING: PagePool<[u8; PAGE_SIZE], USER_PAGE_POOL_PAGES> =
+    PagePool::new([[0; PAGE_SIZE]; USER_PAGE_POOL_PAGES]);
 
 #[derive(Default)]
 struct StaticPtAlloc;
 
 impl PageTableAllocator for StaticPtAlloc {
     fn alloc_table(&mut self) -> Option<*mut TranslationTable> {
-        let mut state = PT_POOL.lock();
-        if state.next >= PT_POOL_COUNT {
-            return None;
-        }
-        let idx = state.next;
-        state.next += 1;
-        state.pool.tables[idx].zero();
-        Some(core::ptr::addr_of_mut!(state.pool.tables[idx]))
+        let table = PT_POOL.alloc()?;
+        // SAFETY: The pool hands out each aligned table once.
+        unsafe { (*table).zero() };
+        Some(table)
     }
 }
 
 fn alloc_user_backing_page() -> Option<usize> {
-    let mut state = USER_BACKING.lock();
-    if state.next >= USER_PAGE_POOL_PAGES {
-        return None;
-    }
-    let off = state.next * PAGE_SIZE;
-    state.next += 1;
-    // SAFETY: `off < USER_PAGE_POOL_PAGES * PAGE_SIZE` and incrementing `state.next`
-    // ensures each returned page address is unique within `USER_BACKING`.
-    let ptr = unsafe { state.pool.bytes.as_mut_ptr().add(off) };
-    Some(ptr as usize)
+    USER_BACKING.alloc().map(|page| page as usize)
 }
 
 pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch::Gic>) -> bool {
@@ -91,7 +95,10 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch::Gic>
         return false;
     };
     let root_pa = root_ptr as usize;
-    ROOT_PT_PA.store(root_pa, Ordering::Release);
+    if kernel_root_pt() == 0 {
+        set_kernel_root_pt(root_pa);
+    }
+    set_current_root_pt(root_pa);
 
     // SAFETY: `root_ptr` is a freshly zeroed, 4 KiB-aligned table from `PT_POOL`
     // and exclusively owned by `pt` for the duration of this block.
@@ -136,9 +143,16 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch::Gic>
         }
     };
 
-    // SAFETY: `root_pa` identity-maps all active kernel code, stack, heap, DTB, and MMIO
-    // regions required after enabling translation at EL1.
-    let mmu_ok = unsafe { mmu::enable_kernel_mmu(root_pa) };
+    let mmu_ok = if mmu::is_mmu_enabled() {
+        // SAFETY: `root_pa` is a valid, 4 KiB-aligned page table identity-mapping all active kernel code/data/MMIO.
+        unsafe { usermode::set_user_ttbr0(root_pa as u64, 0) };
+        barrier::dsb_ish();
+        cacheflush::icache_inv_all();
+        true
+    } else {
+        // SAFETY: `root_pa` identity-maps all active kernel code, stack, heap, DTB, and MMIO.
+        unsafe { mmu::enable_kernel_mmu(root_pa) }
+    };
     if !mmu_ok {
         log_warn!("el0", "MMU enable failed (CurrentEL != 1)");
         return false;
@@ -171,17 +185,8 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch::Gic>
     }
 
     // Reserve remaining backing pool for EL0 brk()/mmap() syscalls.
-    let (pool_base, pool_size) = {
-        let mut state = USER_BACKING.lock();
-        let used_pages = state.next;
-        let rem_pages = USER_PAGE_POOL_PAGES.saturating_sub(used_pages);
-        // SAFETY: `used_pages <= USER_PAGE_POOL_PAGES`, so `used_pages * PAGE_SIZE` is
-        // in-bounds or one-past `state.pool.bytes`. Setting `state.next = USER_PAGE_POOL_PAGES`
-        // prevents future `alloc_user_backing_page` calls from aliasing the handed-off tail.
-        let base = unsafe { state.pool.bytes.as_mut_ptr().add(used_pages * PAGE_SIZE) } as usize;
-        state.next = USER_PAGE_POOL_PAGES;
-        (base, rem_pages * PAGE_SIZE)
-    };
+    let (pool_start, pool_pages) = USER_BACKING.take_rest();
+    let (pool_base, pool_size) = (pool_start as usize, pool_pages * PAGE_SIZE);
 
     {
         let mut guard = RUNTIME.lock();
@@ -191,8 +196,8 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch::Gic>
                 map_user_page_cb::<StaticPtAlloc>(va, pa, flags).map_err(|_| ())
             });
             // SAFETY: `[pool_base, pool_base + pool_size)` is the `'static`, 4 KiB-aligned,
-            // identity-mapped tail of `USER_BACKING` detached under lock (`state.next` set
-            // to `USER_PAGE_POOL_PAGES`), so it is writable, directly addressable, and unaliased.
+            // identity-mapped tail of `USER_BACKING` detached by `take_rest`, so it is
+            // writable, directly addressable, and unaliased.
             unsafe { rt.set_user_page_pool(pool_base, pool_size) };
             rt.reset_for_process(loaded.brk_base, mmap_base);
             rt.unwind_on_exit = true;
@@ -203,6 +208,7 @@ pub(super) fn run_el0_init_smoke(elf_bytes: &[u8], gic: Option<rusnux_arch::Gic>
     // SAFETY: Running at EL1 with MMU enabled, `RUNTIME` initialized with `unwind_on_exit`,
     // and valid user-accessible ELF code and stack mapped at `loaded.entry` / `loaded.stack_top`.
     let exit_code = unsafe { usermode::enter_user_mode(loaded.entry, loaded.stack_top, 0) };
+    let _ = switch_to_kernel_root();
     if exit_code == 0 {
         log_info!("el0", "PASS init-smoke exited with code 0");
         true

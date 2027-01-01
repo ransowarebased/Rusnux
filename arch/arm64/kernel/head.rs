@@ -163,6 +163,9 @@ core::arch::global_asm!(
     // Mask all asynchronous exceptions (D, A, I, F).
     "    msr daifset, #0xf",
 
+    // Record logical CPU 0 in TPIDR_EL1 so cpu_id() is O(1) from early boot.
+    "    msr tpidr_el1, xzr",
+
     // Park secondary CPUs if bootloader released more than CPU0 at _start.
     "    mrs x9, mpidr_el1",
     "    and x9, x9, #0x00ff0000",

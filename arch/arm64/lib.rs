@@ -174,11 +174,15 @@ pub use once::Once;
 pub use psci::{Conduit, PsciClient, PsciError, SmcccResult};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use smp::{
-    bring_up_secondaries, cpu_id, mpidr_affinity_key, online_cpu_count, online_cpu_mask,
-    secondary_entry_addr, selftest_smp_layout, set_secondary_vbar, SmpReport, MAX_CPUS,
+    bring_up_secondaries, broadcast_ipi_others, cpu_id, mpidr_affinity_key, online_cpu_count,
+    online_cpu_mask, record_irq_on_current_cpu, record_tick_on_current_cpu, register_ipi_handler,
+    secondary_entry_addr, selftest_smp_layout, send_ipi, set_current_task_id, set_secondary_vbar,
+    smp_call_function_single, SmpReport, IPI_CALL_FUNC, IPI_RESCHEDULE, IPI_STOP, MAX_CPUS,
     ONLINE_CPU_COUNT, ONLINE_CPU_MASK, SECONDARY_STACK_SIZE,
 };
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use spinlock::{IrqSafeSpinLock, SpinLock};
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub use usermode::{enter_user_mode, enter_user_mode_with_spsr, exit_user_mode, set_user_ttbr0};
+pub use usermode::{
+    enter_user_frame, enter_user_mode, enter_user_mode_with_spsr, exit_user_mode, set_user_ttbr0,
+};

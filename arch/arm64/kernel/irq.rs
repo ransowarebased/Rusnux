@@ -1,9 +1,11 @@
-//! Timer PPI routing, controller acknowledgement, EOI and first-tick diagnostics.
+//! Timer PPI routing, SGI/IPI dispatch, controller acknowledgement, EOI and
+//! per-CPU first-tick diagnostics.
 use crate::exceptions::{ExceptionSource, TrapFrame};
-use crate::{arch_timer, barrier, irqflags, timer, usermode, Gic, InterruptController, Once};
+use crate::{arch_timer, barrier, irqflags, smp, timer, usermode, Gic, InterruptController, Once};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const PROBE_TICK_MS: u64 = 25;
+const MIN_ONESHOT_IDLE_US: u64 = 200;
 
 /// Callbacks supplied by the kernel tick and watchdog subsystems.
 pub struct IrqHooks {
@@ -76,7 +78,12 @@ pub struct TimerStormDiag {
     pub rapid_count: usize,
 }
 
-static IRQ_TICK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static IRQ_TICK_COUNT: [AtomicUsize; smp::MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; smp::MAX_CPUS];
+static IDLE_TIMER_ARMED: [AtomicBool; smp::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; smp::MAX_CPUS];
+static IPI_WOKEN: [AtomicBool; smp::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; smp::MAX_CPUS];
 static STORM_RAPID_TOTAL: AtomicUsize = AtomicUsize::new(0);
 static FIRST_TICK_CAPTURED: AtomicBool = AtomicBool::new(false);
 static FIRST_TICK_INTID: AtomicU32 = AtomicU32::new(0);
@@ -104,12 +111,14 @@ pub fn take_timer_storm_diag() -> Option<TimerStormDiag> {
     })
 }
 
-/// Returns the number of valid virtual timer IRQ ticks observed since the last start.
+/// Returns the number of valid virtual timer IRQ ticks observed on the calling CPU
+/// since the last timer start.
 pub fn irq_tick_count() -> usize {
-    IRQ_TICK_COUNT.load(Ordering::Acquire)
+    IRQ_TICK_COUNT[smp::cpu_id()].load(Ordering::Acquire)
 }
 
 fn stop(route: &Route) {
+    IDLE_TIMER_ARMED[smp::cpu_id()].store(false, Ordering::Release);
     timer::disable_virtual_timer();
     route.gic.disable_irq(route.ppi);
     route.gic.clear_ppi_pending(route.ppi);
@@ -136,16 +145,35 @@ fn arm(route: &Route, ms: u64) -> bool {
     true
 }
 
+fn arm_oneshot_us(route: &Route, us: u64) -> bool {
+    if timer::frequency_hz() == 0 {
+        return false;
+    }
+    arch_timer::write_cntv_ctl_el0(0b11); // ENABLE | IMASK
+    barrier::isb();
+    let delta = timer::us_to_ticks(us).max(1);
+    let target = timer::ticks().saturating_add(delta);
+    arch_timer::write_cntv_cval_el0(target);
+    barrier::isb();
+    arch_timer::write_cntv_ctl_el0(0b01); // ENABLE
+    route.gic.set_priority(route.ppi, 0x80);
+    route.gic.enable_irq(route.ppi);
+    barrier::dsb_sy();
+    barrier::isb();
+    true
+}
+
 /// Exercise the live EL1 vector twice, including EOI and re-arm, before
 /// trusting this route to preempt EL0. An absent interrupt must time out.
 pub fn probe(gic: Gic, (vt, pt): (u32, u32)) -> bool {
     let saved = irqflags::disable_irq();
+    smp::register_ipi_controller(gic);
     let route = ROUTE.call_once(|| Route { gic, ppi: vt });
     VERIFIED.store(false, Ordering::Release);
     timer::disable_physical_timer();
     gic.disable_irq(pt);
     gic.clear_ppi_pending(pt);
-    IRQ_TICK_COUNT.store(0, Ordering::Release);
+    IRQ_TICK_COUNT[smp::cpu_id()].store(0, Ordering::Release);
     if let Some(h) = hooks() {
         (h.clear_abort)();
     }
@@ -178,36 +206,86 @@ pub fn verified() -> bool {
     VERIFIED.load(Ordering::Acquire) && ROUTE.get().is_some()
 }
 
-/// Arms the watchdog timer tick route with period `ms`.
+/// Arms the watchdog timer tick route with period `ms` on the calling CPU.
 pub fn start_watchdog(ms: u64) -> bool {
-    IRQ_TICK_COUNT.store(0, Ordering::Release);
+    IRQ_TICK_COUNT[smp::cpu_id()].store(0, Ordering::Release);
     STORM_RAPID_TOTAL.store(0, Ordering::Release);
     FIRST_TICK_CAPTURED.store(false, Ordering::Release);
     ROUTE.get().is_some_and(|route| arm(route, ms))
 }
 
-/// Arms the periodic EL0 scheduler tick route with period `interval` ms.
+/// Arms the periodic EL0 scheduler tick route with period `interval` ms on the calling CPU.
 pub fn start_periodic(interval: u64) -> bool {
-    IRQ_TICK_COUNT.store(0, Ordering::Release);
-    PROBING.store(false, Ordering::Release);
+    let cpu = smp::cpu_id();
+    IRQ_TICK_COUNT[cpu].store(0, Ordering::Release);
+    if cpu == 0 {
+        PROBING.store(false, Ordering::Release);
+    }
     ROUTE.get().is_some_and(|route| arm(route, interval))
 }
 
-/// Disables the virtual timer and masks its PPI on the active route.
+/// Disables the virtual timer and masks its PPI on the calling CPU.
 pub fn stop_timer() {
     if let Some(route) = ROUTE.get() {
         stop(route);
     }
 }
 
-/// Waits in the kernel for `us` microseconds. IRQs stay masked in EL1, so this
-/// polls the counter.
+/// Waits in the kernel for at most `us` microseconds, waking early on SGI IPIs
+/// whenever this CPU's GIC interface is ready and watchdog mode is inactive.
 pub fn idle_us(us: u64) {
-    timer::delay_us(us);
+    if us == 0 {
+        return;
+    }
+    let cpu = smp::cpu_id();
+    let Some(route) = ROUTE.get() else {
+        timer::delay_us(us);
+        return;
+    };
+    if !smp::is_cpu_ipi_ready(cpu) || (cpu == 0 && PROBING.load(Ordering::Acquire)) {
+        timer::delay_us(us);
+        return;
+    }
+    let timer_running = (arch_timer::read_cntv_ctl_el0() & 1) != 0;
+    let periodic_mode = hooks().and_then(|h| (h.interval_ms)()).is_some();
+    if timer_running && !periodic_mode {
+        // Watchdog mode treats EL1 timer IRQs as a storm; keep IRQs masked.
+        timer::delay_us(us);
+        return;
+    }
+
+    let saved = irqflags::disable_irq();
+    IPI_WOKEN[cpu].store(false, Ordering::Release);
+    if !timer_running && us >= MIN_ONESHOT_IDLE_US && arm_oneshot_us(route, us) {
+        IDLE_TIMER_ARMED[cpu].store(true, Ordering::Release);
+        // WFI wakes on any pending GIC IRQ even while DAIF.I is masked (zero lost-wakeup window).
+        barrier::dsb_sy();
+        barrier::wfi();
+        irqflags::enable_irq();
+        barrier::isb();
+        irqflags::disable_irq();
+        if IDLE_TIMER_ARMED[cpu].swap(false, Ordering::AcqRel) {
+            stop(route);
+        }
+        irqflags::restore_daif(saved);
+        return;
+    }
+
+    let start = timer::ticks();
+    let wait_ticks = timer::us_to_ticks(us);
+    irqflags::enable_irq();
+    while timer::ticks().wrapping_sub(start) < wait_ticks {
+        if IPI_WOKEN[cpu].swap(false, Ordering::AcqRel) {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    irqflags::restore_daif(saved);
 }
 
-/// Registers the interrupt controller and timer PPI pair used for preemptive EL0 ticks.
+/// Registers the interrupt controller and timer PPI pair used for IPIs and preemptive EL0 ticks.
 pub fn init_preempt_route(gic: Gic, (vt, pt): (u32, u32)) -> bool {
+    smp::register_ipi_controller(gic);
     if timer::frequency_hz() == 0 {
         return false;
     }
@@ -218,73 +296,117 @@ pub fn init_preempt_route(gic: Gic, (vt, pt): (u32, u32)) -> bool {
     true
 }
 
-/// Primary EL1/EL0 IRQ dispatch handler registered with `exceptions::register_irq_handler`.
-pub fn on_irq(frame: &mut TrapFrame, src: ExceptionSource) {
-    let Some(route) = ROUTE.get() else { return };
-    let gic = route.gic;
-    let intid = gic.acknowledge_irq();
-    // Special INTIDs are not acknowledged interrupts and require no EOI.
-    if intid >= 1020 {
-        // A spurious IRQ must not starve the bounded EL1 probe loop.
-        if PROBING.load(Ordering::Acquire) {
-            frame.spsr |= irqflags::daif::I;
-            if let Some(h) = hooks() {
-                (h.timer_storm)();
+fn handle_sgi(gic: Gic, sgi: u8, eoi_token: u32, frame: &mut TrapFrame, from_user: bool) {
+    let cpu = smp::cpu_id();
+    IPI_WOKEN[cpu].store(true, Ordering::Release);
+    // Complete EOI before any non-local unwind or reschedule hook.
+    gic.end_of_irq_token(eoi_token);
+    match sgi {
+        smp::IPI_CALL_FUNC => {
+            smp::handle_call_func_ipi(cpu);
+        }
+        smp::IPI_RESCHEDULE => {
+            let _ = smp::invoke_registered_ipi_handler(sgi, cpu);
+            if from_user {
+                if let Some(h) = hooks() {
+                    (h.on_preempt_tick)(frame);
+                }
             }
         }
-        return;
+        smp::IPI_STOP => {
+            let _ = smp::invoke_registered_ipi_handler(sgi, cpu);
+            if from_user {
+                // SAFETY: EOI completed above; lower-EL frame active on this CPU.
+                unsafe { usermode::exit_user_mode(0) };
+            }
+        }
+        _ => {
+            let _ = smp::invoke_registered_ipi_handler(sgi, cpu);
+        }
     }
+}
 
-    let h = hooks();
-    let interval = h.and_then(|h| (h.interval_ms)());
-    let from_user = src == ExceptionSource::Lower64Irq && usermode::is_user_mode_active();
-    let ctl_pre = arch_timer::read_cntv_ctl_el0();
-    let valid = intid == route.ppi && ctl_pre & 7 == 5;
-    if let Some(interval) = interval {
-        if !valid {
-            // Avoid re-delivering an unowned level interrupt, without triggering a storm abort.
-            gic.disable_irq(intid);
-            if intid == route.ppi {
-                timer::ack_virtual_timer();
-            }
-            gic.clear_ppi_pending(intid);
-            barrier::dsb_sy();
-            gic.end_of_irq(intid);
-            return;
+struct IrqEvent<'a> {
+    route: &'a Route,
+    intid: u32,
+    eoi_token: u32,
+    ctl_pre: u64,
+    valid: bool,
+    from_user: bool,
+}
+
+fn handle_periodic_tick(
+    ev: &IrqEvent<'_>,
+    interval: u64,
+    h: Option<&'static IrqHooks>,
+    frame: &mut TrapFrame,
+) {
+    let gic = ev.route.gic;
+    if !ev.valid {
+        // Avoid re-delivering an unowned level interrupt, without triggering a storm abort.
+        gic.disable_irq(ev.intid);
+        if ev.intid == ev.route.ppi {
+            timer::ack_virtual_timer();
         }
-        timer::ack_virtual_timer();
-        IRQ_TICK_COUNT.fetch_add(1, Ordering::Relaxed);
-        if !timer::arm_virtual_timer_cval_ms(interval) {
-            stop(route);
-            gic.end_of_irq(intid);
-            return;
-        }
-        gic.clear_ppi_pending(route.ppi);
+        gic.clear_ppi_pending(ev.intid);
         barrier::dsb_sy();
-        gic.end_of_irq(intid);
-        if from_user {
-            if let Some(h) = h {
-                (h.on_preempt_tick)(frame);
-            }
-        }
+        gic.end_of_irq_token(ev.eoi_token);
         return;
     }
-    let probing = PROBING.load(Ordering::Acquire);
-    if !valid {
+    timer::ack_virtual_timer();
+    IRQ_TICK_COUNT[smp::cpu_id()].fetch_add(1, Ordering::Relaxed);
+    smp::record_tick_on_current_cpu();
+    if !timer::arm_virtual_timer_cval_ms(interval) {
+        stop(ev.route);
+        gic.end_of_irq_token(ev.eoi_token);
+        return;
+    }
+    gic.clear_ppi_pending(ev.route.ppi);
+    barrier::dsb_sy();
+    gic.end_of_irq_token(ev.eoi_token);
+    if ev.from_user {
+        if let Some(h) = h {
+            (h.on_preempt_tick)(frame);
+        }
+    }
+}
+
+fn capture_first_tick_diag(gic: Gic, intid: u32, ctl_pre: u64) {
+    let post_diag = timer::virtual_timer_diag();
+    let ispendr0 = gic.read_ppi_pending();
+    FIRST_TICK_INTID.store(intid, Ordering::Relaxed);
+    FIRST_TICK_ISPENDR0.store(ispendr0, Ordering::Relaxed);
+    FIRST_TICK_CTL_PRE.store(ctl_pre, Ordering::Relaxed);
+    FIRST_TICK_CTL_POST.store(post_diag.ctl, Ordering::Relaxed);
+    FIRST_TICK_TVAL.store(post_diag.tval, Ordering::Relaxed);
+    FIRST_TICK_CVAL.store(post_diag.cval, Ordering::Relaxed);
+    FIRST_TICK_COUNT.store(post_diag.count, Ordering::Relaxed);
+    FIRST_TICK_CAPTURED.store(true, Ordering::Release);
+}
+
+fn handle_watchdog_tick(
+    ev: &IrqEvent<'_>,
+    h: Option<&'static IrqHooks>,
+    frame: &mut TrapFrame,
+) {
+    let gic = ev.route.gic;
+    let probing = smp::cpu_id() == 0 && PROBING.load(Ordering::Acquire);
+    if !ev.valid {
         // EOI alone immediately re-delivers an unowned level interrupt.
-        gic.disable_irq(intid);
+        gic.disable_irq(ev.intid);
         STORM_RAPID_TOTAL.fetch_add(1, Ordering::Relaxed);
     }
     timer::ack_virtual_timer();
-    let count = if valid {
-        IRQ_TICK_COUNT.fetch_add(1, Ordering::Relaxed) + 1
+    let count = if ev.valid {
+        smp::record_tick_on_current_cpu();
+        IRQ_TICK_COUNT[smp::cpu_id()].fetch_add(1, Ordering::Relaxed) + 1
     } else {
         0
     };
 
     let abort_none = h.map_or(0, |h| h.abort_none);
     let abort_storm = h.map_or(5, |h| h.abort_timer_storm);
-    let mut reason = h.map_or(abort_none, |h| (h.check_tick)(valid, from_user, probing));
+    let mut reason = h.map_or(abort_none, |h| (h.check_tick)(ev.valid, ev.from_user, probing));
     if reason == abort_none && (!probing || count < 2) {
         let ms = if probing {
             PROBE_TICK_MS
@@ -296,28 +418,67 @@ pub fn on_irq(frame: &mut TrapFrame, src: ExceptionSource) {
         }
     }
     if !probing && !FIRST_TICK_CAPTURED.load(Ordering::Relaxed) {
-        let post_diag = timer::virtual_timer_diag();
-        let ispendr0 = gic.read_ppi_pending();
-        FIRST_TICK_INTID.store(intid, Ordering::Relaxed);
-        FIRST_TICK_ISPENDR0.store(ispendr0, Ordering::Relaxed);
-        FIRST_TICK_CTL_PRE.store(ctl_pre, Ordering::Relaxed);
-        FIRST_TICK_CTL_POST.store(post_diag.ctl, Ordering::Relaxed);
-        FIRST_TICK_TVAL.store(post_diag.tval, Ordering::Relaxed);
-        FIRST_TICK_CVAL.store(post_diag.cval, Ordering::Relaxed);
-        FIRST_TICK_COUNT.store(post_diag.count, Ordering::Relaxed);
-        FIRST_TICK_CAPTURED.store(true, Ordering::Release);
+        capture_first_tick_diag(gic, ev.intid, ev.ctl_pre);
     }
 
     if reason != abort_none || (probing && count >= 2) {
-        stop(route);
+        stop(ev.route);
     } else {
-        gic.clear_ppi_pending(route.ppi);
+        gic.clear_ppi_pending(ev.route.ppi);
     }
     barrier::dsb_sy();
-    gic.end_of_irq(intid);
+    gic.end_of_irq_token(ev.eoi_token);
     if reason != abort_none {
         if let Some(h) = h {
-            (h.abort_tick)(frame, reason, probing, from_user);
+            (h.abort_tick)(frame, reason, probing, ev.from_user);
         }
     }
+}
+
+/// Primary EL1/EL0 IRQ dispatch handler registered with `exceptions::register_irq_handler`.
+pub fn on_irq(frame: &mut TrapFrame, src: ExceptionSource) {
+    let Some(route) = ROUTE.get() else { return };
+    let gic = route.gic;
+    let (intid, eoi_token) = gic.acknowledge();
+    // Special INTIDs are not acknowledged interrupts and require no EOI.
+    if intid >= 1020 {
+        // A spurious IRQ must not starve the bounded EL1 probe loop.
+        if smp::cpu_id() == 0 && PROBING.load(Ordering::Acquire) {
+            frame.spsr |= irqflags::daif::I;
+            if let Some(h) = hooks() {
+                (h.timer_storm)();
+            }
+        }
+        return;
+    }
+
+    smp::record_irq_on_current_cpu();
+    let from_user = src == ExceptionSource::Lower64Irq && usermode::is_user_mode_active();
+    if intid < 16 {
+        handle_sgi(gic, intid as u8, eoi_token, frame, from_user);
+        return;
+    }
+
+    let cpu = smp::cpu_id();
+    if intid == route.ppi && IDLE_TIMER_ARMED[cpu].swap(false, Ordering::AcqRel) {
+        stop(route);
+        gic.end_of_irq_token(eoi_token);
+        return;
+    }
+
+    let h = hooks();
+    let ctl_pre = arch_timer::read_cntv_ctl_el0();
+    let ev = IrqEvent {
+        route,
+        intid,
+        eoi_token,
+        ctl_pre,
+        valid: intid == route.ppi && ctl_pre & 7 == 5,
+        from_user,
+    };
+    if let Some(interval) = h.and_then(|h| (h.interval_ms)()) {
+        handle_periodic_tick(&ev, interval, h, frame);
+        return;
+    }
+    handle_watchdog_tick(&ev, h, frame);
 }

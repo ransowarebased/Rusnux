@@ -624,6 +624,41 @@ impl<'a> Fdt<'a> {
         });
     }
 
+    /// Collects MPIDR `reg` values from all available `/cpus/cpu*` nodes into `out`.
+    ///
+    /// Supports both `#address-cells = 1` and `#address-cells = 2` on `/cpus`,
+    /// deduplicates entries in firmware order, and returns the number written.
+    pub fn cpu_mpidrs(&'a self, out: &mut [u64]) -> usize {
+        let mut count = 0usize;
+        self.devices(|d| {
+            if count >= out.len() {
+                return;
+            }
+            let n = d.node;
+            if n.depth != 2 || d.parent().name != "cpus" {
+                return;
+            }
+            let is_cpu =
+                n.str_prop("device_type") == Some("cpu") || segment_matches(n.name, "cpu");
+            if !is_cpu {
+                return;
+            }
+            let ac = d.parent().address_cells();
+            if !(1..=2).contains(&ac) {
+                return;
+            }
+            let mut reg = [MemRange::default()];
+            if n.read_reg(ac, 0, &mut reg) == 1 {
+                let mpidr = reg[0].base;
+                if !out[..count].contains(&mpidr) {
+                    out[count] = mpidr;
+                    count += 1;
+                }
+            }
+        });
+        count
+    }
+
     /// Discovers a GICv3 node (`arm,gic-v3`), validating alignment, stride, and
     /// redistributor coverage for at least 8 CPUs.
     ///
@@ -818,5 +853,160 @@ fn read_cells(bytes: &[u8], off: usize, cells: u32) -> Option<u64> {
         1 => read_be_u32(bytes, off).map(u64::from),
         2 => read_be_u64(bytes, off),
         _ => read_be_u64(bytes, off + ((cells - 2) as usize) * 4),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+
+    use super::*;
+    use alloc::vec::Vec;
+
+    struct FdtBuilder {
+        struct_blk: Vec<u8>,
+        strings: Vec<u8>,
+    }
+
+    impl FdtBuilder {
+        fn new() -> Self {
+            Self {
+                struct_blk: Vec::new(),
+                strings: Vec::new(),
+            }
+        }
+
+        fn push_u32(&mut self, v: u32) {
+            self.struct_blk.extend_from_slice(&v.to_be_bytes());
+        }
+
+        fn pad4(&mut self) {
+            while !self.struct_blk.len().is_multiple_of(4) {
+                self.struct_blk.push(0);
+            }
+        }
+
+        fn intern(&mut self, name: &str) -> u32 {
+            let off = self.strings.len() as u32;
+            self.strings.extend_from_slice(name.as_bytes());
+            self.strings.push(0);
+            off
+        }
+
+        fn begin(&mut self, name: &str) {
+            self.push_u32(FDT_BEGIN_NODE);
+            self.struct_blk.extend_from_slice(name.as_bytes());
+            self.struct_blk.push(0);
+            self.pad4();
+        }
+
+        fn end(&mut self) {
+            self.push_u32(FDT_END_NODE);
+        }
+
+        fn prop(&mut self, name: &str, val: &[u8]) {
+            let off = self.intern(name);
+            self.push_u32(FDT_PROP);
+            self.push_u32(val.len() as u32);
+            self.push_u32(off);
+            self.struct_blk.extend_from_slice(val);
+            self.pad4();
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            self.push_u32(9); // FDT_END
+            let off_rsv = 40u32;
+            let rsv_len = 16u32;
+            let off_struct = off_rsv + rsv_len;
+            let size_struct = self.struct_blk.len() as u32;
+            let off_strings = off_struct + size_struct;
+            let size_strings = self.strings.len() as u32;
+            let total = off_strings + size_strings;
+
+            let mut out = Vec::with_capacity(total as usize);
+            for w in [
+                FDT_MAGIC,
+                total,
+                off_struct,
+                off_strings,
+                off_rsv,
+                17,
+                16,
+                0,
+                size_strings,
+                size_struct,
+            ] {
+                out.extend_from_slice(&w.to_be_bytes());
+            }
+            out.extend_from_slice(&[0u8; 16]); // empty mem_rsvmap terminator
+            out.extend_from_slice(&self.struct_blk);
+            out.extend_from_slice(&self.strings);
+            out
+        }
+    }
+
+    #[test]
+    fn cpu_mpidrs_parses_1cell_and_skips_disabled_and_cpumap() {
+        let mut b = FdtBuilder::new();
+        b.begin("");
+        b.begin("cpus");
+        b.prop("#address-cells", &1u32.to_be_bytes());
+        b.prop("#size-cells", &0u32.to_be_bytes());
+        for id in 0..4u32 {
+            b.begin(match id {
+                0 => "cpu@0",
+                1 => "cpu@1",
+                2 => "cpu@2",
+                _ => "cpu@3",
+            });
+            b.prop("device_type", b"cpu\0");
+            b.prop("reg", &id.to_be_bytes());
+            b.end();
+        }
+        b.begin("cpu@4");
+        b.prop("device_type", b"cpu\0");
+        b.prop("status", b"disabled\0");
+        b.prop("reg", &4u32.to_be_bytes());
+        b.end();
+        b.begin("cpu-map");
+        b.end();
+        b.end();
+        b.end();
+
+        let blob = b.finish();
+        let fdt = Fdt::from_bytes(&blob).expect("valid fdt");
+        let mut out = [0u64; 8];
+        let n = fdt.cpu_mpidrs(&mut out);
+        assert_eq!(n, 4);
+        assert_eq!(&out[..n], &[0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn cpu_mpidrs_parses_2cell_affinities_and_deduplicates() {
+        let mut b = FdtBuilder::new();
+        b.begin("");
+        b.begin("cpus");
+        b.prop("#address-cells", &2u32.to_be_bytes());
+        b.prop("#size-cells", &0u32.to_be_bytes());
+        for (name, mpidr) in [
+            ("cpu@0", 0x0000_0000_0000_0000u64),
+            ("cpu@100", 0x0000_0000_0000_0100u64),
+            ("cpu@dup", 0x0000_0000_0000_0100u64),
+            ("cpu@aff3", 0x0000_0001_0000_0201u64),
+        ] {
+            b.begin(name);
+            b.prop("device_type", b"cpu\0");
+            b.prop("reg", &mpidr.to_be_bytes());
+            b.end();
+        }
+        b.end();
+        b.end();
+
+        let blob = b.finish();
+        let fdt = Fdt::from_bytes(&blob).expect("valid fdt");
+        let mut out = [0u64; 8];
+        let n = fdt.cpu_mpidrs(&mut out);
+        assert_eq!(n, 3);
+        assert_eq!(&out[..n], &[0x0, 0x100, 0x1_0000_0201]);
     }
 }

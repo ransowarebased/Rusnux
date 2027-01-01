@@ -5,15 +5,26 @@
 //! Secondary entry trampolines use strictly PC-relative addressing so the
 //! kernel image executes cleanly at any 2 MiB-aligned physical address.
 
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
+use crate::gic::Gic;
+use crate::once::Once;
 use crate::psci::{PsciClient, PsciError};
 use crate::{barrier, cacheflush, cputype, cputype::MidrInfo, sysreg};
 
 pub use rusnux_asm::smp::MAX_CPUS;
 
-/// Dedicated `.bss` stack size per secondary CPU (16 KiB, 16-byte aligned).
-pub const SECONDARY_STACK_SIZE: usize = 16 * 1024;
+/// Dedicated `.bss` stack size per secondary CPU (128 KiB, 16-byte aligned).
+pub const SECONDARY_STACK_SIZE: usize = 128 * 1024;
+
+/// Software Generated Interrupt (SGI) ID requesting scheduler re-evaluation.
+pub const IPI_RESCHEDULE: u8 = 0;
+/// Software Generated Interrupt (SGI) ID executing a single-CPU function call.
+pub const IPI_CALL_FUNC: u8 = 1;
+/// Software Generated Interrupt (SGI) ID requesting secondary user-mode stop/unwind.
+pub const IPI_STOP: u8 = 2;
+
+const MAX_IPI_KINDS: usize = 16;
 
 /// `MPIDR_EL1` affinity mask (`Aff3 | Aff2 | Aff1 | Aff0`), ignoring `RES1`
 /// bit 31 and `U` (uniprocessor) bit 30 so live `MPIDR_EL1` matches DTB `reg`.
@@ -384,6 +395,12 @@ pub fn mark_boot_cpu_online(logical_id: usize, mpidr: u64, midr: u64) {
     if logical_id >= MAX_CPUS {
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `TPIDR_EL1` stores this CPU's logical ID for lock-free O(1) `cpu_id()`.
+    unsafe {
+        sysreg::write_tpidr_el1(logical_id as u64);
+    }
+
     let cpu = &CPUS[logical_id];
     cpu.mpidr.store(mpidr, Ordering::Release);
     cpu.midr.store(midr, Ordering::Release);
@@ -404,16 +421,306 @@ pub fn online_cpu_mask() -> u64 {
     ONLINE_CPU_MASK.load(Ordering::Acquire)
 }
 
-/// Returns the calling logical CPU index matching `MPIDR_EL1` affinity.
+/// Returns the calling logical CPU index from `TPIDR_EL1` in O(1) time.
 #[inline]
 pub fn cpu_id() -> usize {
-    let key = mpidr_affinity_key(cputype::read_mpidr_el1());
-    for (idx, cpu) in CPUS.iter().enumerate() {
-        if mpidr_affinity_key(cpu.mpidr.load(Ordering::Acquire)) == key {
-            return idx;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let id = sysreg::read_tpidr_el1() as usize;
+        if id < MAX_CPUS {
+            id
+        } else {
+            0
         }
     }
-    0
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        0
+    }
+}
+
+/// Increments the hardware interrupt counter for the calling CPU.
+#[inline]
+pub fn record_irq_on_current_cpu() {
+    CPUS[cpu_id()].irq_count.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increments the timer tick counter for the calling CPU.
+#[inline]
+pub fn record_tick_on_current_cpu() {
+    CPUS[cpu_id()].tick_count.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Records the active userspace task PID executing on the calling CPU.
+#[inline]
+pub fn set_current_task_id(pid: u64) {
+    CPUS[cpu_id()].current_task_id.store(pid, Ordering::Release);
+}
+
+static IPI_GIC: Once<Gic> = Once::new();
+static IPI_READY_MASK: AtomicU64 = AtomicU64::new(0);
+static IPI_HANDLERS: [AtomicPtr<()>; MAX_IPI_KINDS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_IPI_KINDS];
+
+static SECONDARY_MMU_ROOT: AtomicUsize = AtomicUsize::new(0);
+static SECONDARY_MMU_TCR: AtomicU64 = AtomicU64::new(0);
+static SECONDARY_MMU_MAIR: AtomicU64 = AtomicU64::new(0);
+
+#[repr(align(64))]
+struct CallFuncSlot {
+    busy: AtomicBool,
+    done: AtomicBool,
+    func: AtomicPtr<()>,
+}
+
+impl CallFuncSlot {
+    const fn new() -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            func: AtomicPtr::new(core::ptr::null_mut()),
+        }
+    }
+}
+
+static CALL_FUNC_SLOTS: [CallFuncSlot; MAX_CPUS] = [const { CallFuncSlot::new() }; MAX_CPUS];
+
+/// Publishes the boot CPU's W^X kernel page-table configuration so secondary
+/// scheduler CPUs can enable the EL1 MMU identically.
+pub fn publish_secondary_mmu(root_pa: usize, tcr: u64, mair: u64) {
+    if root_pa == 0 {
+        return;
+    }
+    SECONDARY_MMU_TCR.store(tcr, Ordering::Release);
+    SECONDARY_MMU_MAIR.store(mair, Ordering::Release);
+    clean_cache_for_secondary(
+        core::ptr::addr_of!(SECONDARY_MMU_TCR) as usize,
+        core::mem::size_of::<AtomicU64>(),
+    );
+    clean_cache_for_secondary(
+        core::ptr::addr_of!(SECONDARY_MMU_MAIR) as usize,
+        core::mem::size_of::<AtomicU64>(),
+    );
+    barrier::dsb_sy();
+    SECONDARY_MMU_ROOT.store(root_pa, Ordering::Release);
+    clean_cache_for_secondary(
+        core::ptr::addr_of!(SECONDARY_MMU_ROOT) as usize,
+        core::mem::size_of::<AtomicUsize>(),
+    );
+    barrier::dsb_sy();
+    barrier::sev();
+}
+
+/// Spins (using `wfe`) until the boot CPU publishes the W^X kernel page tables,
+/// then enables the EL1 MMU + caches on the calling secondary CPU.
+///
+/// Returns the activated kernel root page-table physical address.
+pub fn wait_and_enable_secondary_mmu() -> usize {
+    let root = loop {
+        let pa = SECONDARY_MMU_ROOT.load(Ordering::Acquire);
+        if pa != 0 {
+            break pa;
+        }
+        barrier::wfe();
+    };
+    let tcr = SECONDARY_MMU_TCR.load(Ordering::Acquire);
+    let mair = SECONDARY_MMU_MAIR.load(Ordering::Acquire);
+    // SAFETY: `publish_secondary_mmu` published the boot CPU's verified W^X
+    // identity-mapped kernel page-table root, TCR, and MAIR before setting `root`.
+    let _ = unsafe { crate::mmu::enable_mmu_el1(root, tcr, mair) };
+    root
+}
+
+/// Registers the active GIC handle used for inter-processor interrupts (SGIs).
+pub fn register_ipi_controller(gic: Gic) {
+    let _ = IPI_GIC.call_once(|| gic);
+    clean_cache_for_secondary(
+        core::ptr::addr_of!(IPI_GIC) as usize,
+        core::mem::size_of_val(&IPI_GIC),
+    );
+    barrier::dsb_sy();
+    barrier::sev();
+}
+
+/// Returns the registered IPI interrupt controller, if initialized.
+#[inline]
+pub fn ipi_controller() -> Option<Gic> {
+    IPI_GIC.get().copied()
+}
+
+/// Waits until the boot CPU initializes and registers the GIC, then returns it.
+pub fn wait_for_ipi_controller() -> Gic {
+    loop {
+        if let Some(gic) = ipi_controller() {
+            return gic;
+        }
+        barrier::wfe();
+    }
+}
+
+/// Marks logical CPU `cpu` as having an initialized GIC CPU interface ready for IPIs.
+pub fn mark_cpu_ipi_ready(cpu: usize) {
+    if cpu < MAX_CPUS {
+        IPI_READY_MASK.fetch_or(1u64 << cpu, Ordering::AcqRel);
+        barrier::dsb_sy();
+        barrier::sev();
+    }
+}
+
+/// Returns `true` if logical CPU `cpu` has initialized its GIC interface for IPIs.
+#[inline]
+pub fn is_cpu_ipi_ready(cpu: usize) -> bool {
+    cpu < MAX_CPUS && (IPI_READY_MASK.load(Ordering::Acquire) & (1u64 << cpu)) != 0
+}
+
+/// Returns the bitmask of logical CPUs whose GIC interfaces are ready for IPIs.
+#[inline]
+pub fn ipi_ready_mask() -> u64 {
+    IPI_READY_MASK.load(Ordering::Acquire)
+}
+
+/// Registers a callback invoked when SGI `kind` (`0..16`) is received on any CPU.
+pub fn register_ipi_handler(kind: u8, handler: fn(usize)) {
+    let idx = usize::from(kind);
+    if idx < MAX_IPI_KINDS {
+        IPI_HANDLERS[idx].store(handler as *mut (), Ordering::Release);
+    }
+}
+
+/// Invokes a custom registered IPI handler for `kind`, returning `true` if present.
+pub fn invoke_registered_ipi_handler(kind: u8, cpu: usize) -> bool {
+    let idx = usize::from(kind);
+    if idx >= MAX_IPI_KINDS {
+        return false;
+    }
+    let ptr = IPI_HANDLERS[idx].load(Ordering::Acquire);
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: Only `register_ipi_handler` writes `fn(usize)` pointers into `IPI_HANDLERS`.
+    let handler: fn(usize) = unsafe { core::mem::transmute(ptr) };
+    handler(cpu);
+    true
+}
+
+/// Sends an inter-processor interrupt (`kind` = SGI `0..15`) to `target_cpu`.
+pub fn send_ipi(target_cpu: usize, kind: u8) -> bool {
+    if target_cpu >= MAX_CPUS || usize::from(kind) >= MAX_IPI_KINDS {
+        return false;
+    }
+    if (online_cpu_mask() & (1u64 << target_cpu)) == 0 {
+        return false;
+    }
+    let Some(gic) = ipi_controller() else {
+        return false;
+    };
+    let target_mpidr = CPUS[target_cpu].mpidr.load(Ordering::Acquire);
+    gic.send_sgi_to(kind, target_cpu, target_mpidr);
+    barrier::sev();
+    true
+}
+
+/// Broadcasts IPI `kind` to all other online, IPI-ready CPUs.
+pub fn broadcast_ipi_others(kind: u8) {
+    let me = cpu_id();
+    let mask = online_cpu_mask() & ipi_ready_mask();
+    for cpu in 0..MAX_CPUS {
+        if cpu != me && (mask & (1u64 << cpu)) != 0 {
+            let _ = send_ipi(cpu, kind);
+        }
+    }
+}
+
+fn wait_with_timeout(timeout_us: u64, mut cond: impl FnMut() -> bool) -> bool {
+    let freq = crate::timer::frequency_hz();
+    if freq != 0 {
+        let start = crate::timer::ticks();
+        let limit = crate::timer::us_to_ticks(timeout_us);
+        while !cond() {
+            if crate::timer::ticks().wrapping_sub(start) >= limit {
+                return cond();
+            }
+            core::hint::spin_loop();
+        }
+        return true;
+    }
+    for _ in 0..5_000_000 {
+        if cond() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    cond()
+}
+
+/// Executes `func(target_cpu)` on `target_cpu` synchronously via `IPI_CALL_FUNC`.
+///
+/// Returns `true` if `func` ran to completion within the bounded timeout.
+pub fn smp_call_function_single(target_cpu: usize, func: fn(usize)) -> bool {
+    if target_cpu >= MAX_CPUS {
+        return false;
+    }
+    let me = cpu_id();
+    if target_cpu == me {
+        func(me);
+        return true;
+    }
+    if (online_cpu_mask() & (1u64 << target_cpu)) == 0 || !is_cpu_ipi_ready(target_cpu) {
+        return false;
+    }
+
+    let slot = &CALL_FUNC_SLOTS[target_cpu];
+    let acquired = wait_with_timeout(50_000, || {
+        slot.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    });
+    if !acquired {
+        return false;
+    }
+
+    slot.done.store(false, Ordering::Relaxed);
+    slot.func.store(func as *mut (), Ordering::Release);
+    barrier::dsb_ishst();
+
+    if !send_ipi(target_cpu, IPI_CALL_FUNC) {
+        slot.func.store(core::ptr::null_mut(), Ordering::Release);
+        slot.busy.store(false, Ordering::Release);
+        return false;
+    }
+
+    let completed = wait_with_timeout(200_000, || slot.done.load(Ordering::Acquire));
+    if !completed {
+        let pending = slot.func.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if pending.is_null() {
+            // Target already claimed `func`; allow a brief window for completion.
+            let late_done = wait_with_timeout(20_000, || slot.done.load(Ordering::Acquire));
+            slot.busy.store(false, Ordering::Release);
+            return late_done;
+        }
+        slot.busy.store(false, Ordering::Release);
+        return false;
+    }
+
+    slot.busy.store(false, Ordering::Release);
+    true
+}
+
+/// Handles an incoming [`IPI_CALL_FUNC`] on `cpu`, executing the pending callback
+/// and signaling completion.
+pub fn handle_call_func_ipi(cpu: usize) {
+    if cpu >= MAX_CPUS {
+        return;
+    }
+    let slot = &CALL_FUNC_SLOTS[cpu];
+    let ptr = slot.func.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    if !ptr.is_null() {
+        // SAFETY: Only `smp_call_function_single` writes `fn(usize)` pointers into `slot.func`.
+        let func: fn(usize) = unsafe { core::mem::transmute(ptr) };
+        func(cpu);
+        slot.done.store(true, Ordering::Release);
+        barrier::dsb_ishst();
+    }
 }
 
 /// Returns the number of CPUs currently marked online.
@@ -604,6 +911,8 @@ pub extern "C" fn secondary_rust_entry(cpu_idx: usize) -> ! {
         let dcache_on = (sysreg::read_sctlr_el1() & sysreg::sctlr::C) != 0;
 
         if cpu_idx < MAX_CPUS {
+            // SAFETY: `TPIDR_EL1` stores this CPU's logical ID for lock-free O(1) `cpu_id()`.
+            unsafe { sysreg::write_tpidr_el1(cpu_idx as u64) };
             let cpu = &CPUS[cpu_idx];
             cpu.mpidr.store(mpidr, Ordering::Release);
             cpu.midr.store(midr, Ordering::Release);
@@ -657,7 +966,7 @@ fn run_secondary(logical_id: usize, mpidr: u64) -> ! {
 
 /// Hardware-free verification of SMP stack layout, affinity matching, and trampoline address.
 pub fn selftest_smp_layout() -> bool {
-    if MAX_CPUS != 8 || SECONDARY_STACK_SIZE != 16 * 1024 {
+    if MAX_CPUS != 8 || SECONDARY_STACK_SIZE != 128 * 1024 {
         return false;
     }
 
@@ -722,11 +1031,13 @@ core::arch::global_asm!(
     "    msr  daifset, #0xf",
     "    cmp  x0, #8",
     "    b.hs .Lsec_park",
-    // Set sp to dedicated 16 KiB .bss stack top (100% PC-relative).
+    // Publish logical CPU ID in TPIDR_EL1 immediately for O(1) cpu_id() and asm indexing.
+    "    msr  tpidr_el1, x0",
+    // Set sp to dedicated 128 KiB .bss stack top (100% PC-relative).
     "    adrp x9, __RUSNUX_SECONDARY_STACKS",
     "    add  x9, x9, :lo12:__RUSNUX_SECONDARY_STACKS",
     "    add  x10, x0, #1",
-    "    lsl  x10, x10, #14",
+    "    lsl  x10, x10, #17",
     "    add  x9, x9, x10",
     "    and  x9, x9, #~0xf",
     "    mov  sp, x9",

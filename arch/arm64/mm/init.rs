@@ -1,14 +1,13 @@
 //! Early ARM64 memory discovery and the live EL0 page-table callback.
 
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
 use rusnux_arch::{barrier, tlbflush};
 use rusnux_arch_aarch64::mmu::{
     MmuError, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits,
 };
 pub use rusnux_arch_aarch64::sections;
+use rusnux_kernel_core::current_root_pt;
 use rusnux_kernel_core::mm::pmm::{MAX_RAM_REGIONS, MAX_RESERVED_REGIONS};
-use rusnux_kernel_core::ROOT_PT_PA;
 use rusnux_of::fdt::{Fdt, MemRange, ReservedMemRange};
 
 /// Half-open physical address interval `[base, base + size)`.
@@ -51,6 +50,8 @@ pub struct BootMemory {
     pub reserved: Vec<PhysRegion>,
     /// Physical region occupied by the live DTB.
     pub dtb: PhysRegion,
+    /// Optional physical region occupied by the firmware initramfs image.
+    pub initrd: PhysRegion,
 }
 
 impl BootMemory {
@@ -140,6 +141,7 @@ impl BootMemory {
             text,
             rodata,
             dtb,
+            initrd: PhysRegion::default(),
             ram,
             reserved,
         })
@@ -161,7 +163,7 @@ pub fn map_user_page_cb<A: PageTableAllocator + Default>(
     pa: usize,
     flags: PageFlags,
 ) -> Result<(), MapUserPageError> {
-    let root_pa = ROOT_PT_PA.load(Ordering::Acquire);
+    let root_pa = current_root_pt();
     if root_pa == 0 {
         return Err(MapUserPageError::RootTableUnset);
     }

@@ -1,14 +1,12 @@
 //! PMM-backed identity mappings for block-device boot.
 
-use core::sync::atomic::Ordering;
-
 use rusnux_arch::{barrier, sysreg, tlbflush, KernelSegments, WxKind};
 use rusnux_arch_aarch64::mmu::{
     MmuError, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, BLOCK_2M,
     MAIR_DEFAULT, PAGE_SIZE,
 };
 use rusnux_kernel_core::mm::pmm::PMM;
-use rusnux_kernel_core::{log_info, log_warn, platform_ops, ROOT_PT_PA};
+use rusnux_kernel_core::{kernel_root_pt, log_info, log_warn, platform_ops, set_kernel_root_pt};
 
 use crate::init::{BootMemory, PhysRegion};
 
@@ -77,7 +75,7 @@ impl Tables {
     /// Prepares identity-mapping tables or reuses the already active kernel root.
     pub fn prepare(memory: &BootMemory) -> Result<Self, &'static str> {
         if rusnux_arch::mmu::is_mmu_enabled() {
-            let root_pa = ROOT_PT_PA.load(Ordering::Acquire);
+            let root_pa = kernel_root_pt();
             if root_pa == 0 {
                 return Err("no kernel-owned translation tables");
             }
@@ -121,7 +119,9 @@ impl Tables {
         if !unsafe { mmu::enable_mmu_el1(self.root_pa, tcr, MAIR_DEFAULT) } {
             return Err("enable_mmu_el1 returned false");
         }
-        ROOT_PT_PA.store(self.root_pa, Ordering::Release);
+        set_kernel_root_pt(self.root_pa);
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        rusnux_arch_aarch64::smp::publish_secondary_mmu(self.root_pa, tcr, MAIR_DEFAULT);
         platform_ops::notify_mmu_enabled();
         log_info!(
             "mmu",
@@ -198,7 +198,7 @@ fn map_kernel<A: PageTableAllocator>(
         }
     }
 
-    for r in [memory.image, memory.dtb] {
+    for r in [memory.image, memory.dtb, memory.initrd] {
         if r.size > 0 {
             let mut addr = align_down_u64(r.base, BLOCK_2M as u64);
             let end = align_up_u64(r.base.saturating_add(r.size), BLOCK_2M as u64);
@@ -276,6 +276,7 @@ mod tests {
             ram: vec![PhysRegion::new(0x4000_0000, 0x0800_0000)],
             reserved: Vec::new(),
             dtb: PhysRegion::new(0x4700_0000, 0x1_0000),
+            initrd: PhysRegion::default(),
         }
     }
 

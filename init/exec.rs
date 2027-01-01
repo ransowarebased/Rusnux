@@ -32,7 +32,7 @@ fn update_page<T>(
     if !(EXE_LOAD_BIAS..INIT_STACK_TOP).contains(&(va as u64)) {
         return Err(());
     }
-    let root = rusnux_kernel_core::ROOT_PT_PA.load(core::sync::atomic::Ordering::Acquire);
+    let root = rusnux_kernel_core::current_root_pt();
     if root == 0 {
         return Err(());
     }

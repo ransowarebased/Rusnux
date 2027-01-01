@@ -1,7 +1,8 @@
 param(
-    [int]$TimeoutSeconds = 10,
+    [int]$TimeoutSeconds = 15,
     [string]$Memory = "512M",
     [string]$Cpu = "cortex-a53",
+    [int]$Cpus = 4,
     [ValidateSet("2", "3", "both")]
     [string]$GicVersion = "both"
 )
@@ -40,10 +41,11 @@ $AllLogs = @()
 
 foreach ($Ver in $GicVersions) {
     $Machine = if ($Ver -eq "3") { "virt,gic-version=3" } else { "virt" }
-    Write-Host "=== Booting rusnux in QEMU $Machine ($Cpu, $Memory) ===" -ForegroundColor Cyan
+    Write-Host "=== Booting rusnux in QEMU $Machine ($Cpu, -smp $Cpus, $Memory) ===" -ForegroundColor Cyan
     $ArgsList = @(
         "-M", $Machine,
         "-cpu", $Cpu,
+        "-smp", "$Cpus",
         "-m", $Memory,
         "-nographic",
         "-no-reboot",
@@ -104,6 +106,11 @@ foreach ($Ver in $GicVersions) {
     }
     if ($Ver -eq "2" -and $OutText -notmatch "GICv2=") {
         throw "GICv2 was not detected under $Machine!"
+    }
+    if ($Cpus -gt 1 -and (
+        -not $OutText.Contains("online=$Cpus ") -or
+        -not $OutText.Contains("PASS ipi_selftest online=$Cpus"))) {
+        throw "SMP bring-up or IPI selftest failed under $Machine (-smp $Cpus)!"
     }
     if (-not $OutText.Contains("[EL0] uname.sysname: Rusnux") -or
         -not $OutText.Contains("[EL0] ALL SYSCALL CHECKS PASSED!")) {

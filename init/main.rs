@@ -7,9 +7,11 @@
 
 extern crate alloc;
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rusnux_arch::{
-    boot::park_cpu, cputype::MidrInfo, irq, mmu, power, psci_ctl as psci, timer, BootInfo,
+    boot::park_cpu, cputype, cputype::MidrInfo, irq, mmu, power, psci_ctl as psci, smp, timer,
+    BootInfo,
 };
 use rusnux_arm64_mm::{init as memory, paging, ptdump};
 use rusnux_arm64_process as process;
@@ -167,7 +169,7 @@ fn kernel_init(memory: &memory::BootMemory, label: &str, args: &str) -> bool {
     false
 }
 
-fn register_boot_pmm(memory: &memory::BootMemory, supervised_boot: bool) {
+fn register_boot_pmm(memory: &memory::BootMemory) {
     let (total_ram, reserved_bytes) = {
         let mut pmm = rusnux_kernel_core::mm::pmm::PMM.lock();
         for r in &memory.ram {
@@ -183,10 +185,8 @@ fn register_boot_pmm(memory: &memory::BootMemory, supervised_boot: bool) {
         let stats = pmm.stats();
         (stats.total_ram_bytes, stats.reserved_bytes)
     };
-    if supervised_boot {
-        paging::enable_early_mmu(memory);
-        watchdog::progress();
-    }
+    paging::enable_early_mmu(memory);
+    watchdog::progress();
     let heap_stats = GLOBAL_HEAP.stats();
     log_info!(
         "mm",
@@ -198,6 +198,81 @@ fn register_boot_pmm(memory: &memory::BootMemory, supervised_boot: bool) {
         reserved_bytes / 1024,
         heap_stats.total_bytes / 1024
     );
+}
+
+static IPI_TEST_HITS: [AtomicUsize; smp::MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; smp::MAX_CPUS];
+static IPI_TEST_CPU: [AtomicUsize; smp::MAX_CPUS] =
+    [const { AtomicUsize::new(usize::MAX) }; smp::MAX_CPUS];
+static IPI_TEST_MPIDR: [AtomicU64; smp::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; smp::MAX_CPUS];
+
+fn ipi_selftest_cb(cpu: usize) {
+    if cpu < smp::MAX_CPUS {
+        IPI_TEST_CPU[cpu].store(smp::cpu_id(), Ordering::Release);
+        IPI_TEST_MPIDR[cpu].store(cputype::read_mpidr_el1(), Ordering::Release);
+        IPI_TEST_HITS[cpu].fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn run_smp_ipi_selftest() -> bool {
+    let expected = platform::expected_sched_cpu_mask();
+    let ready = platform::wait_for_sched_cpus_ready(200_000);
+    if expected == 0 {
+        return true;
+    }
+    if ready != expected {
+        log_warn!(
+            "smp",
+            "FAIL ipi_selftest ready=0x{:x} expected=0x{:x}",
+            ready,
+            expected
+        );
+        return false;
+    }
+    let mut tested = 0usize;
+    let mut all_ok = true;
+    for cpu in 1..smp::MAX_CPUS {
+        if (ready & (1u64 << cpu)) == 0 {
+            continue;
+        }
+        IPI_TEST_HITS[cpu].store(0, Ordering::Release);
+        IPI_TEST_CPU[cpu].store(usize::MAX, Ordering::Release);
+        IPI_TEST_MPIDR[cpu].store(0, Ordering::Release);
+        let called = smp::smp_call_function_single(cpu, ipi_selftest_cb);
+        let hits = IPI_TEST_HITS[cpu].load(Ordering::Acquire);
+        let got_cpu = IPI_TEST_CPU[cpu].load(Ordering::Acquire);
+        let got_mpidr = IPI_TEST_MPIDR[cpu].load(Ordering::Acquire);
+        let want_mpidr = smp::read_cpu_mpidr(cpu).unwrap_or(u64::MAX);
+        let ok = called
+            && hits == 1
+            && got_cpu == cpu
+            && smp::mpidr_affinity_key(got_mpidr) == smp::mpidr_affinity_key(want_mpidr);
+        if !ok {
+            log_warn!(
+                "smp",
+                "FAIL ipi_selftest cpu={} called={} hits={} got_cpu={} mpidr=0x{:x}",
+                cpu,
+                called,
+                hits,
+                got_cpu,
+                got_mpidr
+            );
+            all_ok = false;
+        }
+        tested += 1;
+    }
+    if all_ok {
+        log_info!(
+            "smp",
+            "PASS ipi_selftest online={} tested={} mask=0x{:x} ipi_mask=0x{:x}",
+            smp::online_cpu_count(),
+            tested,
+            smp::online_cpu_mask(),
+            ready
+        );
+    }
+    all_ok
 }
 
 #[cfg(feature = "selftests")]
@@ -233,6 +308,7 @@ fn locate_boot_initrd(
         }
     };
     if let Some(r) = initrd {
+        memory.initrd = r;
         memory.reserved.push(r);
     }
     initrd
@@ -320,6 +396,88 @@ fn finish_boot(
     }
 }
 
+fn print_boot_banner(
+    boot: &BootInfo,
+    machine: &platform::Machine,
+    psci: &rusnux_arch::PsciClient,
+) {
+    let midr = MidrInfo::decode(boot.cpu_info());
+    kprintln!("================================================================");
+    kprintln!(
+        "  Rusnux v0.1.0 ({} no_std, zero-Linux Rust kernel)",
+        rusnux_arch::abi::ARCH_NAME
+    );
+    kprintln!(
+        "  Board: {} | Multi-platform DT-driven architecture",
+        platform::board_name()
+    );
+    kprintln!("================================================================");
+    platform::report_early_devices(machine);
+    log_info!(
+        "boot",
+        "entry_el=EL{} mpidr=0x{:x} midr=0x{:08x} (impl=0x{:02x} part=0x{:03x}) dtb=0x{:x}",
+        boot.privilege_level(),
+        boot.cpu_id(),
+        boot.cpu_info(),
+        midr.implementer,
+        midr.part_num,
+        boot.dtb_ptr()
+    );
+    log_info!(
+        "timer",
+        "CNTFRQ_EL0={} Hz uptime={} us",
+        timer::frequency_hz(),
+        timer::uptime_us()
+    );
+    let (psci_maj, psci_min) = psci.version();
+    log_info!(
+        "psci",
+        "conduit={:?} version={}.{}",
+        psci.conduit(),
+        psci_maj,
+        psci_min
+    );
+}
+
+fn run_initrd_workload(
+    initrd: Option<memory::PhysRegion>,
+    machine: &platform::Machine,
+    args: &str,
+    heartbeat_test: Option<u64>,
+) -> Option<bool> {
+    let Some(r) = initrd else {
+        log_info!("init", "no initramfs supplied; skipping EL0 init");
+        return None;
+    };
+    let option = |key: &str| args.split_ascii_whitespace().any(|s| s == key);
+    // SAFETY: The firmware range is inside identity RAM, excluded from PMM and
+    // disjoint from the running Image and DTB. The archive is never mutated.
+    let data = unsafe { core::slice::from_raw_parts(r.base as *const u8, r.size as usize) };
+    if option("rusnux.el0-probe=1") || heartbeat_test.is_some() {
+        let gic = platform::virt_irq_controller(machine).and_then(|(gic, v3)| v3.then_some(gic));
+        let probe_res = initramfs::RamFs::parse(data).and_then(|fs| {
+            let path = boot_arg(args, "rdinit").unwrap_or("/init");
+            fs.executable(path)
+                .map(|bytes| init_smoke::run_el0_init_smoke(bytes, gic))
+        });
+        return Some(probe_res.unwrap_or(false));
+    }
+    let preempt_gic = platform::virt_irq_controller(machine).map(|(gic, _)| gic);
+    let rc = initramfs::RamFs::parse(data)
+        .ok_or(rusnux_linux_compat::errno::Errno::EINVAL)
+        .and_then(|fs| {
+            run_init_process(
+                fs,
+                args,
+                option("rusnux.trace=1"),
+                preempt_gic,
+                platform::timer_ppis(),
+            )
+        });
+    log_info!("init", "shell exit={:?}", rc);
+    Some(rc == Ok(0))
+}
+
 /// Primary Rust entry point invoked from the ARM64 boot stub in EL1.
 ///
 /// Initializes trap vectors, early heap, console, FDT/PMM, GIC, VFS syscall runtime,
@@ -367,11 +525,12 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     } else {
         None
     };
-    if plat.supervised_boot || reset_test || heartbeat_test.is_some() {
+    let watchdog_mode = plat.supervised_boot || reset_test || heartbeat_test.is_some();
+    if watchdog_mode {
         if timer::frequency_hz() == 0 {
             panic!("unavailable architectural counter");
         }
-        let smp = platform::start_watchdog(&psci, boot.cpu_id());
+        let smp_report = platform::start_watchdog(&psci, boot.cpu_id());
         let ready = watchdog::ready();
         if plat.supervised_boot {
             if !ready {
@@ -385,10 +544,10 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         log_info!(
             "smp",
             "attempted={} online={} mask=0x{:x} errs={} reset_cpu_live={}",
-            smp.attempted,
-            smp.online_count,
-            smp.online_mask,
-            smp.errors,
+            smp_report.attempted,
+            smp_report.online_count,
+            smp_report.online_mask,
+            smp_report.errors,
             ready
         );
         if !ready {
@@ -400,52 +559,26 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         }
     }
 
-    let midr = MidrInfo::decode(boot.cpu_info());
-    kprintln!("================================================================");
-    kprintln!(
-        "  Rusnux v0.1.0 ({} no_std, zero-Linux Rust kernel)",
-        rusnux_arch::abi::ARCH_NAME
-    );
-    kprintln!(
-        "  Board: {} | Multi-platform DT-driven architecture",
-        platform::board_name()
-    );
-    kprintln!("================================================================");
-    platform::report_early_devices(&machine);
-
-    log_info!(
-        "boot",
-        "entry_el=EL{} mpidr=0x{:x} midr=0x{:08x} (impl=0x{:02x} part=0x{:03x}) dtb=0x{:x}",
-        boot.privilege_level(),
-        boot.cpu_id(),
-        boot.cpu_info(),
-        midr.implementer,
-        midr.part_num,
-        boot.dtb_ptr()
-    );
-    log_info!(
-        "timer",
-        "CNTFRQ_EL0={} Hz uptime={} us",
-        timer::frequency_hz(),
-        timer::uptime_us()
-    );
-
+    print_boot_banner(&boot, &machine, &psci);
     rusnux_kernel_core::rng::seed_global_rng_from_fdt(&tree);
-    let (psci_maj, psci_min) = psci.version();
-    log_info!(
-        "psci",
-        "conduit={:?} version={}.{}",
-        psci.conduit(),
-        psci_maj,
-        psci_min
-    );
 
     let initrd = locate_boot_initrd(plat.load_initrd, &tree, &mut memory);
     watchdog::progress();
-    register_boot_pmm(&memory, plat.supervised_boot);
+    register_boot_pmm(&memory);
 
     platform::init_irq(&machine);
     watchdog::progress();
+    if !watchdog_mode {
+        let smp_report = platform::start_smp(&psci, boot.cpu_id());
+        log_info!(
+            "smp",
+            "attempted={} online={} mask=0x{:x} errs={}",
+            smp_report.attempted,
+            smp_report.online_count,
+            smp_report.online_mask,
+            smp_report.errors
+        );
+    }
     if plat.supervised_boot {
         init_supervised_devices(plat.has_button_observer, heartbeat_test, args);
     }
@@ -454,6 +587,7 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         "GIC initialized (SCTLR_EL1=0x{:x})",
         mmu::paging_status()
     );
+    let smp_ipi_ok = run_smp_ipi_selftest();
 
     // The DTB stays reserved and identity-mapped, so `sysfs` can borrow it.
     rusnux_kernel_core::of_kobj::publish_firmware_tree(tree.as_bytes());
@@ -465,45 +599,13 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
     let summary = run_boot_selftests(boot.dtb_ptr());
 
     let smoke_result = if plat.load_initrd {
-        if let Some(r) = initrd {
-            // SAFETY: The firmware range is inside identity RAM, excluded from PMM and
-            // disjoint from the running Image and DTB. The archive is never mutated.
-            let data = unsafe { core::slice::from_raw_parts(r.base as *const u8, r.size as usize) };
-            if option("rusnux.el0-probe=1") || heartbeat_test.is_some() {
-                let gic = platform::virt_irq_controller(&machine)
-                    .and_then(|(gic, v3)| v3.then_some(gic));
-                let probe_res = initramfs::RamFs::parse(data).and_then(|fs| {
-                    let path = boot_arg(args, "rdinit").unwrap_or("/init");
-                    fs.executable(path)
-                        .map(|bytes| init_smoke::run_el0_init_smoke(bytes, gic))
-                });
-                Some(probe_res.unwrap_or(false))
-            } else {
-                let preempt_gic = platform::virt_irq_controller(&machine).map(|(gic, _)| gic);
-                let rc = initramfs::RamFs::parse(data)
-                    .ok_or(rusnux_linux_compat::errno::Errno::EINVAL)
-                    .and_then(|fs| {
-                        run_init_process(
-                            fs,
-                            args,
-                            option("rusnux.trace=1"),
-                            preempt_gic,
-                            platform::timer_ppis(),
-                        )
-                    });
-                log_info!("init", "shell exit={:?}", rc);
-                Some(rc == Ok(0))
-            }
-        } else {
-            log_info!("init", "no initramfs supplied; skipping EL0 init");
-            None
-        }
+        run_initrd_workload(initrd, &machine, args, heartbeat_test)
     } else {
         run_block_workload(&memory, args)
     };
 
     #[cfg(feature = "selftests")]
-    if summary.all_passed() && smoke_result != Some(false) {
+    if summary.all_passed() && smp_ipi_ok && smoke_result != Some(false) {
         kprintln!(
             "[SELFTEST] ALL PASSED ({}/{})",
             summary.passed,
@@ -511,15 +613,21 @@ pub extern "Rust" fn kernel_entry(boot: BootInfo) -> ! {
         );
     } else {
         kprintln!(
-            "[SELFTEST] FAILED ({} failed / {} total, init_smoke={:?})",
+            "[SELFTEST] FAILED ({} failed / {} total, smp_ipi={}, init_smoke={:?})",
             summary.failed,
             summary.total,
+            smp_ipi_ok,
             smoke_result
         );
     }
     #[cfg(not(feature = "selftests"))]
-    if smoke_result == Some(false) {
-        log_warn!("init", "boot smoke failed (init_smoke={:?})", smoke_result);
+    if !smp_ipi_ok || smoke_result == Some(false) {
+        log_warn!(
+            "init",
+            "boot smoke failed (smp_ipi={}, init_smoke={:?})",
+            smp_ipi_ok,
+            smoke_result
+        );
     }
 
     finish_boot(plat.supervised_boot, plat.auto_reset_seconds, heartbeat_test, args)

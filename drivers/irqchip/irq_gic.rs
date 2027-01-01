@@ -66,6 +66,18 @@ impl GicV2 {
         unsafe { mmio_write32(self.gicd_base + gicv2_reg::GICD_ICPENDR0, 1u32 << intid) };
         barrier::dsb_sy();
     }
+
+    /// Reads the raw `GICC_IAR` register, retaining SGI source `CPUID` bits `[12:10]`.
+    pub fn acknowledge_raw(&self) -> u32 {
+        // SAFETY: Assumes `gicc_base` is a valid, device-mapped GICv2 CPU Interface.
+        unsafe { mmio_read32(self.gicc_base + gicv2_reg::GICC_IAR) }
+    }
+
+    /// Writes the raw `GICC_IAR` token back to `GICC_EOIR` (preserving SGI source `CPUID`).
+    pub fn end_of_irq_raw(&self, raw: u32) {
+        // SAFETY: Assumes `gicc_base` is a valid, device-mapped GICv2 CPU Interface.
+        unsafe { mmio_write32(self.gicc_base + gicv2_reg::GICC_EOIR, raw) };
+    }
 }
 
 impl InterruptController for GicV2 {
@@ -104,7 +116,8 @@ impl InterruptController for GicV2 {
         // SAFETY: Assumes `gicd_base` and `gicc_base` are valid, device-mapped GICv2
         // frames accessible at the current EL.
         unsafe {
-            // Enable SGIs (0..15) and set default PPI/SGI priority.
+            // Quiesce stale PPIs (16..31) before enabling SGIs (0..15).
+            mmio_write32(self.gicd_base + gicv2_reg::GICD_ICENABLER, 0xFFFF_0000);
             mmio_write32(self.gicd_base + gicv2_reg::GICD_ISENABLER, 0x0000_FFFF);
             mmio_write32(self.gicc_base + gicv2_reg::GICC_PMR, 0xFF);
             mmio_write32(self.gicc_base + gicv2_reg::GICC_CTLR, 1);
@@ -169,6 +182,7 @@ impl InterruptController for GicV2 {
 
     fn send_sgi(&self, intid: u8, target_list: u16, _aff1: u8) {
         let val = ((u32::from(target_list) & 0xff) << 16) | (u32::from(intid) & 0x0f);
+        barrier::dsb_ishst();
         // SAFETY: Assumes `gicd_base` is a valid, device-mapped GICv2 Distributor.
         unsafe { mmio_write32(self.gicd_base + gicv2_reg::GICD_SGIR, val) };
     }

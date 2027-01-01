@@ -4,8 +4,8 @@
 pub const MMIO: &[(usize, usize)] = &[(super::GICD_BASE, 0x0800_0000)];
 /// Identity window for the kernel, heap, test backing pages and DTB.
 pub const RAM_WINDOW: (usize, usize) = (super::RAM_BASE, 0x4000_0000);
-/// The smoke image only starts the primary CPU.
-pub const SMP: bool = false;
+/// Multi-core SMP bring-up is driven from firmware `/cpus/cpu*` nodes on virt.
+pub const SMP: bool = true;
 
 /// Additional reserved RAM outside the firmware map.
 pub fn reserved_memory() -> impl Iterator<Item = (usize, usize)> {
