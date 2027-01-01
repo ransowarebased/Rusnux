@@ -18,6 +18,10 @@ pub const MSR_LSTAR: u32 = 0xc000_0082;
 pub const MSR_SYSCALL_MASK: u32 = 0xc000_0084;
 /// `FS` segment base, the x86-64 user TLS pointer.
 pub const MSR_FS_BASE: u32 = 0xc000_0100;
+/// `GS` segment base, active kernel per-CPU pointer in Ring 0.
+pub const MSR_GS_BASE: u32 = 0xc000_0101;
+/// Swapped `GS` base exchanged with [`MSR_GS_BASE`] by `swapgs`.
+pub const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
 
 /// `EFER`: enable `SYSCALL`/`SYSRET`.
 pub const EFER_SCE: u64 = 1 << 0;

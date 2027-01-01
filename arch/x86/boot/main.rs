@@ -7,8 +7,12 @@ use crate::{halt, serial};
 use crate::{kernel, mm::init as mm_init};
 use core::{cell::UnsafeCell, panic::PanicInfo};
 #[cfg(feature = "userspace")]
+use rusnux_arch_x86::acpi::{discover_cpus_from_efi, EfiConfigurationTable};
+#[cfg(feature = "userspace")]
 use rusnux_arch_x86::boot::pe::{loaded_image_info, EfiGuid, HandleProtocolFn};
 use rusnux_arch_x86::irqflags;
+#[cfg(feature = "userspace")]
+use rusnux_arch_x86::processor;
 
 const INVALID_PARAMETER: usize = (1 << 63) | 2;
 
@@ -23,6 +27,10 @@ struct SystemTable {
     header_and_console: [u64; 11],
     runtime: *const Runtime,
     boot: *const BootServices,
+    #[cfg(feature = "userspace")]
+    number_of_table_entries: usize,
+    #[cfg(feature = "userspace")]
+    configuration_table: *const EfiConfigurationTable,
 }
 
 #[repr(C)]
@@ -48,6 +56,8 @@ struct BootServices {
 
 #[cfg(feature = "userspace")]
 const _: () = {
+    assert!(core::mem::offset_of!(SystemTable, number_of_table_entries) == 104);
+    assert!(core::mem::offset_of!(SystemTable, configuration_table) == 112);
     assert!(core::mem::offset_of!(BootServices, get_map) == 56);
     assert!(core::mem::offset_of!(BootServices, handle_protocol) == 152);
     assert!(core::mem::offset_of!(BootServices, exit) == 232);
@@ -90,12 +100,18 @@ unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> u
     // SAFETY: the entry ABI supplies a valid table until ExitBootServices succeeds.
     let boot = unsafe { &*(*table).boot };
     #[cfg(feature = "userspace")]
-    // SAFETY: Loaded image, GOP, and clock callbacks are queried before firmware handoff.
-    let (loaded, screen, clock) = unsafe {
+    // SAFETY: Loaded image, GOP, ACPI MADT, and clock callbacks are queried before firmware handoff.
+    let (loaded, screen, clock, acpi_cpus) = unsafe {
         let loaded = loaded_image_info(boot.handle_protocol, image);
         let screen = kernel::console::locate(boot.locate);
         let clock = kernel::Clock::start((*(*table).runtime).get_time, boot.stall);
-        (loaded, screen, clock)
+        let bsp_apic_id = processor::initial_apic_id();
+        let acpi_cpus = discover_cpus_from_efi(
+            (*table).number_of_table_entries,
+            (*table).configuration_table,
+            bsp_apic_id,
+        );
+        (loaded, screen, clock, acpi_cpus)
     };
     // This single EFI entry exclusively owns the static scratch buffer.
     let map = MAP.0.get().cast::<u8>();
@@ -134,7 +150,9 @@ unsafe extern "efiapi" fn efi_main(image: usize, table: *const SystemTable) -> u
                         };
                         // SAFETY: firmware has released the CPU; mm_init owns the new stack,
                         // heap, PMM, and boot W^X page tables.
-                        unsafe { mm_init::enter(screen, clock, loaded, descriptors, stride) }
+                        unsafe {
+                            mm_init::enter(screen, clock, loaded, acpi_cpus, descriptors, stride)
+                        }
                     }
                 }
                 serial(b"No conventional RAM\r\n");

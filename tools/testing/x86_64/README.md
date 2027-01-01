@@ -1,7 +1,9 @@
 # x86-64 TrixiePup tests
 
 The disk-root and RAM-only profiles run original x86-64 ELF programs in ring 3
-after Rusnux exits UEFI boot services. Each profile uses a separate EFI build and a single virtual CPU.
+after Rusnux exits UEFI boot services. Each profile uses a separate EFI build
+and supports multi-CPU SMP via ACPI MADT discovery, a W^X low-memory AP
+trampoline, and INIT-SIPI-SIPI on both x2APIC and xAPIC.
 
 | Profile | Inputs and checks |
 | --- | --- |
@@ -27,10 +29,13 @@ python tools/testing/test-x86_64.py --abi-only
 and last as the shell. Dynamic linking, pipes and the original programs are only
 covered by the suites below.
 
-This script boots each suite twice: with `-cpu max` and with
-`-cpu max,-x2apic`. It checks the serial log for `x2APIC timer enabled` and
-`xAPIC timer enabled` respectively. QEMU emulates x2APIC since version 9.0; with
-an older one, both boots use xAPIC and the script says so.
+This script boots each suite twice with `-smp 4`: once with `-cpu max` and once
+with `-cpu max,-x2apic`. It checks the serial log for `x2APIC timer enabled`
+and `xAPIC timer enabled` respectively, confirms all 4 CPUs come online
+(`x86_64 SMP online=4 mask=0xf`), verifies cross-CPU IPI delivery
+(`x86_64 SMP IPI selftest PASSED`), and verifies Ring-3 execution pinned to
+CPU 1 inside `abi.S`. QEMU emulates x2APIC since version 9.0; with an older
+one, both boots use xAPIC and the script says so.
 
 ## RAM-only regression suite
 

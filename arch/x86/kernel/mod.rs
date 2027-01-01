@@ -12,9 +12,11 @@ use alloc::string::{String, ToString};
 #[cfg(feature = "disk-root")]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use rusnux_arch_x86::acpi::AcpiCpuTable;
 use rusnux_arch_x86::apic::{self, ApicMode};
 use rusnux_arch_x86::exceptions::TrapFrame;
-use rusnux_arch_x86::irq;
+use rusnux_arch_x86::{irq, smp};
 use rusnux_arch_x86::timer::{self, rdtsc};
 use rusnux_arch_x86::usermode::{
     self, enter_user_mode_with_spsr, install_tables, register_fault_handler,
@@ -98,8 +100,88 @@ impl Clock {
 }
 
 fn on_syscall(frame: &mut TrapFrame) {
-    // One CPU runs every task, so nobody else can hold the runtime lock.
-    do_syscall(frame, true);
+    do_syscall(frame, smp::online_cpu_count() <= 1);
+}
+
+static SMP_IPI_PROBE_MASK: AtomicU64 = AtomicU64::new(0);
+
+fn smp_ipi_probe_cb(expected_cpu: usize) {
+    let actual = smp::cpu_id();
+    if actual == expected_cpu && actual < smp::MAX_CPUS {
+        SMP_IPI_PROBE_MASK.fetch_or(1u64 << actual, Ordering::AcqRel);
+    }
+}
+
+fn ap_sched_entry(cpu: usize) -> ! {
+    rusnux_kernel_core::task::secondary_sched_loop(cpu)
+}
+
+fn serial_dec(mut v: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    if v == 0 {
+        serial(b"0");
+        return;
+    }
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    serial(&buf[i..]);
+}
+
+fn serial_hex_compact(mut v: u64) {
+    let mut buf = [0u8; 16];
+    let mut i = buf.len();
+    if v == 0 {
+        serial(b"0");
+        return;
+    }
+    while v > 0 {
+        i -= 1;
+        buf[i] = b"0123456789abcdef"[(v & 0xf) as usize];
+        v >>= 4;
+    }
+    serial(&buf[i..]);
+}
+
+fn bring_up_smp(acpi_cpus: AcpiCpuTable, boot_cr3: usize) {
+    smp::init_bsp(apic::current_apic_id());
+    // SAFETY: BSP tables, APIC clock, and W^X trampoline pages are initialized.
+    let report = unsafe { smp::bring_up_aps(acpi_cpus.as_slice(), boot_cr3, ap_sched_entry) };
+    serial(b"x86_64 SMP online=");
+    serial_dec(report.online_count);
+    serial(b" mask=0x");
+    serial_hex_compact(report.online_mask);
+    serial(b"\r\n");
+    if report.errors != 0 {
+        serial(b"FAILED x86_64 SMP bring-up errors=");
+        serial_dec(report.errors);
+        serial(b"\r\n");
+        halt();
+    }
+    let expected_aps = report.online_mask & !1u64;
+    if expected_aps != 0 {
+        SMP_IPI_PROBE_MASK.store(0, Ordering::Release);
+        for cpu in 1..smp::MAX_CPUS {
+            if (expected_aps & (1u64 << cpu)) == 0 {
+                continue;
+            }
+            if !smp::smp_call_function_single(cpu, smp_ipi_probe_cb) {
+                serial(b"FAILED x86_64 SMP IPI call_function_single cpu=");
+                serial_dec(cpu);
+                serial(b"\r\n");
+                halt();
+            }
+        }
+        let seen = SMP_IPI_PROBE_MASK.load(Ordering::Acquire);
+        if seen != expected_aps {
+            serial(b"FAILED x86_64 SMP IPI probe mask mismatch\r\n");
+            halt();
+        }
+        serial(b"x86_64 SMP IPI selftest PASSED\r\n");
+    }
 }
 
 fn on_fault(frame: &mut TrapFrame, trap_nr: usize, error_code: u64, cr2: u64) -> bool {
@@ -373,7 +455,13 @@ fn wall_clock_secs() -> u32 {
     (rusnux_kernel_core::wall_clock_epoch() + timer::uptime_ns() / 1_000_000_000) as u32
 }
 
-pub(crate) fn run(screen: console::Screen, clock: Clock, layout: UserLayout, boot_cr3: usize) -> ! {
+pub(crate) fn run(
+    screen: console::Screen,
+    clock: Clock,
+    layout: UserLayout,
+    boot_cr3: usize,
+    acpi_cpus: AcpiCpuTable,
+) -> ! {
     timer::set_frequency_hz(clock.hz);
     set_wall_clock_epoch(clock.epoch);
     runtime::set_compat_release("0.1");
@@ -400,6 +488,7 @@ pub(crate) fn run(screen: console::Screen, clock: Clock, layout: UserLayout, boo
         serial(b"FAILED timer tick while idle\r\n");
         halt();
     }
+    bring_up_smp(acpi_cpus, boot_cr3);
     let _ = usermode::is_user_mode_active();
 
     #[cfg(not(feature = "disk-root"))]

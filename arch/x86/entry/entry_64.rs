@@ -1,9 +1,10 @@
-//! x86-64 Ring-3 transition and `SYSCALL`/IDT tables (Linux
+//! x86-64 Ring-3 transition and per-CPU `SYSCALL`/IDT tables (Linux
 //! `arch/x86/entry/entry_64.S` + `arch/x86/kernel/idt.c`).
 //!
-//! Operates directly on [`TrapFrame`] with no intermediate context struct. The
-//! timer interrupt is handed to [`irq::on_irq`](crate::irq::on_irq). System calls
-//! run with interrupts enabled; exception and interrupt handlers do not.
+//! Operates directly on per-CPU [`TrapFrame`] slots pointed to by `GS`
+//! (`MSR_GS_BASE` in Ring 0, swapped via `swapgs` on every Ring-3 <-> Ring-0
+//! transition). Each CPU owns its own GDT, TSS, 64 KiB fault/IRQ stack,
+//! `TrapFrame` slot, and kernel unwind state; the IDT is shared across CPUs.
 //!
 //! Public entry signatures match `rusnux_asm_generic::usermode` so the generic
 //! `rusnux-arch` facade and `rusnux-kernel-core` compile unchanged across
@@ -12,6 +13,7 @@
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 use crate::exceptions::TrapFrame;
+use crate::kernel::smp::MAX_CPUS;
 
 /// Masked user-mode status constant (ARM64 `SPSR_EL0T_MASKED` parity: bit 7 = IRQ masked).
 pub const SPSR_EL0T_MASKED: u64 = 0x3c0;
@@ -20,21 +22,43 @@ pub const SPSR_EL0T_IRQ_UNMASKED: u64 = 0x340;
 /// Fully unmasked user-mode status constant (bit 7 clear -> enables `RFLAGS.IF`).
 pub const SPSR_EL0T_UNMASKED: u64 = 0x0;
 
-static USER_ACTIVE: AtomicBool = AtomicBool::new(false);
-static LAST_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+static USER_ACTIVE: [AtomicBool; MAX_CPUS] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+static LAST_EXIT_CODE: [AtomicI32; MAX_CPUS] = [
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+];
 static SYSCALL_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static FAULT_HANDLER: AtomicUsize = AtomicUsize::new(0);
 
-/// Returns `true` if a process entered via [`enter_user_mode`] is currently active.
+/// Returns `true` if a process entered via [`enter_user_mode`] or
+/// [`enter_user_frame`] is currently active on the calling CPU.
 #[inline]
 pub fn is_user_mode_active() -> bool {
-    USER_ACTIVE.load(Ordering::Acquire)
+    let cpu = current_cpu_id();
+    USER_ACTIVE[cpu].load(Ordering::Acquire)
 }
 
-/// Returns the exit code recorded by the most recent [`exit_user_mode`] call.
+/// Returns the exit code recorded by the most recent [`exit_user_mode`] call on
+/// the calling CPU.
 #[inline]
 pub fn last_exit_code() -> i32 {
-    LAST_EXIT_CODE.load(Ordering::Acquire)
+    let cpu = current_cpu_id();
+    LAST_EXIT_CODE[cpu].load(Ordering::Acquire)
 }
 
 /// Registers the `SYSCALL` handler invoked with the live Ring-3 [`TrapFrame`].
@@ -64,12 +88,19 @@ mod imp {
     use super::*;
     use core::arch::{asm, global_asm};
     use core::cell::UnsafeCell;
+    use core::mem::{offset_of, size_of};
 
     use crate::exceptions::{FxState, TrapFrame, USER_CS, USER_SS};
+    use crate::kernel::apic::{
+        self, IPI_CALL_FUNC_VECTOR, IPI_RESCHEDULE_VECTOR, IPI_STOP_VECTOR, LOCAL_TIMER_VECTOR,
+        SPURIOUS_APIC_VECTOR,
+    };
+    use crate::kernel::{irq, smp};
     use crate::msr::{rdmsr, wrmsr};
-    use crate::kernel::apic::{self, LOCAL_TIMER_VECTOR, SPURIOUS_APIC_VECTOR};
-    use crate::kernel::irq;
-    use crate::msr_index::{EFER_NXE, EFER_SCE, MSR_EFER, MSR_LSTAR, MSR_STAR, MSR_SYSCALL_MASK};
+    use crate::msr_index::{
+        EFER_NXE, EFER_SCE, MSR_EFER, MSR_GS_BASE, MSR_KERNEL_GS_BASE, MSR_LSTAR, MSR_STAR,
+        MSR_SYSCALL_MASK,
+    };
     use crate::{irqflags, processor};
 
     const EFLAGS_FIXED: u64 = 1 << 1;
@@ -81,6 +112,56 @@ mod imp {
     const FAULT_STACK_SIZE: usize = 65536;
     const ENOSYS: isize = -38;
 
+    const GDT_TEMPLATE: [u64; 7] = [
+        0,
+        0x00af_9a00_0000_ffff, // 0x08: kernel CS (64-bit, DPL0)
+        0x00cf_9200_0000_ffff, // 0x10: kernel DS (DPL0)
+        0x00cf_f200_0000_ffff, // 0x18 / 0x1b: user DS (DPL3)
+        0x00af_fa00_0000_ffff, // 0x20 / 0x23: user CS (64-bit, DPL3)
+        0,                     // 0x28: TSS low
+        0,                     // 0x30: TSS high
+    ];
+
+    /// Per-CPU Ring-0 entry state addressed via `GS` (`MSR_GS_BASE`).
+    ///
+    /// Offsets are referenced directly by `global_asm!` and verified below.
+    #[repr(C, align(64))]
+    struct PerCpuEntry {
+        /// Saved kernel RSP for `syscall_entry` and `exit_user` (`gs:[0]`).
+        kernel_sp: u64,
+        /// Pointer to this CPU's active `TrapFrame` slot (`gs:[8]`).
+        user_frame: u64,
+        /// Scratch storage for user RSP during `syscall` entry (`gs:[16]`).
+        user_sp_scratch: u64,
+        /// Logical CPU index (`0..MAX_CPUS`, read via `gs:[24]`).
+        cpu_id: u64,
+        _pad: [u64; 4],
+        /// 16-byte-aligned 512-byte kernel `FXSAVE64` buffer (`gs:[64]`).
+        kernel_fp: [u8; 512],
+    }
+
+    impl PerCpuEntry {
+        const fn new() -> Self {
+            Self {
+                kernel_sp: 0,
+                user_frame: 0,
+                user_sp_scratch: 0,
+                cpu_id: 0,
+                _pad: [0; 4],
+                kernel_fp: [0; 512],
+            }
+        }
+    }
+
+    const _: () = {
+        assert!(offset_of!(PerCpuEntry, kernel_sp) == 0);
+        assert!(offset_of!(PerCpuEntry, user_frame) == 8);
+        assert!(offset_of!(PerCpuEntry, user_sp_scratch) == 16);
+        assert!(offset_of!(PerCpuEntry, cpu_id) == 24);
+        assert!(offset_of!(PerCpuEntry, kernel_fp) == 64);
+        assert!(size_of::<PerCpuEntry>() == 576);
+    };
+
     #[repr(C, packed)]
     struct Descriptor {
         limit: u16,
@@ -90,7 +171,13 @@ mod imp {
     #[repr(align(16))]
     struct FaultStack(UnsafeCell<[u8; FAULT_STACK_SIZE]>);
 
-    // SAFETY: Single-CPU ring-0 stack referenced by TSS RSP0/IST1 after `install_tables()`.
+    impl FaultStack {
+        const fn new() -> Self {
+            Self(UnsafeCell::new([0; FAULT_STACK_SIZE]))
+        }
+    }
+
+    // SAFETY: Each element `cpu` is exclusively referenced by `TSS[cpu]` RSP0/IST1.
     unsafe impl Sync for FaultStack {}
 
     #[repr(transparent)]
@@ -106,28 +193,74 @@ mod imp {
         }
     }
 
-    // SAFETY: Single-CPU ring-0 tables initialized once in `install_tables()` with
-    // interrupts disabled before any user entry or timer interrupt runs.
+    // SAFETY: Per-CPU tables are written only by their owning CPU with IRQs masked,
+    // and the shared `IDT` is written once by the BSP before any AP boots.
     unsafe impl<T> Sync for BootTable<T> {}
 
     #[repr(C, align(16))]
     struct FrameSlot(UnsafeCell<TrapFrame>);
 
-    // SAFETY: Single active Ring-3 transition guarded by `USER_ACTIVE`.
+    impl FrameSlot {
+        const fn new() -> Self {
+            Self(UnsafeCell::new(TrapFrame::empty_user()))
+        }
+    }
+
+    // SAFETY: Slot `cpu` is owned exclusively by logical CPU `cpu`.
     unsafe impl Sync for FrameSlot {}
 
-    static FAULT_STACK: FaultStack = FaultStack(UnsafeCell::new([0; FAULT_STACK_SIZE]));
-    static CURRENT_FRAME: FrameSlot = FrameSlot(UnsafeCell::new(TrapFrame::empty_user()));
-    static GDT: BootTable<[u64; 7]> = BootTable::new([
-        0,
-        0x00af_9a00_0000_ffff, // 0x08: kernel CS (64-bit, DPL0)
-        0x00cf_9200_0000_ffff, // 0x10: kernel DS (DPL0)
-        0x00cf_f200_0000_ffff, // 0x18 / 0x1b: user DS (DPL3)
-        0x00af_fa00_0000_ffff, // 0x20 / 0x23: user CS (64-bit, DPL3)
-        0,                     // 0x28: TSS low
-        0,                     // 0x30: TSS high
-    ]);
-    static TSS: BootTable<[u8; 104]> = BootTable::new([0; 104]);
+    static GS_READY: AtomicBool = AtomicBool::new(false);
+
+    static PER_CPU: [BootTable<PerCpuEntry>; MAX_CPUS] = [
+        BootTable::new(PerCpuEntry::new()),
+        BootTable::new(PerCpuEntry::new()),
+        BootTable::new(PerCpuEntry::new()),
+        BootTable::new(PerCpuEntry::new()),
+        BootTable::new(PerCpuEntry::new()),
+        BootTable::new(PerCpuEntry::new()),
+        BootTable::new(PerCpuEntry::new()),
+        BootTable::new(PerCpuEntry::new()),
+    ];
+    static FAULT_STACKS: [FaultStack; MAX_CPUS] = [
+        FaultStack::new(),
+        FaultStack::new(),
+        FaultStack::new(),
+        FaultStack::new(),
+        FaultStack::new(),
+        FaultStack::new(),
+        FaultStack::new(),
+        FaultStack::new(),
+    ];
+    static CURRENT_FRAMES: [FrameSlot; MAX_CPUS] = [
+        FrameSlot::new(),
+        FrameSlot::new(),
+        FrameSlot::new(),
+        FrameSlot::new(),
+        FrameSlot::new(),
+        FrameSlot::new(),
+        FrameSlot::new(),
+        FrameSlot::new(),
+    ];
+    static GDTS: [BootTable<[u64; 7]>; MAX_CPUS] = [
+        BootTable::new(GDT_TEMPLATE),
+        BootTable::new(GDT_TEMPLATE),
+        BootTable::new(GDT_TEMPLATE),
+        BootTable::new(GDT_TEMPLATE),
+        BootTable::new(GDT_TEMPLATE),
+        BootTable::new(GDT_TEMPLATE),
+        BootTable::new(GDT_TEMPLATE),
+        BootTable::new(GDT_TEMPLATE),
+    ];
+    static TSSS: [BootTable<[u8; 104]>; MAX_CPUS] = [
+        BootTable::new([0; 104]),
+        BootTable::new([0; 104]),
+        BootTable::new([0; 104]),
+        BootTable::new([0; 104]),
+        BootTable::new([0; 104]),
+        BootTable::new([0; 104]),
+        BootTable::new([0; 104]),
+        BootTable::new([0; 104]),
+    ];
     static IDT: BootTable<[u128; 256]> = BootTable::new([0; 256]);
 
     unsafe extern "sysv64" {
@@ -135,6 +268,9 @@ mod imp {
         fn rusnux_x86_exit_user(code: i32) -> !;
         fn rusnux_x86_syscall_entry();
         fn rusnux_x86_timer_entry();
+        fn rusnux_x86_ipi_resched_entry();
+        fn rusnux_x86_ipi_call_func_entry();
+        fn rusnux_x86_ipi_stop_entry();
         fn rusnux_x86_spurious();
         fn rusnux_x86_fault_stub_0();
         fn rusnux_x86_fault_stub_1();
@@ -174,13 +310,35 @@ mod imp {
         (handler & 0xffff) | (8 << 16) | (attr << 32) | ((handler >> 16) << 48)
     }
 
-    /// Installs the single-CPU GDT, TSS (64 KiB RSP0/IST1), IDT (vectors 0..32 with
-    /// `#BP`/`#OF` DPL3 `0xee01`, vector 48 APIC timer, vector 255 spurious), and
-    /// `SYSCALL` MSRs (`EFER.SCE | EFER.NXE`, `STAR`, `LSTAR`, `SYSCALL_MASK`).
+    /// Reads the calling CPU's logical ID from `gs:[24]` once per-CPU GS is installed.
+    #[inline]
+    pub fn current_cpu_id() -> usize {
+        if !GS_READY.load(Ordering::Acquire) {
+            return 0;
+        }
+        let id: u64;
+        // SAFETY: `GS_READY` guarantees every online CPU has `MSR_GS_BASE` pointing
+        // to its valid `PerCpuEntry` with `cpu_id` at offset 24.
+        unsafe {
+            asm!(
+                "mov {}, gs:[24]",
+                out(reg) id,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+        let idx = id as usize;
+        if idx < MAX_CPUS {
+            idx
+        } else {
+            0
+        }
+    }
+
+    /// Populates the shared read-only IDT once on the BSP.
     ///
     /// # Safety
-    /// Must be called once on the sole CPU with interrupts disabled.
-    pub unsafe fn install_tables() {
+    /// Must be called once on the BSP with interrupts disabled before any AP boots.
+    unsafe fn init_shared_idt() {
         let fault_stubs: [unsafe extern "sysv64" fn(); 32] = [
             rusnux_x86_fault_stub_0,
             rusnux_x86_fault_stub_1,
@@ -215,35 +373,61 @@ mod imp {
             rusnux_x86_fault_stub_30,
             rusnux_x86_fault_stub_31,
         ];
+        // SAFETY: Called once on BSP with interrupts disabled before APs start.
+        let idt_table = unsafe { &mut *IDT.as_ptr() };
+        for (vec, &stub) in fault_stubs.iter().enumerate() {
+            // Linux `idt.c`: `#BP` (3) and `#OF` (4) are DPL3 so Ring 3 can trap.
+            let attr = match vec {
+                3 | 4 => 0xee01,
+                _ => 0x8e01,
+            };
+            idt_table[vec] = idt_gate(stub as *const () as u128, attr);
+        }
+        idt_table[usize::from(LOCAL_TIMER_VECTOR)] =
+            idt_gate(rusnux_x86_timer_entry as *const () as u128, 0x8e00);
+        idt_table[usize::from(IPI_RESCHEDULE_VECTOR)] =
+            idt_gate(rusnux_x86_ipi_resched_entry as *const () as u128, 0x8e00);
+        idt_table[usize::from(IPI_CALL_FUNC_VECTOR)] =
+            idt_gate(rusnux_x86_ipi_call_func_entry as *const () as u128, 0x8e00);
+        idt_table[usize::from(IPI_STOP_VECTOR)] =
+            idt_gate(rusnux_x86_ipi_stop_entry as *const () as u128, 0x8e00);
+        idt_table[usize::from(SPURIOUS_APIC_VECTOR)] =
+            idt_gate(rusnux_x86_spurious as *const () as u128, 0x8e00);
+    }
 
-        // SAFETY: Interrupts are disabled on the sole CPU and these tables are static.
+    /// Installs the per-CPU GDT, TSS (64 KiB RSP0/IST1), shared IDT,
+    /// `MSR_GS_BASE` / `MSR_KERNEL_GS_BASE`, and `SYSCALL` MSRs for logical CPU
+    /// `cpu`.
+    ///
+    /// # Safety
+    /// Must be called once on logical CPU `cpu` (`0..MAX_CPUS`) at ring 0 with
+    /// interrupts disabled, after [`init_shared_idt`] has populated the IDT.
+    pub unsafe fn install_tables_for_cpu(cpu: usize) {
+        if cpu >= MAX_CPUS {
+            crate::power::park_cpu();
+        }
+        // SAFETY: Exclusive per-CPU tables for `cpu` with interrupts disabled.
         unsafe {
-            let tss_ptr = TSS.as_ptr();
+            let tss_ptr = TSSS[cpu].as_ptr();
             let tss = tss_ptr as u64;
             let tss_bytes = &mut *tss_ptr;
-            let gdt_table = &mut *GDT.as_ptr();
-            let idt_table = &mut *IDT.as_ptr();
-            let stack_top = FAULT_STACK.0.get().cast::<u8>() as usize + FAULT_STACK_SIZE;
+            tss_bytes.fill(0);
+            let stack_top = FAULT_STACKS[cpu].0.get().cast::<u8>() as usize + FAULT_STACK_SIZE;
             tss_bytes[4..12].copy_from_slice(&stack_top.to_le_bytes()); // RSP0
             tss_bytes[36..44].copy_from_slice(&stack_top.to_le_bytes()); // IST1
             tss_bytes[102..104].copy_from_slice(&104u16.to_le_bytes()); // IOPB offset
 
+            let gdt_table = &mut *GDTS[cpu].as_ptr();
+            *gdt_table = GDT_TEMPLATE;
             gdt_table[5] =
                 103 | ((tss & 0xff_ffff) << 16) | (0x89 << 40) | ((tss & 0xff00_0000) << 32);
             gdt_table[6] = tss >> 32;
 
-            for (vec, &stub) in fault_stubs.iter().enumerate() {
-                // Linux `idt.c`: `#BP` (3) and `#OF` (4) are DPL3 so Ring 3 can trap.
-                let attr = match vec {
-                    3 | 4 => 0xee01,
-                    _ => 0x8e01,
-                };
-                idt_table[vec] = idt_gate(stub as *const () as u128, attr);
-            }
-            idt_table[usize::from(LOCAL_TIMER_VECTOR)] =
-                idt_gate(rusnux_x86_timer_entry as *const () as u128, 0x8e00);
-            idt_table[usize::from(SPURIOUS_APIC_VECTOR)] =
-                idt_gate(rusnux_x86_spurious as *const () as u128, 0x8e00);
+            let per_cpu_ptr = PER_CPU[cpu].as_ptr();
+            (*per_cpu_ptr).kernel_sp = 0;
+            (*per_cpu_ptr).user_frame = CURRENT_FRAMES[cpu].0.get() as u64;
+            (*per_cpu_ptr).user_sp_scratch = 0;
+            (*per_cpu_ptr).cpu_id = cpu as u64;
 
             let gdt = Descriptor {
                 limit: 55,
@@ -251,7 +435,7 @@ mod imp {
             };
             let idt = Descriptor {
                 limit: 4095,
-                base: idt_table.as_ptr() as usize,
+                base: IDT.as_ptr() as usize,
             };
             asm!(
                 "lgdt [{}]",
@@ -265,16 +449,39 @@ mod imp {
                 "mov ss, ax",
                 "mov ds, ax",
                 "mov es, ax",
+                "xor ax, ax",
+                "mov fs, ax",
+                "mov gs, ax",
                 "mov ax, 40",
                 "ltr ax",
                 in(reg) &gdt,
                 in(reg) &idt,
                 out("rax") _,
             );
+            // Set GS_BASE AFTER zeroing `gs` selector (loading `gs` zeroes GS_BASE).
+            wrmsr(MSR_GS_BASE, per_cpu_ptr as u64);
+            wrmsr(MSR_KERNEL_GS_BASE, 0);
             wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_SCE | EFER_NXE);
             wrmsr(MSR_STAR, (16 << 48) | (8 << 32));
             wrmsr(MSR_LSTAR, rusnux_x86_syscall_entry as *const () as u64);
             wrmsr(MSR_SYSCALL_MASK, SYSCALL_RFLAGS_MASK);
+        }
+        if cpu == 0 {
+            GS_READY.store(true, Ordering::Release);
+        }
+    }
+
+    /// Initializes the shared IDT and installs the boot CPU's (CPU 0) GDT, TSS,
+    /// GS per-CPU base, and `SYSCALL` MSRs.
+    ///
+    /// # Safety
+    /// Must be called once on the BSP with interrupts disabled before any AP
+    /// boots or any user process runs.
+    pub unsafe fn install_tables() {
+        // SAFETY: Forwarded caller contract (BSP, interrupts disabled).
+        unsafe {
+            init_shared_idt();
+            install_tables_for_cpu(0);
         }
     }
 
@@ -307,6 +514,26 @@ mod imp {
             irq::on_irq(frame);
             return true;
         }
+        if trap_nr == usize::from(IPI_RESCHEDULE_VECTOR) {
+            apic::eoi();
+            smp::record_irq_on_current_cpu();
+            smp::handle_ipi(smp::IPI_RESCHEDULE, current_cpu_id());
+            irq::on_resched_ipi(frame);
+            return true;
+        }
+        if trap_nr == usize::from(IPI_CALL_FUNC_VECTOR) {
+            apic::eoi();
+            smp::record_irq_on_current_cpu();
+            smp::handle_ipi(smp::IPI_CALL_FUNC, current_cpu_id());
+            return true;
+        }
+        if trap_nr == usize::from(IPI_STOP_VECTOR) {
+            apic::eoi();
+            smp::record_irq_on_current_cpu();
+            smp::handle_ipi(smp::IPI_STOP, current_cpu_id());
+            irq::on_stop_ipi(frame);
+            return true;
+        }
         let p = FAULT_HANDLER.load(Ordering::Acquire);
         if p == 0 {
             return false;
@@ -323,16 +550,15 @@ mod imp {
     /// Returns the status passed to [`exit_user_mode`].
     ///
     /// # Safety
-    /// [`install_tables`] must have run first, and the active `CR3` must map `entry`
-    /// (user RX) and the stack below `user_sp` (user RW, 16-byte aligned).
+    /// [`install_tables`] / [`install_tables_for_cpu`] must have run on this CPU,
+    /// and the active `CR3` must map `entry` (user RX) and the stack below
+    /// `user_sp` (user RW, 16-byte aligned).
     pub unsafe fn enter_user_mode_with_spsr(
         entry: u64,
         user_sp: u64,
         arg0: u64,
         spsr: u64,
     ) -> i32 {
-        let prev_if = irqflags::disable_irq();
-        let frame_ptr = CURRENT_FRAME.0.get();
         let mut frame = TrapFrame::empty_user();
         frame.rdi = arg0;
         frame.rip = entry;
@@ -341,44 +567,60 @@ mod imp {
         frame.rsp = user_sp & !0xf;
         frame.ss = USER_SS;
         frame.fx = FxState::new();
-        // SAFETY: Single active Ring-3 transition owns `CURRENT_FRAME`.
-        unsafe {
-            frame_ptr.write(frame);
-            processor::set_user_tls(0);
-        }
-        USER_ACTIVE.store(true, Ordering::Release);
+        // SAFETY: Caller enters a fresh process with zero initial user TLS.
+        unsafe { processor::set_user_tls(0) };
+        // SAFETY: Forwarded caller contract.
+        unsafe { enter_user_frame(&frame) }
+    }
 
-        // SAFETY: Tables installed and caller established valid Ring-3 mappings.
+    /// Transitions from Ring 0 to Ring 3 restoring all registers and FPU state from
+    /// `frame` on the calling CPU, preserving the currently loaded user TLS (`FS_BASE`).
+    ///
+    /// Returns the status passed to [`exit_user_mode`].
+    ///
+    /// # Safety
+    /// Per-CPU tables must be installed on this CPU, and the active `CR3` must
+    /// map `frame.rip` and `frame.rsp` for Ring 3.
+    pub unsafe fn enter_user_frame(frame: &TrapFrame) -> i32 {
+        let prev_if = irqflags::disable_irq();
+        let cpu = current_cpu_id();
+        let frame_ptr = CURRENT_FRAMES[cpu].0.get();
+        let mut clean = *frame;
+        clean.cs = USER_CS;
+        clean.ss = USER_SS;
+        clean.eflags |= EFLAGS_FIXED;
+        // SAFETY: This CPU exclusively owns `CURRENT_FRAMES[cpu]` with IRQs masked.
+        unsafe { frame_ptr.write(clean) };
+        irq::clear_deferred_on_current_cpu();
+        USER_ACTIVE[cpu].store(true, Ordering::Release);
+
+        // SAFETY: Per-CPU tables installed and caller established valid Ring-3 mappings.
         let code = unsafe { rusnux_x86_enter_user(frame_ptr) };
 
-        USER_ACTIVE.store(false, Ordering::Release);
-        LAST_EXIT_CODE.store(code, Ordering::Release);
+        USER_ACTIVE[cpu].store(false, Ordering::Release);
+        LAST_EXIT_CODE[cpu].store(code, Ordering::Release);
         irqflags::restore_daif(prev_if);
         code
     }
 
-    /// Unwinds immediately back to [`enter_user_mode_with_spsr`], returning `code`.
+    /// Unwinds immediately back to [`enter_user_mode_with_spsr`] / [`enter_user_frame`]
+    /// on the calling CPU, returning `code`.
     ///
     /// # Safety
-    /// Must only be called while an [`enter_user_mode_with_spsr`] invocation is active.
+    /// Must only be called on a CPU while a Ring-3 entry invocation is active.
     pub unsafe fn exit_user_mode(code: i32) -> ! {
-        LAST_EXIT_CODE.store(code, Ordering::Release);
-        if !USER_ACTIVE.swap(false, Ordering::AcqRel) {
+        let _ = irqflags::disable_irq();
+        let cpu = current_cpu_id();
+        LAST_EXIT_CODE[cpu].store(code, Ordering::Release);
+        if !USER_ACTIVE[cpu].swap(false, Ordering::AcqRel) {
             crate::power::park_cpu();
         }
-        // SAFETY: Active transition saved kernel RSP/regs/FX state.
+        // SAFETY: Active transition saved per-CPU kernel RSP/regs/FX state in `GS`.
         unsafe { rusnux_x86_exit_user(code) }
     }
 
     global_asm!(
         r#"
-.data
-.balign 16
-RUSNUX_X86_KERNEL_FP: .zero 512
-RUSNUX_X86_KERNEL_SP: .quad 0
-RUSNUX_X86_USER_FRAME: .quad 0
-RUSNUX_X86_USER_SP_SCRATCH: .quad 0
-
 .text
 .globl rusnux_x86_enter_user
 rusnux_x86_enter_user:
@@ -388,17 +630,17 @@ rusnux_x86_enter_user:
     push r13
     push r14
     push r15
-    fxsave64 [rip + RUSNUX_X86_KERNEL_FP]
-    mov [rip + RUSNUX_X86_KERNEL_SP], rsp
-    mov [rip + RUSNUX_X86_USER_FRAME], rdi
+    fxsave64 gs:[64]
+    mov gs:[0], rsp
+    mov gs:[8], rdi
     jmp rusnux_x86_return_to_user
 
 .globl rusnux_x86_exit_user
 rusnux_x86_exit_user:
     cli
     mov eax, edi
-    mov rsp, [rip + RUSNUX_X86_KERNEL_SP]
-    fxrstor64 [rip + RUSNUX_X86_KERNEL_FP]
+    mov rsp, gs:[0]
+    fxrstor64 gs:[64]
     pop r15
     pop r14
     pop r13
@@ -408,7 +650,7 @@ rusnux_x86_exit_user:
     ret
 
 rusnux_x86_return_to_user:
-    mov rsp, [rip + RUSNUX_X86_USER_FRAME]
+    mov rsp, gs:[8]
     fxrstor64 [rsp + 192]
     mov r15, [rsp + 0]
     mov r14, [rsp + 8]
@@ -426,13 +668,15 @@ rusnux_x86_return_to_user:
     mov rsi, [rsp + 104]
     mov rdi, [rsp + 112]
     add rsp, 128
+    swapgs
     iretq
 
 .globl rusnux_x86_syscall_entry
 rusnux_x86_syscall_entry:
+    swapgs
     cld
-    mov [rip + RUSNUX_X86_USER_SP_SCRATCH], rsp
-    mov rsp, [rip + RUSNUX_X86_USER_FRAME]
+    mov gs:[16], rsp
+    mov rsp, gs:[8]
     mov [rsp + 0],   r15
     mov [rsp + 8],   r14
     mov [rsp + 16],  r13
@@ -452,7 +696,7 @@ rusnux_x86_syscall_entry:
     mov [rsp + 128], rcx
     mov qword ptr [rsp + 136], 0x23
     mov [rsp + 144], r11
-    mov rax, [rip + RUSNUX_X86_USER_SP_SCRATCH]
+    mov rax, gs:[16]
     mov [rsp + 152], rax
     mov qword ptr [rsp + 160], 0x1b
     mov qword ptr [rsp + 168], -1
@@ -460,7 +704,7 @@ rusnux_x86_syscall_entry:
     mov qword ptr [rsp + 184], 0
     fxsave64 [rsp + 192]
     mov rdi, rsp
-    mov rsp, [rip + RUSNUX_X86_KERNEL_SP]
+    mov rsp, gs:[0]
     and rsp, -16
     call rusnux_x86_syscall_dispatch
     jmp rusnux_x86_return_to_user
@@ -473,6 +717,24 @@ rusnux_x86_spurious:
 rusnux_x86_timer_entry:
     push 0
     push 48
+    jmp rusnux_x86_trap_common
+
+.globl rusnux_x86_ipi_resched_entry
+rusnux_x86_ipi_resched_entry:
+    push 0
+    push 49
+    jmp rusnux_x86_trap_common
+
+.globl rusnux_x86_ipi_call_func_entry
+rusnux_x86_ipi_call_func_entry:
+    push 0
+    push 50
+    jmp rusnux_x86_trap_common
+
+.globl rusnux_x86_ipi_stop_entry
+rusnux_x86_ipi_stop_entry:
+    push 0
+    push 51
     jmp rusnux_x86_trap_common
 
 .macro FAULT_NOERR vec
@@ -529,8 +791,7 @@ rusnux_x86_trap_common:
     push rdx
     test byte ptr [rsp + 40], 3
     jnz 3f
-    // From ring 0: build a temporary TrapFrame on the current stack, which is
-    // IST1 for exceptions and the interrupted one for the timer.
+    // From ring 0: GS_BASE is already kernel per-CPU; do NOT swapgs.
     mov rax, rsp
     sub rsp, 704
     and rsp, -16
@@ -596,8 +857,9 @@ rusnux_x86_trap_common:
     add rsp, 128
     iretq
 3:
-    // From ring 3: save directly into CURRENT_FRAME.
-    mov rax, [rip + RUSNUX_X86_USER_FRAME]
+    // From ring 3: swapgs to restore kernel per-CPU GS_BASE, then save into CURRENT_FRAMES[cpu].
+    swapgs
+    mov rax, gs:[8]
     mov [rax + 0],   r15
     mov [rax + 8],   r14
     mov [rax + 16],  r13
@@ -653,14 +915,31 @@ rusnux_x86_trap_common:
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
-pub use imp::{enter_user_mode_with_spsr, exit_user_mode, install_tables};
+pub use imp::{
+    current_cpu_id, enter_user_frame, enter_user_mode_with_spsr, exit_user_mode, install_tables,
+    install_tables_for_cpu,
+};
 
-/// Host stub for installing GDT/TSS/IDT/`SYSCALL` MSRs.
+/// Returns `0` on hosted builds.
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
+#[inline]
+pub fn current_cpu_id() -> usize {
+    0
+}
+
+/// Host stub for installing GDT/TSS/IDT/`SYSCALL` MSRs on BSP.
 ///
 /// # Safety
 /// No-op on hosted builds.
 #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
 pub unsafe fn install_tables() {}
+
+/// Host stub for installing per-CPU GDT/TSS/GS/`SYSCALL` MSRs.
+///
+/// # Safety
+/// No-op on hosted builds.
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
+pub unsafe fn install_tables_for_cpu(_cpu: usize) {}
 
 /// Host stub for entering user mode (always returns `-1`).
 ///
@@ -676,14 +955,24 @@ pub unsafe fn enter_user_mode_with_spsr(
     -1
 }
 
+/// Host stub for entering user mode from a saved [`TrapFrame`] (always returns `-1`).
+///
+/// # Safety
+/// No-op on hosted builds.
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
+pub unsafe fn enter_user_frame(_frame: &TrapFrame) -> i32 {
+    -1
+}
+
 /// Host stub for unwinding from user mode (parks CPU).
 ///
 /// # Safety
 /// No-op unwind stub on hosted builds.
 #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
 pub unsafe fn exit_user_mode(code: i32) -> ! {
-    LAST_EXIT_CODE.store(code, Ordering::Release);
-    USER_ACTIVE.store(false, Ordering::Release);
+    let cpu = current_cpu_id();
+    LAST_EXIT_CODE[cpu].store(code, Ordering::Release);
+    USER_ACTIVE[cpu].store(false, Ordering::Release);
     crate::power::park_cpu()
 }
 
@@ -711,6 +1000,7 @@ mod tests {
 
     #[test]
     fn host_stubs_and_handler_registration() {
+        assert_eq!(current_cpu_id(), 0);
         assert!(!is_user_mode_active());
         assert_eq!(last_exit_code(), 0);
         register_syscall_handler(dummy_syscall);
@@ -718,12 +1008,14 @@ mod tests {
         // SAFETY: Hosted stubs are no-ops.
         unsafe {
             install_tables();
+            install_tables_for_cpu(1);
             set_user_ttbr0(0, 0);
             assert_eq!(enter_user_mode(0, 0, 0), -1);
             assert_eq!(
                 enter_user_mode_with_spsr(0, 0, 0, SPSR_EL0T_IRQ_UNMASKED),
                 -1
             );
+            assert_eq!(enter_user_frame(&TrapFrame::empty_user()), -1);
         }
         assert!(!is_user_mode_active());
     }

@@ -8,20 +8,24 @@
 use crate::kernel::{self, console::Screen, Clock};
 use crate::{halt, hex, serial};
 use alloc::vec::Vec;
-use core::{arch::asm, cell::UnsafeCell, sync::atomic::Ordering};
+use core::{arch::asm, cell::UnsafeCell};
+use rusnux_arch_x86::acpi::AcpiCpuTable;
 use rusnux_arch_x86::apic;
 use rusnux_arch_x86::boot::pe::LoadedImageInfo;
 use rusnux_arch_x86::mmu::{
     self, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
     USER_WINDOW_BASE,
 };
-use rusnux_arch_x86::mmu_context;
+use rusnux_arch_x86::{mmu_context, smp};
 use rusnux_kernel_core::mm::heap::GLOBAL_HEAP;
 use rusnux_kernel_core::mm::pmm::{MAX_RAM_REGIONS, PMM};
-use rusnux_kernel_core::{UserLayout, ROOT_PT_PA};
+use rusnux_kernel_core::{set_current_root_pt, set_kernel_root_pt, UserLayout};
 
 const STACK_SIZE: usize = 2 << 20;
 const MIN_RAM_ADDR: usize = 0x10_0000; // 1 MiB
+const PREFERRED_TRAMPOLINE_PA: usize = 0x8000;
+const LOW_TRAMPOLINE_MIN: usize = 0x2000;
+const LOW_TRAMPOLINE_MAX: usize = 0x9_e000;
 #[cfg(feature = "disk-root")]
 const HEAP_SIZE: usize = 64 << 20;
 #[cfg(not(feature = "disk-root"))]
@@ -55,6 +59,8 @@ struct EnterArgs {
     screen: Screen,
     clock: Clock,
     loaded: LoadedImageInfo,
+    acpi_cpus: AcpiCpuTable,
+    trampoline: Option<(usize, usize)>,
     heap_base: usize,
     mapped: [Range; MAX_MAP_RANGES],
     mapped_count: usize,
@@ -145,7 +151,7 @@ fn overlaps_any(r: Range, ranges: &[(usize, usize)]) -> bool {
     })
 }
 
-fn build_boot_cr3(layout: &UserLayout) -> usize {
+fn build_boot_cr3(layout: &UserLayout, trampoline: Option<(usize, usize)>) -> usize {
     let base = PMM
         .lock()
         .alloc_contiguous(BOOT_PT_FRAMES)
@@ -154,6 +160,13 @@ fn build_boot_cr3(layout: &UserLayout) -> usize {
     let root = alloc.alloc_table().expect("boot PML4");
     // SAFETY: Fresh inactive table arena.
     let mut pt = unsafe { PageTableBuilder::new(root, VaBits::Bits48, &mut alloc) };
+    if let Some((code_pa, data_pa)) = trampoline {
+        // W^X pure AP trampoline: code page RO+X, mailbox data page RW+NX.
+        pt.map_page(code_pa, code_pa, PageFlags::kernel_rx())
+            .expect("boot trampoline code map");
+        pt.map_page(data_pa, data_pa, PageFlags::kernel_rw())
+            .expect("boot trampoline data map");
+    }
     for &(b, l) in &layout.mmio {
         pt.identity_map_mmio(b, l).expect("boot mmio map");
     }
@@ -269,15 +282,24 @@ unsafe extern "sysv64" fn run(args_ptr: *const EnterArgs) -> ! {
         rodata,
     };
 
+    // Install AP trampoline code into low conventional RAM BEFORE activating the
+    // W^X boot CR3 (where `code_pa` becomes RO+X and `data_pa` becomes RW+NX).
+    let trampoline = args.trampoline.filter(|&(code_pa, data_pa)| {
+        // SAFETY: `enter` verified `[code_pa, data_pa + PAGE_SIZE)` lies in
+        // UEFI conventional memory below 1 MiB.
+        unsafe { smp::install_trampoline(code_pa, data_pa) }
+    });
+
     // Build and activate the boot kernel CR3 enforcing PE32+ .text RO+X, .data and
-    // RAM/stack/heap RW+NX, and the rest of the image RO+NX.
-    let boot_cr3 = build_boot_cr3(&layout);
+    // RAM/stack/heap RW+NX, the rest of the image RO+NX, and AP trampoline RX/RW.
+    let boot_cr3 = build_boot_cr3(&layout, trampoline);
     // SAFETY: `boot_cr3` identity-maps all running code, stack, heap, RAM, and MMIO.
     if !unsafe { mmu_context::switch_mm(boot_cr3) } {
         serial(b"FAILED switch_mm(boot_cr3)\r\n");
         halt();
     }
-    ROOT_PT_PA.store(boot_cr3, Ordering::Release);
+    set_kernel_root_pt(boot_cr3);
+    set_current_root_pt(boot_cr3);
     mmu::enable_write_protect();
 
     let stack_local = 0u64;
@@ -312,9 +334,43 @@ unsafe extern "sysv64" fn run(args_ptr: *const EnterArgs) -> ! {
     }
     check(b"stack", page_of(stack_probe), RW);
     check(b"heap", page_of(args.heap_base), RW);
+    if let Some((code_pa, data_pa)) = trampoline {
+        check(b"tramp_code", page_of(code_pa), RX);
+        check(b"tramp_data", page_of(data_pa), RW);
+    }
     serial(b"x86_64 W^X verified (text RX, data/stack/heap RW+NX, rest of the image RO+NX)\r\n");
 
-    kernel::run(args.screen, args.clock, layout, boot_cr3)
+    kernel::run(args.screen, args.clock, layout, boot_cr3, args.acpi_cpus)
+}
+
+fn find_trampoline_pages(descriptors: &[u8], stride: usize) -> Option<(usize, usize)> {
+    let mut fallback = None;
+    for d in descriptors.chunks_exact(stride) {
+        let ty = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+        if ty != 7 {
+            continue;
+        }
+        let phys = u64::from_le_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]);
+        let pages = u64::from_le_bytes([d[24], d[25], d[26], d[27], d[28], d[29], d[30], d[31]]);
+        let Some(bytes) = pages.checked_mul(PAGE_SIZE as u64) else {
+            continue;
+        };
+        let Some(end) = phys.checked_add(bytes) else {
+            continue;
+        };
+        let (Ok(s), Ok(e)) = (usize::try_from(phys), usize::try_from(end)) else {
+            continue;
+        };
+        if s <= PREFERRED_TRAMPOLINE_PA && PREFERRED_TRAMPOLINE_PA + 2 * PAGE_SIZE <= e {
+            return Some((PREFERRED_TRAMPOLINE_PA, PREFERRED_TRAMPOLINE_PA + PAGE_SIZE));
+        }
+        let cand = align_up(s.max(LOW_TRAMPOLINE_MIN));
+        let limit = e.min(LOW_TRAMPOLINE_MAX);
+        if fallback.is_none() && cand + 2 * PAGE_SIZE <= limit {
+            fallback = Some((cand, cand + PAGE_SIZE));
+        }
+    }
+    fallback
 }
 
 /// Parses the UEFI memory map, initializes `GLOBAL_HEAP` and `PMM`, switches to
@@ -326,6 +382,7 @@ pub(crate) unsafe fn enter(
     screen: Screen,
     clock: Clock,
     loaded: LoadedImageInfo,
+    acpi_cpus: AcpiCpuTable,
     descriptors: &[u8],
     stride: usize,
 ) -> ! {
@@ -418,10 +475,14 @@ pub(crate) unsafe fn enter(
         let _ = pmm.reserve_region(heap_base as u64, HEAP_SIZE as u64);
     }
 
+    let trampoline = find_trampoline_pages(descriptors, stride);
+
     let args = EnterArgs {
         screen,
         clock,
         loaded,
+        acpi_cpus,
+        trampoline,
         heap_base,
         mapped,
         mapped_count,

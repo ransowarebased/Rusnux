@@ -8,6 +8,12 @@ use super::ApicMode;
 
 /// IDT vector of the APIC timer.
 pub const LOCAL_TIMER_VECTOR: u8 = 48;
+/// IDT vector of the reschedule IPI.
+pub const IPI_RESCHEDULE_VECTOR: u8 = 49;
+/// IDT vector of the single-CPU function-call IPI.
+pub const IPI_CALL_FUNC_VECTOR: u8 = 50;
+/// IDT vector of the stop-userspace IPI.
+pub const IPI_STOP_VECTOR: u8 = 51;
 /// IDT vector of spurious APIC interrupts.
 pub const SPURIOUS_APIC_VECTOR: u8 = 255;
 
@@ -169,6 +175,103 @@ mod imp {
         Some(mode)
     }
 
+    /// Enables the local APIC on a secondary CPU (AP), matching the mode and
+    /// timer divider calibrated by the BSP, with the LVT timer masked.
+    ///
+    /// # Safety
+    /// Must run once on the calling AP at ring 0 with interrupts masked after
+    /// [`setup_boot_apic_clock`] succeeded on the BSP and the AP's IDT is loaded.
+    pub unsafe fn setup_secondary_apic() -> bool {
+        let Some(apic) = APIC.get() else {
+            return false;
+        };
+        // SAFETY: Ring 0 on this AP with interrupts masked; BSP already validated mode.
+        unsafe {
+            if apic.mode == ApicMode::X2apic {
+                x2apic_phys::enable();
+            }
+            apic.mode.write(
+                APIC_SPIV,
+                APIC_SPIV_APIC_ENABLED | u32::from(SPURIOUS_APIC_VECTOR),
+            );
+            apic.mode
+                .write(APIC_LVTT, APIC_LVT_MASKED | u32::from(LOCAL_TIMER_VECTOR));
+            apic.mode.write(APIC_TDCR, APIC_TDR_DIV_16);
+            apic.mode.write(APIC_TMICT, 0);
+        }
+        true
+    }
+
+    /// Reads the calling CPU's Local APIC ID from hardware.
+    pub fn current_apic_id() -> u32 {
+        match APIC.get() {
+            Some(apic) => match apic.mode {
+                // SAFETY: `APIC` was initialized in x2APIC mode.
+                ApicMode::X2apic => unsafe { x2apic_phys::read(APIC_ID) },
+                // SAFETY: `APIC` was initialized in xAPIC mode with mapped MMIO page.
+                ApicMode::Xapic(base) => unsafe { apic_flat_64::read(base, APIC_ID) >> 24 },
+            },
+            None => processor::initial_apic_id(),
+        }
+    }
+
+    fn send_icr(apic_id: u32, icr_low: u32, has_dest: bool) -> bool {
+        let Some(apic) = APIC.get() else {
+            return false;
+        };
+        match apic.mode {
+            ApicMode::X2apic => {
+                // SAFETY: `APIC` is active in x2APIC mode.
+                unsafe { x2apic_phys::write_icr(if has_dest { apic_id } else { 0 }, icr_low) };
+                true
+            }
+            ApicMode::Xapic(base) => {
+                // SAFETY: `APIC` is active in xAPIC mode with mapped MMIO page.
+                unsafe { apic_flat_64::write_icr(base, apic_id, icr_low, has_dest) }
+            }
+        }
+    }
+
+    /// Sends an INIT IPI to `apic_id` (supporting both x2APIC and xAPIC).
+    pub fn send_init_ipi(apic_id: u32) -> bool {
+        let Some(apic) = APIC.get() else {
+            return false;
+        };
+        match apic.mode {
+            ApicMode::X2apic => {
+                // Intel SDM Vol 3A Table 10-4: x2APIC INIT assert (edge, level=1).
+                send_icr(apic_id, APIC_DM_INIT | APIC_INT_ASSERT, true)
+            }
+            ApicMode::Xapic(_) => {
+                let ok = send_icr(
+                    apic_id,
+                    APIC_DM_INIT | APIC_INT_LEVELTRIG | APIC_INT_ASSERT,
+                    true,
+                );
+                if ok {
+                    crate::timer::delay_us(200);
+                    let _ = send_icr(apic_id, APIC_DM_INIT | APIC_INT_LEVELTRIG, true);
+                }
+                ok
+            }
+        }
+    }
+
+    /// Sends a Start-Up IPI (SIPI) to `apic_id` starting at real-mode page `start_page` (`pa >> 12`).
+    pub fn send_startup_ipi(apic_id: u32, start_page: u8) -> bool {
+        send_icr(apic_id, APIC_DM_STARTUP | u32::from(start_page), true)
+    }
+
+    /// Sends a fixed-delivery IPI with IDT `vector` to `apic_id`.
+    pub fn send_ipi_vector(apic_id: u32, vector: u8) -> bool {
+        send_icr(apic_id, APIC_DM_FIXED | u32::from(vector), true)
+    }
+
+    /// Broadcasts a fixed-delivery IPI with IDT `vector` to all CPUs except self.
+    pub fn broadcast_ipi_vector_others(vector: u8) -> bool {
+        send_icr(0, APIC_DEST_ALLBUT | APIC_DM_FIXED | u32::from(vector), false)
+    }
+
     /// Acknowledges the interrupt being handled.
     pub(crate) fn eoi() {
         if let Some(apic) = APIC.get() {
@@ -211,6 +314,39 @@ mod imp {
         None
     }
 
+    /// Always `false`.
+    ///
+    /// # Safety
+    /// No-op on hosted builds.
+    pub unsafe fn setup_secondary_apic() -> bool {
+        false
+    }
+
+    /// Always `0` on hosted builds.
+    pub fn current_apic_id() -> u32 {
+        0
+    }
+
+    /// Always `false` on hosted builds.
+    pub fn send_init_ipi(_apic_id: u32) -> bool {
+        false
+    }
+
+    /// Always `false` on hosted builds.
+    pub fn send_startup_ipi(_apic_id: u32, _start_page: u8) -> bool {
+        false
+    }
+
+    /// Always `false` on hosted builds.
+    pub fn send_ipi_vector(_apic_id: u32, _vector: u8) -> bool {
+        false
+    }
+
+    /// Always `false` on hosted builds.
+    pub fn broadcast_ipi_vector_others(_vector: u8) -> bool {
+        false
+    }
+
     pub(crate) fn arm_oneshot(_us: u64) -> bool {
         false
     }
@@ -221,7 +357,10 @@ mod imp {
 #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
 pub(crate) use imp::eoi;
 pub(crate) use imp::{arm_oneshot, stop_timer};
-pub use imp::{setup_boot_apic_clock, xapic_page};
+pub use imp::{
+    broadcast_ipi_vector_others, current_apic_id, send_init_ipi, send_ipi_vector,
+    send_startup_ipi, setup_boot_apic_clock, setup_secondary_apic, xapic_page,
+};
 
 #[cfg(test)]
 mod tests {

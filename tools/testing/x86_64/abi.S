@@ -79,8 +79,11 @@ _start:
     syscall
     test rax, rax
     jne fail
-    cmp qword ptr [rsp+64], 0
+    mov eax, dword ptr [rsp+64]
+    cmp eax, dword ptr [rsp+68]
     jne fail
+    cmp eax, 8
+    jae fail
     // Force preemption in an active restartable sequence. Execution must
     // reach the registered abort address, with the descriptor cleared.
     lea rax, [rip+critical]
@@ -333,9 +336,111 @@ abort:
     jne fail
     cmp dword ptr [rip+child_status], 9
     jne fail
+    // SMP userspace check: query affinity mask and current CPU; when CPU 1 is
+    // online, fork a child, pin it exclusively to CPU 1 via sched_setaffinity,
+    // and verify getcpu() inside Ring 3 reports cpu == 1.
+    inc r12d
+    mov qword ptr [rip+cpu_mask], 0
+    mov eax, 204
+    xor edi, edi
+    mov esi, 8
+    lea rdx, [rip+cpu_mask]
+    syscall
+    test rax, rax
+    jle fail
+    test qword ptr [rip+cpu_mask], 1
+    jz fail
+    mov dword ptr [rip+cur_cpu], 0xffffffff
+    mov dword ptr [rip+cur_node], 0xffffffff
+    mov eax, 309
+    lea rdi, [rip+cur_cpu]
+    lea rsi, [rip+cur_node]
+    xor edx, edx
+    syscall
+    test rax, rax
+    jne fail
+    cmp dword ptr [rip+cur_node], 0
+    jne fail
+    test qword ptr [rip+cpu_mask], 2
+    jz smp_done
+    mov eax, 57
+    syscall
+    test rax, rax
+    js fail
+    jz smp_child
+    mov rbx, rax
+    mov eax, 61
+    mov rdi, rbx
+    lea rsi, [rip+child_status]
+    xor edx, edx
+    xor r10d, r10d
+    syscall
+    cmp rax, rbx
+    jne fail
+    cmp dword ptr [rip+child_status], 0
+    jne fail
+smp_done:
     xor r12d, r12d
 fail:
     mov rdi, r12
+    mov eax, 60
+    syscall
+    ud2
+smp_child:
+    mov qword ptr [rip+cpu_mask], 2
+    mov eax, 203
+    xor edi, edi
+    mov esi, 8
+    lea rdx, [rip+cpu_mask]
+    syscall
+    test rax, rax
+    jne smp_child_fail_set
+    mov qword ptr [rip+cpu_mask], 0
+    mov eax, 204
+    xor edi, edi
+    mov esi, 8
+    lea rdx, [rip+cpu_mask]
+    syscall
+    test rax, rax
+    jle smp_child_fail_get
+    cmp qword ptr [rip+cpu_mask], 2
+    jne smp_child_fail_get
+    mov r13d, 200
+smp_child_poll:
+    mov dword ptr [rip+cur_cpu], 0xffffffff
+    mov dword ptr [rip+cur_node], 0xffffffff
+    mov eax, 309
+    lea rdi, [rip+cur_cpu]
+    lea rsi, [rip+cur_node]
+    xor edx, edx
+    syscall
+    test rax, rax
+    jne smp_child_fail_cpu
+    cmp dword ptr [rip+cur_node], 0
+    jne smp_child_fail_cpu
+    cmp dword ptr [rip+cur_cpu], 1
+    je smp_child_ok
+    mov eax, 24
+    syscall
+    dec r13d
+    jnz smp_child_poll
+smp_child_fail_cpu:
+    mov edi, 3
+    mov eax, 60
+    syscall
+    ud2
+smp_child_fail_get:
+    mov edi, 2
+    mov eax, 60
+    syscall
+    ud2
+smp_child_fail_set:
+    mov edi, 1
+    mov eax, 60
+    syscall
+    ud2
+smp_child_ok:
+    xor edi, edi
     mov eax, 60
     syscall
     ud2
@@ -421,3 +526,6 @@ usr1_query: .zero 8
 time_before: .zero 16
 time_after:  .zero 16
 child_status: .zero 8
+cpu_mask:    .zero 8
+cur_cpu:     .zero 4
+cur_node:    .zero 4

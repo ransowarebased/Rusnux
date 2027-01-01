@@ -1,19 +1,21 @@
-//! IRQ layer of the x86-64 HAL (Linux `arch/x86/kernel/irq.c`): the scheduler
-//! tick and watchdog, both driven by the local APIC timer.
+//! Per-CPU IRQ layer of the x86-64 HAL (Linux `arch/x86/kernel/irq.c`): the
+//! scheduler tick, watchdog, and IPI reschedule/stop hooks driven by each CPU's
+//! local APIC.
 //!
 //! The API is that of the ARM64 layer, with the x86-64 [`TrapFrame`] in the
-//! hooks. System calls run with interrupts enabled. A tick that interrupts one
-//! only leaves a mark, and [`run_deferred_tick`] handles it on the way back to
-//! ring 3, so the hooks never run under a lock of the interrupted code.
+//! hooks. System calls run with interrupts enabled. A tick or IPI that
+//! interrupts Ring 0 only leaves a per-CPU mark, and [`run_deferred_tick`]
+//! handles it on the way back to Ring 3 so hooks never run under a lock held
+//! by interrupted kernel code.
 //!
-//! The APIC timer runs in one-shot mode. Ticks are due at fixed multiples of the
-//! period on the TSC clock, so neither an idle wait, which borrows the timer for
-//! an earlier wakeup, nor a late interrupt moves the ticks that follow.
+//! Each CPU's APIC timer runs independently in one-shot mode on a fixed TSC
+//! grid so idle waits do not drift subsequent ticks.
 
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use crate::exceptions::{TrapFrame, NO_SYSCALL};
 use crate::kernel::apic;
+use crate::kernel::smp::{self, MAX_CPUS};
 use crate::{irqflags, timer, usermode};
 
 /// A timer interrupt this early still counts as the tick: the APIC timer is only
@@ -31,7 +33,7 @@ const PROBE_TIMEOUT_NS: u64 = 1_000_000_000;
 pub struct IrqHooks {
     /// Returns the active periodic scheduler tick interval, if running.
     pub interval_ms: fn() -> Option<u64>,
-    /// Invoked on a periodic scheduler tick taken from user mode.
+    /// Invoked on a periodic scheduler tick or reschedule IPI taken from user mode.
     pub on_preempt_tick: fn(&mut TrapFrame),
     /// Returns whether the watchdog has already recorded an abort reason.
     pub aborted: fn() -> bool,
@@ -51,16 +53,49 @@ pub struct IrqHooks {
     pub abort_timer_storm: u8,
 }
 
+#[repr(align(64))]
+struct PerCpuIrq {
+    armed: AtomicBool,
+    period_ns: AtomicU64,
+    next_tick_ns: AtomicU64,
+    kernel_tick: AtomicBool,
+    kernel_resched: AtomicBool,
+    kernel_stop: AtomicBool,
+    irq_tick_count: AtomicUsize,
+}
+
+impl PerCpuIrq {
+    const fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            period_ns: AtomicU64::new(0),
+            next_tick_ns: AtomicU64::new(0),
+            kernel_tick: AtomicBool::new(false),
+            kernel_resched: AtomicBool::new(false),
+            kernel_stop: AtomicBool::new(false),
+            irq_tick_count: AtomicUsize::new(0),
+        }
+    }
+}
+
 static HOOKS: AtomicPtr<IrqHooks> = AtomicPtr::new(core::ptr::null_mut());
 static VERIFIED: AtomicBool = AtomicBool::new(false);
-static ARMED: AtomicBool = AtomicBool::new(false);
-/// Period of the tick.
-static PERIOD_NS: AtomicU64 = AtomicU64::new(0);
-/// Uptime at which the next tick is due. The timer never expires later.
-static NEXT_TICK_NS: AtomicU64 = AtomicU64::new(0);
-/// A tick interrupted the kernel and has not been handled.
-static KERNEL_TICK: AtomicBool = AtomicBool::new(false);
-static IRQ_TICK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PER_CPU_IRQ: [PerCpuIrq; MAX_CPUS] = [
+    PerCpuIrq::new(),
+    PerCpuIrq::new(),
+    PerCpuIrq::new(),
+    PerCpuIrq::new(),
+    PerCpuIrq::new(),
+    PerCpuIrq::new(),
+    PerCpuIrq::new(),
+    PerCpuIrq::new(),
+];
+
+#[inline]
+fn current_slot() -> &'static PerCpuIrq {
+    let cpu = smp::cpu_id();
+    &PER_CPU_IRQ[if cpu < MAX_CPUS { cpu } else { 0 }]
+}
 
 /// Installs the immutable IRQ tick and watchdog hook table.
 pub fn register_hooks(hooks: &'static IrqHooks) {
@@ -112,114 +147,187 @@ const fn next_tick(next: u64, now: u64, period: u64) -> Option<u64> {
     Some(next.saturating_add(((now - next) / period + 1).saturating_mul(period)))
 }
 
-/// Sets the timer for the next tick.
-fn program_tick(now: u64) -> bool {
-    let left = NEXT_TICK_NS.load(Ordering::Acquire).saturating_sub(now);
+/// Sets the calling CPU's APIC timer for its next scheduled tick.
+fn program_tick(slot: &PerCpuIrq, now: u64) -> bool {
+    let left = slot.next_tick_ns.load(Ordering::Acquire).saturating_sub(now);
     apic::arm_oneshot(left.div_ceil(1_000))
 }
 
-fn arm(ms: u64) -> bool {
+fn arm(slot: &PerCpuIrq, ms: u64) -> bool {
     let period = ms.saturating_mul(1_000_000);
     let now = timer::uptime_ns();
-    NEXT_TICK_NS.store(now.saturating_add(period), Ordering::Release);
-    if !program_tick(now) {
+    slot.next_tick_ns
+        .store(now.saturating_add(period), Ordering::Release);
+    if !program_tick(slot, now) {
         stop_timer();
         return false;
     }
-    PERIOD_NS.store(period, Ordering::Release);
-    KERNEL_TICK.store(false, Ordering::Release);
-    ARMED.store(true, Ordering::Release);
+    slot.period_ns.store(period, Ordering::Release);
+    slot.kernel_tick.store(false, Ordering::Release);
+    slot.armed.store(true, Ordering::Release);
     true
 }
 
-/// Arms the watchdog timer tick with period `ms`.
+/// Arms the watchdog timer tick with period `ms` on the calling CPU.
 pub fn start_watchdog(ms: u64) -> bool {
-    IRQ_TICK_COUNT.store(0, Ordering::Release);
-    arm(ms)
+    let slot = current_slot();
+    slot.irq_tick_count.store(0, Ordering::Release);
+    arm(slot, ms)
 }
 
-/// Arms the periodic scheduler tick with period `interval` ms.
+/// Arms the periodic scheduler tick with period `interval` ms on the calling CPU.
 pub fn start_periodic(interval: u64) -> bool {
-    IRQ_TICK_COUNT.store(0, Ordering::Release);
-    arm(interval)
+    let slot = current_slot();
+    slot.irq_tick_count.store(0, Ordering::Release);
+    arm(slot, interval)
 }
 
-/// Stops the timer. A tick already pending is ignored.
+/// Stops the calling CPU's local APIC timer. A tick already pending is ignored.
 pub fn stop_timer() {
-    ARMED.store(false, Ordering::Release);
+    current_slot().armed.store(false, Ordering::Release);
     apic::stop_timer();
 }
 
-/// Returns the number of timer ticks handled since the last start.
+/// Returns the number of timer ticks handled on the calling CPU since the last start.
 pub fn irq_tick_count() -> usize {
-    IRQ_TICK_COUNT.load(Ordering::Acquire)
+    current_slot().irq_tick_count.load(Ordering::Acquire)
 }
 
-/// Waits in the kernel for at most about `us` microseconds. With the timer armed
-/// the CPU halts until an interrupt, which may come early.
+/// Clears any deferred tick/IPI flags on the calling CPU prior to entering Ring 3.
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+pub(crate) fn clear_deferred_on_current_cpu() {
+    let slot = current_slot();
+    slot.kernel_tick.store(false, Ordering::Release);
+    slot.kernel_resched.store(false, Ordering::Release);
+    slot.kernel_stop.store(false, Ordering::Release);
+}
+
+/// Waits in the kernel for at most about `us` microseconds. Halts the CPU with
+/// interrupts enabled so local timer ticks and cross-CPU IPIs wake it promptly.
 pub fn idle_us(us: u64) {
+    let slot = current_slot();
     let flags = irqflags::disable_irq();
-    let halt = us >= MIN_HALT_US && ARMED.load(Ordering::Acquire) && {
-        let tick = NEXT_TICK_NS.load(Ordering::Acquire);
+    let armed = slot.armed.load(Ordering::Acquire);
+    if us >= MIN_HALT_US && armed {
+        let tick = slot.next_tick_ns.load(Ordering::Acquire);
         let end = timer::uptime_ns().saturating_add(us.saturating_mul(1_000));
-        // The timer is already set for a tick that comes first.
-        tick <= end || apic::arm_oneshot(us)
-    };
-    if halt {
-        // No task ran during the wait, so none is charged for a tick in it.
-        // `on_irq` sets the timer for the next tick again.
-        let tick = KERNEL_TICK.load(Ordering::Acquire);
+        if tick <= end || apic::arm_oneshot(us) {
+            // No task ran during the wait, so none is charged for a tick in it.
+            let had_tick = slot.kernel_tick.load(Ordering::Acquire);
+            irqflags::safe_halt();
+            slot.kernel_tick.store(had_tick, Ordering::Release);
+            irqflags::restore(flags);
+            return;
+        }
+    } else if us >= MIN_HALT_US && !armed && apic::arm_oneshot(us) {
+        // Periodic timer is off (e.g. secondary CPU idling in `secondary_sched_loop`):
+        // sleep in `hlt` until either `us` expires or an IPI wakes us immediately.
         irqflags::safe_halt();
-        KERNEL_TICK.store(tick, Ordering::Release);
+        apic::stop_timer();
+        irqflags::restore(flags);
+        return;
     }
     irqflags::restore(flags);
-    if !halt {
-        timer::delay_us(us);
-    }
+    timer::delay_us(us);
 }
 
 /// Timer interrupt handler, called by the entry code after EOI.
 pub fn on_irq(frame: &mut TrapFrame) {
-    // Left pending by a timer stopped since: neither a tick nor a storm.
-    if !ARMED.load(Ordering::Acquire) {
+    smp::record_irq_on_current_cpu();
+    let slot = current_slot();
+    // Left pending by a stopped timer or an unarmed idle_us wakeup.
+    if !slot.armed.load(Ordering::Acquire) {
         return;
     }
     let now = timer::uptime_ns();
     let next = next_tick(
-        NEXT_TICK_NS.load(Ordering::Acquire),
+        slot.next_tick_ns.load(Ordering::Acquire),
         now,
-        PERIOD_NS.load(Ordering::Acquire),
+        slot.period_ns.load(Ordering::Acquire),
     );
     if let Some(next) = next {
-        NEXT_TICK_NS.store(next, Ordering::Release);
+        slot.next_tick_ns.store(next, Ordering::Release);
     }
     // Cannot fail on hardware: `arm` succeeded, and at least the slack is left.
-    program_tick(now);
+    program_tick(slot, now);
     if next.is_none() {
         // The end of an idle wait.
         return;
     }
-    IRQ_TICK_COUNT.fetch_add(1, Ordering::Relaxed);
+    slot.irq_tick_count.fetch_add(1, Ordering::Relaxed);
+    smp::record_tick_on_current_cpu();
     if frame.cs & 3 == 0 {
-        KERNEL_TICK.store(true, Ordering::Release);
+        slot.kernel_tick.store(true, Ordering::Release);
         return;
     }
-    handle_tick(frame);
+    handle_tick(slot, frame);
 }
 
-/// Handles a tick that arrived during the system call that is about to return to
+/// Reschedule IPI handler, called by entry code after EOI.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))
+))]
+pub(crate) fn on_resched_ipi(frame: &mut TrapFrame) {
+    let slot = current_slot();
+    if frame.cs & 3 == 0 {
+        if usermode::is_user_mode_active() {
+            slot.kernel_resched.store(true, Ordering::Release);
+        }
+        return;
+    }
+    if usermode::is_user_mode_active() {
+        if let Some(h) = hooks() {
+            (h.on_preempt_tick)(frame);
+        }
+    }
+}
+
+/// Stop IPI handler, called by entry code after EOI.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))
+))]
+pub(crate) fn on_stop_ipi(frame: &mut TrapFrame) {
+    let slot = current_slot();
+    if frame.cs & 3 == 0 {
+        if usermode::is_user_mode_active() {
+            slot.kernel_stop.store(true, Ordering::Release);
+        }
+        return;
+    }
+    if usermode::is_user_mode_active() {
+        // SAFETY: EOI has already been sent and Ring-3 entry is active on this CPU.
+        unsafe { usermode::exit_user_mode(0) };
+    }
+}
+
+/// Handles a tick or IPI that arrived during a system call about to return to
 /// `frame`, as if it had interrupted the user code there.
 ///
 /// Must be called with interrupts disabled and no locks held.
 pub fn run_deferred_tick(frame: &mut TrapFrame) {
-    if KERNEL_TICK.swap(false, Ordering::AcqRel) && ARMED.load(Ordering::Acquire) {
+    let slot = current_slot();
+    if slot.kernel_stop.swap(false, Ordering::AcqRel) && usermode::is_user_mode_active() {
+        // SAFETY: Syscall released all locks and Ring-3 entry is active on this CPU.
+        unsafe { usermode::exit_user_mode(0) };
+    }
+    let had_tick = slot.kernel_tick.swap(false, Ordering::AcqRel);
+    let had_resched = slot.kernel_resched.swap(false, Ordering::AcqRel);
+    if had_tick && slot.armed.load(Ordering::Acquire) {
         frame.orig_rax = NO_SYSCALL;
         frame.trap_nr = apic::LOCAL_TIMER_VECTOR.into();
-        handle_tick(frame);
+        handle_tick(slot, frame);
+    } else if had_resched && usermode::is_user_mode_active() {
+        frame.orig_rax = NO_SYSCALL;
+        frame.trap_nr = apic::IPI_RESCHEDULE_VECTOR.into();
+        if let Some(h) = hooks() {
+            (h.on_preempt_tick)(frame);
+        }
     }
 }
 
-fn handle_tick(frame: &mut TrapFrame) {
+fn handle_tick(slot: &PerCpuIrq, frame: &mut TrapFrame) {
     let Some(h) = hooks() else { return };
     let from_user = usermode::is_user_mode_active();
     if (h.interval_ms)().is_some() {
@@ -229,7 +337,7 @@ fn handle_tick(frame: &mut TrapFrame) {
         return;
     }
     let mut reason = (h.check_tick)(true, from_user, false);
-    if reason == h.abort_none && !arm(h.watchdog_tick_ms) {
+    if reason == h.abort_none && !arm(slot, h.watchdog_tick_ms) {
         reason = h.abort_timer_storm;
     }
     if reason != h.abort_none {
@@ -327,10 +435,11 @@ mod tests {
         assert_eq!(next_tick(P, P, 0), None);
     }
 
-    // One test: the layer's state is global.
+    // One test: exercises CPU 0's per-CPU IRQ slot.
     #[test]
     fn dispatch_by_mode() {
         let checks = || CHECKS.load(Ordering::Relaxed);
+        let slot = current_slot();
         register_hooks(&TEST_HOOKS);
         assert!(!probe());
         assert!(!verified());
@@ -347,9 +456,9 @@ mod tests {
 
         // Scheduler mode: no watchdog check, and no preemption without a process.
         INTERVAL.store(10, Ordering::Relaxed);
-        ARMED.store(true, Ordering::Release);
-        PERIOD_NS.store(10_000_000, Ordering::Release);
-        let due = || NEXT_TICK_NS.store(0, Ordering::Release);
+        slot.armed.store(true, Ordering::Release);
+        slot.period_ns.store(10_000_000, Ordering::Release);
+        let due = || slot.next_tick_ns.store(0, Ordering::Release);
         due();
         on_irq(&mut frame);
         assert_eq!(irq_tick_count(), 1);
@@ -369,7 +478,7 @@ mod tests {
         assert_eq!(irq_tick_count(), 2);
 
         // Without a tick in the kernel, a system call returns as it is.
-        ARMED.store(true, Ordering::Release);
+        slot.armed.store(true, Ordering::Release);
         frame.orig_rax = 39;
         run_deferred_tick(&mut frame);
         assert_eq!((frame.orig_rax, checks()), (39, 1));
@@ -380,7 +489,7 @@ mod tests {
         assert_eq!((irq_tick_count(), checks()), (3, 1));
         run_deferred_tick(&mut frame);
         assert_eq!((frame.orig_rax, checks()), (NO_SYSCALL, 2));
-        ARMED.store(true, Ordering::Release);
+        slot.armed.store(true, Ordering::Release);
         run_deferred_tick(&mut frame);
         assert_eq!(checks(), 2);
 
@@ -390,5 +499,11 @@ mod tests {
         stop_timer();
         run_deferred_tick(&mut frame);
         assert_eq!(checks(), 2);
+
+        // Reschedule/stop IPIs while inactive are safe no-ops.
+        on_resched_ipi(&mut kernel_frame);
+        on_resched_ipi(&mut frame);
+        on_stop_ipi(&mut kernel_frame);
+        on_stop_ipi(&mut frame);
     }
 }

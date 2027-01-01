@@ -42,22 +42,51 @@ const CPUID_01H_ECX_X2APIC: u32 = 1 << 21;
 #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
 #[inline]
 pub(crate) fn cpuid_1_ecx() -> u32 {
-    let ecx: u32;
-    // SAFETY: `CPUID` is unprivileged and every x86-64 CPU has leaf 1. `rbx` is
-    // preserved because LLVM reserves it.
+    cpuid(1, 0).2
+}
+
+/// Executes `CPUID` for `(leaf, subleaf)` and returns `(eax, ebx, ecx, edx)`.
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+#[inline]
+pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
+    // SAFETY: `CPUID` is unprivileged on every x86-64 CPU; `rbx` is saved and
+    // restored because LLVM reserves it.
     unsafe {
         core::arch::asm!(
             "mov {tmp}, rbx",
             "cpuid",
+            "mov {ebx_out:e}, ebx",
             "mov rbx, {tmp}",
             tmp = out(reg) _,
-            inout("eax") 1 => _,
-            lateout("ecx") ecx,
-            lateout("edx") _,
+            ebx_out = out(reg) ebx,
+            inout("eax") leaf => eax,
+            inout("ecx") subleaf => ecx,
+            lateout("edx") edx,
             options(nomem, nostack, preserves_flags),
         );
     }
-    ecx
+    (eax, ebx, ecx, edx)
+}
+
+/// Reads the initial Local APIC ID of the calling CPU via `CPUID` leaf `0xB`
+/// (extended topology / x2APIC ID) or leaf `0x1` (`EBX[31:24]`).
+#[inline]
+pub fn initial_apic_id() -> u32 {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi")))]
+    {
+        let (max_leaf, _, _, _) = cpuid(0, 0);
+        if max_leaf >= 0x0b {
+            let (_, ebx, _, edx) = cpuid(0x0b, 0);
+            if ebx != 0 {
+                return edx;
+            }
+        }
+        let (_, ebx, _, _) = cpuid(1, 0);
+        ebx >> 24
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "none", target_os = "uefi"))))]
+    0
 }
 
 /// Whether the CPU supports x2APIC mode.
