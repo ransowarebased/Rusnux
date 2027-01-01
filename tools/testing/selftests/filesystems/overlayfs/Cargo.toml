@@ -8,10 +8,21 @@ license.workspace = true
 name = "overlayfs"
 path = "layers.rs"
 
+[[test]]
+name = "disk_root_regression"
+path = "disk_root/main.rs"
+
 [dev-dependencies]
+rusnux-arch = { path = "../../../../../arch" }
 rusnux-block = { path = "../../../../../block" }
+rusnux-drv-base = { path = "../../../../../drivers/base" }
+rusnux-fs = { path = "../../../../../fs" }
 rusnux-isofs = { path = "../../../../../fs/isofs" }
+rusnux-kernel-core = { path = "../../../../../kernel" }
+rusnux-linux-compat = { path = "../../../../../kernel/compat" }
+rusnux-mm = { path = "../../../../../mm" }
 rusnux-overlayfs = { path = "../../../../../fs/overlayfs" }
+rusnux-uapi = { path = "../../../../../include/uapi" }
 
 [lints]
 workspace = true

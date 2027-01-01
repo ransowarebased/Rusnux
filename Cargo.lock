@@ -554,9 +554,16 @@ dependencies = [
 name = "rusnux-overlayfs-tests"
 version = "0.1.0"
 dependencies = [
+ "rusnux-arch",
  "rusnux-block",
+ "rusnux-drv-base",
+ "rusnux-fs",
  "rusnux-isofs",
+ "rusnux-kernel-core",
+ "rusnux-linux-compat",
+ "rusnux-mm",
  "rusnux-overlayfs",
+ "rusnux-uapi",
 ]
 
 [[package]]

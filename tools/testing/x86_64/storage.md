@@ -69,10 +69,15 @@ python tools/testing/test-x86_64-storage.py --no-build
 $run = Join-Path "$PWD\out\x86_64\storage" ("vmware-" + [guid]::NewGuid())
 python tools/testing/test-x86_64-storage.py --no-build --vmware-new $run
 
-# Three self-contained host tests with a small generated disk image.
+# Fast self-contained host regression suites (no external ISO required).
+# - `overlayfs`: low-level ISO9660 + SquashFS + OverlayFs layer tests.
+# - `disk_root_regression`: full mounted VFS + OverlayFs + ProcFs + devtmpfs +
+#   SyncTarget + KernelSyscallRuntime 3-cold-boot persistence and media-failure
+#   regression suite mirroring `test-x86_64-storage.py`.
 cargo test --locked -p rusnux-overlayfs-tests --target x86_64-pc-windows-msvc
+cargo test --locked -p rusnux-overlayfs-tests --test disk_root_regression --target x86_64-pc-windows-msvc
 
-# To run all eight tests, extract the reference files using the RAM suite first.
+# To also run the external-ISO tests in `overlayfs`, extract the reference files using the RAM suite first.
 $env:PYTHONPATH = "$PWD\out\x86_64\deps"
 $env:LIVE_ISO = 'N:\VMs\TrixiePup64-Wayland-2606-260701.iso'
 python tools/testing/test-x86_64.py --iso $env:LIVE_ISO
