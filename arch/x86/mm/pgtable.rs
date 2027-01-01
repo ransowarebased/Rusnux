@@ -658,13 +658,18 @@ mod tests {
                 used: 0,
             }
         }
-        fn base(&self) -> usize {
-            self.tables.as_ptr() as usize
+        fn base(&mut self) -> usize {
+            self.tables.as_mut_ptr() as usize
         }
     }
     impl PageTableAllocator for Arena {
         fn alloc_table(&mut self) -> Option<*mut TranslationTable> {
-            let table = self.tables.get_mut(self.used)?;
+            if self.used >= self.tables.len() {
+                return None;
+            }
+            // `as_mut_ptr` borrows no element, so tables already handed out stay valid.
+            // SAFETY: `self.used` is below the length of the vector.
+            let table = unsafe { self.tables.as_mut_ptr().add(self.used) };
             self.used += 1;
             Some(table)
         }
