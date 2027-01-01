@@ -4,6 +4,7 @@ use crate::pmm::PMM;
 use crate::vmm::{AddressSpace, VmArea, VmKind, VmProt};
 use crate::{align_up, PAGE_SIZE};
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use rusnux_arch::mmu::{MemAttr, PageFlags};
 use rusnux_arch::IrqSafeSpinLock;
@@ -556,16 +557,19 @@ pub fn generic_file_mmap<C: MmapHost>(
         let file_off = (request.offset as u64)
             .checked_add((p * page_size) as u64)
             .ok_or(Errno::EINVAL)?;
-        let target_pa = if map_page_cb().is_some() {
-            alloc_backing_page(cx).ok_or(Errno::ENOMEM)?
-        } else {
-            uaccess::validate_user_range(page_va, page_size, true)?;
-            // SAFETY: `validate_user_range` verified writability of this page.
-            unsafe { core::ptr::write_bytes(page_va as *mut u8, 0, page_size) };
-            page_va
-        };
+        if map_page_cb().is_none() {
+            // The range is already mapped, so the data goes through a kernel buffer.
+            let mut page = vec![0u8; page_size];
+            let copied = file.f_op.pread(file, cx, file_off, &mut page)?;
+            if copied < page_size {
+                page[copied..].fill(0);
+            }
+            uaccess::copy_to_user(page_va, &page)?;
+            continue;
+        }
+        let target_pa = alloc_backing_page(cx).ok_or(Errno::ENOMEM)?;
         // SAFETY: `target_pa` is a freshly zeroed, unaliased 4 KiB page directly
-        // addressable in kernel identity mapping (or validated writable in kernel-mode tests).
+        // addressable in kernel identity mapping.
         let dst = unsafe { core::slice::from_raw_parts_mut(target_pa as *mut u8, page_size) };
         let copied = file.f_op.pread(file, cx, file_off, dst)?;
         if copied < page_size {
@@ -587,19 +591,11 @@ pub fn map_new_user_pages<C: MmapHost>(
     let page_size = PAGE_SIZE as usize;
     let mut va = start_va as usize;
     while va < end_va as usize {
-        let pa = match map_page_cb() {
-            Some(_) => alloc_backing_page(cx).ok_or(Errno::ENOMEM)?,
-            None => {
-                uaccess::validate_user_range(va, page_size, true)?;
-                // SAFETY: Without a remap callback, `va` was validated as
-                // non-null, non-wrapping, and (in EL0 mode) EL0-writable via
-                // `AT S1E0W` before zeroing the page.
-                unsafe { core::ptr::write_bytes(va as *mut u8, 0, page_size) };
-                va
-            }
-        };
         if let Some(cb) = map_page_cb() {
+            let pa = alloc_backing_page(cx).ok_or(Errno::ENOMEM)?;
             cb(va, pa, flags).map_err(|()| Errno::ENOMEM)?;
+        } else {
+            uaccess::clear_user(va, page_size)?;
         }
         va += page_size;
     }

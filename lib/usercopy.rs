@@ -87,6 +87,19 @@ pub fn copy_to_user(dst: usize, src: &[u8]) -> Result<(), CopyError> {
     Ok(())
 }
 
+/// Zeroes `len` bytes at user address `dst`.
+pub fn clear_user(dst: usize, len: usize) -> Result<(), CopyError> {
+    if len == 0 {
+        return Ok(());
+    }
+    validate_user_range(dst, len, true)?;
+    // SAFETY: `validate_user_range` verified `dst` is non-null, does not wrap,
+    // and (in user mode) every page in `[dst, dst + len)` is user-writable.
+    // In kernel self-tests, callers supply a valid writable buffer.
+    unsafe { core::ptr::write_bytes(dst as *mut u8, 0, len) };
+    Ok(())
+}
+
 /// Reads an unaligned `Copy` value of type `T` from user address `src`.
 pub fn read_user_val<T: Copy>(src: usize) -> Result<T, CopyError> {
     validate_user_range(src, size_of::<T>(), false)?;
@@ -193,4 +206,20 @@ pub fn copy_cstr_from_user(src: usize, max_len: usize) -> Result<String, CopyErr
         bytes.push(b);
     }
     Err(CopyError::NameTooLong)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_user_zeroes_only_the_range() {
+        let mut buf = [0xffu8; 8];
+        let addr = buf.as_mut_ptr() as usize;
+        assert_eq!(clear_user(addr + 2, 4), Ok(()));
+        assert_eq!(buf, [0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff]);
+        assert_eq!(clear_user(0, 0), Ok(()));
+        assert_eq!(clear_user(0, 1), Err(CopyError::Fault));
+        assert_eq!(clear_user(usize::MAX, 2), Err(CopyError::Fault));
+    }
 }

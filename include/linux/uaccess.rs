@@ -29,6 +29,11 @@ pub fn copy_to_user(dst: usize, src: &[u8]) -> Result<(), Errno> {
     usercopy::copy_to_user(dst, src).map_err(map_err)
 }
 
+/// Zeroes `len` bytes at user address `dst`.
+pub fn clear_user(dst: usize, len: usize) -> Result<(), Errno> {
+    usercopy::clear_user(dst, len).map_err(map_err)
+}
+
 /// `get_user` of a plain value.
 pub fn read_user_val<T: Copy>(src: usize) -> Result<T, Errno> {
     usercopy::read_user_val(src).map_err(map_err)
