@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rusnux_linux::vfs::{DirEntry, Filesystem, NodeKind, Stat, VfsError, VfsStatFs};
-use rusnux_locking::IrqSafeSpinLock;
+use rusnux_locking::{cpu_id, IrqSafeSpinLock, MAX_CPUS};
 use rusnux_uapi::errno::Errno;
 
 /// CPU bandwidth controller bit.
@@ -693,14 +693,25 @@ pub type ReleaseFn = fn(Vec<u32>);
 /// Every hierarchy of the kernel.
 pub static CGROUPS: IrqSafeSpinLock<Cgroups> = IrqSafeSpinLock::new(Cgroups::new());
 
-// Filesystem operations carry no credentials, so the syscall entry records them.
-static CALLER_PID: AtomicU64 = AtomicU64::new(1);
-static CALLER_EUID: AtomicU32 = AtomicU32::new(0);
+// Filesystem operations carry no credentials, so the syscall entry records them per CPU.
+static CALLER_PID: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(1) }; MAX_CPUS];
+static CALLER_EUID: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+
+#[inline]
+fn caller_slot() -> usize {
+    let cpu = cpu_id();
+    if cpu < MAX_CPUS {
+        cpu
+    } else {
+        0
+    }
+}
 
 /// Records the task whose system call is about to use the filesystem.
 pub fn set_caller(pid: u64, euid: u32) {
-    CALLER_PID.store(pid, Ordering::Relaxed);
-    CALLER_EUID.store(euid, Ordering::Relaxed);
+    let slot = caller_slot();
+    CALLER_PID[slot].store(pid, Ordering::Relaxed);
+    CALLER_EUID[slot].store(euid, Ordering::Relaxed);
 }
 
 /// `statfs` magic of a v1 hierarchy.
@@ -719,7 +730,7 @@ fn error(e: Error) -> VfsError {
 }
 
 fn require_root() -> Result<(), VfsError> {
-    if CALLER_EUID.load(Ordering::Relaxed) == 0 {
+    if CALLER_EUID[caller_slot()].load(Ordering::Relaxed) == 0 {
         Ok(())
     } else {
         Err(VfsError::PermissionDenied)
@@ -837,7 +848,7 @@ impl Filesystem for CgroupFs {
         let text = core::str::from_utf8(buf).map_err(|_| VfsError::InvalidArg)?;
         let mut cg = CGROUPS.lock();
         let (id, file) = self.resolve(&cg, rel_path)?;
-        let caller = CALLER_PID.load(Ordering::Relaxed);
+        let caller = CALLER_PID[caller_slot()].load(Ordering::Relaxed);
         cg.write(id, file.ok_or(VfsError::IsADirectory)?, text, caller)
             .map_err(error)?;
         Ok(buf.len())

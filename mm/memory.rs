@@ -9,11 +9,136 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use rusnux_arch::mmu::{
     self, PageFlags, PageTableAllocator, PageTableBuilder, TranslationTable, VaBits, PAGE_SIZE,
 };
-use rusnux_arch::{barrier, cacheflush, mmu_context, pgalloc, tlbflush, IrqSafeSpinLock};
+use rusnux_arch::{barrier, cacheflush, mmu_context, pgalloc, smp, tlbflush, IrqSafeSpinLock};
 use rusnux_uapi::errno::Errno;
 
-/// Physical address of the active user page-table root, shared with the boot mappings.
+/// Physical address of the shared boot W^X kernel page-table root.
+///
+/// Secondary CPUs load this root during bring-up and whenever returning from
+/// userspace or parking without an active user task.
+pub static KERNEL_ROOT_PT_PA: AtomicUsize = AtomicUsize::new(0);
+
+/// Legacy/boot active page-table root alias kept synchronized with CPU 0.
 pub static ROOT_PT_PA: AtomicUsize = AtomicUsize::new(0);
+
+static CPU_ROOT_PT: [AtomicUsize; smp::MAX_CPUS] = [const { AtomicUsize::new(0) }; smp::MAX_CPUS];
+static CPU_USED_TABLES: [AtomicUsize; smp::MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; smp::MAX_CPUS];
+
+/// Returns the shared boot W^X kernel page-table root physical address.
+#[inline]
+pub fn kernel_root_pt() -> usize {
+    let root = KERNEL_ROOT_PT_PA.load(Ordering::Acquire);
+    if root != 0 {
+        root
+    } else {
+        ROOT_PT_PA.load(Ordering::Acquire)
+    }
+}
+
+/// Records the shared boot W^X kernel page-table root physical address.
+#[inline]
+pub fn set_kernel_root_pt(pa: usize) {
+    KERNEL_ROOT_PT_PA.store(pa, Ordering::Release);
+    ROOT_PT_PA.store(pa, Ordering::Release);
+    let cpu = smp::cpu_id();
+    if cpu < smp::MAX_CPUS {
+        CPU_ROOT_PT[cpu].store(pa, Ordering::Release);
+        CPU_USED_TABLES[cpu].store(0, Ordering::Release);
+    }
+}
+
+/// Returns the active page-table root physical address for logical CPU `cpu`.
+#[inline]
+pub fn current_root_pt_for(cpu: usize) -> usize {
+    if cpu < smp::MAX_CPUS {
+        let pa = CPU_ROOT_PT[cpu].load(Ordering::Acquire);
+        if pa != 0 {
+            return pa;
+        }
+    }
+    if cpu == 0 {
+        let legacy = ROOT_PT_PA.load(Ordering::Acquire);
+        if legacy != 0 {
+            return legacy;
+        }
+    }
+    KERNEL_ROOT_PT_PA.load(Ordering::Acquire)
+}
+
+/// Returns the active page-table root physical address on the calling CPU.
+#[inline]
+pub fn current_root_pt() -> usize {
+    current_root_pt_for(smp::cpu_id())
+}
+
+/// Records the active page-table root physical address for logical CPU `cpu`.
+#[inline]
+pub fn set_current_root_pt_for(cpu: usize, pa: usize) {
+    if cpu < smp::MAX_CPUS {
+        CPU_ROOT_PT[cpu].store(pa, Ordering::Release);
+    }
+    if cpu == 0 {
+        ROOT_PT_PA.store(pa, Ordering::Release);
+    }
+}
+
+/// Records the active page-table root physical address on the calling CPU.
+#[inline]
+pub fn set_current_root_pt(pa: usize) {
+    set_current_root_pt_for(smp::cpu_id(), pa);
+}
+
+/// Returns `true` if `base` is currently active on any CPU or is the kernel boot root.
+pub fn is_root_active_on_any_cpu(base: usize) -> bool {
+    if base == 0 {
+        return false;
+    }
+    if KERNEL_ROOT_PT_PA.load(Ordering::Acquire) == base
+        || ROOT_PT_PA.load(Ordering::Acquire) == base
+    {
+        return true;
+    }
+    CPU_ROOT_PT
+        .iter()
+        .any(|slot| slot.load(Ordering::Acquire) == base)
+}
+
+/// Switches the calling CPU back to [`KERNEL_ROOT_PT_PA`].
+///
+/// Returns `true` when the kernel root is installed (or was unset on host tests).
+pub fn switch_to_kernel_root() -> bool {
+    let root = kernel_root_pt();
+    let cpu = smp::cpu_id();
+    if root == 0 {
+        set_current_root_pt_for(cpu, 0);
+        set_used_tables_for(cpu, 0);
+        return false;
+    }
+    // SAFETY: `KERNEL_ROOT_PT_PA` is the shared boot W^X kernel identity table.
+    let ok = unsafe { mmu_context::switch_mm(root) };
+    if ok {
+        set_current_root_pt_for(cpu, root);
+        set_used_tables_for(cpu, 0);
+    }
+    ok
+}
+
+#[inline]
+fn current_used_tables_for(cpu: usize) -> usize {
+    if cpu < smp::MAX_CPUS {
+        CPU_USED_TABLES[cpu].load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn set_used_tables_for(cpu: usize, count: usize) {
+    if cpu < smp::MAX_CPUS {
+        CPU_USED_TABLES[cpu].store(count, Ordering::Release);
+    }
+}
 
 /// Identity mappings retained across address space changes on the boot CPU.
 pub struct UserLayout {
@@ -61,7 +186,6 @@ const USER_MIN_VA: usize = if USER_BASE < PAGE_SIZE {
 } else {
     USER_BASE
 };
-static USED: AtomicUsize = AtomicUsize::new(0);
 // Cached 32 MiB arenas returned by `Space::release_to_pmm`. Kept separate from
 // `PMM::free_stack` because `FREE_STACK_CAP` (1024 frames = 4 MiB) is smaller
 // than one arena and `alloc_contiguous` only bumps the cursor.
@@ -86,7 +210,8 @@ impl PageTableAllocator for Alloc {
 }
 
 fn map(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()> {
-    let base = ROOT_PT_PA.load(Ordering::Acquire);
+    let cpu = smp::cpu_id();
+    let base = current_root_pt_for(cpu);
     if !(USER_MIN_VA..USER_END).contains(&va)
         || (va & (PAGE_SIZE - 1)) != 0
         || (pa & (PAGE_SIZE - 1)) != 0
@@ -103,13 +228,13 @@ fn map(va: usize, pa: usize, flags: PageFlags) -> Result<(), ()> {
     }
     let mut a = Alloc {
         base,
-        count: USED.load(Ordering::Acquire),
+        count: current_used_tables_for(cpu),
     };
     // SAFETY: The syscall runtime lock serializes updates to the current arena.
     let mut pt =
         unsafe { PageTableBuilder::new(base as *mut TranslationTable, VaBits::Bits39, &mut a) };
     let res = pt.map_user_page(va, pa, flags);
-    USED.store(a.count, Ordering::Release);
+    set_used_tables_for(cpu, a.count);
     barrier::dsb_ish();
     tlbflush::tlb_flush_all();
     res.map_err(|_| ())
@@ -147,17 +272,15 @@ fn protect_at(base: usize, count: usize, va: usize, flags: PageFlags) -> Result<
 }
 
 fn unmap(va: usize) -> Result<Option<usize>, ()> {
-    unmap_at(
-        ROOT_PT_PA.load(Ordering::Acquire),
-        USED.load(Ordering::Acquire),
-        va,
-    )
+    let cpu = smp::cpu_id();
+    unmap_at(current_root_pt_for(cpu), current_used_tables_for(cpu), va)
 }
 
 fn protect(va: usize, flags: PageFlags) -> Result<bool, ()> {
+    let cpu = smp::cpu_id();
     protect_at(
-        ROOT_PT_PA.load(Ordering::Acquire),
-        USED.load(Ordering::Acquire),
+        current_root_pt_for(cpu),
+        current_used_tables_for(cpu),
         va,
         flags,
     )
@@ -211,10 +334,9 @@ impl Space {
 
     /// Returns this inactive arena to the recycle pool for reuse by [`Self::allocate`].
     ///
-    /// Does nothing if `self.base == 0` or if this arena is still the active
-    /// page-table root in [`ROOT_PT_PA`].
+    /// Does nothing if `self.base == 0` or if this arena is still active on any CPU.
     pub fn release_to_pmm(self) {
-        if self.base == 0 || ROOT_PT_PA.load(Ordering::Acquire) == self.base {
+        if self.base == 0 || is_root_active_on_any_cpu(self.base) {
             return;
         }
         let mut free = FREE_ARENAS.lock();
@@ -319,7 +441,7 @@ impl Space {
 
     /// Copies the arena into `child`, up to the pool mark `used_end`.
     pub fn copy_to(&mut self, child: &mut Self, used_end: usize) {
-        self.tables = USED.load(Ordering::Acquire);
+        self.sync_tables();
         child.tables = self.tables;
         child.heap = child.base + (self.heap - self.base);
         let tables_bytes = self.tables.saturating_mul(PAGE_SIZE).min(SIZE);
@@ -350,22 +472,25 @@ impl Space {
         }
     }
 
-    /// Captures the current page-table count from `USED` when this `Space` is active,
-    /// preventing context switches from resetting allocations made via `map()`.
+    /// Captures the current per-CPU page-table count when this `Space` is active
+    /// on the calling CPU, preventing context switches from resetting allocations
+    /// made via `map()`.
     pub fn sync_tables(&mut self) {
-        if ROOT_PT_PA.load(Ordering::Acquire) == self.base {
-            self.tables = USED.load(Ordering::Acquire);
+        let cpu = smp::cpu_id();
+        if current_root_pt_for(cpu) == self.base {
+            self.tables = current_used_tables_for(cpu);
         }
     }
 
-    /// Switches the CPU to this address space.
+    /// Switches the calling CPU to this address space.
     pub fn activate(&self) -> Result<(), Errno> {
         // SAFETY: Every constructed root has identical kernel RAM and MMIO mappings.
         if !unsafe { mmu_context::switch_mm(self.base) } {
             return Err(Errno::EIO);
         }
-        ROOT_PT_PA.store(self.base, Ordering::Release);
-        USED.store(self.tables, Ordering::Release);
+        let cpu = smp::cpu_id();
+        set_current_root_pt_for(cpu, self.base);
+        set_used_tables_for(cpu, self.tables);
         Ok(())
     }
 }
@@ -400,5 +525,20 @@ mod tests {
         .release_to_pmm();
         let reused = Space::allocate(&layout).expect("should reuse released arena");
         assert_eq!(reused.base(), base);
+    }
+
+    #[test]
+    fn release_to_pmm_skips_arena_active_on_secondary_cpu() {
+        let base = 0x4400_0000;
+        let prev_cpu1 = current_root_pt_for(1);
+        set_current_root_pt_for(1, base);
+        Space {
+            base,
+            tables: 0,
+            heap: 0,
+        }
+        .release_to_pmm();
+        assert!(!FREE_ARENAS.lock().contains(&base));
+        set_current_root_pt_for(1, prev_cpu1);
     }
 }

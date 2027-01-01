@@ -532,7 +532,8 @@ pub(super) fn sys_getcpu(
     _tcache: usize,
 ) -> Result<usize, Errno> {
     if cpu != 0 {
-        uaccess::write_user_val(cpu, 0u32)?;
+        let cur = u32::try_from(rusnux_arch::smp::cpu_id()).unwrap_or(0);
+        uaccess::write_user_val(cpu, cur)?;
     }
     if node != 0 {
         uaccess::write_user_val(node, 0u32)?;

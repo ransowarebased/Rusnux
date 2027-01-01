@@ -519,20 +519,29 @@ impl KernelSyscallRuntime {
 }
 
 impl RunQueue {
-    /// Delivers pending unmasked signals to the active task before returning to userspace.
-    /// Returns `Some(exit_code)` only if PID 1 itself is terminated by a fatal signal.
-    pub(crate) fn maybe_deliver_signal(
+    /// Delivers pending unmasked signals to the task running on `cpu`.
+    pub(crate) fn maybe_deliver_signal_on_cpu(
         &mut self,
         rt: &mut KernelSyscallRuntime,
         frame: &mut TrapFrame,
-    ) -> Option<i32> {
-        if self.tasks[self.active_idx].pending_kill {
-            self.tasks[self.active_idx].pending_kill = false;
-            return self.finish_current_task(rt, frame, SIGKILL_I32, Some(128 + SIGKILL_I32));
+        cpu: usize,
+    ) -> (task::CpuYieldAction, u64) {
+        let Some(cur) = self.cpu_active[cpu] else {
+            return (task::CpuYieldAction::NoReadyTask { wait_us: 200 }, 0);
+        };
+        if self.tasks[cur].pending_kill {
+            self.tasks[cur].pending_kill = false;
+            return self.finish_current_task_on_cpu(
+                rt,
+                frame,
+                cpu,
+                SIGKILL_I32,
+                Some(128 + SIGKILL_I32),
+            );
         }
         if !rt.has_unmasked_pending_signal() {
             rt.restore_suspend_mask();
-            return None;
+            return (task::CpuYieldAction::Continue, 0);
         }
         while let Some(sig) = rt.take_next_pending_signal() {
             match signal_disposition(&rt.sighand, sig) {
@@ -540,7 +549,7 @@ impl RunQueue {
                 SignalDisposition::Ignore | SignalDisposition::Stop => {}
                 SignalDisposition::Terminate => {
                     let sig = i32::try_from(sig).unwrap_or(SIGKILL_I32);
-                    return self.finish_current_task(rt, frame, sig, Some(128 + sig));
+                    return self.finish_current_task_on_cpu(rt, frame, cpu, sig, Some(128 + sig));
                 }
                 SignalDisposition::Handle(act) => {
                     if act.sa_flags & SA_RESETHAND != 0 {
@@ -551,23 +560,32 @@ impl RunQueue {
                         set_sigaction(&rt.sighand, sig, reset);
                     }
                     if handle_signal(rt, frame, sig, act).is_err() {
-                        return self.finish_current_task(rt, frame, SIGSEGV, Some(128 + SIGSEGV));
+                        return self.finish_current_task_on_cpu(
+                            rt,
+                            frame,
+                            cpu,
+                            SIGSEGV,
+                            Some(128 + SIGSEGV),
+                        );
                     }
-                    return None;
+                    return (task::CpuYieldAction::Continue, 0);
                 }
             }
         }
         rt.restore_suspend_mask();
-        None
+        (task::CpuYieldAction::Continue, 0)
     }
 
+    /// Delivers `kill` / `tkill` / `tgkill` from the task running on `cpu`.
+    /// Returns `(syscall_result, yield_action, ipi_mask)`.
     pub(crate) fn kill_call(
         &mut self,
         rt: &mut KernelSyscallRuntime,
         frame: &mut TrapFrame,
+        cpu: usize,
         target: i32,
         sig: i32,
-    ) -> Result<isize, Errno> {
+    ) -> Result<(isize, task::CpuYieldAction, u64), Errno> {
         let signum = u32::try_from(sig).map_err(|_| Errno::EINVAL)?;
         if signum > 64 {
             return Err(Errno::EINVAL);
@@ -598,34 +616,53 @@ impl RunQueue {
             rt.mac_signal(sid, signum)?;
         }
         if signum == 0 || is_broadcast {
-            return Ok(0);
+            return Ok((0, task::CpuYieldAction::Continue, 0));
         }
         if is_self {
             if signum == SIGKILL {
-                if self
-                    .finish_current_task(rt, frame, SIGKILL_I32, Some(128 + SIGKILL_I32))
-                    .is_some()
-                {
-                    return Ok(0);
-                }
-                return Ok(frame.return_val());
+                let (action, ipi_mask) = self.finish_current_task_on_cpu(
+                    rt,
+                    frame,
+                    cpu,
+                    SIGKILL_I32,
+                    Some(128 + SIGKILL_I32),
+                );
+                let ret = if matches!(action, task::CpuYieldAction::Continue) {
+                    frame.return_val()
+                } else {
+                    0
+                };
+                return Ok((ret, action, ipi_mask));
             }
             if !sig_ignored(&rt.sighand, rt.sig_mask, signum) {
                 rt.add_sig_pending(signum);
             }
-            return Ok(0);
+            return Ok((0, task::CpuYieldAction::Continue, 0));
         }
+        let mut ipi_mask = 0u64;
         if let Some(idx) = target_idx {
-            if signum == SIGKILL {
+            let delivered = if signum == SIGKILL {
                 self.tasks[idx].pending_kill = true;
+                true
             } else if let Some(t_rt) = self.tasks[idx].runtime.as_mut() {
                 if sig_ignored(t_rt.sighand(), t_rt.sig_mask(), signum) {
-                    return Ok(0);
+                    false
+                } else {
+                    t_rt.set_pending_signal(signum);
+                    true
                 }
-                t_rt.set_pending_signal(signum);
+            } else {
+                false
+            };
+            if delivered {
+                if let Some(other_cpu) = self.tasks[idx].running_on {
+                    ipi_mask |= 1u64 << other_cpu;
+                } else {
+                    ipi_mask |= self.tasks[idx].cpu_mask;
+                }
             }
         }
-        Ok(0)
+        Ok((0, task::CpuYieldAction::Continue, ipi_mask))
     }
 }
 

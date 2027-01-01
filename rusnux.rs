@@ -33,7 +33,11 @@ pub use fork::prepare_init;
 pub use task::{end_init, end_init_with_root};
 pub use exit::child_fault;
 pub use user_entry::do_syscall;
-pub use rusnux_mm::memory::{UserLayout, ROOT_PT_PA};
+pub use rusnux_mm::memory::{
+    current_root_pt, current_root_pt_for, is_root_active_on_any_cpu, kernel_root_pt,
+    set_current_root_pt, set_current_root_pt_for, set_kernel_root_pt, switch_to_kernel_root,
+    UserLayout, KERNEL_ROOT_PT_PA, ROOT_PT_PA,
+};
 
 // The syscall implementations share process state inside this crate.
 // Keep the public runtime API stable for the boot and board crates.

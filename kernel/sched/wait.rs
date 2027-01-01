@@ -64,9 +64,10 @@ pub(crate) fn apply_wakeup_result(
 }
 
 impl RunQueue {
-    /// Wakes the tasks whose wait is over. `rt` holds the active task.
-    pub(crate) fn pump_wakeups(&mut self, rt: &mut KernelSyscallRuntime, now_ns: u64) {
-        self.pump_wakeups_inner(rt, now_ns, Some(self.active_idx));
+    /// Wakes the tasks whose wait is over and returns the union of `cpu_mask`s
+    /// for all newly woken tasks (so callers can send `IPI_RESCHEDULE`).
+    pub(crate) fn pump_wakeups(&mut self, rt: &mut KernelSyscallRuntime, now_ns: u64) -> u64 {
+        self.pump_wakeups_inner(rt, now_ns, self.rt_owner)
     }
 
     /// [`Self::pump_wakeups`] where `rt` holds task `live`, or none of them.
@@ -75,10 +76,13 @@ impl RunQueue {
         rt: &mut KernelSyscallRuntime,
         now_ns: u64,
         live: Option<usize>,
-    ) {
+    ) -> u64 {
         let _ = rt.check_expired_itimers(now_ns);
+        let mut woken_mask = 0u64;
         for (idx, task) in self.tasks.iter_mut().enumerate() {
-            if task.vfork_waiting || !matches!(task.state, TaskState::Blocked | TaskState::Sleeping)
+            if task.vfork_waiting
+                || task.running_on.is_some()
+                || !matches!(task.state, TaskState::Blocked | TaskState::Sleeping)
             {
                 continue;
             }
@@ -105,8 +109,10 @@ impl RunQueue {
             if wake {
                 task.state = TaskState::Ready;
                 let _ = SCHEDULER.lock().wake_by_id(task.sched_id);
+                woken_mask |= task.cpu_mask;
             }
         }
+        woken_mask
     }
 
     /// How long the idle loop may wait before it looks at the tasks again.

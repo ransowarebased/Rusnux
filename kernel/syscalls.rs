@@ -308,9 +308,10 @@ impl SyscallHandler for KernelSyscallRuntime {
 
         sched::sys_sched_get_priority_max(policy: i32);
         sched::sys_sched_get_priority_min(policy: i32);
-        sched::sys_sched_getaffinity(_pid: i32, len: usize, mask: usize);
+        sched::sys_sched_getaffinity(pid: i32, len: usize, mask: usize);
         sched::sys_sched_getparam(_pid: i32, param: usize);
         sched::sys_sched_rr_get_interval(_pid: i32, interval: usize);
+        sched::sys_sched_setaffinity(pid: i32, len: usize, mask: usize);
         sched::sys_sched_setscheduler(_pid: i32, policy: i32, _param: usize);
 
         rseq::sys_rseq(rseq: usize, rseq_len: u32, flags: i32, sig: u32);
@@ -410,7 +411,6 @@ impl SyscallHandler for KernelSyscallRuntime {
         fork::sys_set_tid_address(tidptr: usize);
 
         sched::sys_sched_getscheduler(_pid: i32);
-        sched::sys_sched_setaffinity(_pid: i32, _len: usize, _mask: usize);
         sched::sys_sched_setparam(_pid: i32, _param: usize);
         sched::sys_sched_yield();
 

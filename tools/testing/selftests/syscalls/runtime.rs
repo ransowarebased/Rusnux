@@ -1557,6 +1557,13 @@ fn phase3_misc_and_sched(rt: &mut KernelSyscallRuntime) -> bool {
     let mut sp = SchedParam { sched_priority: 7 };
     let mut mask_buf = [0xAAu8; 16];
     let mut rr_ts = Timespec::default();
+    let expected_mask = {
+        let m = rusnux_arch::smp::online_cpu_mask();
+        if m == 0 { 1 } else { m }
+    };
+    let zero_mask = 0u64.to_le_bytes();
+    let mut got_cpu = u32::MAX;
+    let mut got_node = u32::MAX;
     rt.sys_sched_getscheduler(0) == Ok(SCHED_NORMAL as usize)
         && rt.sys_sched_setscheduler(0, SCHED_NORMAL, 0) == Ok(0)
         && rt.sys_sched_setscheduler(0, 99, 0) == Err(Errno::EINVAL)
@@ -1569,9 +1576,17 @@ fn phase3_misc_and_sched(rt: &mut KernelSyscallRuntime) -> bool {
         && rt.sys_sched_get_priority_min(SCHED_NORMAL) == Ok(0)
         && rt.sys_sched_getaffinity(0, 4, mask_buf.as_mut_ptr() as usize) == Err(Errno::EINVAL)
         && rt.sys_sched_getaffinity(0, 16, mask_buf.as_mut_ptr() as usize) == Ok(8)
-        && u64::from_le_bytes(mask_buf[..8].try_into().unwrap_or([0; 8])) == 0xff
+        && u64::from_le_bytes(mask_buf[..8].try_into().unwrap_or([0; 8])) == expected_mask
         && mask_buf[8..16] == [0u8; 8]
+        && rt.sys_sched_setaffinity(0, 8, zero_mask.as_ptr() as usize) == Err(Errno::EINVAL)
         && rt.sys_sched_setaffinity(0, 8, mask_buf.as_ptr() as usize) == Ok(0)
+        && rt.sys_getcpu(
+            core::ptr::from_mut(&mut got_cpu) as usize,
+            core::ptr::from_mut(&mut got_node) as usize,
+            0,
+        ) == Ok(0)
+        && usize::try_from(got_cpu).ok() == Some(rusnux_arch::smp::cpu_id())
+        && got_node == 0
         && rt.sys_sched_yield() == Ok(0)
         && rt.sys_sched_rr_get_interval(0, core::ptr::from_mut(&mut rr_ts) as usize) == Ok(0)
         && rr_ts.tv_sec == 0

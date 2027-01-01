@@ -64,6 +64,16 @@ static KEY_CPU: AtomicUsize = AtomicUsize::new(NO_CPU);
 static PRIMARY: BootSignal = BootSignal::new();
 static SUPERVISOR: BootSignal = BootSignal::new();
 
+/// Returns `true` if logical CPU `cpu` is reserved for watchdog supervision or button polling.
+pub fn is_reserved_cpu(cpu: usize) -> bool {
+    cpu == TIME_CPU.load(Ordering::Acquire) || cpu == KEY_CPU.load(Ordering::Acquire)
+}
+
+/// Runs the dedicated uncached watchdog or button monitor loop for a reserved secondary CPU.
+pub fn run_reserved_worker(cpu: usize) -> ! {
+    worker(cpu, 0)
+}
+
 fn worker(cpu: usize, _: u64) -> ! {
     if cpu == TIME_CPU.load(Ordering::Acquire) {
         // Neither timer interrupts nor button polls can feed PRIMARY.

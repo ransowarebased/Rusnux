@@ -49,7 +49,6 @@ use rusnux_tty::TtyHost;
 
 pub use crate::entry::SyscallEntry;
 pub use crate::fcntl_flags::AT_FDCWD;
-pub use crate::fork::run_elf_in_el0;
 pub use crate::fork::ParentState;
 pub use crate::sys::{compat_release, set_compat_release};
 pub use crate::trace::{
@@ -61,9 +60,8 @@ pub use init_vfs_mounts as init_boot_vfs;
 #[cfg(feature = "android-ipc")]
 pub use init_vfs_mounts_with_android_ipc as init_boot_vfs;
 pub use rusnux_fs::elf_load::{
-    load_dynamic_elf_user_image_with_backing, load_elf_user_image,
-    load_elf_user_image_with_backing, DynamicLoadPlan, LoadedDynamicUserImage, LoadedUserImage,
-    DEFAULT_EXE_LOAD_BIAS, DEFAULT_INTERP_LOAD_BIAS,
+    load_dynamic_elf_user_image_with_backing, load_elf_user_image_with_backing, DynamicLoadPlan,
+    LoadedDynamicUserImage, LoadedUserImage, DEFAULT_EXE_LOAD_BIAS, DEFAULT_INTERP_LOAD_BIAS,
 };
 pub use rusnux_fs::elf_load::{
     DEFAULT_USER_BRK_BASE, DEFAULT_USER_STACK_PAGES, DEFAULT_USER_STACK_TOP,
@@ -104,7 +102,6 @@ pub const DEFAULT_STACK_RLIMIT: u64 = 8 * 1024 * 1024;
 /// Initial soft file descriptor limit.
 pub const DEFAULT_NOFILE_RLIMIT: u64 = 1024;
 pub(crate) use rusnux_linux_compat::types::RLIM_INFINITY;
-pub(crate) const DEFAULT_CPU_COUNT: usize = 8;
 
 /// Maximum number of concurrent anonymous `memfd` objects.
 pub const MAX_MEMFDS: usize = 8;
@@ -228,6 +225,8 @@ pub struct KernelSyscallRuntime {
     pub rseq_addr: usize,
     /// Signature word registered with `rseq(2)`.
     pub rseq_sig: u32,
+    /// Allowed logical CPU bitmask (`sched_getaffinity` / `sched_setaffinity`).
+    pub(crate) cpu_mask: u64,
     /// Process address space (Linux `struct mm_struct`), shared on `CLONE_VM`.
     pub mm: Arc<IrqSafeSpinLock<MmStruct>>,
     /// Optional mounted VFS for the active mount namespace.
@@ -376,6 +375,7 @@ impl KernelSyscallRuntime {
             current_user_sp: 0,
             rseq_addr: 0,
             rseq_sig: 0,
+            cpu_mask: u64::MAX,
             mm: Arc::new(IrqSafeSpinLock::new(MmStruct::new(
                 DEFAULT_USER_BRK_BASE,
                 DEFAULT_USER_MMAP_BASE,

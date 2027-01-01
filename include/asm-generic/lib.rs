@@ -1677,6 +1677,17 @@ pub mod usermode {
         -1
     }
 
+    /// Enters or resumes user mode with a full saved [`TrapFrame`](crate::exceptions::TrapFrame).
+    ///
+    /// Host/generic fallback returns `0` immediately without executing user code.
+    ///
+    /// # Safety
+    /// Caller guarantees `frame` describes a valid user context mapped in the
+    /// active address space on the calling CPU.
+    pub unsafe fn enter_user_frame(_frame: &crate::exceptions::TrapFrame) -> i32 {
+        0
+    }
+
     /// Exits user mode (parks on generic fallback).
     ///
     /// # Safety
@@ -1694,6 +1705,20 @@ pub mod smp {
     pub const MAX_CPUS: usize = 8;
     /// Secondary boot stack size constant.
     pub const SECONDARY_STACK_SIZE: usize = 16 * 1024;
+    /// Inter-processor interrupt requesting a scheduler reschedule.
+    pub const IPI_RESCHEDULE: u8 = 0;
+    /// Inter-processor interrupt invoking a cross-CPU function call.
+    pub const IPI_CALL_FUNC: u8 = 1;
+    /// Inter-processor interrupt requesting a secondary CPU to stop userspace execution.
+    pub const IPI_STOP: u8 = 2;
+
+    const MAX_IPI_KINDS: usize = 4;
+
+    /// Callback invoked when an inter-processor interrupt is dispatched on a CPU.
+    pub type IpiHandlerFn = fn(usize);
+
+    static IPI_HANDLERS: crate::spinlock::IrqSafeSpinLock<[Option<IpiHandlerFn>; MAX_IPI_KINDS]> =
+        crate::spinlock::IrqSafeSpinLock::new([None; MAX_IPI_KINDS]);
 
     /// CPU cluster classification.
     #[repr(u8)]
@@ -1829,6 +1854,65 @@ pub mod smp {
     #[inline]
     pub fn online_cpu_mask() -> u64 {
         ONLINE_CPU_MASK.load(Ordering::Acquire)
+    }
+
+    /// Sends an inter-processor interrupt of `kind` to `target_cpu` (host fallback returns `false`).
+    #[inline]
+    pub fn send_ipi(_target_cpu: usize, _kind: u8) -> bool {
+        false
+    }
+
+    /// Broadcasts an inter-processor interrupt of `kind` to all other online CPUs (host fallback no-op).
+    #[inline]
+    pub fn broadcast_ipi_others(_kind: u8) {}
+
+    /// Executes `func(target_cpu)` on `target_cpu`.
+    ///
+    /// Host fallback invokes `func` inline if `target_cpu == cpu_id()`, otherwise returns `false`.
+    #[inline]
+    pub fn smp_call_function_single(target_cpu: usize, func: fn(usize)) -> bool {
+        if target_cpu == cpu_id() {
+            func(target_cpu);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Registers an IPI handler callback for `kind`.
+    #[inline]
+    pub fn register_ipi_handler(kind: u8, handler: fn(usize)) {
+        let idx = usize::from(kind);
+        if idx < MAX_IPI_KINDS {
+            IPI_HANDLERS.lock()[idx] = Some(handler);
+        }
+    }
+
+    /// Increments the IRQ counter on the calling logical CPU.
+    #[inline]
+    pub fn record_irq_on_current_cpu() {
+        let id = cpu_id();
+        if id < MAX_CPUS {
+            CPUS[id].irq_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Increments the timer tick counter on the calling logical CPU.
+    #[inline]
+    pub fn record_tick_on_current_cpu() {
+        let id = cpu_id();
+        if id < MAX_CPUS {
+            CPUS[id].tick_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records the active task ID on the calling logical CPU.
+    #[inline]
+    pub fn set_current_task_id(pid: u64) {
+        let id = cpu_id();
+        if id < MAX_CPUS {
+            CPUS[id].current_task_id.store(pid, Ordering::Release);
+        }
     }
 
     /// Masks affinity bits of a hardware CPU ID.
@@ -2221,9 +2305,13 @@ pub use gic::{Gic, InterruptController, TriggerMode, SPURIOUS_IRQ_ID};
 pub use once::Once;
 pub use psci::{Conduit, PsciClient, PsciError, SmcccResult};
 pub use smp::{
-    bring_up_secondaries, cpu_id, mpidr_affinity_key, online_cpu_count, online_cpu_mask,
-    secondary_entry_addr, set_secondary_vbar, SmpReport, MAX_CPUS, ONLINE_CPU_COUNT,
-    ONLINE_CPU_MASK, SECONDARY_STACK_SIZE,
+    bring_up_secondaries, broadcast_ipi_others, cpu_id, mpidr_affinity_key, online_cpu_count,
+    online_cpu_mask, record_irq_on_current_cpu, record_tick_on_current_cpu, register_ipi_handler,
+    secondary_entry_addr, send_ipi, set_current_task_id, set_secondary_vbar,
+    smp_call_function_single, SmpReport, IPI_CALL_FUNC, IPI_RESCHEDULE, IPI_STOP, MAX_CPUS,
+    ONLINE_CPU_COUNT, ONLINE_CPU_MASK, SECONDARY_STACK_SIZE,
 };
 pub use spinlock::{IrqSafeSpinLock, SpinLock};
-pub use usermode::{enter_user_mode, enter_user_mode_with_spsr, exit_user_mode, set_user_ttbr0};
+pub use usermode::{
+    enter_user_frame, enter_user_mode, enter_user_mode_with_spsr, exit_user_mode, set_user_ttbr0,
+};

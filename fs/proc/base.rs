@@ -42,20 +42,26 @@ pub const ATTRS: [&str; 6] = [
 
 static PROCESSES: IrqSafeSpinLock<Vec<Process>> = IrqSafeSpinLock::new(Vec::new());
 
-// The EL0 runner is single-core. Resolve /proc/self for the calling task,
-// independently of the order in which siblings were published.
-static CALLER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+// Per-CPU caller PID so concurrent CPUs resolve `/proc/self` independently.
+static CALLER: [core::sync::atomic::AtomicU64; smp::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(1) }; smp::MAX_CPUS];
+
+#[inline]
+fn caller_slot() -> usize {
+    let cpu = smp::cpu_id();
+    if cpu < smp::MAX_CPUS { cpu } else { 0 }
+}
 
 pub fn current_caller() -> u64 {
-    CALLER.load(core::sync::atomic::Ordering::Relaxed)
+    CALLER[caller_slot()].load(core::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn set_caller(pid: u64) {
-    CALLER.store(pid, core::sync::atomic::Ordering::Relaxed);
+    CALLER[caller_slot()].store(pid, core::sync::atomic::Ordering::Relaxed);
 }
 
 fn caller(list: &[Process]) -> Option<&Process> {
-    let pid = CALLER.load(core::sync::atomic::Ordering::Relaxed);
+    let pid = CALLER[caller_slot()].load(core::sync::atomic::Ordering::Relaxed);
     list.iter().find(|p| p.pid == pid).or_else(|| list.last())
 }
 
@@ -433,16 +439,45 @@ fn render_loadavg() -> String {
     format!("0.00 0.00 0.00 1/{count} {last_pid}\n")
 }
 
-fn render_stat() -> String {
-    let mut out = String::new();
-    let ticks = (timer::uptime_us() / 10_000).max(1);
-    let _ = writeln!(out, "cpu  0 0 0 {ticks} 0 0 0 0 0 0");
-    let online = smp::online_cpu_count().clamp(1, smp::MAX_CPUS);
-    for idx in 0..online {
-        let _ = writeln!(out, "cpu{idx} 0 0 0 {ticks} 0 0 0 0 0 0");
+fn online_cpu_bits() -> u64 {
+    let mask = smp::online_cpu_mask();
+    if mask == 0 {
+        1
+    } else {
+        mask
     }
+}
+
+fn render_stat() -> String {
+    use core::sync::atomic::Ordering;
+
+    let mask = online_cpu_bits();
+    let idle_ticks = (timer::uptime_us() / 10_000).max(1);
+    let mut total_ticks = 0u64;
+    let mut total_irqs = 0u64;
+    let mut per_cpu = String::new();
+    for idx in 0..smp::MAX_CPUS {
+        if (mask & (1u64 << idx)) == 0 {
+            continue;
+        }
+        let cpu_ticks = smp::CPUS[idx].tick_count.load(Ordering::Relaxed);
+        let cpu_irqs = smp::CPUS[idx].irq_count.load(Ordering::Relaxed);
+        total_ticks = total_ticks.saturating_add(cpu_ticks);
+        total_irqs = total_irqs.saturating_add(cpu_irqs);
+        let _ = writeln!(
+            per_cpu,
+            "cpu{idx} {cpu_ticks} 0 0 {idle_ticks} 0 {cpu_irqs} 0 0 0 0"
+        );
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "cpu  {total_ticks} 0 0 {idle_ticks} 0 {total_irqs} 0 0 0 0"
+    );
+    out.push_str(&per_cpu);
     let count = PROCESSES.lock().len().max(1);
-    let _ = writeln!(out, "intr 0");
+    let _ = writeln!(out, "intr {total_irqs}");
     let _ = writeln!(out, "ctxt 0");
     let _ = writeln!(out, "btime 0");
     let _ = writeln!(out, "processes {count}");
@@ -453,14 +488,17 @@ fn render_stat() -> String {
 
 fn render_cpuinfo() -> String {
     let mut out = String::new();
-    let online = smp::online_cpu_count().max(1);
-    for idx in 0..online.min(smp::MAX_CPUS) {
+    let mask = online_cpu_bits();
+    for idx in 0..smp::MAX_CPUS {
+        if (mask & (1u64 << idx)) == 0 {
+            continue;
+        }
         let cpu = &smp::CPUS[idx];
         let midr = cpu.midr.load(core::sync::atomic::Ordering::Acquire);
         let cluster = match cpu.cluster() {
             CpuCluster::Little => "little",
             CpuCluster::Big => "big",
-            CpuCluster::Unknown => "AArch64",
+            CpuCluster::Unknown => "generic",
         };
         let impl_id = (midr >> 24) & 0xff;
         let part = (midr >> 4) & 0xfff;
@@ -836,5 +874,38 @@ impl Filesystem for ProcFs {
 
     fn mount_opts(&self) -> &'static str {
         "rw,nosuid,nodev,noexec,relatime"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::Ordering;
+
+    #[test]
+    fn proc_cpuinfo_and_stat_reflect_real_online_cpus_and_counters() {
+        let prev_mask = smp::ONLINE_CPU_MASK.swap(0b101, Ordering::AcqRel);
+        let prev_t0 = smp::CPUS[0].tick_count.swap(12, Ordering::AcqRel);
+        let prev_i0 = smp::CPUS[0].irq_count.swap(30, Ordering::AcqRel);
+        let prev_t2 = smp::CPUS[2].tick_count.swap(7, Ordering::AcqRel);
+        let prev_i2 = smp::CPUS[2].irq_count.swap(15, Ordering::AcqRel);
+
+        let cpuinfo = render_cpuinfo();
+        assert!(cpuinfo.contains("processor\t: 0\n"));
+        assert!(!cpuinfo.contains("processor\t: 1\n"));
+        assert!(cpuinfo.contains("processor\t: 2\n"));
+
+        let stat = render_stat();
+        assert!(stat.contains("cpu  19 0 0 "));
+        assert!(stat.contains("cpu0 12 0 0 "));
+        assert!(!stat.contains("cpu1 "));
+        assert!(stat.contains("cpu2 7 0 0 "));
+        assert!(stat.contains("intr 45\n"));
+
+        smp::CPUS[0].tick_count.store(prev_t0, Ordering::Release);
+        smp::CPUS[0].irq_count.store(prev_i0, Ordering::Release);
+        smp::CPUS[2].tick_count.store(prev_t2, Ordering::Release);
+        smp::CPUS[2].irq_count.store(prev_i2, Ordering::Release);
+        smp::ONLINE_CPU_MASK.store(prev_mask, Ordering::Release);
     }
 }

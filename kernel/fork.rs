@@ -11,16 +11,11 @@ use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use rusnux_arch::mmu::{PageTableAllocator, PageTableBuilder};
-use rusnux_arch::usermode;
 use rusnux_arch::{
     exceptions::{CloneArgs, TrapFrame},
-    processor, IrqSafeSpinLock,
+    processor, smp, IrqSafeSpinLock,
 };
-use rusnux_fs::elf_load::{
-    load_dynamic_elf_user_image_with_backing, load_elf_user_image, LoadedDynamicUserImage,
-    DEFAULT_USER_STACK_PAGES, DEFAULT_USER_STACK_TOP,
-};
+use rusnux_fs::elf_load::{load_dynamic_elf_user_image_with_backing, LoadedDynamicUserImage};
 use rusnux_fs::exec::{prepare_binprm, Executable, LinuxBinprm};
 use rusnux_fs::file::do_close_on_exec;
 use rusnux_linux::fdtable::{FdTable, FilesStruct};
@@ -60,6 +55,7 @@ pub struct ParentState {
     clear_tid: usize,
     robust: (usize, usize),
     rseq: (usize, u32),
+    cpu_mask: u64,
     zombies: Vec<(u64, i32)>,
     exit_status: Option<i32>,
     nice: i32,
@@ -126,6 +122,10 @@ impl ParentState {
 
     pub(crate) fn sighand(&self) -> &Arc<IrqSafeSpinLock<SighandStruct>> {
         &self.sighand
+    }
+
+    pub(crate) fn set_cpu_mask(&mut self, mask: u64) {
+        self.cpu_mask = mask;
     }
 }
 
@@ -214,6 +214,7 @@ impl KernelSyscallRuntime {
             clear_tid: self.clear_child_tid,
             robust: (self.robust_list_head, self.robust_list_len),
             rseq: (self.rseq_addr, self.rseq_sig),
+            cpu_mask: self.cpu_mask,
             zombies: core::mem::take(&mut self.zombies),
             exit_status: self.exit_status,
             nice: self.nice,
@@ -308,6 +309,7 @@ impl KernelSyscallRuntime {
         core::mem::swap(&mut self.robust_list_len, &mut other.robust.1);
         core::mem::swap(&mut self.rseq_addr, &mut other.rseq.0);
         core::mem::swap(&mut self.rseq_sig, &mut other.rseq.1);
+        core::mem::swap(&mut self.cpu_mask, &mut other.cpu_mask);
         core::mem::swap(&mut self.zombies, &mut other.zombies);
         core::mem::swap(&mut self.exit_status, &mut other.exit_status);
         core::mem::swap(&mut self.nice, &mut other.nice);
@@ -351,6 +353,7 @@ impl KernelSyscallRuntime {
         self.clear_child_tid = state.clear_tid;
         (self.robust_list_head, self.robust_list_len) = state.robust;
         (self.rseq_addr, self.rseq_sig) = state.rseq;
+        self.cpu_mask = state.cpu_mask;
         self.zombies = state.zombies;
         self.exit_status = state.exit_status;
         self.nice = state.nice;
@@ -417,6 +420,7 @@ impl KernelSyscallRuntime {
         self.clear_child_tid = state.clear_tid;
         (self.robust_list_head, self.robust_list_len) = state.robust;
         (self.rseq_addr, self.rseq_sig) = state.rseq;
+        self.cpu_mask = state.cpu_mask;
         self.zombies = state.zombies;
         self.zombies.push((child, status));
         self.exit_status = None;
@@ -452,22 +456,23 @@ const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
 const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 
 impl RunQueue {
+    /// Creates a child task for the caller running on `cpu`.
+    /// Returns `(syscall_return_value, ipi_wake_mask)`.
     pub(crate) fn clone_task(
         &mut self,
         rt: &mut KernelSyscallRuntime,
         frame: &mut TrapFrame,
+        cpu: usize,
         args: CloneArgs,
-    ) -> Result<isize, Errno> {
+    ) -> Result<(isize, u64), Errno> {
         rt.mac_self("fork")?;
         if self.tasks.len() >= MAX_TASKS {
             return Err(Errno::EAGAIN);
         }
         let CloneArgs {
             flags,
-            stack,
-            parent_tid: ptid,
-            child_tid: ctid,
             tls,
+            ..
         } = args;
         if (flags & CLONE_THREAD) != 0 {
             return Err(Errno::EAGAIN);
@@ -494,95 +499,139 @@ impl RunQueue {
             return Err(Errno::EPERM);
         }
         rt.check_new_process(flags)?;
+        let parent_idx = self.cpu_active[cpu].ok_or(Errno::ESRCH)?;
 
         if is_vfork {
-            let parent_idx = self.active_idx;
-            let mut parent_frame = *frame;
-            let parent_tls = processor::get_user_tls();
-            let base = self.active_mem.base();
-            // SAFETY: vfork shares the active Space and MmStruct with the parent until execve or _exit.
-            let parent_state = unsafe { rt.fork_process_with_flags(base, base, flags) };
-            let child_pid = rt.pid;
-            let parent_pid = rt.ppid;
-            parent_frame.set_return_val(
-                isize::try_from(child_pid).unwrap_or(Errno::EOVERFLOW.as_isize()),
-            );
-            let parent_ns = rt.ns.pid;
-            procfs::fork_process(child_pid, parent_pid);
-            // Cannot fail: check_new_process() already validated the flags.
-            rt.enter_child(parent_pid, flags)?;
-            if (flags & CLONE_PARENT_SETTID) != 0 && ptid != 0 {
-                let _ = rt.write_user_pid(ptid, nsproxy::vpid(parent_ns, child_pid));
-            }
-            if (flags & CLONE_CHILD_SETTID) != 0 && ctid != 0 {
-                let _ = rt.write_user_pid(ctid, nsproxy::vpid(rt.ns.pid, child_pid));
-            }
-            if (flags & CLONE_CHILD_CLEARTID) != 0 && ctid != 0 {
-                rt.set_clear_child_tid(ctid);
-            }
-            if (flags & CLONE_SETTLS) != 0 {
-                // SAFETY: Child explicitly requested a new TLS base.
-                unsafe { processor::set_user_tls(tls as u64) };
-            }
-            if stack != 0 {
-                frame.set_user_stack_pointer(stack);
-            }
+            return self.clone_vfork_task(rt, frame, cpu, parent_idx, args);
+        }
+        self.clone_private_task(rt, frame, parent_idx, args)
+    }
 
-            // Park parent waiting for child execve/_exit.
-            let parent_sid = self.tasks[parent_idx].sched_id;
-            self.tasks[parent_idx].frame = parent_frame;
-            self.tasks[parent_idx].tls = parent_tls;
-            self.tasks[parent_idx].memory = None;
-            self.tasks[parent_idx].runtime = Some(parent_state);
-            self.tasks[parent_idx].vfork_waiting = true;
-            self.tasks[parent_idx].state = TaskState::Blocked;
-            self.tasks[parent_idx].wait_reason = WaitReason::WaitChild {
-                target_pid: child_pid as i32,
-            };
-            let child_sid = {
-                let mut sched = crate::task::SCHEDULER.lock();
-                let _ = sched.block_task_with(
-                    parent_sid,
-                    WaitReason::WaitChild {
-                        target_pid: child_pid as i32,
-                    },
-                    None,
-                );
-
-                let child_sid = sched.spawn("vfork-child", 0, frame.user_stack_pointer());
-                if let Some(task) = sched.get_mut(child_sid) {
-                    task.creds.security.sid = rt.cred.security.sid;
-                }
-                for _ in 0..self.tasks.len().saturating_add(2) {
-                    match sched.pick_next() {
-                        Some(id) if id == child_sid => break,
-                        Some(_) => continue,
-                        None => break,
-                    }
-                }
-                child_sid
-            };
-
-            self.tasks.push(UserTask {
-                vfork_parent_pid: Some(parent_pid),
-                ..UserTask::new(
-                    child_pid,
-                    parent_pid,
-                    child_sid,
-                    *frame,
-                    processor::get_user_tls(),
-                    TaskState::Running,
-                )
-            });
-            self.active_idx = self.tasks.len() - 1;
-            return Ok(0);
+    fn clone_vfork_task(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+        cpu: usize,
+        parent_idx: usize,
+        args: CloneArgs,
+    ) -> Result<(isize, u64), Errno> {
+        let CloneArgs {
+            flags,
+            stack,
+            parent_tid: ptid,
+            child_tid: ctid,
+            tls,
+        } = args;
+        let mut parent_frame = *frame;
+        let parent_tls = processor::get_user_tls();
+        let parent_mask = self.tasks[parent_idx].cpu_mask;
+        let shared_mem = self.tasks[parent_idx].memory.take().ok_or(Errno::EIO)?;
+        let base = shared_mem.base();
+        // SAFETY: vfork shares the active Space and MmStruct with the parent until execve or _exit.
+        let parent_state = unsafe { rt.fork_process_with_flags(base, base, flags) };
+        let child_pid = rt.pid;
+        let parent_pid = rt.ppid;
+        parent_frame.set_return_val(
+            isize::try_from(child_pid).unwrap_or(Errno::EOVERFLOW.as_isize()),
+        );
+        let parent_ns = rt.ns.pid;
+        procfs::fork_process(child_pid, parent_pid);
+        // Cannot fail: check_new_process() already validated the flags.
+        rt.enter_child(parent_pid, flags)?;
+        if (flags & CLONE_PARENT_SETTID) != 0 && ptid != 0 {
+            let _ = rt.write_user_pid(ptid, nsproxy::vpid(parent_ns, child_pid));
+        }
+        if (flags & CLONE_CHILD_SETTID) != 0 && ctid != 0 {
+            let _ = rt.write_user_pid(ctid, nsproxy::vpid(rt.ns.pid, child_pid));
+        }
+        if (flags & CLONE_CHILD_CLEARTID) != 0 && ctid != 0 {
+            rt.set_clear_child_tid(ctid);
+        }
+        if (flags & CLONE_SETTLS) != 0 {
+            // SAFETY: Child explicitly requested a new TLS base.
+            unsafe { processor::set_user_tls(tls as u64) };
+        }
+        if stack != 0 {
+            frame.set_user_stack_pointer(stack);
         }
 
-        // Private-address-space fork: copy pages, enqueue child as Ready, return child_pid to parent.
+        // Park parent waiting for child execve/_exit.
+        let parent_sid = self.tasks[parent_idx].sched_id;
+        self.tasks[parent_idx].frame = parent_frame;
+        self.tasks[parent_idx].tls = parent_tls;
+        self.tasks[parent_idx].memory = None;
+        self.tasks[parent_idx].runtime = Some(parent_state);
+        self.tasks[parent_idx].running_on = None;
+        self.tasks[parent_idx].vfork_waiting = true;
+        self.tasks[parent_idx].state = TaskState::Blocked;
+        self.tasks[parent_idx].wait_reason = WaitReason::WaitChild {
+            target_pid: child_pid as i32,
+        };
+        let child_sid = {
+            let mut sched = crate::task::SCHEDULER.lock();
+            let _ = sched.block_task_with(
+                parent_sid,
+                WaitReason::WaitChild {
+                    target_pid: child_pid as i32,
+                },
+                None,
+            );
+            let child_sid = sched.spawn("vfork-child", 0, frame.user_stack_pointer());
+            if let Some(task) = sched.get_mut(child_sid) {
+                task.creds.security.sid = rt.cred.security.sid;
+            }
+            for _ in 0..self.tasks.len().saturating_add(2) {
+                match sched.pick_next() {
+                    Some(id) if id == child_sid => break,
+                    Some(_) => continue,
+                    None => break,
+                }
+            }
+            child_sid
+        };
+
+        let mut child = UserTask::new(
+            child_pid,
+            parent_pid,
+            child_sid,
+            *frame,
+            processor::get_user_tls(),
+            TaskState::Running,
+        );
+        child.memory = Some(shared_mem);
+        child.running_on = Some(cpu);
+        child.cpu_mask = parent_mask;
+        child.vfork_parent_pid = Some(parent_pid);
+        self.tasks.push(child);
+        let child_idx = self.tasks.len() - 1;
+        self.cpu_active[cpu] = Some(child_idx);
+        self.rt_owner = Some(child_idx);
+        smp::set_current_task_id(child_pid);
+        Ok((0, 0))
+    }
+
+    fn clone_private_task(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+        parent_idx: usize,
+        args: CloneArgs,
+    ) -> Result<(isize, u64), Errno> {
+        let CloneArgs {
+            flags,
+            stack,
+            parent_tid: ptid,
+            child_tid: ctid,
+            tls,
+        } = args;
+        let parent_mask = self.tasks[parent_idx].cpu_mask;
         let mut child_space = self.spare()?;
         let pool_next = rt.pool_next_pa();
-        self.active_mem.copy_to(&mut child_space, pool_next);
-        let parent_base = self.active_mem.base();
+        let parent_base = {
+            let parent_mem = self.tasks[parent_idx].memory.as_mut().ok_or(Errno::EIO)?;
+            parent_mem.copy_to(&mut child_space, pool_next);
+            parent_mem.base()
+        };
         let child_base = child_space.base();
         child_space.activate()?;
 
@@ -612,7 +661,11 @@ impl RunQueue {
 
         // Swap parent back into the active runtime and reactivate the parent's address space.
         rt.swap_process_state(&mut other_state);
-        self.active_mem.activate()?;
+        self.tasks[parent_idx]
+            .memory
+            .as_ref()
+            .ok_or(Errno::EIO)?
+            .activate()?;
         if (flags & CLONE_PARENT_SETTID) != 0 && ptid != 0 {
             let _ = rt.write_user_pid(ptid, nsproxy::vpid(rt.ns.pid, child_pid));
         }
@@ -626,19 +679,20 @@ impl RunQueue {
             child_sid
         };
 
-        self.tasks.push(UserTask {
-            memory: Some(child_space),
-            runtime: Some(other_state),
-            ..UserTask::new(
-                child_pid,
-                parent_pid,
-                child_sid,
-                child_frame,
-                child_tls,
-                TaskState::Ready,
-            )
-        });
-        isize::try_from(child_pid).map_err(|_| Errno::EOVERFLOW)
+        let mut child = UserTask::new(
+            child_pid,
+            parent_pid,
+            child_sid,
+            child_frame,
+            child_tls,
+            TaskState::Ready,
+        );
+        child.memory = Some(child_space);
+        child.runtime = Some(other_state);
+        child.cpu_mask = parent_mask;
+        self.tasks.push(child);
+        let ret = isize::try_from(child_pid).map_err(|_| Errno::EOVERFLOW)?;
+        Ok((ret, parent_mask))
     }
 }
 
@@ -847,11 +901,15 @@ pub unsafe fn prepare_init(
 }
 
 impl RunQueue {
+    /// Replaces the image of the task running on `cpu`.
+    /// Returns `(0, wake_ipi_mask)` where `wake_ipi_mask` is non-zero if a `vfork` parent woke.
     pub(crate) fn execve(
         &mut self,
         rt: &mut KernelSyscallRuntime,
         frame: &mut TrapFrame,
-    ) -> Result<isize, Errno> {
+        cpu: usize,
+    ) -> Result<(isize, u64), Errno> {
+        let cur = self.cpu_active[cpu].ok_or(Errno::ESRCH)?;
         let LinuxBinprm {
             filename,
             env,
@@ -876,36 +934,40 @@ impl RunQueue {
                 return Err(e);
             }
         };
-        self.active_mem.sync_tables();
+        if let Some(mem) = self.tasks[cur].memory.as_mut() {
+            mem.sync_tables();
+        }
         fresh.activate()?;
         rt.exec_mmap(&fresh, &exe.path, &image);
         rt.cred_mut().security.exec(next_sid);
         if let Some(task) = crate::task::SCHEDULER
             .lock()
-            .get_mut(self.tasks[self.active_idx].sched_id)
+            .get_mut(self.tasks[cur].sched_id)
         {
             task.creds.security.sid = next_sid;
         }
         rt.reset_sigactions_on_exec(rt.pid);
         procfs::publish_process(rt.pid, rt.ppid, &argv, &exe.path, &image);
         procfs::set_task_security(rt.pid, rt.cred.security);
-        let old_mem = core::mem::replace(&mut self.active_mem, fresh);
-        if let Some(vparent_pid) = self.tasks[self.active_idx].vfork_parent_pid.take() {
+        let old_mem = self.tasks[cur].memory.replace(fresh);
+        let mut wake_mask = 0u64;
+        if let Some(vparent_pid) = self.tasks[cur].vfork_parent_pid.take() {
             if let Some(parent) = self.tasks.iter_mut().find(|t| t.pid == vparent_pid) {
-                parent.memory = Some(old_mem);
+                parent.memory = old_mem;
                 parent.vfork_waiting = false;
                 parent.state = TaskState::Ready;
                 parent.wait_reason = WaitReason::None;
                 parent.wakeup_deadline_ns = None;
                 let _ = crate::task::SCHEDULER.lock().wake_by_id(parent.sched_id);
-            } else {
-                self.spare.push(old_mem);
+                wake_mask = parent.cpu_mask;
+            } else if let Some(mem) = old_mem {
+                self.spare.push(mem);
             }
-        } else {
-            self.spare.push(old_mem);
+        } else if let Some(mem) = old_mem {
+            self.spare.push(mem);
         }
         // The userspace runtime owns PT_TLS allocation and TP initialization.
-        self.tasks[self.active_idx].tls = 0;
+        self.tasks[cur].tls = 0;
         // SAFETY: A successful exec starts without the old image's TLS.
         unsafe { processor::set_user_tls(0) };
         frame.reset_for_exec(
@@ -913,33 +975,6 @@ impl RunQueue {
             image.image.stack_top,
             self.preempt_enabled,
         );
-        Ok(0)
+        Ok((0, wake_mask))
     }
-}
-
-/// Loads `elf_bytes` into EL0 pages via `pt`, resets `runtime`, runs it in EL0,
-/// and returns its exit code.
-///
-/// # Safety
-/// Install the SVC handler for this runtime before entering userspace.
-/// Same safety requirements as [`load_elf_user_image`] and [`usermode::enter_user_mode`].
-pub unsafe fn run_elf_in_el0<A: PageTableAllocator>(
-    elf_bytes: &[u8],
-    pt: &mut PageTableBuilder<'_, A>,
-    runtime: &mut KernelSyscallRuntime,
-) -> Result<i32, &'static str> {
-    // SAFETY: The loader requires disjoint, writable backing for the mapped pages.
-    let loaded = unsafe {
-        load_elf_user_image(
-            elf_bytes,
-            pt,
-            DEFAULT_USER_STACK_TOP,
-            DEFAULT_USER_STACK_PAGES,
-        )
-    }?;
-    let mmap_base = loaded.brk_base.saturating_add(0x10_0000);
-    runtime.reset_for_process(loaded.brk_base, mmap_base);
-    runtime.unwind_on_exit = true;
-    // SAFETY: The caller guarantees executable user mappings and a valid stack.
-    Ok(unsafe { usermode::enter_user_mode(loaded.entry, loaded.stack_top, 0) })
 }

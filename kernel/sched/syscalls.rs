@@ -90,45 +90,71 @@ pub(crate) fn sys_sched_rr_get_interval(
     Ok(0)
 }
 
-pub(crate) fn sys_sched_getaffinity(
-    _rt: &mut KernelSyscallRuntime,
-    _pid: i32,
-    len: usize,
-    mask: usize,
-) -> Result<usize, Errno> {
+pub(crate) fn write_affinity_mask(len: usize, mask_ptr: usize, cpu_mask: u64) -> Result<usize, Errno> {
     if len < size_of::<u64>() {
         return Err(Errno::EINVAL);
     }
-    if mask == 0 {
+    if mask_ptr == 0 {
         return Err(Errno::EFAULT);
     }
-    let ncpus = crate::runtime::DEFAULT_CPU_COUNT.clamp(1, 64);
-    let cpu_mask: u64 = if ncpus >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << ncpus) - 1
-    };
     let bytes = cpu_mask.to_le_bytes();
     let copy_len = len.min(128);
-    uaccess::validate_user_range(mask, copy_len, true)?;
-    uaccess::copy_to_user(mask, &bytes)?;
+    uaccess::validate_user_range(mask_ptr, copy_len, true)?;
+    uaccess::copy_to_user(mask_ptr, &bytes)?;
     if copy_len > bytes.len() {
         let zeros = [0u8; 32];
         let mut off = bytes.len();
         while off < copy_len {
             let take = (copy_len - off).min(zeros.len());
-            uaccess::copy_to_user(mask + off, &zeros[..take])?;
+            uaccess::copy_to_user(mask_ptr + off, &zeros[..take])?;
             off += take;
         }
     }
     Ok(size_of::<u64>())
 }
 
+pub(crate) fn read_and_validate_affinity_mask(len: usize, mask_ptr: usize) -> Result<u64, Errno> {
+    if len == 0 {
+        return Err(Errno::EINVAL);
+    }
+    if mask_ptr == 0 {
+        return Err(Errno::EFAULT);
+    }
+    let mut raw = [0u8; size_of::<u64>()];
+    let take = len.min(raw.len());
+    uaccess::copy_from_user(mask_ptr, &mut raw[..take])?;
+    let requested = u64::from_le_bytes(raw);
+    let effective = requested & crate::task::sched_online_mask();
+    if effective == 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(effective)
+}
+
+pub(crate) fn sys_sched_getaffinity(
+    rt: &mut KernelSyscallRuntime,
+    pid: i32,
+    len: usize,
+    mask: usize,
+) -> Result<usize, Errno> {
+    if pid != 0 && u64::try_from(pid).ok() != Some(rt.pid) {
+        return Err(Errno::ESRCH);
+    }
+    let online = crate::task::sched_online_mask();
+    let effective = online & rt.cpu_mask;
+    write_affinity_mask(len, mask, if effective == 0 { online } else { effective })
+}
+
 pub(crate) fn sys_sched_setaffinity(
-    _rt: &mut KernelSyscallRuntime,
-    _pid: i32,
-    _len: usize,
-    _mask: usize,
-) -> usize {
-    0
+    rt: &mut KernelSyscallRuntime,
+    pid: i32,
+    len: usize,
+    mask: usize,
+) -> Result<usize, Errno> {
+    if pid != 0 && u64::try_from(pid).ok() != Some(rt.pid) {
+        return Err(Errno::ESRCH);
+    }
+    let effective = read_and_validate_affinity_mask(len, mask)?;
+    rt.cpu_mask = effective;
+    Ok(0)
 }

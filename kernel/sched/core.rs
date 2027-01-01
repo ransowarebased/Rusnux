@@ -6,13 +6,15 @@ use crate::vfs::procfs;
 use crate::wait::apply_wakeup_result;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use rusnux_cgroup::CGROUPS;
-use rusnux_mm::memory::{Space, UserLayout};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rusnux_arch::{
+    barrier,
     exceptions::{SyscallRestart, TrapFrame},
-    irq, processor, timer, usermode, IrqSafeSpinLock, SpinLock, TaskContext,
+    irq, irqflags, processor, smp, timer, usermode, IrqSafeSpinLock, SpinLock, TaskContext,
 };
+use rusnux_cgroup::CGROUPS;
 use rusnux_linux_compat::errno::Errno;
+use rusnux_mm::memory::{Space, UserLayout};
 
 use crate::global::Global;
 use crate::log_error;
@@ -22,22 +24,135 @@ pub use crate::runtime::{Creds, Task, TaskId, TaskState};
 
 pub use rusnux_linux::sched::{WaitReason, WaitRequest};
 
-/// The sleep a system call asked for, until it returns to the run queue.
-static PENDING_BLOCK: IrqSafeSpinLock<Option<WaitRequest>> = IrqSafeSpinLock::new(None);
+/// Per-CPU sleep request recorded by a syscall until it returns to the run queue.
+static PENDING_BLOCK: [IrqSafeSpinLock<Option<WaitRequest>>; smp::MAX_CPUS] =
+    [const { IrqSafeSpinLock::new(None) }; smp::MAX_CPUS];
+
+/// Lock-free indicator that an init `RunQueue` is currently live and accepting work.
+static RUN_QUEUE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Monotonic counter bumped whenever any task becomes runnable or shutdown starts.
+static RESCHED_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Per-CPU flag set while a secondary CPU is inside `usermode::enter_user_frame`.
+static SECONDARY_ACTIVE_USER: [AtomicBool; smp::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; smp::MAX_CPUS];
+
+/// Returns the calling logical CPU index clamped to `0..MAX_CPUS`.
+#[inline]
+pub(crate) fn current_cpu_slot() -> usize {
+    let cpu = smp::cpu_id();
+    if cpu < smp::MAX_CPUS {
+        cpu
+    } else {
+        0
+    }
+}
+
+/// Returns the online CPU bitmask (falling back to CPU 0 when `online_cpu_mask()` is 0).
+#[inline]
+pub(crate) fn effective_online_mask() -> u64 {
+    let mask = smp::online_cpu_mask();
+    if mask == 0 {
+        1
+    } else {
+        mask
+    }
+}
+
+/// Returns the bitmask of online CPUs participating in the userspace scheduler
+/// (excluding any secondary CPU reserved for uncached watchdog/button supervision).
+pub(crate) fn sched_online_mask() -> u64 {
+    let mut mask = effective_online_mask();
+    for cpu in 1..smp::MAX_CPUS {
+        if crate::watchdog::is_reserved_cpu(cpu) {
+            mask &= !(1u64 << cpu);
+        }
+    }
+    if mask == 0 {
+        1
+    } else {
+        mask
+    }
+}
+
+/// Marks the run queue inactive for lock-free secondary idle checks.
+#[inline]
+pub(crate) fn mark_run_queue_inactive() {
+    RUN_QUEUE_ACTIVE.store(false, Ordering::Release);
+}
+
+/// Wakes all other online scheduler CPUs with `IPI_RESCHEDULE`.
+pub(crate) fn notify_resched_all() {
+    RESCHED_SEQ.fetch_add(1, Ordering::Release);
+    barrier::sev();
+    if smp::online_cpu_count() > 1 {
+        smp::broadcast_ipi_others(smp::IPI_RESCHEDULE);
+    }
+}
+
+/// Sends `IPI_RESCHEDULE` to online scheduler CPUs matching `mask` (excluding `exclude_cpu`).
+pub(crate) fn notify_resched_mask(mask: u64, exclude_cpu: usize) {
+    RESCHED_SEQ.fetch_add(1, Ordering::Release);
+    barrier::sev();
+    let targets = sched_online_mask() & mask & !(1u64 << exclude_cpu);
+    for cpu in 0..smp::MAX_CPUS {
+        if (targets & (1u64 << cpu)) != 0 {
+            let _ = smp::send_ipi(cpu, smp::IPI_RESCHEDULE);
+        }
+    }
+}
+
+/// Notifies all other CPUs that PID 1 has terminated.
+///
+/// If a secondary CPU observed PID 1 exiting, CPU 0 receives `IPI_RESCHEDULE` so
+/// it exits with `init_exit_code`, while all other secondary CPUs receive `IPI_STOP`.
+pub(crate) fn notify_stop_others(sender_cpu: usize) {
+    RESCHED_SEQ.fetch_add(1, Ordering::Release);
+    barrier::sev();
+    if smp::online_cpu_count() <= 1 {
+        return;
+    }
+    if sender_cpu == 0 {
+        smp::broadcast_ipi_others(smp::IPI_STOP);
+        return;
+    }
+    let online = sched_online_mask();
+    let _ = smp::send_ipi(0, smp::IPI_RESCHEDULE);
+    for cpu in 1..smp::MAX_CPUS {
+        if cpu != sender_cpu && (online & (1u64 << cpu)) != 0 {
+            let _ = smp::send_ipi(cpu, smp::IPI_STOP);
+        }
+    }
+}
 
 /// Puts the current task to sleep when its system call returns.
 pub fn request_block(req: WaitRequest) {
-    *PENDING_BLOCK.lock() = Some(req);
+    *PENDING_BLOCK[current_cpu_slot()].lock() = Some(req);
 }
 
 /// Takes the request of [`request_block`], if there is one.
 pub fn take_pending_block() -> Option<WaitRequest> {
-    PENDING_BLOCK.lock().take()
+    PENDING_BLOCK[current_cpu_slot()].lock().take()
 }
 
 /// Wakes up to `limit` tasks sleeping on `reason` and returns their number.
 pub(crate) fn wake_up(reason: WaitReason, limit: usize) -> usize {
-    SCHEDULER.lock().wake_up(reason, limit)
+    let woken = SCHEDULER.lock().wake_up(reason, limit);
+    if woken > 0 {
+        notify_resched_all();
+    }
+    woken
+}
+
+/// Outcome of an operation that may detach or terminate the task running on a CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CpuYieldAction {
+    /// A task is attached and ready to resume on this CPU.
+    Continue,
+    /// PID 1 terminated with exit code `i32`.
+    ExitInit(i32),
+    /// This CPU has detached its task and found no ready replacement; caller must
+    /// release all locks before idling (CPU 0) or unwinding (secondary CPUs).
+    NoReadyTask { wait_us: u64 },
 }
 
 /// Whether an event `target` concerns a task sleeping on `waiter`.
@@ -192,22 +307,32 @@ impl Scheduler {
         self.get_mut(id)
     }
 
-    /// Accounts a timer tick to the current task and returns `true` when the
-    /// timeslice has expired and a reschedule should occur.
-    pub fn on_timer_tick(&mut self) -> bool {
-        if let Some(id) = self.current_id {
-            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
-                t.ticks_used = t.ticks_used.saturating_add(1);
-                if t.timeslice_left > 0 {
-                    t.timeslice_left -= 1;
-                }
-                if t.timeslice_left == 0 {
+    /// Accounts a timer tick to task `id` and returns `true` when its timeslice expires.
+    pub fn on_timer_tick_for(&mut self, id: TaskId) -> bool {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.ticks_used = t.ticks_used.saturating_add(1);
+            if t.timeslice_left > 0 {
+                t.timeslice_left -= 1;
+            }
+            if t.timeslice_left == 0 {
+                t.timeslice_left = self.default_slice;
+                t.need_resched = true;
+                if self.current_id == Some(id) {
                     self.need_resched = true;
-                    return true;
                 }
+                return true;
             }
         }
         false
+    }
+
+    /// Accounts a timer tick to the current task and returns `true` when the
+    /// timeslice has expired and a reschedule should occur.
+    pub fn on_timer_tick(&mut self) -> bool {
+        let Some(id) = self.current_id else {
+            return false;
+        };
+        self.on_timer_tick_for(id)
     }
 
     /// Performs a round-robin pick, rotating the previously running task (if
@@ -402,8 +527,8 @@ impl Default for Scheduler {
     }
 }
 
-// Each userspace task owns a saved frame. The running task lends its runtime
-// and address space to the boot CPU until the next context switch.
+// Each userspace task owns its address space (`memory`) and saved trap frame.
+// Multiple CPUs may concurrently execute distinct userspace tasks in EL0/Ring 3.
 pub(crate) const MAX_TASKS: usize = 16;
 pub(crate) const USER_TIMESLICE_TICKS: u32 = 2;
 
@@ -413,11 +538,16 @@ pub(crate) struct UserTask {
     pub(crate) sched_id: u64,
     pub(crate) frame: TrapFrame,
     pub(crate) tls: u64,
-    /// `None` for the active task (owned by `RunQueue::active_mem`) or a `vfork` parent
-    /// whose `Space` is temporarily lent to its child.
+    /// Private user address space. Kept `Some(Space)` even while running so each
+    /// CPU tracks its own active root; `None` only for a `vfork` parent whose
+    /// `Space` is temporarily lent to its child. Never taken/freed while `running_on.is_some()`.
     pub(crate) memory: Option<Space>,
-    /// `None` for the active task (owned by `KernelSyscallRuntime`).
+    /// `None` only for the single task currently loaded in `KernelSyscallRuntime` (`rt_owner`).
     pub(crate) runtime: Option<ParentState>,
+    /// Logical CPU currently executing this task, if any.
+    pub(crate) running_on: Option<usize>,
+    /// Allowed logical CPU bitmask (default `u64::MAX`).
+    pub(crate) cpu_mask: u64,
     /// Parent PID awaiting this `vfork()` child's `execve`/`_exit`.
     pub(crate) vfork_parent_pid: Option<u64>,
     pub(crate) state: TaskState,
@@ -434,11 +564,15 @@ pub(crate) struct UserTask {
 pub(crate) struct RunQueue {
     pub(crate) layout: UserLayout,
     pub(crate) tasks: Vec<UserTask>,
-    pub(crate) active_idx: usize,
-    pub(crate) active_mem: Space,
+    /// Index into `tasks` currently running on each logical CPU.
+    pub(crate) cpu_active: [Option<usize>; smp::MAX_CPUS],
+    /// Index into `tasks` whose `ParentState` is currently loaded in `RUNTIME`.
+    pub(crate) rt_owner: Option<usize>,
     pub(crate) spare: Vec<Space>,
     pub(crate) trace: bool,
     pub(crate) preempt_enabled: bool,
+    pub(crate) shutting_down: bool,
+    pub(crate) init_exit_code: Option<i32>,
     /// Uptime up to which CPU time has been charged to cgroups.
     pub(crate) charged_until_ns: u64,
 }
@@ -465,6 +599,8 @@ impl UserTask {
             tls,
             memory: None,
             runtime: None,
+            running_on: None,
+            cpu_mask: u64::MAX,
             vfork_parent_pid: None,
             state,
             wait_reason: WaitReason::None,
@@ -491,7 +627,8 @@ pub struct InitImage {
 impl InitImage {
     /// Publish PID 1 and return the initial userspace program counter and stack pointer.
     pub fn start(self, trace: bool, preempt_enabled: bool) -> (u64, u64) {
-        let init_task = UserTask::new(
+        let cpu = current_cpu_slot();
+        let mut init_task = UserTask::new(
             1,
             0,
             self.sched_id,
@@ -499,29 +636,70 @@ impl InitImage {
             0,
             TaskState::Running,
         );
+        init_task.memory = Some(self.memory);
+        init_task.running_on = Some(cpu);
         let mut tasks = Vec::with_capacity(MAX_TASKS);
         tasks.push(init_task);
+        let mut cpu_active = [None; smp::MAX_CPUS];
+        cpu_active[cpu] = Some(0);
         *RUN_QUEUE.lock() = Some(RunQueue {
             layout: self.layout,
             tasks,
-            active_idx: 0,
-            active_mem: self.memory,
+            cpu_active,
+            rt_owner: Some(0),
             spare: Vec::new(),
             trace,
             preempt_enabled,
+            shutting_down: false,
+            init_exit_code: None,
             charged_until_ns: timer::uptime_ns(),
         });
+        smp::set_current_task_id(1);
+        RUN_QUEUE_ACTIVE.store(true, Ordering::Release);
         CGROUPS.lock().fork(0, 1);
         nsproxy::register_process(1, nsproxy::NsProxy::INIT);
+        notify_resched_all();
 
         (self.entry, self.stack_top)
     }
 }
 
-/// Drop the boot CPU's queue once PID 1 has returned to the kernel.
+/// Signals all secondary scheduler CPUs to leave userspace and waits until
+/// every non-calling CPU has detached from `RUN_QUEUE` and switched back to
+/// `KERNEL_ROOT_PT_PA`.
+pub fn stop_secondary_sched() {
+    RUN_QUEUE_ACTIVE.store(false, Ordering::Release);
+    if let Some(rq) = RUN_QUEUE.lock().as_mut() {
+        rq.shutting_down = true;
+    }
+    RESCHED_SEQ.fetch_add(1, Ordering::Release);
+    barrier::sev();
+    if smp::online_cpu_count() > 1 {
+        smp::broadcast_ipi_others(smp::IPI_STOP);
+    }
+    let self_cpu = current_cpu_slot();
+    for spin in 0..2_000_000usize {
+        let any_in_user = (0..smp::MAX_CPUS)
+            .any(|c| c != self_cpu && SECONDARY_ACTIVE_USER[c].load(Ordering::Acquire));
+        let any_active_slot = RUN_QUEUE.lock().as_ref().is_some_and(|rq| {
+            (0..smp::MAX_CPUS).any(|c| c != self_cpu && rq.cpu_active[c].is_some())
+        });
+        if !any_in_user && !any_active_slot {
+            break;
+        }
+        if spin != 0 && (spin & 0xfff) == 0 && smp::online_cpu_count() > 1 {
+            smp::broadcast_ipi_others(smp::IPI_STOP);
+        }
+        barrier::cpu_relax();
+    }
+}
+
+/// Drop the run queue once PID 1 has returned to the kernel.
 pub fn end_init() {
+    stop_secondary_sched();
     procfs::remove_process(1);
     *RUN_QUEUE.lock() = None;
+    smp::set_current_task_id(0);
 }
 
 /// Tear down PID 1 and all remaining run-queue tasks after switching back to
@@ -532,10 +710,14 @@ pub fn end_init() {
 /// `safe_root_pa` must be a valid, active-kernel-mapping page-table root that
 /// remains mapped when switching off the exiting task's address space.
 pub unsafe fn end_init_with_root(safe_root_pa: usize) {
+    stop_secondary_sched();
+
     // SAFETY: Caller guarantees `safe_root_pa` maps the running kernel.
     unsafe { usermode::set_user_ttbr0(safe_root_pa as u64, 0) };
-    rusnux_mm::memory::ROOT_PT_PA.store(safe_root_pa, core::sync::atomic::Ordering::Release);
+    rusnux_mm::memory::set_current_root_pt(safe_root_pa);
+    smp::set_current_task_id(0);
 
+    let mut rt_guard = RUNTIME.lock();
     let rq = RUN_QUEUE.lock().take();
     if let Some(rq) = rq {
         let mut cgroups = CGROUPS.lock();
@@ -554,12 +736,11 @@ pub unsafe fn end_init_with_root(safe_root_pa: usize) {
         for spare in rq.spare {
             spare.release_to_pmm();
         }
-        rq.active_mem.release_to_pmm();
     } else {
         procfs::remove_process(1);
     }
 
-    if let Some(rt) = RUNTIME.lock().as_mut() {
+    if let Some(rt) = rt_guard.as_mut() {
         rt.close_process_fds();
         let fresh = KernelSyscallRuntime::new();
         rt.files = fresh.files;
@@ -572,6 +753,7 @@ pub unsafe fn end_init_with_root(safe_root_pa: usize) {
         rt.exit_status = None;
         rt.rseq_addr = 0;
         rt.rseq_sig = 0;
+        rt.cpu_mask = u64::MAX;
         rt.current_user_sp = 0;
         rt.clear_child_tid = 0;
         rt.robust_list_head = 0;
@@ -595,17 +777,19 @@ pub unsafe fn end_init_with_root(safe_root_pa: usize) {
     sched.need_resched = false;
 }
 
-fn wake_wait_child(parent: &mut UserTask, child_pid: u64) {
+fn wake_wait_child(parent: &mut UserTask, child_pid: u64) -> u64 {
     if parent.vfork_waiting || !matches!(parent.state, TaskState::Blocked | TaskState::Sleeping) {
-        return;
+        return 0;
     }
     if let WaitReason::WaitChild { target_pid } = parent.wait_reason {
         if target_pid <= 0 || u64::try_from(target_pid) == Ok(child_pid) {
             parent.state = TaskState::Ready;
             // Preserve wait_reason so apply_wakeup_result restarts wait4().
             let _ = SCHEDULER.lock().wake_by_id(parent.sched_id);
+            return parent.cpu_mask;
         }
     }
+    0
 }
 
 impl RunQueue {
@@ -615,15 +799,69 @@ impl RunQueue {
             .map_or_else(|| Space::allocate(&self.layout), Ok)
     }
 
-    fn pick_next_ready_idx(&self) -> Option<usize> {
+    /// Removes `self.tasks[idx]` and adjusts all `cpu_active` slots and `rt_owner`.
+    pub(crate) fn remove_task_adjust_indices(&mut self, idx: usize) -> UserTask {
+        let removed = self.tasks.remove(idx);
+        for slot in &mut self.cpu_active {
+            if let Some(active) = slot {
+                if *active == idx {
+                    *slot = None;
+                } else if *active > idx {
+                    *active -= 1;
+                }
+            }
+        }
+        if let Some(owner) = &mut self.rt_owner {
+            if *owner == idx {
+                self.rt_owner = None;
+            } else if *owner > idx {
+                *owner -= 1;
+            }
+        }
+        removed
+    }
+
+    /// Ensures `rt` holds the `ParentState` of `self.tasks[target_idx]`,
+    /// swapping out the previous `rt_owner` if another task was loaded.
+    pub(crate) fn ensure_rt_for_task(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        target_idx: usize,
+    ) -> bool {
+        if target_idx >= self.tasks.len() {
+            return false;
+        }
+        if self.rt_owner == Some(target_idx) {
+            return true;
+        }
+        let Some(mut target_state) = self.tasks[target_idx].runtime.take() else {
+            return false;
+        };
+        if let Some(prev_idx) = self.rt_owner {
+            rt.swap_process_state(&mut target_state);
+            self.tasks[prev_idx].runtime = Some(target_state);
+        } else {
+            rt.restore_process_state(target_state);
+        }
+        self.rt_owner = Some(target_idx);
+        true
+    }
+
+    /// Selects the next `Ready`, unattached task runnable on logical CPU `cpu`.
+    pub(crate) fn pick_next_ready_idx_for_cpu(&self, cpu: usize) -> Option<usize> {
         let n = self.tasks.len();
-        if n <= 1 {
+        if n == 0 || cpu >= smp::MAX_CPUS {
             return None;
         }
-        for offset in 1..n {
-            let idx = (self.active_idx + offset) % n;
-            if self.tasks[idx].state == TaskState::Ready
-                && self.tasks[idx].memory.is_some()
+        let cpu_bit = 1u64 << cpu;
+        let start = self.cpu_active[cpu].map_or(0, |idx| (idx + 1) % n);
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let t = &self.tasks[idx];
+            if t.state == TaskState::Ready
+                && t.running_on.is_none()
+                && t.memory.is_some()
+                && (t.cpu_mask & cpu_bit) != 0
                 && self.cgroup_runnable(idx)
             {
                 return Some(idx);
@@ -632,70 +870,375 @@ impl RunQueue {
         None
     }
 
+    /// Returns the union of allowed CPU bits (excluding `exclude_cpu`) for any
+    /// `Ready`, unattached tasks waiting to be picked up by another CPU.
+    pub(crate) fn nudge_idle_cpus_for_ready_tasks(&self, exclude_cpu: usize) -> u64 {
+        let online = sched_online_mask();
+        let mut mask = 0u64;
+        for (idx, t) in self.tasks.iter().enumerate() {
+            if t.state == TaskState::Ready
+                && t.running_on.is_none()
+                && t.memory.is_some()
+                && self.cgroup_runnable(idx)
+            {
+                mask |= t.cpu_mask & online;
+            }
+        }
+        mask & !(1u64 << exclude_cpu)
+    }
+
     pub(crate) fn cgroup_runnable(&self, idx: usize) -> bool {
         CGROUPS
             .lock()
             .runnable(self.tasks[idx].pid, timer::uptime_ns())
     }
 
-    // Charges the time since the last call to the running task's cgroups.
-    fn charge_current(&mut self) {
+    /// Charges elapsed CPU time since the last update to `self.tasks[idx]`'s cgroups.
+    pub(crate) fn charge_task(&mut self, idx: usize) {
+        if idx >= self.tasks.len() {
+            return;
+        }
         let now = timer::uptime_ns();
         let delta = now.saturating_sub(self.charged_until_ns);
         self.charged_until_ns = now;
-        CGROUPS
-            .lock()
-            .charge(self.tasks[self.active_idx].pid, delta, now);
+        CGROUPS.lock().charge(self.tasks[idx].pid, delta, now);
     }
 
-    /// Keeps a frozen or out-of-quota task off the CPU: runs something else,
-    /// or idles until it may run again.
-    pub(crate) fn enforce_cgroup(&mut self, rt: &mut KernelSyscallRuntime, frame: &mut TrapFrame) {
-        self.charge_current();
-        while !self.cgroup_runnable(self.active_idx) {
-            self.pump_wakeups(rt, timer::uptime_ns());
-            if self.switch_next(rt, frame) {
-                return;
+    /// Detaches the task currently running on `cpu`, saving its frame, TLS, and
+    /// page-table allocation count, and transitioning it to `next_state`.
+    pub(crate) fn detach_current_on_cpu(
+        &mut self,
+        cpu: usize,
+        frame: &TrapFrame,
+        next_state: TaskState,
+    ) -> Option<usize> {
+        let cur = self.cpu_active[cpu].take()?;
+        self.charge_task(cur);
+        self.tasks[cur].frame = *frame;
+        self.tasks[cur].tls = processor::get_user_tls();
+        if let Some(mem) = self.tasks[cur].memory.as_mut() {
+            mem.sync_tables();
+        }
+        self.tasks[cur].running_on = None;
+        if self.tasks[cur].state == TaskState::Running {
+            self.tasks[cur].state = next_state;
+        }
+        smp::set_current_task_id(0);
+        Some(cur)
+    }
+
+    fn align_scheduler_to(&self, target_sid: TaskId) {
+        let mut sched = SCHEDULER.lock();
+        for _ in 0..self.tasks.len().saturating_add(2) {
+            match sched.pick_next() {
+                Some(id) if id == target_sid => break,
+                Some(_) => continue,
+                None => break,
             }
-            irq::idle_us(500);
-            self.charged_until_ns = timer::uptime_ns();
+        }
+    }
+
+    /// Commits attaching `self.tasks[next]` to `cpu` after its `Space` is active.
+    pub(crate) fn commit_attach_on_cpu(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+        cpu: usize,
+        next: usize,
+    ) -> bool {
+        if !self.ensure_rt_for_task(rt, next) {
+            return false;
+        }
+        // SAFETY: Restore the incoming task's saved TLS pointer alongside its address space.
+        unsafe { processor::set_user_tls(self.tasks[next].tls) };
+        *frame = self.tasks[next].frame;
+        self.tasks[next].state = TaskState::Running;
+        self.tasks[next].running_on = Some(cpu);
+        self.cpu_active[cpu] = Some(next);
+        let pid = self.tasks[next].pid;
+        smp::set_current_task_id(pid);
+        procfs::set_caller(pid);
+        rusnux_cgroup::set_caller(pid, rt.cred.euid);
+        crate::rseq::rseq_update_cpu(rt, cpu);
+        self.align_scheduler_to(self.tasks[next].sched_id);
+        if self.tasks[next].wait_reason != WaitReason::None {
+            apply_wakeup_result(rt, &mut self.tasks[next], frame);
+        }
+        true
+    }
+
+    /// Activates `self.tasks[next]` on `cpu` (when `cpu_active[cpu]` is `None`).
+    pub(crate) fn attach_task_on_cpu(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+        cpu: usize,
+        next: usize,
+    ) -> bool {
+        if next >= self.tasks.len() || self.tasks[next].running_on.is_some() {
+            return false;
+        }
+        if self.rt_owner != Some(next) && self.tasks[next].runtime.is_none() {
+            self.quarantine_task(rt, next, "missing saved runtime state");
+            return false;
+        }
+        let Some(mem) = self.tasks[next].memory.as_ref() else {
+            self.quarantine_task(rt, next, "missing address space");
+            return false;
+        };
+        if let Err(err) = mem.activate() {
+            let pid = self.tasks[next].pid;
+            self.quarantine_task(rt, next, "failed to activate address space");
+            log_error!("sched", "TTBR0/CR3 activate failed for pid={} (err={:?})", pid, err);
+            return false;
+        }
+        self.commit_attach_on_cpu(rt, frame, cpu, next)
+    }
+
+    /// Picks a ready runnable task for `cpu` (when `cpu_active[cpu]` is `None`) and attaches it.
+    pub(crate) fn pick_and_attach_on_cpu(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+        cpu: usize,
+    ) -> bool {
+        while let Some(next) = self.pick_next_ready_idx_for_cpu(cpu) {
+            if self.attach_task_on_cpu(rt, frame, cpu, next) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Switches `cpu` from its current running task to `self.tasks[next]`.
+    pub(crate) fn switch_to_idx_on_cpu(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+        cpu: usize,
+        next: usize,
+    ) -> bool {
+        let Some(prev) = self.cpu_active[cpu] else {
+            return self.attach_task_on_cpu(rt, frame, cpu, next);
+        };
+        if next == prev {
+            return true;
+        }
+        if next >= self.tasks.len() || self.tasks[next].running_on.is_some() {
+            return false;
+        }
+        if self.rt_owner != Some(next) && self.tasks[next].runtime.is_none() {
+            self.quarantine_task(rt, next, "missing saved runtime state");
+            return false;
+        }
+        if self.tasks[next].memory.is_none() {
+            self.quarantine_task(rt, next, "missing address space");
+            return false;
+        }
+
+        // Sync outgoing page-table count and activate incoming Space BEFORE mutating `prev`.
+        if let Some(prev_mem) = self.tasks[prev].memory.as_mut() {
+            prev_mem.sync_tables();
+        }
+        if let Some(next_mem) = self.tasks[next].memory.as_ref() {
+            if let Err(err) = next_mem.activate() {
+                let next_pid = self.tasks[next].pid;
+                let cur_pid = self.tasks[prev].pid;
+                self.quarantine_task(rt, next, "failed to activate address space");
+                log_error!(
+                    "sched",
+                    "TTBR0/CR3 activate failed for pid={} (err={:?}); staying on pid={}",
+                    next_pid,
+                    err,
+                    cur_pid
+                );
+                return false;
+            }
+        }
+
+        self.detach_current_on_cpu(cpu, frame, TaskState::Ready);
+        self.commit_attach_on_cpu(rt, frame, cpu, next)
+    }
+
+    pub(crate) fn switch_next_on_cpu(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+        cpu: usize,
+    ) -> bool {
+        while let Some(next) = self.pick_next_ready_idx_for_cpu(cpu) {
+            if self.switch_to_idx_on_cpu(rt, frame, cpu, next) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Enforces cgroup freeze/quota on `cpu` WITHOUT holding locks across idle waits.
+    pub(crate) fn check_cgroup_on_cpu(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+        cpu: usize,
+    ) -> (CpuYieldAction, u64) {
+        let Some(cur) = self.cpu_active[cpu] else {
+            return (CpuYieldAction::NoReadyTask { wait_us: 500 }, 0);
+        };
+        self.charge_task(cur);
+        if self.cgroup_runnable(cur) {
+            return (CpuYieldAction::Continue, 0);
+        }
+        let woken = self.pump_wakeups(rt, timer::uptime_ns());
+        if self.switch_next_on_cpu(rt, frame, cpu) {
+            return (CpuYieldAction::Continue, woken);
+        }
+        self.detach_current_on_cpu(cpu, frame, TaskState::Ready);
+        (CpuYieldAction::NoReadyTask { wait_us: 500 }, woken)
+    }
+
+    /// Blocks the task currently running on `cpu` and switches to a ready peer if
+    /// available; otherwise detaches and returns [`CpuYieldAction::NoReadyTask`]
+    /// so the caller drops locks before idling or unwinding.
+    pub(crate) fn block_current_on_cpu(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        frame: &mut TrapFrame,
+        cpu: usize,
+        req: WaitRequest,
+        syscall: SyscallRestart,
+        initial_ret: isize,
+    ) -> (CpuYieldAction, u64) {
+        let Some(cur) = self.cpu_active[cpu] else {
+            return (CpuYieldAction::NoReadyTask { wait_us: 200 }, 0);
+        };
+        let cur_sid = self.tasks[cur].sched_id;
+        let next_state = if matches!(req.reason, WaitReason::Sleep { .. }) {
+            TaskState::Sleeping
+        } else {
+            TaskState::Blocked
+        };
+        self.tasks[cur].wait_reason = req.reason;
+        self.tasks[cur].wakeup_deadline_ns = req.deadline_ns;
+        self.tasks[cur].blocked_syscall = syscall;
+        self.tasks[cur].blocked_initial_ret = initial_ret;
+        self.tasks[cur].woke_by_timeout = false;
+        self.tasks[cur].woke_by_signal = false;
+        self.tasks[cur].state = next_state;
+        let _ = SCHEDULER
+            .lock()
+            .block_task_with(cur_sid, req.reason, req.deadline_ns);
+        self.detach_current_on_cpu(cpu, frame, next_state);
+
+        let now = timer::uptime_ns();
+        let mut ipi_mask = 0u64;
+        if req.reason != WaitReason::Poll {
+            ipi_mask |= self.pump_wakeups(rt, now);
+        }
+        if self.pick_and_attach_on_cpu(rt, frame, cpu) {
+            return (CpuYieldAction::Continue, ipi_mask);
+        }
+        (
+            CpuYieldAction::NoReadyTask {
+                wait_us: self.idle_us(now),
+            },
+            ipi_mask,
+        )
+    }
+
+    /// Reads the CPU affinity mask for `pid` (`0` = caller) from the run queue.
+    pub(crate) fn sched_getaffinity_call(
+        &self,
+        rt: &KernelSyscallRuntime,
+        pid: i32,
+        len: usize,
+        mask: usize,
+    ) -> Result<usize, Errno> {
+        let target_pid = if pid == 0 {
+            rt.pid
+        } else {
+            u64::try_from(pid).map_err(|_| Errno::ESRCH)?
+        };
+        let task = self
+            .tasks
+            .iter()
+            .find(|t| t.pid == target_pid)
+            .ok_or(Errno::ESRCH)?;
+        let online = sched_online_mask();
+        let effective = online & task.cpu_mask;
+        super::syscalls::write_affinity_mask(len, mask, if effective == 0 { online } else { effective })
+    }
+
+    /// Updates the CPU affinity mask for `pid` (`0` = caller).
+    /// Returns `(must_migrate_calling_cpu, ipi_mask)`.
+    pub(crate) fn sched_setaffinity_call(
+        &mut self,
+        rt: &mut KernelSyscallRuntime,
+        cpu: usize,
+        pid: i32,
+        len: usize,
+        mask: usize,
+    ) -> Result<(bool, u64), Errno> {
+        let effective = super::syscalls::read_and_validate_affinity_mask(len, mask)?;
+        let target_pid = if pid == 0 {
+            rt.pid
+        } else {
+            u64::try_from(pid).map_err(|_| Errno::ESRCH)?
+        };
+        let idx = self
+            .tasks
+            .iter()
+            .position(|t| t.pid == target_pid)
+            .ok_or(Errno::ESRCH)?;
+        self.tasks[idx].cpu_mask = effective;
+        if self.rt_owner == Some(idx) {
+            rt.cpu_mask = effective;
+        } else if let Some(saved) = self.tasks[idx].runtime.as_mut() {
+            saved.set_cpu_mask(effective);
+        }
+        let Some(running_cpu) = self.tasks[idx].running_on else {
+            let ipi = if self.tasks[idx].state == TaskState::Ready {
+                effective
+            } else {
+                0
+            };
+            return Ok((false, ipi));
+        };
+        if (effective & (1u64 << running_cpu)) != 0 {
+            return Ok((false, 0));
+        }
+        if running_cpu == cpu {
+            Ok((true, effective))
+        } else {
+            Ok((false, (1u64 << running_cpu) | effective))
         }
     }
 
     /// Tears down an unswitchable inactive task, reclaims its owned `Space` and
-    /// `ParentState` (closing FDs and releasing namespace/device/cgroup state),
-    /// notifies its parent with a `SIGKILL` wait status, wakes waiters, and
-    /// removes the task slot so `MAX_TASKS` is not leaked.
-    ///
-    /// Pass `active_is_live = true` when `self.active_idx` refers to the running
-    /// task whose state is held in `fd_rt` (as in `switch_to_idx`), and `false`
-    /// when the active task is already exiting (as in `finish_current_task`).
+    /// `ParentState`, notifies its parent with `SIGKILL`, and removes the slot.
     pub(crate) fn quarantine_task(
         &mut self,
         fd_rt: &mut KernelSyscallRuntime,
-        active_is_live: bool,
         idx: usize,
         reason: &str,
     ) {
         const SIGKILL: i32 = 9;
         const SIGCHLD: u32 = 17;
 
-        if idx >= self.tasks.len() || (active_is_live && idx == self.active_idx) {
+        if idx >= self.tasks.len()
+            || self.tasks[idx].running_on.is_some()
+            || self.rt_owner == Some(idx)
+        {
             log_error!(
                 "sched",
-                "refusing to quarantine invalid/active idx={} (active={}, len={}): {}",
+                "refusing to quarantine invalid/active idx={} (len={}): {}",
                 idx,
-                self.active_idx,
                 self.tasks.len(),
                 reason
             );
             return;
         }
 
-        let dead = self.tasks.remove(idx);
-        if active_is_live && idx < self.active_idx {
-            self.active_idx -= 1;
-        }
+        let dead = self.remove_task_adjust_indices(idx);
         let wait_status = SIGKILL;
 
         if let Some(mut saved) = dead.runtime {
@@ -716,7 +1259,9 @@ impl RunQueue {
         let doomed = nsproxy::exit_process(dead.pid);
         for task in self.tasks.iter_mut().filter(|t| doomed.contains(&t.pid)) {
             task.pending_kill = true;
-            if !task.vfork_waiting && matches!(task.state, TaskState::Blocked | TaskState::Sleeping)
+            if !task.vfork_waiting
+                && task.running_on.is_none()
+                && matches!(task.state, TaskState::Blocked | TaskState::Sleeping)
             {
                 task.woke_by_signal = true;
                 task.state = TaskState::Ready;
@@ -746,25 +1291,29 @@ impl RunQueue {
 
         // Record WIFSIGNALED(SIGKILL) status on parent and wake it if waiting in wait4.
         let mut parent_found = false;
-        if active_is_live && fd_rt.pid == dead.ppid {
-            parent_found = true;
-            fd_rt.push_zombie(dead.pid, wait_status);
-            if crate::signal::catches_sigchld(&fd_rt.sighand) {
-                fd_rt.add_sig_pending(SIGCHLD);
-            }
-            wake_wait_child(&mut self.tasks[self.active_idx], dead.pid);
-        } else if let Some(parent) = self.tasks.iter_mut().find(|t| t.pid == dead.ppid) {
-            parent_found = true;
-            if let Some(parent_rt) = parent.runtime.as_mut() {
-                KernelSyscallRuntime::push_zombie_to(parent_rt, dead.pid, wait_status);
-                if crate::signal::catches_sigchld(parent_rt.sighand()) {
-                    parent_rt.set_pending_signal(SIGCHLD);
+        if let Some(owner) = self.rt_owner {
+            if self.tasks[owner].pid == dead.ppid {
+                parent_found = true;
+                fd_rt.push_zombie(dead.pid, wait_status);
+                if crate::signal::catches_sigchld(&fd_rt.sighand) {
+                    fd_rt.add_sig_pending(SIGCHLD);
                 }
+                let _ = wake_wait_child(&mut self.tasks[owner], dead.pid);
             }
-            wake_wait_child(parent, dead.pid);
         }
         if !parent_found {
-            // No live parent will call wait4() for this child; release its namespace IDs now.
+            if let Some(parent) = self.tasks.iter_mut().find(|t| t.pid == dead.ppid) {
+                parent_found = true;
+                if let Some(parent_rt) = parent.runtime.as_mut() {
+                    KernelSyscallRuntime::push_zombie_to(parent_rt, dead.pid, wait_status);
+                    if crate::signal::catches_sigchld(parent_rt.sighand()) {
+                        parent_rt.set_pending_signal(SIGCHLD);
+                    }
+                }
+                let _ = wake_wait_child(parent, dead.pid);
+            }
+        }
+        if !parent_found {
             nsproxy::reap_process(dead.pid);
         }
 
@@ -777,154 +1326,295 @@ impl RunQueue {
             reason
         );
     }
+}
 
-    fn switch_to_idx(
-        &mut self,
-        rt: &mut KernelSyscallRuntime,
-        frame: &mut TrapFrame,
-        next: usize,
-    ) -> bool {
-        if next == self.active_idx {
-            return true;
+/// Idles CPU 0 with ALL kernel locks released until a runnable task is attached
+/// to CPU 0 (returns `None`) or PID 1 exits (returns `Some(exit_code)`).
+pub(crate) fn idle_cpu0_until_ready(
+    frame: &mut TrapFrame,
+    mut wait_us: u64,
+    mut ipi_mask: u64,
+) -> Option<i32> {
+    let _ = rusnux_mm::memory::switch_to_kernel_root();
+    loop {
+        if ipi_mask != 0 {
+            notify_resched_mask(ipi_mask, 0);
         }
-        let Some(next_mem) = self.tasks[next].memory.take() else {
-            self.quarantine_task(rt, true, next, "missing address space");
-            return false;
-        };
-        let Some(mut next_rt) = self.tasks[next].runtime.take() else {
-            self.tasks[next].memory = Some(next_mem);
-            self.quarantine_task(rt, true, next, "missing saved runtime state");
-            return false;
-        };
+        irq::idle_us(wait_us);
 
-        // Sync outgoing task's page-table count and activate the incoming root
-        // before mutating outgoing state so an activation failure leaves `prev`
-        // (active_mem, rt, TLS, TrapFrame, and SCHEDULER current_id) intact.
-        self.active_mem.sync_tables();
-        if let Err(err) = next_mem.activate() {
-            let next_pid = self.tasks[next].pid;
-            let cur_pid = self.tasks[self.active_idx].pid;
-            self.tasks[next].memory = Some(next_mem);
-            self.tasks[next].runtime = Some(next_rt);
-            self.quarantine_task(rt, true, next, "failed to activate address space");
-            log_error!(
-                "sched",
-                "TTBR0 activate failed for pid={} (err={:?}); staying on pid={}",
-                next_pid,
-                err,
-                cur_pid
-            );
-            return false;
-        }
-
-        // Address space switch succeeded; save outgoing task and commit transition.
-        self.charge_current();
-        let prev = self.active_idx;
-        if self.tasks[prev].state == TaskState::Running {
-            self.tasks[prev].state = TaskState::Ready;
-        }
-        self.tasks[prev].frame = *frame;
-        self.tasks[prev].tls = processor::get_user_tls();
-        let prev_mem = core::mem::replace(&mut self.active_mem, next_mem);
-        if !self.tasks[prev].vfork_waiting {
-            self.tasks[prev].memory = Some(prev_mem);
-        } else {
-            // Unexpected case: vfork parent should only switch while its child takes active_mem.
-            self.spare.push(prev_mem);
-        }
-        rt.swap_process_state(&mut next_rt);
-        self.tasks[prev].runtime = Some(next_rt);
-
-        // SAFETY: Restore the incoming task's saved TLS pointer alongside its address space.
-        unsafe { processor::set_user_tls(self.tasks[next].tls) };
-        *frame = self.tasks[next].frame;
-        self.tasks[next].state = TaskState::Running;
-        self.active_idx = next;
-
-        // Keep scheduler current_id aligned with the chosen task.
-        let target_sid = self.tasks[next].sched_id;
-        for _ in 0..self.tasks.len().saturating_add(2) {
-            match SCHEDULER.lock().pick_next() {
-                Some(id) if id == target_sid => break,
-                Some(_) => continue,
-                None => break,
+        let step = {
+            let mut rt_guard = RUNTIME.lock();
+            let mut rq_guard = RUN_QUEUE.lock();
+            let (Some(rt), Some(runner)) = (rt_guard.as_mut(), rq_guard.as_mut()) else {
+                return Some(0);
+            };
+            if let Some(code) = runner.init_exit_code {
+                return Some(code);
             }
-        }
-
-        if self.tasks[next].wait_reason != WaitReason::None {
-            apply_wakeup_result(rt, &mut self.tasks[next], frame);
-        }
-        true
-    }
-
-    pub(crate) fn switch_next(&mut self, rt: &mut KernelSyscallRuntime, frame: &mut TrapFrame) -> bool {
-        while let Some(next) = self.pick_next_ready_idx() {
-            if self.switch_to_idx(rt, frame, next) {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(crate) fn wait_and_switch(
-        &mut self,
-        rt: &mut KernelSyscallRuntime,
-        frame: &mut TrapFrame,
-        req: WaitRequest,
-        syscall: SyscallRestart,
-        initial_ret: isize,
-    ) {
-        let cur = self.active_idx;
-        let cur_sid = self.tasks[cur].sched_id;
-        self.tasks[cur].wait_reason = req.reason;
-        self.tasks[cur].wakeup_deadline_ns = req.deadline_ns;
-        self.tasks[cur].blocked_syscall = syscall;
-        self.tasks[cur].blocked_initial_ret = initial_ret;
-        self.tasks[cur].woke_by_timeout = false;
-        self.tasks[cur].woke_by_signal = false;
-        self.tasks[cur].state = if matches!(req.reason, WaitReason::Sleep { .. }) {
-            TaskState::Sleeping
-        } else {
-            TaskState::Blocked
-        };
-        let _ = SCHEDULER
-            .lock()
-            .block_task_with(cur_sid, req.reason, req.deadline_ns);
-
-        if req.reason == WaitReason::Poll && self.pick_next_ready_idx().is_none() {
-            // Nothing else runs: do not look again at once.
-            irq::idle_us(self.idle_us(timer::uptime_ns()));
-        }
-        loop {
             let now = timer::uptime_ns();
-            self.pump_wakeups(rt, now);
-            if let Some(next) = self.pick_next_ready_idx() {
-                if self.switch_to_idx(rt, frame, next) {
-                    return;
+            let mut mask = runner.pump_wakeups(rt, now);
+            if runner.pick_and_attach_on_cpu(rt, frame, 0) {
+                let (sig_action, sig_ipi) = runner.maybe_deliver_signal_on_cpu(rt, frame, 0);
+                mask |= sig_ipi;
+                match sig_action {
+                    CpuYieldAction::Continue => {
+                        let (cg_action, cg_ipi) = runner.check_cgroup_on_cpu(rt, frame, 0);
+                        mask |= cg_ipi;
+                        (cg_action, mask)
+                    }
+                    other => (other, mask),
                 }
-                continue;
+            } else if !runner.tasks.iter().any(|t| t.state != TaskState::Zombie) {
+                (CpuYieldAction::ExitInit(0), mask)
+            } else {
+                mask |= runner.nudge_idle_cpus_for_ready_tasks(0);
+                (
+                    CpuYieldAction::NoReadyTask {
+                        wait_us: runner.idle_us(now),
+                    },
+                    mask,
+                )
             }
-            if self.tasks[self.active_idx].state == TaskState::Ready
-                && self.cgroup_runnable(self.active_idx)
-            {
-                // Current task itself woke up while no peers were ready.
-                let idx = self.active_idx;
-                self.tasks[idx].state = TaskState::Running;
-                let _ = SCHEDULER.lock().pick_next();
-                apply_wakeup_result(rt, &mut self.tasks[idx], frame);
-                return;
+        };
+
+        match step {
+            (CpuYieldAction::Continue, mask) => {
+                if mask != 0 {
+                    notify_resched_mask(mask, 0);
+                }
+                return None;
             }
-            irq::idle_us(self.idle_us(now));
+            (CpuYieldAction::ExitInit(code), _) => {
+                notify_stop_others(0);
+                return Some(code);
+            }
+            (CpuYieldAction::NoReadyTask { wait_us: next_wait }, mask) => {
+                let _ = rusnux_mm::memory::switch_to_kernel_root();
+                wait_us = next_wait;
+                ipi_mask = mask;
+            }
         }
     }
 }
 
-/// Called on a timer tick that can preempt userspace.
+fn try_dispatch_on_secondary(cpu: usize) -> (Option<TrapFrame>, u64, bool) {
+    if !RUN_QUEUE_ACTIVE.load(Ordering::Acquire) || cpu == 0 || cpu >= smp::MAX_CPUS {
+        return (None, 0, false);
+    }
+    let mut rt_guard = RUNTIME.lock();
+    let mut rq_guard = RUN_QUEUE.lock();
+    let (Some(rt), Some(runner)) = (rt_guard.as_mut(), rq_guard.as_mut()) else {
+        return (None, 0, false);
+    };
+    if runner.shutting_down || runner.init_exit_code.is_some() {
+        return (None, 0, false);
+    }
+    let mut ipi_mask = runner.pump_wakeups(rt, timer::uptime_ns());
+    let mut frame = TrapFrame::empty_user();
+    if !runner.pick_and_attach_on_cpu(rt, &mut frame, cpu) {
+        return (None, ipi_mask, false);
+    }
+    let (sig_action, sig_ipi) = runner.maybe_deliver_signal_on_cpu(rt, &mut frame, cpu);
+    ipi_mask |= sig_ipi;
+    match sig_action {
+        CpuYieldAction::Continue => {
+            ipi_mask |= runner.nudge_idle_cpus_for_ready_tasks(cpu);
+            // Publish active-user state BEFORE releasing `RUN_QUEUE` so `stop_secondary_sched`
+            // cannot observe an empty slot while this CPU is entering `enter_user_frame`.
+            SECONDARY_ACTIVE_USER[cpu].store(true, Ordering::Release);
+            if runner.preempt_enabled {
+                if let Some(ms) = crate::tick::interval_ms() {
+                    let _ = irq::start_periodic(ms);
+                }
+            }
+            (Some(frame), ipi_mask, false)
+        }
+        CpuYieldAction::ExitInit(_) => {
+            detach_secondary_slot(runner, cpu);
+            (None, ipi_mask, true)
+        }
+        CpuYieldAction::NoReadyTask { .. } => {
+            detach_secondary_slot(runner, cpu);
+            (None, ipi_mask, false)
+        }
+    }
+}
+
+fn detach_secondary_slot(runner: &mut RunQueue, cpu: usize) {
+    if let Some(cur) = runner.cpu_active[cpu].take() {
+        if cur < runner.tasks.len() && runner.tasks[cur].running_on == Some(cpu) {
+            runner.tasks[cur].running_on = None;
+            if runner.tasks[cur].state == TaskState::Running {
+                runner.tasks[cur].state = TaskState::Ready;
+            }
+        }
+    }
+    let _ = rusnux_mm::memory::switch_to_kernel_root();
+    smp::set_current_task_id(0);
+}
+
+fn cleanup_secondary_after_user(cpu: usize) {
+    let _ = irqflags::disable_irq();
+    irq::stop_timer();
+    let _ = rusnux_mm::memory::switch_to_kernel_root();
+    smp::set_current_task_id(0);
+    if let Some(rq) = RUN_QUEUE.lock().as_mut() {
+        if let Some(idx) = rq.cpu_active[cpu].take() {
+            if idx < rq.tasks.len() && rq.tasks[idx].running_on == Some(cpu) {
+                rq.tasks[idx].running_on = None;
+                if rq.tasks[idx].state == TaskState::Running {
+                    rq.tasks[idx].state = TaskState::Ready;
+                }
+            }
+        }
+    }
+    SECONDARY_ACTIVE_USER[cpu].store(false, Ordering::Release);
+}
+
+fn secondary_idle_wait(last_seq: u64) {
+    let _ = irqflags::disable_irq();
+    if RESCHED_SEQ.load(Ordering::Acquire) != last_seq {
+        return;
+    }
+    let wait_us = if RUN_QUEUE_ACTIVE.load(Ordering::Acquire) {
+        200
+    } else {
+        500
+    };
+    // Both ARM64 and x86-64 `irq::idle_us` execute atomic IRQ-safe WFI/safe_halt
+    // with bounded oneshot wakeup and restore masked IRQs on return.
+    irq::idle_us(wait_us);
+}
+
+/// Secondary CPU scheduler loop entered by every online non-boot scheduler CPU.
 ///
-/// Uses `try_lock()` so an IRQ can never deadlock if a lock is contended. That is
-/// also why `RUNTIME` and `RUN_QUEUE` need not mask interrupts.
+/// Keeps local IRQs masked across `RUNTIME`/`RUN_QUEUE` lock acquisition and
+/// into `usermode::enter_user_frame` (`eret`/`iretq` atomically unmasks IRQs
+/// on user entry), and sleeps via `irq::idle_us` with zero lost-wakeup window.
+pub fn secondary_sched_loop(cpu: usize) -> ! {
+    let _ = irqflags::disable_irq();
+    loop {
+        let seq = RESCHED_SEQ.load(Ordering::Acquire);
+        let (frame_opt, ipi_mask, stop_others) = try_dispatch_on_secondary(cpu);
+        if stop_others {
+            notify_stop_others(cpu);
+        } else if ipi_mask != 0 {
+            notify_resched_mask(ipi_mask, cpu);
+        }
+        if let Some(frame) = frame_opt {
+            // SAFETY: IRQs stay masked until `eret`/`iretq` enters userspace;
+            // `try_dispatch_on_secondary` published `SECONDARY_ACTIVE_USER[cpu]`,
+            // activated the task's address space and TLS, armed the local timer,
+            // and dropped all locks.
+            let _ = unsafe { usermode::enter_user_frame(&frame) };
+            cleanup_secondary_after_user(cpu);
+            continue;
+        }
+        secondary_idle_wait(seq);
+    }
+}
+
+enum TickOutcome {
+    Continue(u64),
+    ExitInit(i32),
+    ParkSecondary(u64),
+    IdleCpu0 { wait_us: u64, ipi_mask: u64 },
+}
+
+fn handle_timer_tick_locked(
+    rt: &mut KernelSyscallRuntime,
+    runner: &mut RunQueue,
+    frame: &mut TrapFrame,
+    cpu: usize,
+) -> TickOutcome {
+    if let Some(code) = runner.init_exit_code {
+        let _ = runner.detach_current_on_cpu(cpu, frame, TaskState::Ready);
+        return if cpu == 0 {
+            TickOutcome::ExitInit(code)
+        } else {
+            TickOutcome::ParkSecondary(0)
+        };
+    }
+    if runner.shutting_down {
+        let _ = runner.detach_current_on_cpu(cpu, frame, TaskState::Ready);
+        return if cpu == 0 {
+            TickOutcome::Continue(0)
+        } else {
+            TickOutcome::ParkSecondary(0)
+        };
+    }
+    let Some(cur) = runner.cpu_active[cpu] else {
+        return TickOutcome::Continue(0);
+    };
+    if !runner.ensure_rt_for_task(rt, cur) {
+        return TickOutcome::Continue(0);
+    }
+    procfs::set_caller(rt.pid);
+    rusnux_cgroup::set_caller(rt.pid, rt.cred.euid);
+
+    let now = timer::uptime_ns();
+    let mut ipi_mask = runner.pump_wakeups(rt, now);
+
+    if !crate::rseq::rseq_preempt(rt, frame) {
+        let (action, mask) = runner.finish_current_task_on_cpu(
+            rt,
+            frame,
+            cpu,
+            crate::signal::SIGSEGV,
+            Some(128 + crate::signal::SIGSEGV),
+        );
+        return tick_action_to_outcome(action, cpu, ipi_mask | mask);
+    }
+
+    let allowed_here = (runner.tasks[cur].cpu_mask & (1u64 << cpu)) != 0;
+    runner.charge_task(cur);
+    let cgroup_ok = runner.cgroup_runnable(cur);
+    let cur_sid = runner.tasks[cur].sched_id;
+    let expired = SCHEDULER.lock().on_timer_tick_for(cur_sid);
+
+    if !allowed_here || !cgroup_ok || expired {
+        let displaced_mask = runner.tasks[cur].cpu_mask;
+        if !runner.switch_next_on_cpu(rt, frame, cpu) && !allowed_here {
+            runner.detach_current_on_cpu(cpu, frame, TaskState::Ready);
+            ipi_mask |= displaced_mask;
+            return if cpu != 0 {
+                TickOutcome::ParkSecondary(ipi_mask)
+            } else {
+                TickOutcome::IdleCpu0 {
+                    wait_us: 200,
+                    ipi_mask,
+                }
+            };
+        } else if !allowed_here {
+            ipi_mask |= displaced_mask;
+        }
+    }
+
+    let (sig_action, sig_ipi) = runner.maybe_deliver_signal_on_cpu(rt, frame, cpu);
+    ipi_mask |= sig_ipi | runner.nudge_idle_cpus_for_ready_tasks(cpu);
+    tick_action_to_outcome(sig_action, cpu, ipi_mask)
+}
+
+fn tick_action_to_outcome(action: CpuYieldAction, cpu: usize, ipi_mask: u64) -> TickOutcome {
+    match action {
+        CpuYieldAction::Continue => TickOutcome::Continue(ipi_mask),
+        CpuYieldAction::ExitInit(code) => TickOutcome::ExitInit(code),
+        CpuYieldAction::NoReadyTask { wait_us } => {
+            if cpu != 0 {
+                TickOutcome::ParkSecondary(ipi_mask)
+            } else {
+                TickOutcome::IdleCpu0 { wait_us, ipi_mask }
+            }
+        }
+    }
+}
+
+/// Called on a timer tick or `IPI_RESCHEDULE` that interrupts userspace.
+///
+/// Uses `try_lock()` so an IRQ can never deadlock if a lock is contended.
 pub fn on_timer_tick(frame: &mut TrapFrame) {
-    let exit_root = {
+    let cpu = current_cpu_slot();
+    let outcome = {
         let Some(mut rt_guard) = RUNTIME.try_lock() else {
             return;
         };
@@ -934,32 +1624,40 @@ pub fn on_timer_tick(frame: &mut TrapFrame) {
         let (Some(rt), Some(runner)) = (rt_guard.as_mut(), runner_guard.as_mut()) else {
             return;
         };
-        let now = timer::uptime_ns();
-        runner.pump_wakeups(rt, now);
-        let exit_root = if !crate::rseq::rseq_preempt(rt, frame) {
-            runner.finish_current_task(
-                rt,
-                frame,
-                crate::signal::SIGSEGV,
-                Some(128 + crate::signal::SIGSEGV),
-            )
-        } else {
-            let (expired, need_resched) = {
-                let mut sched = SCHEDULER.lock();
-                let expired = sched.on_timer_tick();
-                (expired, sched.need_resched())
-            };
-            if (expired || need_resched) && runner.pick_next_ready_idx().is_some() {
-                let _ = runner.switch_next(rt, frame);
-            }
-            runner.enforce_cgroup(rt, frame);
-            runner.maybe_deliver_signal(rt, frame)
-        };
-        exit_root
+        handle_timer_tick_locked(rt, runner, frame, cpu)
     };
-    if let Some(code) = exit_root {
-        // SAFETY: Both runtime and runner locks were released above, and PID 1 terminated.
-        unsafe { usermode::exit_user_mode(code) };
+    match outcome {
+        TickOutcome::Continue(ipi_mask) => {
+            if ipi_mask != 0 {
+                notify_resched_mask(ipi_mask, cpu);
+            }
+        }
+        TickOutcome::ExitInit(code) => {
+            notify_stop_others(cpu);
+            if cpu != 0 {
+                irq::stop_timer();
+                let _ = rusnux_mm::memory::switch_to_kernel_root();
+                // SAFETY: All locks released; unwind secondary CPU to scheduler loop.
+                unsafe { usermode::exit_user_mode(0) };
+            }
+            // SAFETY: Both runtime and runner locks were released above, and PID 1 terminated.
+            unsafe { usermode::exit_user_mode(code) };
+        }
+        TickOutcome::ParkSecondary(ipi_mask) => {
+            if ipi_mask != 0 {
+                notify_resched_mask(ipi_mask, cpu);
+            }
+            irq::stop_timer();
+            let _ = rusnux_mm::memory::switch_to_kernel_root();
+            // SAFETY: All locks released; unwind secondary CPU back to `secondary_sched_loop`.
+            unsafe { usermode::exit_user_mode(0) };
+        }
+        TickOutcome::IdleCpu0 { wait_us, ipi_mask } => {
+            if let Some(code) = idle_cpu0_until_ready(frame, wait_us, ipi_mask) {
+                // SAFETY: All locks released and PID 1 terminated.
+                unsafe { usermode::exit_user_mode(code) };
+            }
+        }
     }
 }
 
@@ -1063,18 +1761,24 @@ mod tests {
 
     fn make_run_queue(
         layout: UserLayout,
-        tasks: Vec<UserTask>,
+        mut tasks: Vec<UserTask>,
         active_idx: usize,
         active_mem: Space,
     ) -> RunQueue {
+        tasks[active_idx].memory = Some(active_mem);
+        tasks[active_idx].running_on = Some(0);
+        let mut cpu_active = [None; smp::MAX_CPUS];
+        cpu_active[0] = Some(active_idx);
         RunQueue {
             layout,
             tasks,
-            active_idx,
-            active_mem,
+            cpu_active,
+            rt_owner: Some(active_idx),
             spare: Vec::new(),
             trace: false,
             preempt_enabled: false,
+            shutting_down: false,
+            init_exit_code: None,
             charged_until_ns: 0,
         }
     }
@@ -1211,13 +1915,14 @@ mod tests {
             } else {
                 (alloc::vec![parent_task, child_task], 0, 1)
             };
-            let mut rq = make_run_queue(layout_clone(&layout), tasks, active_idx, parent_mem);
+        let mut rq = make_run_queue(layout_clone(&layout), tasks, active_idx, parent_mem);
 
-            rq.quarantine_task(&mut parent_rt, true, victim_idx, "unit test");
+            rq.quarantine_task(&mut parent_rt, victim_idx, "unit test");
 
             assert_eq!(rq.tasks.len(), 1);
-            assert_eq!(rq.active_idx, 0);
-            assert_eq!(rq.tasks[rq.active_idx].pid, parent_pid);
+            assert_eq!(rq.cpu_active[0], Some(0));
+            assert_eq!(rq.rt_owner, Some(0));
+            assert_eq!(rq.tasks[0].pid, parent_pid);
             assert_eq!(parent_rt.pid, parent_pid);
 
             assert_eq!(rq.spare.len(), 1);
@@ -1327,10 +2032,10 @@ mod tests {
             alloc_space(&test_layout()),
         );
 
-        rq.quarantine_task(&mut active_rt, true, 2, "inactive parent wait4");
+        rq.quarantine_task(&mut active_rt, 2, "inactive parent wait4");
 
         assert_eq!(rq.tasks.len(), 2);
-        assert_eq!(rq.active_idx, 0);
+        assert_eq!(rq.cpu_active[0], Some(0));
         assert_eq!(rq.spare.len(), 1);
         assert_eq!(rq.spare[0].base(), child_mem_base);
         assert_eq!(child_releases.load(Ordering::SeqCst), 1);
@@ -1433,7 +2138,7 @@ mod tests {
             alloc_space(&test_layout()),
         );
 
-        rq.quarantine_task(&mut active_rt, true, 2, "vfork child failure");
+        rq.quarantine_task(&mut active_rt, 2, "vfork child failure");
 
         assert_eq!(rq.tasks.len(), 2);
         assert!(
@@ -1521,10 +2226,10 @@ mod tests {
             alloc_space(&test_layout()),
         );
 
-        rq.quarantine_task(&mut active_rt, true, 1, "orphaned task");
+        rq.quarantine_task(&mut active_rt, 1, "orphaned task");
 
         assert_eq!(rq.tasks.len(), 1);
-        assert_eq!(rq.active_idx, 0);
+        assert_eq!(rq.cpu_active[0], Some(0));
         assert_eq!(rq.spare.len(), 1);
         assert_eq!(rq.spare[0].base(), orphan_mem_base);
         assert_eq!(child_releases.load(Ordering::SeqCst), 1);
@@ -1576,13 +2281,13 @@ mod tests {
         );
 
         // Out-of-bounds index.
-        rq.quarantine_task(&mut active_rt, true, 2, "oob");
-        rq.quarantine_task(&mut active_rt, true, 99, "oob-far");
+        rq.quarantine_task(&mut active_rt, 2, "oob");
+        rq.quarantine_task(&mut active_rt, 99, "oob-far");
         // Live active index.
-        rq.quarantine_task(&mut active_rt, true, 0, "live-active");
+        rq.quarantine_task(&mut active_rt, 0, "live-active");
 
         assert_eq!(rq.tasks.len(), 2);
-        assert_eq!(rq.active_idx, 0);
+        assert_eq!(rq.cpu_active[0], Some(0));
         assert!(rq.spare.is_empty());
         assert!(active_rt.zombies.is_empty());
         assert_eq!(
@@ -1593,5 +2298,173 @@ mod tests {
                 .state,
             TaskState::Ready
         );
+    }
+
+    #[test]
+    fn smp_two_cpus_concurrent_dispatch_and_rt_owner_swap() {
+        let _guard = TEST_LOCK.lock();
+        ensure_test_pmm();
+        let layout = test_layout();
+
+        let prev_mask = smp::ONLINE_CPU_MASK.swap(0b11, Ordering::AcqRel);
+        let prev_cnt = smp::ONLINE_CPU_COUNT.swap(2, Ordering::AcqRel);
+
+        let mut rt = KernelSyscallRuntime::new();
+        let pid0 = rt.pid;
+        let (child_state, pid1) = fork_child_state(&mut rt, 0, None);
+        let sid0 = spawn_sched_task("cpu0-task");
+        let sid1 = spawn_sched_task("cpu1-task");
+
+        let t0 = UserTask::new(pid0, 0, sid0, TrapFrame::empty_user(), 0x1000, TaskState::Running);
+        let mut t1 = UserTask::new(pid1, pid0, sid1, TrapFrame::empty_user(), 0x2000, TaskState::Ready);
+        t1.memory = Some(alloc_space(&layout));
+        t1.runtime = Some(child_state);
+
+        let mut rq = make_run_queue(layout, alloc::vec![t0, t1], 0, alloc_space(&test_layout()));
+
+        // CPU 1 picks task 1 while CPU 0 continues owning task 0.
+        assert_eq!(rq.pick_next_ready_idx_for_cpu(1), Some(1));
+        let mut frame1 = TrapFrame::empty_user();
+        assert!(rq.commit_attach_on_cpu(&mut rt, &mut frame1, 1, 1));
+        assert_eq!(rq.cpu_active[0], Some(0));
+        assert_eq!(rq.cpu_active[1], Some(1));
+        assert_eq!(rq.tasks[0].running_on, Some(0));
+        assert_eq!(rq.tasks[1].running_on, Some(1));
+        assert_eq!(rq.rt_owner, Some(1));
+        assert_eq!(rt.pid, pid1);
+        assert!(rq.tasks[0].runtime.is_some());
+        assert!(rq.tasks[1].runtime.is_none());
+
+        // CPU 0 traps into the kernel and swaps `rt` back to task 0 without disturbing CPU 1.
+        assert!(rq.ensure_rt_for_task(&mut rt, 0));
+        assert_eq!(rq.rt_owner, Some(0));
+        assert_eq!(rt.pid, pid0);
+        assert_eq!(rq.cpu_active[1], Some(1));
+        assert_eq!(rq.tasks[1].running_on, Some(1));
+        assert!(rq.tasks[1].runtime.is_some());
+
+        // Neither running task can be picked by another CPU or quarantined.
+        assert_eq!(rq.pick_next_ready_idx_for_cpu(2), None);
+        rq.quarantine_task(&mut rt, 1, "must refuse running task");
+        assert_eq!(rq.tasks.len(), 2);
+
+        smp::ONLINE_CPU_MASK.store(prev_mask, Ordering::Release);
+        smp::ONLINE_CPU_COUNT.store(prev_cnt, Ordering::Release);
+    }
+
+    #[test]
+    fn smp_affinity_mask_enforced_and_setaffinity_triggers_migration() {
+        let _guard = TEST_LOCK.lock();
+        ensure_test_pmm();
+        let layout = test_layout();
+
+        let prev_mask = smp::ONLINE_CPU_MASK.swap(0b1111, Ordering::AcqRel);
+        let prev_cnt = smp::ONLINE_CPU_COUNT.swap(4, Ordering::AcqRel);
+
+        let mut rt = KernelSyscallRuntime::new();
+        let pid0 = rt.pid;
+        let (child_state, pid1) = fork_child_state(&mut rt, 0, None);
+        let sid0 = spawn_sched_task("p0");
+        let sid1 = spawn_sched_task("p1");
+
+        let t0 = UserTask::new(pid0, 0, sid0, TrapFrame::empty_user(), 0, TaskState::Running);
+        let mut t1 = UserTask::new(pid1, pid0, sid1, TrapFrame::empty_user(), 0, TaskState::Ready);
+        t1.memory = Some(alloc_space(&layout));
+        t1.runtime = Some(child_state);
+        t1.cpu_mask = 1u64 << 2; // Pinned to CPU 2 only.
+
+        let mut rq = make_run_queue(layout, alloc::vec![t0, t1], 0, alloc_space(&test_layout()));
+
+        // Task 1 cannot be picked by CPU 0 or CPU 1, only by CPU 2.
+        assert_eq!(rq.pick_next_ready_idx_for_cpu(0), None);
+        assert_eq!(rq.pick_next_ready_idx_for_cpu(1), None);
+        assert_eq!(rq.pick_next_ready_idx_for_cpu(2), Some(1));
+        assert_eq!(rq.nudge_idle_cpus_for_ready_tasks(0), 1u64 << 2);
+
+        // sched_getaffinity reflects real online mask & task cpu_mask.
+        let mut out_mask = 0u64;
+        assert_eq!(
+            rq.sched_getaffinity_call(&rt, 0, 8, core::ptr::from_mut(&mut out_mask) as usize),
+            Ok(8)
+        );
+        assert_eq!(out_mask, 0b1111);
+        assert_eq!(
+            rq.sched_getaffinity_call(
+                &rt,
+                pid1 as i32,
+                8,
+                core::ptr::from_mut(&mut out_mask) as usize,
+            ),
+            Ok(8)
+        );
+        assert_eq!(out_mask, 1u64 << 2);
+
+        // Offline-only mask is rejected with EINVAL.
+        let bad_mask = 1u64 << 6;
+        assert_eq!(
+            rq.sched_setaffinity_call(&mut rt, 0, 0, 8, core::ptr::from_ref(&bad_mask) as usize),
+            Err(Errno::EINVAL)
+        );
+
+        // Pinning self (currently on CPU 0) to CPU 1 requests immediate migration + IPI to CPU 1.
+        let cpu1_mask = 1u64 << 1;
+        assert_eq!(
+            rq.sched_setaffinity_call(&mut rt, 0, 0, 8, core::ptr::from_ref(&cpu1_mask) as usize),
+            Ok((true, 1u64 << 1))
+        );
+        assert_eq!(rq.tasks[0].cpu_mask, 1u64 << 1);
+        assert_eq!(rt.cpu_mask, 1u64 << 1);
+
+        smp::ONLINE_CPU_MASK.store(prev_mask, Ordering::Release);
+        smp::ONLINE_CPU_COUNT.store(prev_cnt, Ordering::Release);
+    }
+
+    #[test]
+    fn smp_shutting_down_blocks_secondary_dispatch_and_clears_active() {
+        let _guard = TEST_LOCK.lock();
+        ensure_test_pmm();
+        let layout = test_layout();
+
+        let prev_mask = smp::ONLINE_CPU_MASK.swap(0b11, Ordering::AcqRel);
+        let prev_cnt = smp::ONLINE_CPU_COUNT.swap(2, Ordering::AcqRel);
+
+        let rt = KernelSyscallRuntime::new();
+        let sid0 = spawn_sched_task("init");
+        let t0 = UserTask::new(rt.pid, 0, sid0, TrapFrame::empty_user(), 0, TaskState::Running);
+        let rq = make_run_queue(layout, alloc::vec![t0], 0, alloc_space(&test_layout()));
+
+        *RUNTIME.lock() = Some(rt);
+        *RUN_QUEUE.lock() = Some(rq);
+        RUN_QUEUE_ACTIVE.store(true, Ordering::Release);
+        SECONDARY_ACTIVE_USER[1].store(false, Ordering::Release);
+
+        stop_secondary_sched();
+        assert!(!RUN_QUEUE_ACTIVE.load(Ordering::Acquire));
+        assert!(RUN_QUEUE.lock().as_ref().is_some_and(|q| q.shutting_down));
+        assert!(try_dispatch_on_secondary(1).0.is_none());
+
+        *RUN_QUEUE.lock() = None;
+        *RUNTIME.lock() = None;
+        smp::ONLINE_CPU_MASK.store(prev_mask, Ordering::Release);
+        smp::ONLINE_CPU_COUNT.store(prev_cnt, Ordering::Release);
+    }
+
+    #[test]
+    fn smp_getcpu_reports_current_cpu_and_node_zero() {
+        use rusnux_linux_compat::dispatch::SyscallHandler;
+
+        let mut rt = KernelSyscallRuntime::new();
+        let mut cpu = 99u32;
+        let mut node = 99u32;
+        assert_eq!(
+            rt.sys_getcpu(
+                core::ptr::from_mut(&mut cpu) as usize,
+                core::ptr::from_mut(&mut node) as usize,
+                0,
+            ),
+            Ok(0)
+        );
+        assert_eq!(cpu as usize, smp::cpu_id());
+        assert_eq!(node, 0);
     }
 }

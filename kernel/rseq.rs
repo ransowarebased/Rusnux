@@ -68,12 +68,23 @@ pub(crate) fn sys_rseq(
         return Err(Errno::EBUSY);
     }
     uaccess::validate_user_range(rseq, RSEQ_LEN as usize, true)?;
-    // Single boot CPU 0.
-    uaccess::write_user_val(rseq, 0u32)?;
-    uaccess::write_user_val(rseq + RSEQ_CPU_ID_OFFSET, 0i32)?;
+    let cpu = u32::try_from(rusnux_arch::smp::cpu_id()).unwrap_or(0);
+    uaccess::write_user_val(rseq, cpu)?;
+    uaccess::write_user_val(rseq + RSEQ_CPU_ID_OFFSET, cpu.cast_signed())?;
     rt.rseq_addr = rseq;
     rt.rseq_sig = sig;
     Ok(0)
+}
+
+/// Updates `rseq.cpu_id_start` and `rseq.cpu_id` for a task scheduled onto `cpu`.
+pub(crate) fn rseq_update_cpu(rt: &KernelSyscallRuntime, cpu: usize) {
+    let rseq_addr = rt.rseq_addr;
+    if rseq_addr == 0 {
+        return;
+    }
+    let cpu_u32 = u32::try_from(cpu).unwrap_or(0);
+    let _ = uaccess::write_user_val(rseq_addr, cpu_u32);
+    let _ = uaccess::write_user_val(rseq_addr + RSEQ_CPU_ID_OFFSET, cpu_u32.cast_signed());
 }
 
 /// Checks and applies restartable sequence fixup on preemption.
@@ -124,12 +135,18 @@ pub(crate) fn rseq_preempt(rt: &mut KernelSyscallRuntime, frame: &mut TrapFrame)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
+    use core::mem::offset_of;
+    use core::ptr;
+
+    // The tests play the user program: they access the same memory as the kernel,
+    // through `Cell` because the kernel holds only its address.
 
     #[repr(C, align(32))]
     struct AlignedRseq {
-        cpu_id_start: u32,
-        cpu_id: i32,
-        rseq_cs: u64,
+        cpu_id_start: Cell<u32>,
+        cpu_id: Cell<i32>,
+        rseq_cs: Cell<u64>,
         flags: u32,
         pad: [u32; 3],
     }
@@ -137,12 +154,16 @@ mod tests {
     impl AlignedRseq {
         fn zeroed() -> Self {
             Self {
-                cpu_id_start: 9,
-                cpu_id: 9,
-                rseq_cs: 0,
+                cpu_id_start: Cell::new(9),
+                cpu_id: Cell::new(9),
+                rseq_cs: Cell::new(0),
                 flags: 0,
                 pad: [0; 3],
             }
+        }
+
+        fn addr(&self) -> usize {
+            ptr::from_ref(self) as usize
         }
     }
 
@@ -152,13 +173,20 @@ mod tests {
         insn: u32,
     }
 
+    impl AbortStub {
+        /// Address of `insn`. The kernel also reads the signature before it.
+        fn abort_ip(&self) -> u64 {
+            (ptr::from_ref(self) as usize + offset_of!(Self, insn)) as u64
+        }
+    }
+
     const SIG: u32 = 0x5305_3053;
 
     #[test]
     fn rseq_register_ebusy_and_unregister_validation() {
         let mut rt = KernelSyscallRuntime::new();
-        let mut desc = AlignedRseq::zeroed();
-        let addr = core::ptr::addr_of_mut!(desc) as usize;
+        let desc = AlignedRseq::zeroed();
+        let addr = desc.addr();
 
         // Invalid length, null address, misalignment, and flags.
         assert_eq!(sys_rseq(&mut rt, addr, 16, 0, SIG), Err(Errno::EINVAL));
@@ -174,8 +202,8 @@ mod tests {
 
         // Register succeeds and initializes cpu_id_start/cpu_id to 0.
         assert_eq!(sys_rseq(&mut rt, addr, RSEQ_LEN, 0, SIG), Ok(0));
-        assert_eq!(desc.cpu_id_start, 0);
-        assert_eq!(desc.cpu_id, 0);
+        assert_eq!(desc.cpu_id_start.get(), 0);
+        assert_eq!(desc.cpu_id.get(), 0);
         assert_eq!(rt.rseq_addr, addr);
         assert_eq!(rt.rseq_sig, SIG);
 
@@ -183,8 +211,8 @@ mod tests {
         assert_eq!(sys_rseq(&mut rt, addr, RSEQ_LEN, 0, SIG), Err(Errno::EBUSY));
 
         // Unregister rejects mismatched address or signature.
-        let mut other = AlignedRseq::zeroed();
-        let other_addr = core::ptr::addr_of_mut!(other) as usize;
+        let other = AlignedRseq::zeroed();
+        let other_addr = other.addr();
         assert_eq!(
             sys_rseq(&mut rt, other_addr, RSEQ_LEN, RSEQ_FLAG_UNREGISTER, SIG),
             Err(Errno::EINVAL)
@@ -199,7 +227,7 @@ mod tests {
             sys_rseq(&mut rt, addr, RSEQ_LEN, RSEQ_FLAG_UNREGISTER, SIG),
             Ok(0)
         );
-        assert_eq!(desc.cpu_id, RSEQ_CPU_ID_UNINITIALIZED);
+        assert_eq!(desc.cpu_id.get(), RSEQ_CPU_ID_UNINITIALIZED);
         assert_eq!(rt.rseq_addr, 0);
         assert_eq!(rt.rseq_sig, 0);
     }
@@ -207,51 +235,58 @@ mod tests {
     #[test]
     fn rseq_preempt_aborts_critical_section_and_clears_stale_cs() {
         let mut rt = KernelSyscallRuntime::new();
-        let mut desc = AlignedRseq::zeroed();
-        let addr = core::ptr::addr_of_mut!(desc) as usize;
+        let desc = AlignedRseq::zeroed();
+        let addr = desc.addr();
         assert_eq!(sys_rseq(&mut rt, addr, RSEQ_LEN, 0, SIG), Ok(0));
 
         let stub = AbortStub { sig: SIG, insn: 0 };
-        let abort_ip = core::ptr::addr_of!(stub.insn) as u64;
-        let mut cs = RseqCs {
+        let abort_ip = stub.abort_ip();
+        let valid = RseqCs {
             version: 0,
             flags: 0,
             start_ip: 0x40_1000,
             post_commit_offset: 8,
             abort_ip,
         };
-        desc.rseq_cs = core::ptr::addr_of!(cs) as u64;
+        let cs = Cell::new(valid);
+        let cs_addr = cs.as_ptr() as u64;
+        desc.rseq_cs.set(cs_addr);
 
         // Inside critical section: redirects IP to abort_ip and clears rseq_cs.
         let mut frame = TrapFrame::empty_user();
         frame.set_instruction_pointer(0x40_1004);
         assert!(rseq_preempt(&mut rt, &mut frame));
         assert_eq!(frame.instruction_pointer(), abort_ip);
-        assert_eq!(desc.rseq_cs, 0);
+        assert_eq!(desc.rseq_cs.get(), 0);
 
         // Outside critical section: clears stale rseq_cs and keeps IP.
-        desc.rseq_cs = core::ptr::addr_of!(cs) as u64;
+        desc.rseq_cs.set(cs_addr);
         frame.set_instruction_pointer(0x40_1008);
         assert!(rseq_preempt(&mut rt, &mut frame));
         assert_eq!(frame.instruction_pointer(), 0x40_1008);
-        assert_eq!(desc.rseq_cs, 0);
+        assert_eq!(desc.rseq_cs.get(), 0);
 
         // Signature mismatch forces failure (SIGSEGV).
         let bad_stub = AbortStub {
             sig: SIG ^ 0xff,
             insn: 0,
         };
-        cs.abort_ip = core::ptr::addr_of!(bad_stub.insn) as u64;
-        desc.rseq_cs = core::ptr::addr_of!(cs) as u64;
+        cs.set(RseqCs {
+            abort_ip: bad_stub.abort_ip(),
+            ..valid
+        });
+        desc.rseq_cs.set(cs_addr);
         frame.set_instruction_pointer(0x40_1000);
         assert!(!rseq_preempt(&mut rt, &mut frame));
-        assert_eq!(desc.rseq_cs, core::ptr::addr_of!(cs) as u64);
+        assert_eq!(desc.rseq_cs.get(), cs_addr);
 
         // Non-zero version forces failure (SIGSEGV).
-        cs.version = 1;
-        cs.abort_ip = abort_ip;
-        desc.rseq_cs = core::ptr::addr_of!(cs) as u64;
+        cs.set(RseqCs {
+            version: 1,
+            ..valid
+        });
+        desc.rseq_cs.set(cs_addr);
         assert!(!rseq_preempt(&mut rt, &mut frame));
-        assert_eq!(desc.rseq_cs, core::ptr::addr_of!(cs) as u64);
+        assert_eq!(desc.rseq_cs.get(), cs_addr);
     }
 }
